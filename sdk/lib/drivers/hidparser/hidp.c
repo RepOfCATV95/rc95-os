@@ -414,7 +414,6 @@ HidP_SetUsages(
     IN ULONG  ReportLength)
 {
     UNIMPLEMENTED;
-    ASSERT(FALSE);
     return STATUS_NOT_IMPLEMENTED;
 }
 
