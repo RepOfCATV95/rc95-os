@@ -3,7 +3,7 @@
  * LICENSE:         GPL - See COPYING in the top level directory
  * FILE:            ntoskrnl/po/events.c
  * PURPOSE:         Power Manager
- * PROGRAMMERS:     Hervé Poussineau (hpoussin@reactos.org)
+ * PROGRAMMERS:     HervÃ© Poussineau (hpoussin@reactos.org)
  */
 
 /* INCLUDES ******************************************************************/
@@ -18,8 +18,6 @@ typedef struct _SYS_BUTTON_CONTEXT
 {
     PDEVICE_OBJECT DeviceObject;
     PIO_WORKITEM WorkItem;
-    KEVENT Event;
-    IO_STATUS_BLOCK IoStatusBlock;
     ULONG SysButton;
 } SYS_BUTTON_CONTEXT, *PSYS_BUTTON_CONTEXT;
 
@@ -48,22 +46,61 @@ VOID
 NTAPI
 PoNotifySystemTimeSet(VOID)
 {
-    KIRQL OldIrql;
+    KIRQL OldIrql = KeGetCurrentIrql();
 
     /* Check if Win32k registered a notification callback */
-    if (PopEventCallout)
+    if (PopEventCallout && SetSystemTimeCallback != NULL)
     {
-        /* Raise to dispatch */
-        KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
+        /* Raise to dispatch (we may already be there, or higher) */
+        if (OldIrql < DISPATCH_LEVEL)
+            KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
 
         /* Notify the callback */
         ExNotifyCallback(SetSystemTimeCallback, NULL, NULL);
 
         /* Lower IRQL back */
-        KeLowerIrql(OldIrql);
+        if (OldIrql < DISPATCH_LEVEL)
+            KeLowerIrql(OldIrql);
     }
 }
 
+static WORK_QUEUE_ITEM PopPowerButtonWorkItem;
+static volatile LONG PopPowerButtonWorkQueued;
+
+static VOID
+NTAPI
+PopPowerButtonWorker(
+    _In_ PVOID Context)
+{
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(Context);
+
+    /* FIXME: Read registry for the action we should perform here */
+    DPRINT1("Initiating shutdown after power button event\n");
+
+    Status = ZwShutdownSystem(ShutdownNoReboot);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("ZwShutdownSystem() failed with status 0x%08lx\n", Status);
+        InterlockedExchange(&PopPowerButtonWorkQueued, 0);
+    }
+}
+
+static VOID
+PopFreeSysButtonContext(
+    _In_ PSYS_BUTTON_CONTEXT SysButtonContext)
+{
+    /* Drop the reference taken when the device was found */
+    ObDereferenceObject(SysButtonContext->DeviceObject);
+    ExFreePoolWithTag(SysButtonContext, 'IWOP');
+}
+
+/*
+ * The request is allocated with IoAllocateIrp() and freed here, so the I/O
+ * manager does no completion processing (event, IO_STATUS_BLOCK, buffer copy)
+ * in the context after this routine returns, which allows to free it here.
+ */
 static NTSTATUS
 NTAPI
 PopGetSysButtonCompletion(
@@ -72,28 +109,45 @@ PopGetSysButtonCompletion(
     _In_ PVOID Context)
 {
     PSYS_BUTTON_CONTEXT SysButtonContext = Context;
-    ULONG SysButton;
+    NTSTATUS Status = Irp->IoStatus.Status;
+    ULONG_PTR Information = Irp->IoStatus.Information;
+    ULONG SysButton = SysButtonContext->SysButton;
 
     /* The DeviceObject can be NULL, so use the one we stored */
     DeviceObject = SysButtonContext->DeviceObject;
+    IoFreeIrp(Irp);
+
+    /*
+     * A successful completion without the complete output value is not an
+     * event. In particular, do not interpret the zero-initialized buffer as
+     * a wake event and immediately reissue the request.
+     */
+    if (NT_SUCCESS(Status) && Information < sizeof(SysButton))
+        Status = STATUS_DEVICE_DATA_ERROR;
+
+    /* Don't ask again after a failure (removal, cancel...): it would spin */
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT("IOCTL_GET_SYS_BUTTON_EVENT failed or returned a short value: 0x%08lx\n",
+               Status);
+        PopFreeSysButtonContext(SysButtonContext);
+        return STATUS_MORE_PROCESSING_REQUIRED;
+    }
 
     /* FIXME: What do do with the sys button event? */
-    SysButton = *(PULONG)Irp->AssociatedIrp.SystemBuffer;
+    DPRINT("A device reported the event 0x%x:%s%s%s%s\n",
+           SysButton,
+           (SysButton & SYS_BUTTON_POWER) ? " POWER" : "",
+           (SysButton & SYS_BUTTON_SLEEP) ? " SLEEP" : "",
+           (SysButton & SYS_BUTTON_LID) ? " LID" : "",
+           (SysButton == 0) ? " WAKE" : "");
+
+    if ((SysButton & SYS_BUTTON_POWER) &&
+        InterlockedCompareExchange(&PopPowerButtonWorkQueued, 1, 0) == 0)
     {
-        DPRINT1("A device reported the event 0x%x (", SysButton);
-        if (SysButton & SYS_BUTTON_POWER) DbgPrint(" POWER");
-        if (SysButton & SYS_BUTTON_SLEEP) DbgPrint(" SLEEP");
-        if (SysButton & SYS_BUTTON_LID) DbgPrint(" LID");
-        if (SysButton == 0) DbgPrint(" WAKE");
-        DbgPrint(" )\n");
-
-        if (SysButton & SYS_BUTTON_POWER)
-        {
-            /* FIXME: Read registry for the action we should perform here */
-            DPRINT1("Initiating shutdown after power button event\n");
-
-            ZwShutdownSystem(ShutdownNoReboot);
-        }
+        /* This runs at DISPATCH_LEVEL: shut down from a worker thread */
+        ExInitializeWorkItem(&PopPowerButtonWorkItem, PopPowerButtonWorker, NULL);
+        ExQueueWorkItem(&PopPowerButtonWorkItem, DelayedWorkQueue);
     }
 
     /* Allocate a new workitem to send the next IOCTL_GET_SYS_BUTTON_EVENT */
@@ -101,15 +155,15 @@ PopGetSysButtonCompletion(
     if (!SysButtonContext->WorkItem)
     {
         DPRINT("IoAllocateWorkItem() failed\n");
-        ExFreePoolWithTag(SysButtonContext, 'IWOP');
-        return STATUS_SUCCESS;
+        PopFreeSysButtonContext(SysButtonContext);
+        return STATUS_MORE_PROCESSING_REQUIRED;
     }
     IoQueueWorkItem(SysButtonContext->WorkItem,
                     PopGetSysButton,
                     DelayedWorkQueue,
                     SysButtonContext);
 
-    return STATUS_SUCCESS /* STATUS_CONTINUE_COMPLETION */;
+    return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
 static VOID
@@ -120,33 +174,36 @@ PopGetSysButton(
 {
     PSYS_BUTTON_CONTEXT SysButtonContext = Context;
     PIO_WORKITEM CurrentWorkItem = SysButtonContext->WorkItem;
+    PIO_STACK_LOCATION IoStack;
     PIRP Irp;
 
     /* Get button pressed (IOCTL_GET_SYS_BUTTON_EVENT) */
-    KeInitializeEvent(&SysButtonContext->Event, NotificationEvent, FALSE);
-    Irp = IoBuildDeviceIoControlRequest(IOCTL_GET_SYS_BUTTON_EVENT,
-                                        DeviceObject,
-                                        NULL,
-                                        0,
-                                        &SysButtonContext->SysButton,
-                                        sizeof(SysButtonContext->SysButton),
-                                        FALSE,
-                                        &SysButtonContext->Event,
-                                        &SysButtonContext->IoStatusBlock);
+    SysButtonContext->SysButton = 0;
+    Irp = IoAllocateIrp(DeviceObject->StackSize, FALSE);
     if (Irp)
     {
+        Irp->RequestorMode = KernelMode;
+        Irp->AssociatedIrp.SystemBuffer = &SysButtonContext->SysButton;
+
+        IoStack = IoGetNextIrpStackLocation(Irp);
+        IoStack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
+        IoStack->Parameters.DeviceIoControl.IoControlCode = IOCTL_GET_SYS_BUTTON_EVENT;
+        IoStack->Parameters.DeviceIoControl.InputBufferLength = 0;
+        IoStack->Parameters.DeviceIoControl.OutputBufferLength =
+            sizeof(SysButtonContext->SysButton);
+
         IoSetCompletionRoutine(Irp,
                                PopGetSysButtonCompletion,
                                SysButtonContext,
                                TRUE,
-                               FALSE,
-                               FALSE);
+                               TRUE,
+                               TRUE);
         IoCallDriver(DeviceObject, Irp);
     }
     else
     {
-        DPRINT1("IoBuildDeviceIoControlRequest() failed\n");
-        ExFreePoolWithTag(SysButtonContext, 'IWOP');
+        DPRINT1("IoAllocateIrp() failed\n");
+        PopFreeSysButtonContext(SysButtonContext);
     }
 
     IoFreeWorkItem(CurrentWorkItem);
@@ -163,11 +220,12 @@ PopHandleSysCapsNotification(
     HANDLE FileHandle;
     PDEVICE_OBJECT DeviceObject;
     PFILE_OBJECT FileObject;
+    PIO_WORKITEM WorkItem;
     PIRP Irp;
     IO_STATUS_BLOCK IoStatusBlock;
     KEVENT Event;
     BOOLEAN Arrival;
-    ULONG Caps;
+    ULONG Caps = 0;
     NTSTATUS Status;
     POP_POLICY_DEVICE_TYPE DeviceType = (POP_POLICY_DEVICE_TYPE)(ULONG_PTR)Context;
 
@@ -225,7 +283,13 @@ PopHandleSysCapsNotification(
             ZwClose(FileHandle);
             return Status;
         }
+
+        /*
+         * The handle is closed below, so keep the device object alive for
+         * the sys button context, which outlives this function.
+         */
         DeviceObject = IoGetRelatedDeviceObject(FileObject);
+        ObReferenceObject(DeviceObject);
         ObDereferenceObject(FileObject);
 
         /* Get capabilities (IOCTL_GET_SYS_BUTTON_CAPS) */
@@ -242,21 +306,20 @@ PopHandleSysCapsNotification(
         if (!Irp)
         {
             DPRINT1("IoBuildDeviceIoControlRequest() failed\n");
-            ZwClose(FileHandle);
-            return STATUS_INSUFFICIENT_RESOURCES;
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Cleanup;
         }
         Status = IoCallDriver(DeviceObject, Irp);
         if (Status == STATUS_PENDING)
         {
             DPRINT("IOCTL_GET_SYS_BUTTON_CAPS pending\n");
-            KeWaitForSingleObject(&Event, Suspended, KernelMode, FALSE, NULL);
+            KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
             Status = IoStatusBlock.Status;
         }
         if (!NT_SUCCESS(Status))
         {
             DPRINT1("Sending IOCTL_GET_SYS_BUTTON_CAPS failed with status 0x%08x\n", Status);
-            ZwClose(FileHandle);
-            return STATUS_INSUFFICIENT_RESOURCES;
+            goto Cleanup;
         }
 
         DPRINT("Device capabilities: 0x%x\n", Caps);
@@ -284,31 +347,40 @@ PopHandleSysCapsNotification(
         if (!SysButtonContext)
         {
             DPRINT1("ExAllocatePoolWithTag() failed\n");
-            ZwClose(FileHandle);
-            return STATUS_INSUFFICIENT_RESOURCES;
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Cleanup;
         }
 
         /* Queue a work item to get sys button event */
-        SysButtonContext->WorkItem = IoAllocateWorkItem(DeviceObject);
-        SysButtonContext->DeviceObject = DeviceObject;
-        if (!SysButtonContext->WorkItem)
+        WorkItem = IoAllocateWorkItem(DeviceObject);
+        if (!WorkItem)
         {
             DPRINT1("IoAllocateWorkItem() failed\n");
-            ZwClose(FileHandle);
             ExFreePoolWithTag(SysButtonContext, 'IWOP');
-            return STATUS_INSUFFICIENT_RESOURCES;
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Cleanup;
         }
+        SysButtonContext->WorkItem = WorkItem;
+        SysButtonContext->DeviceObject = DeviceObject;
+        SysButtonContext->SysButton = 0;
         IoQueueWorkItem(SysButtonContext->WorkItem,
                         PopGetSysButton,
                         DelayedWorkQueue,
                         SysButtonContext);
 
+        /* The context owns the device reference now */
+        DeviceObject = NULL;
+        Status = STATUS_SUCCESS;
+
+Cleanup:
+        if (DeviceObject != NULL)
+            ObDereferenceObject(DeviceObject);
         ZwClose(FileHandle);
-        return STATUS_SUCCESS;
+        return Status;
     }
     else
     {
-        DPRINT1("Removal of a power capable device not implemented\n");
+        DPRINT("Removal of a power capable device not implemented\n");
         return STATUS_NOT_IMPLEMENTED;
     }
 }

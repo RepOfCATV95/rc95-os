@@ -1,7 +1,9 @@
 /*
- * PROJECT:   CATV 95 Kernel
- * LICENSE:   GPL-2.0-or-later
- * PURPOSE:   Validated Btrfs chunk-logical to member-physical mapping helpers.
+ * PROJECT:        CATV 95 Kernel
+ * LICENSE:        GPL-2.0-or-later
+ * FILE:           ntoskrnl/po/hibdump_btrfs_map.h
+ * PURPOSE:        Validated Btrfs chunk-logical to member-physical mapping helpers.
+ * COPYRIGHT:      Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  *
  * This header intentionally contains no I/O or allocation. It is suitable for
  * PASSIVE_LEVEL preflight and for copying the resulting plan into nonpaged

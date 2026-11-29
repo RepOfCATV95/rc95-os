@@ -1,6 +1,7 @@
 /*
  * PROJECT:   CATV 95 Kernel
  * LICENSE:   GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * FILE:      ntoskrnl/po/hiber.c
  * PURPOSE:   Hibernation support
  * COPYRIGHT: Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
@@ -11,7 +12,7 @@
 #include <debug.h>
 #include "inbv/logo.h"
 
-#define HIBER_MAINTAG 'Hibe'
+#define HIBER_MAIN_TAG 'bHoP'
 #define HIBER_WAKE_TAG 'WbiH'
 #define HIBER_MEMORY_CHUNK_SIZE (64 * 1024)
 #define HIBER_LZ_HASH_SIZE 4096
@@ -37,6 +38,8 @@ typedef struct _POP_HIBER_SERIALIZATION_CONTEXT
 {
     PPOP_HIBER_CONTEXT HiberContext;
     PUCHAR Buffer;
+    ULONGLONG TotalPages;       /* Pages that will be written, for progress */
+    ULONG LastPercent;
 } POP_HIBER_SERIALIZATION_CONTEXT, *PPOP_HIBER_SERIALIZATION_CONTEXT;
 
 static
@@ -390,6 +393,23 @@ PopHiberWriteMemoryChunk(
     HiberContext->ImageHeader.PayloadSizeLow = (ULONG)PayloadSize;
     HiberContext->ImageHeader.PayloadSizeHigh = (ULONG)(PayloadSize >> 32);
     HiberContext->PagesOut += PageCount;
+
+    /* Progress; 100% is reported once the image header is committed */
+    if (SerializationContext->TotalPages != 0)
+    {
+        ULONG Percent = (ULONG)((HiberContext->PagesOut * 100) /
+                                SerializationContext->TotalPages);
+        ULONG Step = InbvBootDriverInstalled ? 1 : 10;
+
+        if (Percent > 99)
+            Percent = 99;
+        if (Percent >= SerializationContext->LastPercent + Step)
+        {
+            SerializationContext->LastPercent = Percent;
+            PopHiberUpdateComplete(Percent);
+        }
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -461,7 +481,7 @@ PopHiberBuildSerializableRanges(
 
     FilteredRanges = ExAllocatePoolWithTag(NonPagedPool,
                                            (Capacity + 1) * sizeof(*FilteredRanges),
-                                           HIBER_MAINTAG);
+                                           HIBER_MAIN_TAG);
     if (FilteredRanges == NULL)
     {
         ExFreePool(PhysicalRanges);
@@ -553,20 +573,35 @@ PopHiberSerializeMemory(
     POP_HIBER_SERIALIZATION_CONTEXT SerializationContext;
     ULONGLONG PagesSerialized;
     ULONGLONG BytesSerialized;
+    ULONGLONG TotalBytes = 0;
     ULONG RangeCount;
+    ULONG RangeIndex;
     NTSTATUS Status;
 
     Status = PopHiberBuildSerializableRanges(&Ranges, &RangeCount);
     if (!NT_SUCCESS(Status))
         return Status;
 
+    /* Leave out what drivers registered with PoSetHiberRange(PO_MEM_DISCARD) */
+    Status = PopHiberExcludeDiscardRanges(Context, &Ranges, &RangeCount);
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePool(Ranges);
+        return Status;
+    }
+
+    for (RangeIndex = 0; RangeIndex < RangeCount; RangeIndex++)
+        TotalBytes += (ULONGLONG)Ranges[RangeIndex].NumberOfBytes.QuadPart;
+
     Context->NoRanges = RangeCount;
     Context->PagesOut = 0;
     SerializationContext.HiberContext = Context;
+    SerializationContext.TotalPages = TotalBytes >> PAGE_SHIFT;
+    SerializationContext.LastPercent = 0;
     SerializationContext.Buffer =
         ExAllocatePoolWithTag(NonPagedPool,
                               HIBER_MEMORY_CHUNK_SIZE,
-                              HIBER_MAINTAG);
+                              HIBER_MAIN_TAG);
     if (SerializationContext.Buffer == NULL)
     {
         ExFreePool(Ranges);
@@ -579,7 +614,7 @@ PopHiberSerializeMemory(
         Context->CompressionWorkspace =
             ExAllocatePoolWithTag(NonPagedPool,
                                   HIBER_LZ_HASH_SIZE * sizeof(ULONG),
-                                  HIBER_MAINTAG);
+                                  HIBER_MAIN_TAG);
     }
     if (Context->CompressedWriteBuffer == NULL)
     {
@@ -588,7 +623,7 @@ PopHiberSerializeMemory(
                                   HIBER_MEMORY_CHUNK_SIZE +
                                   (HIBER_MEMORY_CHUNK_SIZE / 8) +
                                   sizeof(ULONG) + 16,
-                                  HIBER_MAINTAG);
+                                  HIBER_MAIN_TAG);
     }
 #endif /* HIBERFILE_SUPPORTS_LZ_CHUNKS */
 
@@ -642,7 +677,7 @@ PopHiberInitSystem(
 
     PopHiberContext = ExAllocatePoolWithTag(NonPagedPool,
                                             sizeof(POP_HIBER_CONTEXT),
-                                            HIBER_MAINTAG);
+                                            HIBER_MAIN_TAG);
     if (PopHiberContext == NULL)
     {
         PopHiberInitialized = FALSE;
@@ -747,6 +782,7 @@ PopHiberSystemHandler(
     BOOLEAN UseDumpStack;
     KIRQL OldIrql;
     NTSTATUS Status, FlushStatus;
+    IO_STATUS_BLOCK FlushIoStatus;
 
     if (Context == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -932,6 +968,16 @@ PopHiberSystemHandler(
     if (NT_SUCCESS(Status))
         Status = PopHiberSerializeMemory(Context);
 
+    if (!UseDumpStack && NT_SUCCESS(Status))
+    {
+        /*
+         * The image went through the file cache. It has to be on disk before
+         * anything powers the machine off, and before it is reported as
+         * complete.
+         */
+        Status = ZwFlushBuffersFile(Context->LinkFileHandle, &FlushIoStatus);
+    }
+
     if (UseDumpStack)
     {
         FlushStatus = PopDumpStackFlush(Context->DumpStack);
@@ -1103,9 +1149,12 @@ PopHiberFinished(
             InbvDisplayString("State saved, power off the system\r\n");
         }
 
-        /* Wait for user to power off */
+        /* Wait for user to power off, without burning the CPU */
+        KeRaiseIrqlToDpcLevel();
+        _disable();
         for (;;)
         {
+            HalHaltSystem();
         }
     }
 
@@ -1146,6 +1195,63 @@ PopHiberUpdateComplete(
     }
 }
 
+/*
+ * Upper bound for the size of the image: the header, all of physical memory,
+ * and a chunk header for every page (a chunk is never smaller than a page).
+ * The polled writer can't grow the file, so the size has to be right.
+ */
+static
+NTSTATUS
+PopHiberCalculateFileSize(
+    _Out_ PULONG64 Size
+)
+{
+    const ULONGLONG Slack = 1024ULL * 1024ULL;
+    PPHYSICAL_MEMORY_RANGE Ranges;
+    ULONGLONG Bytes = 0;
+    ULONGLONG Total;
+    ULONG Index = 0;
+
+    *Size = 0;
+
+    Ranges = MmGetPhysicalMemoryRanges();
+    if (Ranges == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    while (Ranges[Index].NumberOfBytes.QuadPart != 0)
+    {
+        LONGLONG RangeBytes = Ranges[Index].NumberOfBytes.QuadPart;
+
+        if (RangeBytes < 0 ||
+            (ULONGLONG)RangeBytes > 0x3FFFFFFFFFFFFFFFULL - Bytes ||
+            Index == MAXULONG - 1)
+        {
+            ExFreePool(Ranges);
+            return STATUS_INTEGER_OVERFLOW;
+        }
+
+        Bytes += (ULONGLONG)RangeBytes;
+        Index++;
+    }
+    ExFreePool(Ranges);
+
+    if (Bytes == 0)
+        return STATUS_DEVICE_DATA_ERROR;
+
+    Total = sizeof(PO_HIBER_IMAGE_HEADER) +
+            Bytes +
+            (Bytes >> PAGE_SHIFT) * sizeof(PO_HIBER_MEMORY_CHUNK) +
+            Slack;
+
+    /* Round up to 1 MiB */
+    Total = (Total + Slack - 1) & ~(Slack - 1);
+    if (Total > 0x7FFFFFFFFFFFFFFFULL)
+        return STATUS_INTEGER_OVERFLOW;
+
+    *Size = Total;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 NTAPI
 PopHiberOpenFile(
@@ -1156,8 +1262,9 @@ PopHiberOpenFile(
     IO_STATUS_BLOCK IoStatusBlock;
     UNICODE_STRING FileName = RTL_CONSTANT_STRING(L"\\hiberfil.sys");
     FILE_END_OF_FILE_INFORMATION EndOfFile;
+    FILE_STANDARD_INFORMATION StandardInfo;
     NTSTATUS Status;
-    HANDLE FileHandle;
+    HANDLE FileHandle = NULL;
     BOOLEAN NewContext = FALSE;
 
     if (PopHiberContext != NULL && PopHiberContext->LinkFileHandle != NULL)
@@ -1167,11 +1274,19 @@ PopHiberOpenFile(
         return STATUS_SUCCESS;
     }
 
+    /* Do this first: nothing has been touched yet if it fails */
+    if (Size == 0)
+    {
+        Status = PopHiberCalculateFileSize(&Size);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
     if (PopHiberContext == NULL)
     {
         PopHiberContext = ExAllocatePoolWithTag(NonPagedPool,
                                                 sizeof(POP_HIBER_CONTEXT),
-                                                HIBER_MAINTAG);
+                                                HIBER_MAIN_TAG);
         if (PopHiberContext == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -1190,6 +1305,11 @@ PopHiberOpenFile(
                                NULL,
                                NULL);
 
+    /*
+     * Keep an existing file: it is already allocated, and re-creating and
+     * zero-filling a file of the size of the memory on every hibernation
+     * would take very long. The header says which part of it is valid.
+     */
     Status = ZwCreateFile(&FileHandle,
                           FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
                           &ObjectAttributes,
@@ -1197,23 +1317,27 @@ PopHiberOpenFile(
                           NULL,
                           FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
                           FILE_SHARE_READ,
-                          FILE_SUPERSEDE,
-                          FILE_SYNCHRONOUS_IO_NONALERT,
+                          FILE_OPEN_IF,
+                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
                           NULL,
                           0);
     if (!NT_SUCCESS(Status))
     {
-        if (NewContext)
-        {
-            ExFreePoolWithTag(PopHiberContext, HIBER_MAINTAG);
-            PopHiberContext = NULL;
-        }
-        return Status;
+        FileHandle = NULL;
+        goto Fail;
     }
 
-    PopHiberContext->LinkFileHandle = FileHandle;
+    Status = ZwQueryInformationFile(FileHandle,
+                                    &IoStatusBlock,
+                                    &StandardInfo,
+                                    sizeof(StandardInfo),
+                                    FileStandardInformation);
+    if (!NT_SUCCESS(Status))
+        goto Fail;
 
-    if (Size != 0)
+    /* Only ever grow it */
+    if (StandardInfo.EndOfFile.QuadPart < 0 ||
+        (ULONGLONG)StandardInfo.EndOfFile.QuadPart < Size)
     {
         EndOfFile.EndOfFile.QuadPart = (LONGLONG)Size;
         Status = ZwSetInformationFile(FileHandle,
@@ -1222,21 +1346,25 @@ PopHiberOpenFile(
                                       sizeof(EndOfFile),
                                       FileEndOfFileInformation);
         if (!NT_SUCCESS(Status))
-        {
-            ZwClose(FileHandle);
-            PopHiberContext->LinkFileHandle = NULL;
-            if (NewContext)
-            {
-                ExFreePoolWithTag(PopHiberContext, HIBER_MAINTAG);
-                PopHiberContext = NULL;
-            }
-            return Status;
-        }
+            goto Fail;
     }
 
+    PopHiberContext->LinkFileHandle = FileHandle;
     PopCapabilities.HiberFilePresent = TRUE;
     PopCapabilities.SystemS4 = TRUE;
     return STATUS_SUCCESS;
+
+Fail:
+    if (FileHandle != NULL)
+        ZwClose(FileHandle);
+
+    if (NewContext)
+    {
+        ExFreePoolWithTag(PopHiberContext, HIBER_MAIN_TAG);
+        PopHiberContext = NULL;
+    }
+
+    return Status;
 }
 
 VOID
@@ -1258,8 +1386,11 @@ PopHiberCloseFile(
         PopHiberContext->LinkFileHandle = NULL;
     }
 
-    PopCapabilities.HiberFilePresent = FALSE;
-    PopCapabilities.SystemS4 = FALSE;
+    /*
+     * hiberfil.sys stays on disk when the handle is closed, so the
+     * capabilities must not change: they would otherwise be wrong from the
+     * first hibernation on.
+     */
 }
 
 VOID
@@ -1274,11 +1405,13 @@ PopHiberReadPolicy(
     ULONG HiberPercent = 40;
 
     RtlZeroMemory(QueryTable, sizeof(QueryTable));
+    QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
     QueryTable[0].Name = L"HiberFileEnabled";
     QueryTable[0].EntryContext = &HiberEnabled;
     QueryTable[0].DefaultType = REG_DWORD;
     QueryTable[0].DefaultData = &HiberEnabled;
     QueryTable[0].DefaultLength = sizeof(HiberEnabled);
+    QueryTable[1].Flags = RTL_QUERY_REGISTRY_DIRECT;
     QueryTable[1].Name = L"HiberFileSizePercent";
     QueryTable[1].EntryContext = &HiberPercent;
     QueryTable[1].DefaultType = REG_DWORD;
@@ -1293,6 +1426,33 @@ PopHiberReadPolicy(
 
     *Enabled = HiberEnabled ? 1 : 0;
     *Percent = HiberPercent > 100 ? 100 : HiberPercent;
+}
+
+/*
+ * Whether this kernel can hibernate the machine at all, and the policy allows
+ * it. The hibernation file itself is created when it is needed.
+ */
+BOOLEAN
+NTAPI
+PopHiberIsSupported(
+    VOID
+)
+{
+#if defined(_M_IX86) || defined(_M_AMD64)
+    ULONG Enabled = 1;
+    ULONG Percent;
+
+    if (PopHiberContext == NULL || KeNumberProcessors != 1)
+        return FALSE;
+
+    /* The registry can only be queried at PASSIVE_LEVEL */
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL)
+        PopHiberReadPolicy(&Enabled, &Percent);
+
+    return Enabled != 0;
+#else
+    return FALSE;
+#endif
 }
 
 VOID
@@ -1328,18 +1488,15 @@ PopHiberRelease(
     VOID
 )
 {
-    PLIST_ENTRY Entry;
 
     if (PopHiberContext == NULL)
         return;
 
     PopHiberInvalidate();
 
-    while (!IsListEmpty(&PopHiberContext->ClonedRanges))
-    {
-        Entry = RemoveHeadList(&PopHiberContext->ClonedRanges);
-        UNREFERENCED_PARAMETER(Entry);
-    }
+    /* The registered ranges are freed, not just unlinked */
+    PopHiberFreeRanges(PopHiberContext);
+    PopDumpStackFree(PopHiberContext);
 
     if (PopHiberContext->MemoryImage)
     {
@@ -1354,7 +1511,7 @@ PopHiberRelease(
     }
 
     PopHiberCloseFile();
-    ExFreePoolWithTag(PopHiberContext, HIBER_MAINTAG);
+    ExFreePoolWithTag(PopHiberContext, HIBER_MAIN_TAG);
     PopHiberContext = NULL;
 }
 

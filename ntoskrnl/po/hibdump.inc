@@ -1,8 +1,10 @@
 /*
- * PROJECT:   CATV 95 Kernel
- * LICENSE:   GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * PURPOSE:   Hibernation dump stack: writes the hibernation image to disk
- *            without the I/O manager, the file system or interrupts
+ * PROJECT:    CATV 95 Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * FILE:       ntoskrnl/po/hibdump.inc
+ * PURPOSE:    Hibernation dump stack: writes the hibernation image to disk
+ *             without the I/O manager, the file system or interrupts
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  *
  * This file is included by hiber.c (it is not built on its own, so that the
  * build list does not need to change).
@@ -209,7 +211,7 @@ PopAtaCheckRange(
 }
 
 static
-VOID
+NTSTATUS
 PopAtaLoadAddress(
     _In_ PPO_DUMP_STACK Stack,
     _In_ ULONGLONG Lba,
@@ -219,11 +221,18 @@ PopAtaLoadAddress(
 
     PO_DUMP_ATA_ADDRESS Address;
 
-    ASSERT(PopDumpAtaBuildAddress(Stack->Lba48,
-                                  Stack->Device,
-                                  Lba,
-                                  Count,
-                                  &Address));
+    /*
+     * Not an ASSERT: the call fills Address, which must exist in free builds
+     * too. Nothing is written to the controller if it fails.
+     */
+    if (!PopDumpAtaBuildAddress(Stack->Lba48,
+                                Stack->Device,
+                                Lba,
+                                Count,
+                                &Address))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     WRITE_PORT_UCHAR(Base + 6, Address.DeviceHead);
     if (Stack->Lba48)
@@ -240,6 +249,7 @@ PopAtaLoadAddress(
     WRITE_PORT_UCHAR(Base + 3, Address.LowLbaLow);
     WRITE_PORT_UCHAR(Base + 4, Address.LowLbaMid);
     WRITE_PORT_UCHAR(Base + 5, Address.LowLbaHigh);
+    return STATUS_SUCCESS;
 }
 
 static
@@ -261,7 +271,9 @@ PopAtaReadSectors(
     if (!NT_SUCCESS(Status))
         return Status;
 
-    PopAtaLoadAddress(Stack, Lba, Count);
+    Status = PopAtaLoadAddress(Stack, Lba, Count);
+    if (!NT_SUCCESS(Status))
+        return Status;
     WRITE_PORT_UCHAR(Stack->CommandBase + 7,
                      Stack->Lba48 ? ATA_CMD_READ_EXT : ATA_CMD_READ);
     PopAtaDelay(Stack);
@@ -308,7 +320,9 @@ PopAtaWriteSectors(
     if (!NT_SUCCESS(Status))
         return Status;
 
-    PopAtaLoadAddress(Stack, Lba, Count);
+    Status = PopAtaLoadAddress(Stack, Lba, Count);
+    if (!NT_SUCCESS(Status))
+        return Status;
     WRITE_PORT_UCHAR(Stack->CommandBase + 7,
                      Stack->Lba48 ? ATA_CMD_WRITE_EXT : ATA_CMD_WRITE);
     PopAtaDelay(Stack);
@@ -929,6 +943,7 @@ PopDumpStackEnabled(VOID)
     ULONG Enabled = 1;
 
     RtlZeroMemory(QueryTable, sizeof(QueryTable));
+    QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
     QueryTable[0].Name = L"HiberDumpStack";
     QueryTable[0].EntryContext = &Enabled;
     QueryTable[0].DefaultType = REG_DWORD;
@@ -1543,16 +1558,16 @@ Quit:
 
 #else /* !(x86 || amd64) */
 
-static NTSTATUS PopDumpStackInitialize(PPOP_HIBER_CONTEXT Context)
+static __inline NTSTATUS PopDumpStackInitialize(PPOP_HIBER_CONTEXT Context)
 {
     UNREFERENCED_PARAMETER(Context);
     return STATUS_NOT_SUPPORTED;
 }
-static VOID PopDumpStackFree(PPOP_HIBER_CONTEXT Context)
+static __inline VOID PopDumpStackFree(PPOP_HIBER_CONTEXT Context)
 {
     UNREFERENCED_PARAMETER(Context);
 }
-static NTSTATUS PopDumpStackWrite(PVOID Stack, ULONGLONG Offset, const VOID *Buffer, ULONG Length)
+static __inline NTSTATUS PopDumpStackWrite(PVOID Stack, ULONGLONG Offset, const VOID *Buffer, ULONG Length)
 {
     UNREFERENCED_PARAMETER(Stack);
     UNREFERENCED_PARAMETER(Offset);
@@ -1560,7 +1575,7 @@ static NTSTATUS PopDumpStackWrite(PVOID Stack, ULONGLONG Offset, const VOID *Buf
     UNREFERENCED_PARAMETER(Length);
     return STATUS_NOT_SUPPORTED;
 }
-static NTSTATUS PopDumpStackFlush(PVOID Stack)
+static __inline NTSTATUS PopDumpStackFlush(PVOID Stack)
 {
     UNREFERENCED_PARAMETER(Stack);
     return STATUS_NOT_SUPPORTED;

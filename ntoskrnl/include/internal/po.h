@@ -95,6 +95,42 @@ typedef struct _POP_HIBER_CONTEXT
     volatile BOOLEAN DumpStackActive;
 } POP_HIBER_CONTEXT, *PPOP_HIBER_CONTEXT;
 
+//
+// Flags of PoSetHiberRange. The kernel headers may already define them.
+//
+#ifndef PO_MEM_PRESERVE
+#define PO_MEM_PRESERVE                                 0x00000001
+#endif
+#ifndef PO_MEM_CLONE
+#define PO_MEM_CLONE                                    0x00000002
+#endif
+#ifndef PO_MEM_CL_OR_NCHK
+#define PO_MEM_CL_OR_NCHK                               0x00000004
+#endif
+#ifndef PO_MEM_DISCARD
+#define PO_MEM_DISCARD                                  0x00000008
+#endif
+#ifndef PO_MEM_PAGE_ADDRESS
+#define PO_MEM_PAGE_ADDRESS                             0x00000010
+#endif
+#ifndef PO_MEM_BOOT_PHASE
+#define PO_MEM_BOOT_PHASE                               0x00000020
+#endif
+
+//
+// A physical page range registered through PoSetHiberRange. The records are
+// kept in registration order in POP_HIBER_CONTEXT.ClonedRanges, protected by
+// POP_HIBER_CONTEXT.Lock, and are always stored as physical pages.
+//
+typedef struct _POP_HIBER_RANGE
+{
+    LIST_ENTRY Link;
+    ULONGLONG StartPage;
+    ULONGLONG PageCount;
+    ULONG Flags;
+    ULONG PageTag;
+} POP_HIBER_RANGE, *PPOP_HIBER_RANGE;
+
 NTSTATUS
 NTAPI
 PopHiberInitSystem(
@@ -161,6 +197,26 @@ VOID
 NTAPI
 PopHiberRelease(
     VOID
+);
+
+BOOLEAN
+NTAPI
+PopHiberIsSupported(
+    VOID
+);
+
+VOID
+NTAPI
+PopHiberFreeRanges(
+    _Inout_ PPOP_HIBER_CONTEXT Context
+);
+
+NTSTATUS
+NTAPI
+PopHiberExcludeDiscardRanges(
+    _Inout_ PPOP_HIBER_CONTEXT Context,
+    _Inout_ PPHYSICAL_MEMORY_RANGE *Ranges,
+    _Inout_ PULONG RangeCount
 );
 
 typedef struct _PO_NOTIFY_ORDER_LEVEL

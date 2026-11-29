@@ -5,6 +5,7 @@
  * PURPOSE:         Power Manager
  * PROGRAMMERS:     Casper S. Hornstrup (chorns@users.sourceforge.net)
  *                  Hervé Poussineau (hpoussin@reactos.com)
+ *                  Republic of CATV 95 (catv95republic@proton.me)
  */
 
 /* INCLUDES ******************************************************************/
@@ -104,7 +105,8 @@ PopQuerySystemPowerCapabilities(VOID)
     PopCapabilities.SystemS1 = FALSE;
     PopCapabilities.SystemS2 = FALSE;
     PopCapabilities.SystemS3 = FALSE;
-    PopCapabilities.SystemS4 = PopCapabilities.HiberFilePresent;
+    PopCapabilities.SystemS4 = PopCapabilities.HiberFilePresent ||
+                               PopHiberIsSupported();
     PopCapabilities.SystemS5 = FALSE;
     PopCapabilities.FullWake = FALSE;
     PopCapabilities.AcOnLineWake = PowerSystemUnspecified;
@@ -175,11 +177,15 @@ PopQuerySystemPowerCapabilities(VOID)
     /*
      * The ACPI capability IOCTL used by this NT 5.x implementation only
      * reports S1, S2 and S5.  Do not infer S3 or S4 from ACPI presence:
-     * this kernel has no S3 capability bit, and hibernation initialization
-     * alone does not mean that a hibernation file is configured.
+     * this kernel has no S3 capability bit.  S4 does not depend on ACPI:
+     * it is available once a hibernation file exists, or when hibernation
+     * is supported and enabled by policy (the file is then created on
+     * demand; HiberFilePresent is only set by that very first hibernation,
+     * so it can't be the only condition).
      */
     PopCapabilities.SystemS3 = FALSE;
-    PopCapabilities.SystemS4 = PopCapabilities.HiberFilePresent;
+    PopCapabilities.SystemS4 = PopCapabilities.HiberFilePresent ||
+                               PopHiberIsSupported();
 
     return STATUS_SUCCESS;
 }
@@ -1123,11 +1129,15 @@ NTSTATUS
 NTAPI
 PoCancelDeviceNotify(_In_ PVOID NotifyBlock)
 {
+    UNREFERENCED_PARAMETER(NotifyBlock);
     UNIMPLEMENTED;
     return STATUS_NOT_IMPLEMENTED;
 }
 
 /*
+ * The parameter ABI and callback contract are undocumented. Keep this
+ * unimplemented until the callers and dispatch semantics are established.
+ *
  * @unimplemented
  */
 NTSTATUS
@@ -1139,6 +1149,12 @@ PoRegisterDeviceNotify(_Out_ PVOID Unknown0,
                        _In_ PVOID Unknown4,
                        _In_ PVOID Unknown5)
 {
+    UNREFERENCED_PARAMETER(Unknown0);
+    UNREFERENCED_PARAMETER(Unknown1);
+    UNREFERENCED_PARAMETER(Unknown2);
+    UNREFERENCED_PARAMETER(Unknown3);
+    UNREFERENCED_PARAMETER(Unknown4);
+    UNREFERENCED_PARAMETER(Unknown5);
     UNIMPLEMENTED;
     return STATUS_NOT_IMPLEMENTED;
 }
@@ -1166,51 +1182,6 @@ PoShutdownBugCheck(_In_ BOOLEAN LogError,
                  BugCheckParameter2,
                  BugCheckParameter3,
                  BugCheckParameter4);
-}
-
-/*
- * @implemented
- */
-VOID
-NTAPI
-PoSetHiberRange(IN PVOID HiberContext,
-                IN ULONG Flags,
-                IN OUT PVOID StartPage,
-                IN ULONG Length,
-                IN ULONG PageTag)
-{
-    PPOP_HIBER_CONTEXT Context = HiberContext;
-    PPO_MEMORY_RANGE_ARRAY RangeArray;
-
-    UNREFERENCED_PARAMETER(PageTag);
-
-    if (Context == NULL)
-    {
-        Context = PopHiberContext;
-    }
-
-    if (Context == NULL || Length == 0 || StartPage == NULL)
-        return;
-
-    RangeArray = ExAllocatePoolWithTag(NonPagedPool,
-                                       sizeof(*RangeArray),
-                                       'RbiH');
-    if (RangeArray == NULL)
-        return;
-
-    RangeArray->Range.PageNo = (PFN_NUMBER)(ULONG_PTR)StartPage;
-    RangeArray->Range.StartPage = RangeArray->Range.PageNo;
-    RangeArray->Range.EndPage = RangeArray->Range.PageNo + Length;
-    RangeArray->Range.CheckSum = Flags ^ PageTag ^ Length;
-    Context->NoRanges++;
-
-    DPRINT("PoSetHiberRange: range %I64x-%I64x flags %lx\n",
-           (ULONGLONG)RangeArray->Range.StartPage,
-           (ULONGLONG)RangeArray->Range.EndPage,
-           Flags);
-
-    ExFreePool(RangeArray);
-    return;
 }
 
 /*
@@ -2260,6 +2231,10 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
         }
     }
 
+    /* Fail before anything is flushed, disabled or announced */
+    if (SystemAction == PowerActionHibernate && !PopHiberIsSupported())
+        return STATUS_NOT_SUPPORTED;
+
     if (SystemAction == PowerActionSleep && PopStateCallout != NULL)
     {
         WIN32_POWERSTATE_PARAMETERS Parameters = {0};
@@ -2361,9 +2336,39 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
                 break;
             }
 
+            /*
+             * First run the S4 device transition as a preparation pass.
+             * Drivers register PO_MEM_DISCARD ranges while handling this
+             * transition; PopSetSystemPowerState restores the working device
+             * state before returning, leaving the dump stack available for
+             * writing the image. Keep the second S4 transition below: that is
+             * the actual power-off attempt after the image is complete.
+             */
+            Status = PopSetSystemPowerState(PowerSystemHibernate,
+                                            PowerActionHibernate);
+            if (!NT_SUCCESS(Status))
+            {
+                DPRINT1("Could not prepare devices for hibernation: 0x%lx\n",
+                        Status);
+                PopHiberCloseFile();
+                break;
+            }
+
             Status = PopHiberSystemHandler(PopHiberContext);
             if (!NT_SUCCESS(Status))
             {
+                /*
+                 * A failure after the header was committed (the final flush,
+                 * for one) must not leave a resumable image behind.
+                 */
+                if (PopHiberContext->ImageHeader.Flags &
+                    HIBERFILE_FLAG_IMAGE_COMPLETE)
+                {
+                    PopHiberContext->ImageHeader.Flags &=
+                        ~HIBERFILE_FLAG_IMAGE_COMPLETE;
+                    (VOID)PopHiberWriteImageHeader(PopHiberContext);
+                }
+
                 PopHiberCloseFile();
                 break;
             }
@@ -2417,6 +2422,15 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
             DPRINT("Entering system hibernation state\n");
             Status = PopSetSystemPowerState(PowerSystemHibernate,
                                             PowerActionHibernate);
+
+            /*
+             * Without a power-off device PopHiberFinished asks the user to
+             * switch the machine off by hand, and never returns. That has to
+             * happen while the image is still valid: invalidating it first
+             * would leave nothing to resume from.
+             */
+            if (Status == STATUS_DEVICE_DOES_NOT_EXIST)
+                (VOID)PopHiberFinished(Status);
 
             /* Reaching this point means the system did not remain in S4. */
             PopHiberContext->ImageHeader.Flags &=
@@ -2478,9 +2492,20 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
     }
 
 Exit:
-    if (SystemAction == PowerActionSleep)
+    if (SystemAction == PowerActionHibernate)
     {
-        /* Sleeping temporarily disables lazy registry flushing. */
+        /*
+         * Driver ranges are scoped to one hibernation attempt. Clear them on
+         * every exit (including file-open, serialization, resume and power
+         * transition failures) so a later attempt cannot discard stale PFNs.
+         */
+        PopHiberFreeRanges(PopHiberContext);
+    }
+
+    if (SystemAction == PowerActionSleep ||
+        SystemAction == PowerActionHibernate)
+    {
+        /* Sleeping or hibernating temporarily disables lazy registry flushing. */
         CmSetLazyFlushState(TRUE);
     }
 
