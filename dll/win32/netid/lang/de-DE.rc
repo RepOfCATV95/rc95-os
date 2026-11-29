@@ -14,7 +14,7 @@ CAPTION "Computername"
 FONT 8, "MS Shell Dlg"
 BEGIN
     ICON IDI_COMPNAME, IDC_STATIC, 7, 7, 20, 20, SS_ICON
-    LTEXT "ReactOS benutzt folgende Informationen, um Ihren Computer im Netzwerk zu identifizieren.", IDC_STATIC, 40, 5, 204, 20
+    LTEXT "CATV 95 benutzt folgende Informationen, um Ihren Computer im Netzwerk zu identifizieren.", IDC_STATIC, 40, 5, 204, 20
     LTEXT "Computerbeschreibung:", IDC_STATIC, 7, 40, 80, 9
     EDITTEXT IDC_COMPDESC, 98, 38, 146, 13, WS_CHILD | WS_VISIBLE | WS_TABSTOP
     LTEXT "Computername:", IDC_STATIC, 7, 68, 64, 9
@@ -74,8 +74,8 @@ BEGIN
     4 "Computernamen ändern"
     5 "Arbeitsgruppe:"
     6 "Domäne:"
-    7 "Der Domänenname ""%1"" entspricht nicht den Internet-DNS-Richtlinien, obwohl er ein gültiger ReactOS-Name ist. Verwenden Sie den ReactOS DNS-Server für nicht standardmäßige Namen."
-    8 "Der Domänenname ""%1"" ist nicht richtig formatiert. Domänen werden mit einem Punkt (.) abgetrennt. Jede Domäne ist auf 63 Zeichen begrenzt. Beispiel: domain-1.reactos.org."
+    7 "Der Domänenname ""%1"" entspricht nicht den Internet-DNS-Richtlinien, obwohl er ein gültiger CATV 95-Name ist. Verwenden Sie den CATV 95 DNS-Server für nicht standardmäßige Namen."
+    8 "Der Domänenname ""%1"" ist nicht richtig formatiert. Domänen werden mit einem Punkt (.) abgetrennt. Jede Domäne ist auf 63 Zeichen begrenzt. Beispiel: domain-1.catv95.com."
     10 "Der neue Computername ""%1"" ist zu lang. Der Name darf nicht länger als 63 Zeichen sein."
     11 "Der neue Computername wurde nicht ordnungsgemäß formatiert. Standardnamen dürfen Buchstaben (a-z, A-Z), Zahlen (0-9) und Bindestriche (-), aber keine Leerzeichen oder Punkte (.) enthalten. Der Name darf nicht ausschließlich aus Ziffern bestehen."
     22 "Willkommen in der Arbeitsgruppe %1"
@@ -87,7 +87,7 @@ BEGIN
     1029 "Der neue Computername ""%1"" ist eine Zahl. Der Name darf keine Zahl sein."
     1030 "Der neue Computername ""%s"" enthält nicht erlaubte Zeichen. Nicht erlaubte Zeichen sind: ` ~ ! @ # $ %% ^ & * ( ) = + [ ] { } \\ | ; : ' "" , < > / und ?"
     1031 "Die erste Domäne des Domänennamens ""%1"" ist eine Zahl. Die erste Domäne darf keine Zahl sein."
-    1032 "Der Domänenname ""%1"" enthält nicht erlaubte Zeichen. Standard DNS-Namen dürfen Buchstaben (a-z, A-Z), Zahlen (0-9) und Bindestriche, aber keine Leerzeichen enthalten. Domänen werden mit einem Punkt (.) getrennt. Beispiel: domain-1.reactos.org."
+    1032 "Der Domänenname ""%1"" enthält nicht erlaubte Zeichen. Standard DNS-Namen dürfen Buchstaben (a-z, A-Z), Zahlen (0-9) und Bindestriche, aber keine Leerzeichen enthalten. Domänen werden mit einem Punkt (.) getrennt. Beispiel: domain-1.catv95.com."
     3210 "&Details >>"
     3220 "<< &Details"
     4000 "Information"
