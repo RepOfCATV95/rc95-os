@@ -97,7 +97,7 @@ endfunction()
 #
 # WARNING!
 # Please keep the numbering in this list in sync with
-# boot/bootdata/packages/reactos.dff.in
+# boot/bootdata/packages/rc95os.dff.in
 #
 macro(dir_to_num dir var)
     if(${dir} STREQUAL reactos)
