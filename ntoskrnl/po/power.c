@@ -1169,7 +1169,7 @@ PoShutdownBugCheck(_In_ BOOLEAN LogError,
 }
 
 /*
- * @unimplemented
+ * @implemented
  */
 VOID
 NTAPI
