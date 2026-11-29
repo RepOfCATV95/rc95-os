@@ -414,24 +414,6 @@ AtaPdoPower(
     _In_ PATAPORT_DEVICE_EXTENSION DevExt,
     _Inout_ PIRP Irp)
 {
-    // FIXME: Investigate how to fix this kernel bug
-    // *** Assertion failed: KeGetCurrentThread()->SystemAffinityActive == FALSE
-    // ***   Source File: ../ntoskrnl/ke/dpc.c, line 926
-#if 1
-    NTSTATUS Status;
-
-    UNREFERENCED_PARAMETER(AtaPdoPowerSetSystemPowerState);
-    UNREFERENCED_PARAMETER(AtaPdoPowerGetDevStateForSysState);
-    UNREFERENCED_PARAMETER(AtaPdoPowerSetSysStateWithDevStateComplete);
-    UNREFERENCED_PARAMETER(AtaPdoPowerSetDevicePowerState);
-    UNREFERENCED_PARAMETER(AtaPdoPowerUpCompletionRoutine);
-    UNREFERENCED_PARAMETER(AtaPdoQueuePowerIrp);
-
-    Status = Irp->IoStatus.Status;
-    PoStartNextPowerIrp(Irp);
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return Status;
-#else
     NTSTATUS Status;
     PIO_STACK_LOCATION IoStack;
 
@@ -488,7 +470,25 @@ AtaPdoPower(
     }
 
     return Status;
-#endif
+}
+
+static
+NTSTATUS
+NTAPI
+AtaFdoPowerCompletionRoutine(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_reads_opt_(_Inexpressible_("varies")) PVOID Context)
+{
+    PATAPORT_CHANNEL_EXTENSION ChanExt = Context;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
+
+    IoReleaseRemoveLock(&ChanExt->Common.RemoveLock, Irp);
+    return STATUS_CONTINUE_COMPLETION;
 }
 
 static
@@ -509,13 +509,15 @@ AtaFdoPower(
         return Status;
     }
 
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp,
+                           AtaFdoPowerCompletionRoutine,
+                           ChanExt,
+                           TRUE,
+                           TRUE,
+                           TRUE);
     PoStartNextPowerIrp(Irp);
-    IoSkipCurrentIrpStackLocation(Irp);
-    Status = PoCallDriver(ChanExt->Common.LowerDeviceObject, Irp);
-
-    IoReleaseRemoveLock(&ChanExt->Common.RemoveLock, Irp);
-
-    return Status;
+    return PoCallDriver(ChanExt->Common.LowerDeviceObject, Irp);
 }
 
 NTSTATUS

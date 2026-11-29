@@ -922,9 +922,20 @@ KeFlushQueuedDpcs(VOID)
 {
     ULONG ProcessorIndex;
     PKPRCB TargetPrcb;
+    PKTHREAD CurrentThread;
+    KAFFINITY OriginalAffinity;
+    BOOLEAN SystemAffinityActive;
 
     PAGED_CODE();
-    ASSERT(KeGetCurrentThread()->SystemAffinityActive == FALSE);
+
+    /*
+     * Preserve a caller's system affinity. This routine temporarily changes
+     * affinity while visiting processors, but it must not turn a caller that
+     * was already system-affinity-pinned back into a user-affinity thread.
+     */
+    CurrentThread = KeGetCurrentThread();
+    SystemAffinityActive = CurrentThread->SystemAffinityActive;
+    OriginalAffinity = CurrentThread->Affinity;
 
     /* Loop all processors */
     for (ProcessorIndex = 0; ProcessorIndex < KeNumberProcessors; ProcessorIndex++)
@@ -951,8 +962,17 @@ KeFlushQueuedDpcs(VOID)
         }
     }
 
-    /* Revert back to user affinity */
-    if (KeGetCurrentThread()->SystemAffinityActive)
+    /*
+     * Restore the affinity state that was active on entry. In particular,
+     * PoRemoveDevice can reach this routine while the shutdown thread is
+     * pinned to the boot processor.
+     */
+    if (SystemAffinityActive)
+    {
+        if (CurrentThread->Affinity != OriginalAffinity)
+            KeSetSystemAffinityThread(OriginalAffinity);
+    }
+    else if (CurrentThread->SystemAffinityActive)
     {
         KeRevertToUserAffinityThread();
     }

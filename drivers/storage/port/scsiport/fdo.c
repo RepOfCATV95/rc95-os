@@ -217,6 +217,106 @@ FdoSendInquiry(
     return Status;
 }
 
+
+/*
+ * Submit an explicit cache flush through the regular SCSI request path.
+ * The miniport receives SRB_FUNCTION_FLUSH in HwStartIo.
+ */
+static
+NTSTATUS
+NTAPI
+FdoFlushCompletion(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static
+NTSTATUS
+FdoSendFlush(
+    _In_ PDEVICE_OBJECT DeviceObject)
+{
+    KEVENT Event;
+    PIRP Irp;
+    PIO_STACK_LOCATION IrpStack;
+    PSCSI_PORT_LUN_EXTENSION LunExtension = DeviceObject->DeviceExtension;
+    SCSI_REQUEST_BLOCK Srb;
+    NTSTATUS Status;
+
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    Irp = IoAllocateIrp(DeviceObject->StackSize, FALSE);
+    if (Irp == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlZeroMemory(&Srb, sizeof(Srb));
+    Srb.Length = sizeof(Srb);
+    Srb.OriginalRequest = Irp;
+    Srb.PathId = LunExtension->PathId;
+    Srb.TargetId = LunExtension->TargetId;
+    Srb.Lun = LunExtension->Lun;
+    Srb.Function = SRB_FUNCTION_FLUSH;
+    Srb.SrbStatus = SRB_STATUS_PENDING;
+    Srb.TimeOutValue = 30;
+
+    Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    Irp->IoStatus.Information = 0;
+    IrpStack = IoGetNextIrpStackLocation(Irp);
+    IrpStack->MajorFunction = IRP_MJ_SCSI;
+    IrpStack->Parameters.Scsi.Srb = &Srb;
+    IoSetCompletionRoutine(Irp,
+                           FdoFlushCompletion,
+                           &Event,
+                           TRUE,
+                           TRUE,
+                           TRUE);
+
+    IoCallDriver(DeviceObject, Irp);
+    KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+
+    Status = Irp->IoStatus.Status;
+    if (NT_SUCCESS(Status) && SRB_STATUS(Srb.SrbStatus) != SRB_STATUS_SUCCESS)
+        Status = STATUS_IO_DEVICE_ERROR;
+
+    IoFreeIrp(Irp);
+    return Status;
+}
+
+/*
+ * Flush every enumerated LUN using IRP_MJ_SCSI / SRB_FUNCTION_FLUSH.
+ * The caller must quiesce and drain ordinary requests before invoking this.
+ */
+NTSTATUS
+FdoFlushAdapter(
+    _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension)
+{
+    ULONG PathId;
+
+    for (PathId = 0; PathId < DeviceExtension->NumberOfBuses; ++PathId)
+    {
+        PSCSI_BUS_INFO Bus = &DeviceExtension->Buses[PathId];
+        PLIST_ENTRY Entry;
+
+        for (Entry = Bus->LunsListHead.Flink;
+             Entry != &Bus->LunsListHead;
+             Entry = Entry->Flink)
+        {
+            PSCSI_PORT_LUN_EXTENSION LunExtension =
+                CONTAINING_RECORD(Entry, SCSI_PORT_LUN_EXTENSION, LunEntry);
+            NTSTATUS Status = FdoSendFlush(LunExtension->Common.DeviceObject);
+
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 /* Scans all SCSI buses */
 VOID
 FdoScanAdapter(

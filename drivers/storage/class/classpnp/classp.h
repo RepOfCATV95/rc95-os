@@ -106,6 +106,12 @@ extern GUID ClassGuidSrbSupport;
 
 extern ULONG ClassMaxInterleavePerCriticalIo;
 
+NTSTATUS NTAPI ClasspReleaseRemoveLockCompletion(
+    IN PDEVICE_OBJECT DeviceObject,
+    IN PIRP Irp,
+    IN PVOID Context
+    );
+
 
 #define Add2Ptr(P,I)                                ((PVOID)((PUCHAR)(P) + (I)))
 

@@ -63,6 +63,7 @@ IO_COMPLETION_ROUTINE ClasspPowerDownCompletion;
 IO_COMPLETION_ROUTINE ClasspPowerUpCompletion;
 
 IO_COMPLETION_ROUTINE ClasspStartNextPowerIrpCompletion;
+IO_COMPLETION_ROUTINE ClasspStartNextPowerIrpAndReleaseRemoveLockCompletion;
 IO_COMPLETION_ROUTINE ClasspDeviceLockFailurePowerIrpCompletion;
 
 NTSTATUS
@@ -117,26 +118,39 @@ ClassDispatchPower(
     //
 
     //
-    // If device is added but not yet started, we need to send the Power
-    // request down the stack.  If device is started and then stopped,
-    // we have enough state to process the power request.
+    // Acquire rundown protection before inspecting the device extension or
+    // forwarding the power IRP, including for devices that have not started.
+    //
+
+    isRemoved = ClassAcquireRemoveLock(DeviceObject, Irp);
+
+    if (isRemoved) {
+        if (isRemoved != REMOVE_COMPLETE) {
+            ClassReleaseRemoveLock(DeviceObject, Irp);
+        }
+        Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
+        PoStartNextPowerIrp(Irp);
+        ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
+
+    //
+    // If device is added but not yet started, send the power request down
+    // without class-specific processing, but keep rundown protection until
+    // the lower stack has completed it.
     //
 
     if (!commonExtension->IsInitialized) {
 
         PoStartNextPowerIrp(Irp);
-        IoSkipCurrentIrpStackLocation(Irp);
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp,
+                               ClasspReleaseRemoveLockCompletion,
+                               DeviceObject,
+                               TRUE,
+                               TRUE,
+                               TRUE);
         return PoCallDriver(commonExtension->LowerDeviceObject, Irp);
-    }
-
-    isRemoved = ClassAcquireRemoveLock(DeviceObject, Irp);
-
-    if (isRemoved) {
-        ClassReleaseRemoveLock(DeviceObject, Irp);
-        Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
-        PoStartNextPowerIrp(Irp);
-        ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
-        return STATUS_DEVICE_DOES_NOT_EXIST;
     }
 
     return commonExtension->DevInfo->ClassPowerDevice(DeviceObject, Irp);
@@ -698,18 +712,25 @@ ClasspPowerUpCompletionFailure:
 
             TracePrint((TRACE_LEVEL_INFORMATION, TRACE_FLAG_POWER, "(%p)\tStarting next power irp\n", OriginalIrp));
 
-            ClassReleaseRemoveLock(PowerContext->DeviceObject, OriginalIrp);
+            //
+            // Finish all accesses to the power context and FDO extension before
+            // dropping the remove lock.
+            //
+            {
+                BOOLEAN completeOriginalIrp =
+                    (fdoExtension->PrivateFdoData != NULL) &&
+                    (Irp == fdoExtension->PrivateFdoData->PowerProcessIrp);
+                PDEVICE_OBJECT classDeviceObject = commonExtension->DeviceObject;
 
-            PowerContext->InUse = FALSE;
+                PowerContext->InUse = FALSE;
+                ClassReleaseRemoveLock(PowerContext->DeviceObject, OriginalIrp);
+                PoStartNextPowerIrp(OriginalIrp);
 
-            PoStartNextPowerIrp(OriginalIrp);
-
-            // prevent from completing the irp allocated by ourselves
-            if ((fdoExtension->PrivateFdoData) && (Irp == fdoExtension->PrivateFdoData->PowerProcessIrp)) {
-                // complete original irp if we are processing powerprocess irp,
-                // otherwise, by returning status other than STATUS_MORE_PROCESSING_REQUIRED, IO manager will complete it.
-                ClassCompleteRequest(commonExtension->DeviceObject, OriginalIrp, IO_NO_INCREMENT);
-                status = STATUS_MORE_PROCESSING_REQUIRED;
+                // Prevent from completing the IRP allocated by ourselves.
+                if (completeOriginalIrp) {
+                    ClassCompleteRequest(classDeviceObject, OriginalIrp, IO_NO_INCREMENT);
+                    status = STATUS_MORE_PROCESSING_REQUIRED;
+                }
             }
 
             return status;
@@ -867,9 +888,6 @@ ClasspPowerDownCompletion(
                                 currentStack->Parameters.Power.State);
 
                 fdoExtension->PowerDownInProgress = FALSE;
-
-                ClassReleaseRemoveLock(commonExtension->DeviceObject,
-                                       OriginalIrp);
 
                 PoCallDriver(commonExtension->LowerDeviceObject, OriginalIrp);
 
@@ -1505,20 +1523,25 @@ ClasspPowerDownCompletion(
 
             TracePrint((TRACE_LEVEL_INFORMATION, TRACE_FLAG_POWER, "(%p)\tStarting next power irp\n", OriginalIrp));
 
-            ClassReleaseRemoveLock(PowerContext->DeviceObject, OriginalIrp);
+            //
+            // Finish all accesses to the power context and FDO extension before
+            // dropping the remove lock.
+            //
+            {
+                BOOLEAN completeOriginalIrp =
+                    (Irp == fdoExtension->PrivateFdoData->PowerProcessIrp);
+                PDEVICE_OBJECT classDeviceObject = commonExtension->DeviceObject;
 
-            PowerContext->InUse = FALSE;
+                PowerContext->InUse = FALSE;
+                fdoExtension->PowerDownInProgress = FALSE;
+                ClassReleaseRemoveLock(PowerContext->DeviceObject, OriginalIrp);
+                PoStartNextPowerIrp(OriginalIrp);
 
-            PoStartNextPowerIrp(OriginalIrp);
-
-            fdoExtension->PowerDownInProgress = FALSE;
-
-            // prevent from completing the irp allocated by ourselves
-            if (Irp == fdoExtension->PrivateFdoData->PowerProcessIrp) {
-                // complete original irp if we are processing powerprocess irp,
-                // otherwise, by returning status other than STATUS_MORE_PROCESSING_REQUIRED, IO manager will complete it.
-                ClassCompleteRequest(commonExtension->DeviceObject, OriginalIrp, IO_NO_INCREMENT);
-                status = STATUS_MORE_PROCESSING_REQUIRED;
+                // Prevent from completing the IRP allocated by ourselves.
+                if (completeOriginalIrp) {
+                    ClassCompleteRequest(classDeviceObject, OriginalIrp, IO_NO_INCREMENT);
+                    status = STATUS_MORE_PROCESSING_REQUIRED;
+                }
             }
 
             return status;
@@ -1860,15 +1883,13 @@ ClasspPowerHandler(
 ClasspPowerHandlerCleanup:
 
     //
-    // Send the original power irp down, we will start the next power irp in completion routine.
+    // Keep the remove lock until the lower stack has completed the power IRP.
     //
-    ClassReleaseRemoveLock(DeviceObject, Irp);
-
     TracePrint((TRACE_LEVEL_INFORMATION, TRACE_FLAG_POWER, "(%p)\tStarting next power irp\n", Irp));
     IoCopyCurrentIrpStackLocationToNext(Irp);
     IoSetCompletionRoutine(Irp,
-                           ClasspStartNextPowerIrpCompletion,
-                           NULL,
+                           ClasspStartNextPowerIrpAndReleaseRemoveLockCompletion,
+                           DeviceObject,
                            TRUE,
                            TRUE,
                            TRUE);
@@ -1896,7 +1917,6 @@ ClassMinimalPowerHandler(
     PIO_STACK_LOCATION irpStack = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS status;
 
-    ClassReleaseRemoveLock(DeviceObject, Irp);
     PoStartNextPowerIrp(Irp);
 
     switch (irpStack->MinorFunction)
@@ -1943,11 +1963,18 @@ ClassMinimalPowerHandler(
     if (commonExtension->IsFdo)
     {
         IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp,
+                               ClasspReleaseRemoveLockCompletion,
+                               DeviceObject,
+                               TRUE,
+                               TRUE,
+                               TRUE);
         status = PoCallDriver(commonExtension->LowerDeviceObject, Irp);
     }
     else
     {
         status = Irp->IoStatus.Status;
+        ClassReleaseRemoveLock(DeviceObject, Irp);
         ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
     }
 
@@ -2220,13 +2247,41 @@ ClasspStartNextPowerIrpCompletion(
 
     if (PowerContext != NULL)
     {
+        PDEVICE_OBJECT classDeviceObject = PowerContext->DeviceObject;
+
         PowerContext->InUse = FALSE;
+        ClassReleaseRemoveLock(classDeviceObject, Irp);
     }
 
 
     PoStartNextPowerIrp(Irp);
     return STATUS_SUCCESS;
 } // end ClasspStartNextPowerIrpCompletion()
+
+/*++
+Routine Description:
+
+    Completes a forwarded power IRP after releasing the class device's
+    remove lock and advancing the power IRP queue.
+--*/
+NTSTATUS
+NTAPI
+ClasspStartNextPowerIrpAndReleaseRemoveLockCompletion(
+    IN PDEVICE_OBJECT DeviceObject,
+    IN PIRP Irp,
+    IN PVOID Context
+    )
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+
+    ClassReleaseRemoveLock((PDEVICE_OBJECT)Context, Irp);
+    PoStartNextPowerIrp(Irp);
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS
 NTAPI /* ReactOS Change: GCC Does not support STDCALL by default */
@@ -2468,7 +2523,9 @@ Return Value:
                 }
             }
 
-            ClassReleaseRemoveLock(fdoEntry->Fdo, removeLockTag);
+            if (isRemoved != REMOVE_COMPLETE) {
+                ClassReleaseRemoveLock(fdoEntry->Fdo, removeLockTag);
+            }
 
             fdoEntry = (PIDLE_POWER_FDO_LIST_ENTRY)fdoEntry->ListEntry.Flink;
         }
@@ -2532,7 +2589,9 @@ Return Value:
                     ClasspUpdateTimerNoWakeTolerance(fdoExtension);
 #endif
                 }
-                ClassReleaseRemoveLock(fdoEntry->Fdo, removeLockTag);
+                if (isRemoved != REMOVE_COMPLETE) {
+                    ClassReleaseRemoveLock(fdoEntry->Fdo, removeLockTag);
+                }
 
                 fdoEntry = (PIDLE_POWER_FDO_LIST_ENTRY)fdoEntry->ListEntry.Flink;
             }
@@ -2645,13 +2704,15 @@ Return Value:
             // setting callback very soon to set the idle timeout to the actual
             // value.
             //
+            KeAcquireGuardedMutex(&PowerSettingNotificationMutex);
             if (PowerSettingNotificationHandle == NULL) {
                 PoRegisterPowerSettingCallback(DeviceObject,
                                                 &GUID_DISK_IDLE_TIMEOUT,
                                                 &ClasspPowerSettingCallback,
                                                 NULL,
-                                                &(PowerSettingNotificationHandle));
+                                                &PowerSettingNotificationHandle);
             }
+            KeReleaseGuardedMutex(&PowerSettingNotificationMutex);
         } else {
             fdoExtension->FunctionSupportInfo->IdlePower.IdlePowerEnabled = FALSE;
             status = STATUS_UNSUCCESSFUL;

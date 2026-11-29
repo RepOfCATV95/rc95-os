@@ -665,6 +665,8 @@ PciIdeXPdoCreateDevice(
     PdoExtension = Pdo->DeviceExtension;
 
     RtlZeroMemory(PdoExtension, sizeof(*PdoExtension));
+    PdoExtension->Common.DevicePowerState = PowerDeviceD0;
+    PdoExtension->Common.SystemPowerState = PowerSystemWorking;
     PdoExtension->Common.Self = Pdo;
     PdoExtension->Common.FdoExt = FdoExtension;
     IoInitializeRemoveLock(&PdoExtension->Common.RemoveLock, TAG_PCIIDEX, 0, 0);

@@ -283,6 +283,16 @@ typedef struct _SCSI_PORT_DEVICE_EXTENSION
     PHW_DMA_STARTED HwDmaStarted;
     PHW_TIMER HwScsiTimer;
 
+    /* Optional adapter-control callback used for HBA power transitions. */
+    PHW_ADAPTER_CONTROL HwAdapterControl;
+    ULONG AdapterControlSupportedBitmap;
+    volatile LONG AdapterStopped;
+
+    /* Adapter-wide request admission and drain state. */
+    LONG OutstandingRequests;
+    BOOLEAN RequestsBlocked;
+    KEVENT RequestsDrained;
+
     PSCSI_REQUEST_BLOCK OriginalSrb;
     SCSI_REQUEST_BLOCK InternalSrb;
     SENSE_DATA InternalSenseData;
@@ -389,6 +399,10 @@ FdoRemoveAdapter(
     _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension);
 
 NTSTATUS
+FdoFlushAdapter(
+    _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension);
+
+NTSTATUS
 FdoStartAdapter(
     _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension);
 
@@ -423,7 +437,19 @@ PdoDispatchPnp(
 
 // power.c
 
+NTSTATUS
+ScsiPortBeginRequestDrain(
+    _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension);
+
+VOID
+ScsiPortEndRequestDrain(
+    _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension);
+
 DRIVER_DISPATCH ScsiPortDispatchPower;
+
+VOID
+ScsiPortQueryAdapterControl(
+    _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension);
 
 // registry.c
 

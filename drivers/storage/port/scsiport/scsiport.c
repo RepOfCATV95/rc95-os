@@ -999,6 +999,11 @@ ScsiPortInitialize(
         DeviceExtension->HwInterrupt = HwInitializationData->HwInterrupt;
         DeviceExtension->HwResetBus = HwInitializationData->HwResetBus;
         DeviceExtension->HwDmaStarted = HwInitializationData->HwDmaStarted;
+        if (HwInitializationData->HwInitializationDataSize >=
+            RTL_SIZEOF_THROUGH_FIELD(HW_INITIALIZATION_DATA, HwAdapterControl))
+        {
+            DeviceExtension->HwAdapterControl = HwInitializationData->HwAdapterControl;
+        }
 
         /* Extensions sizes */
         DeviceExtension->MiniPortExtensionSize = HwInitializationData->DeviceExtensionSize;
@@ -1014,6 +1019,9 @@ ScsiPortInitialize(
         /* Initialize the spin lock in the controller extension */
         KeInitializeSpinLock(&DeviceExtension->IrqLock);
         KeInitializeSpinLock(&DeviceExtension->SpinLock);
+        DeviceExtension->OutstandingRequests = 0;
+        DeviceExtension->RequestsBlocked = FALSE;
+        KeInitializeEvent(&DeviceExtension->RequestsDrained, NotificationEvent, TRUE);
 
         /* Initialize the DPC object */
         IoInitializeDpcRequest(PortDeviceObject,
@@ -1340,7 +1348,12 @@ CreatePortConfig:
             }
         }
 
-        FdoCallHWInitialize(DeviceExtension);
+        Status = FdoCallHWInitialize(DeviceExtension);
+        if (!NT_SUCCESS(Status))
+            break;
+
+        /* Discover optional stop/restart support before accepting I/O. */
+        ScsiPortQueryAdapterControl(DeviceExtension);
 
         Status = FdoStartAdapter(DeviceExtension);
 

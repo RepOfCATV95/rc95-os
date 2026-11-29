@@ -380,6 +380,10 @@ typedef struct _COMMON_DEVICE_EXTENSION
 #define DO_IS_FDO        0x80000000
 
     IO_REMOVE_LOCK RemoveLock;
+
+    /* Last power states reported for this device stack object. */
+    DEVICE_POWER_STATE DevicePowerState;
+    SYSTEM_POWER_STATE SystemPowerState;
 } COMMON_DEVICE_EXTENSION, *PCOMMON_DEVICE_EXTENSION;
 
 typedef struct _FDO_DEVICE_EXTENSION

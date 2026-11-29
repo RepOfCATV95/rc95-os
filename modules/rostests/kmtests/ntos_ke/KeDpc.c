@@ -14,6 +14,7 @@
 
 static volatile LONG DpcCount;
 static volatile UCHAR DpcImportance;
+static volatile CCHAR DpcTargetProcessor;
 
 static KDEFERRED_ROUTINE DpcHandler;
 
@@ -37,7 +38,7 @@ DpcHandler(
     /* KDPC object contents */
     ok_eq_uint(Dpc->Type, DpcObject);
     ok_eq_uint(Dpc->Importance, DpcImportance);
-    ok_eq_uint(Dpc->Number, 0);
+    ok_eq_uint(Dpc->Number, DpcTargetProcessor);
     ok(Dpc->DpcListEntry.Blink != NULL, "\n");
     ok(Dpc->DpcListEntry.Blink != &Dpc->DpcListEntry, "\n");
     if (!skip(Dpc->DpcListEntry.Blink != NULL, "DpcListEntry.Blink == NULL\n"))
@@ -74,6 +75,7 @@ START_TEST(KeDpc)
 
     DpcCount = 0;
     DpcImportance = MediumImportance;
+    DpcTargetProcessor = 0;
 
 #define ok_dpccount() ok(DpcCount == ExpectedDpcCount, "DpcCount = %ld, expected %ld\n", DpcCount, ExpectedDpcCount);
     trace("Dpc = %p\n", &Dpc);
@@ -188,5 +190,52 @@ START_TEST(KeDpc)
 
     ok_dpccount();
     ok_irql(PASSIVE_LEVEL);
+
+    /*
+     * KeFlushQueuedDpcs must preserve system affinity when called by a
+     * thread (for example, the shutdown thread) that is already pinned.
+     */
+    {
+        PKTHREAD CurrentThread = KeGetCurrentThread();
+
+        KeSetSystemAffinityThread(1);
+        ok(CurrentThread->SystemAffinityActive,
+           "System affinity should be active before flushing DPCs\n");
+        ok_eq_ulongptr(CurrentThread->Affinity, 1);
+
+        /*
+         * On multiprocessor systems, queue a DPC on processor 1 so flushing
+         * must temporarily change affinity and then restore processor 0.
+         */
+        if (KeQueryActiveProcessors() & ((KAFFINITY)1 << 1))
+        {
+            /* The parameter-validation test above reinitialized Dpc with a
+             * NULL routine. Restore the real routine before queueing it. */
+            DpcTargetProcessor = 0;
+            KeInitializeDpc(&Dpc, DpcHandler, &Dpc);
+            DpcImportance = MediumImportance;
+
+            DpcTargetProcessor = 1;
+            KeSetTargetProcessorDpc(&Dpc, DpcTargetProcessor);
+            Ret = KeInsertQueueDpc(&Dpc, (PVOID)0xabc123, (PVOID)0x5678);
+            ok_bool_true(Ret, "KeInsertQueueDpc on processor 1 returned");
+            if (Ret)
+                ++ExpectedDpcCount;
+        }
+
+        KeFlushQueuedDpcs();
+
+        ok(CurrentThread->SystemAffinityActive,
+           "KeFlushQueuedDpcs must preserve system affinity\n");
+        ok_eq_ulongptr(CurrentThread->Affinity, 1);
+        ok_dpccount();
+
+        DpcTargetProcessor = 0;
+        KeSetTargetProcessorDpc(&Dpc, DpcTargetProcessor);
+        KeRevertToUserAffinityThread();
+        ok(!CurrentThread->SystemAffinityActive,
+           "System affinity should be reverted after the test\n");
+    }
+
     trace("Final Dpc count: %ld, expected %ld\n", DpcCount, ExpectedDpcCount);
 }

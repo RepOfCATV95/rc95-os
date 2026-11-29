@@ -936,6 +936,8 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
     PCLASS_PRIVATE_FDO_DATA fdoData = fdoExt->PrivateFdoData;
     BOOLEAN packetDone = FALSE;
     BOOLEAN idleRequest = FALSE;
+    PIRP deferredOriginalIrp = NULL;
+    BOOLEAN deferredOriginalIrpPending = FALSE;
     ULONG transferLength;
     LARGE_INTEGER completionTime;
     ULONGLONG lastIoCompletionTime;
@@ -1105,12 +1107,15 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
         PIRP deferredIrp;
         PDEVICE_OBJECT Fdo = pkt->Fdo;
         UCHAR uniqueAddr = 0;
+        ULONG removeState;
 
         /*
-         *  In case a remove is pending, bump the lock count so we don't get freed
-         *  right after we complete the original irp.
+         * Keep a second reference while processing the completed packet. If
+         * removal has started, this acquisition can fail even though the
+         * original request still holds its own reference.
          */
-        ClassAcquireRemoveLock(Fdo, (PVOID)&uniqueAddr);
+        removeState = ClassAcquireRemoveLock(Fdo, (PVOID)&uniqueAddr);
+        NT_ASSERT(removeState != REMOVE_COMPLETE);
 
 
         /*
@@ -1183,7 +1188,17 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
                     NT_ASSERT((ULONG)pkt->OriginalIrp->IoStatus.Information ==  IoGetCurrentIrpStackLocation(pkt->OriginalIrp)->Parameters.Read.Length);
                     ClasspPerfIncrementSuccessfulIo(fdoExt);
                 }
-                ClassReleaseRemoveLock(Fdo, pkt->OriginalIrp);
+                if (removeState == NO_REMOVE) {
+                    ClassReleaseRemoveLock(Fdo, pkt->OriginalIrp);
+                } else {
+                    //
+                    // The second acquisition failed because rundown has begun.
+                    // Keep the original request's reference until all remaining
+                    // accesses to FDO-private state have finished.
+                    //
+                    deferredOriginalIrp = pkt->OriginalIrp;
+                    deferredOriginalIrpPending = pkt->Irp->PendingReturned;
+                }
 
                 /*
                  *  We submitted all the downward irps, including this last one, on the thread
@@ -1197,12 +1212,13 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
                  *  Note that if the packet ever cycled due to retry or LowMemRetry,
                  *  we set the pending bit in those codepaths.
                  */
-                if (pkt->Irp->PendingReturned){
-                    IoMarkIrpPending(pkt->OriginalIrp);
+                if (removeState == NO_REMOVE) {
+                    if (pkt->Irp->PendingReturned) {
+                        IoMarkIrpPending(pkt->OriginalIrp);
+                    }
+
+                    ClassCompleteRequest(Fdo, pkt->OriginalIrp, IO_DISK_INCREMENT);
                 }
-
-
-                ClassCompleteRequest(Fdo, pkt->OriginalIrp, IO_DISK_INCREMENT);
 
                 //
                 // Drop the count only after completing the request, to give
@@ -1300,7 +1316,18 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
             ServiceTransferRequest(Fdo, deferredIrp, TRUE);
         }
 
-        ClassReleaseRemoveLock(Fdo, (PVOID)&uniqueAddr);
+        if (removeState != REMOVE_COMPLETE) {
+            ClassReleaseRemoveLock(Fdo, (PVOID)&uniqueAddr);
+        }
+
+        if (deferredOriginalIrp != NULL) {
+            if (deferredOriginalIrpPending) {
+                IoMarkIrpPending(deferredOriginalIrp);
+            }
+
+            ClassReleaseRemoveLock(Fdo, deferredOriginalIrp);
+            ClassCompleteRequest(Fdo, deferredOriginalIrp, IO_DISK_INCREMENT);
+        }
     }
 
     return STATUS_MORE_PROCESSING_REQUIRED;

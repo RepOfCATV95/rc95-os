@@ -113,7 +113,9 @@ Return Value:
     }
 
     Irp->IoStatus.Status = status;
-    ClassReleaseRemoveLock(DeviceObject, Irp);
+    if (removeState != REMOVE_COMPLETE) {
+        ClassReleaseRemoveLock(DeviceObject, Irp);
+    }
     ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
     return status;
 }

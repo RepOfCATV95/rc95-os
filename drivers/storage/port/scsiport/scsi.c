@@ -12,6 +12,62 @@
 #define NDEBUG
 #include <debug.h>
 
+/*
+ * Close request admission atomically with respect to dispatch and wait until
+ * every request already admitted to the port has reached terminal completion.
+ */
+NTSTATUS
+ScsiPortBeginRequestDrain(
+    _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension)
+{
+    KIRQL Irql;
+    LARGE_INTEGER Timeout;
+    NTSTATUS Status;
+
+    KeAcquireSpinLock(&DeviceExtension->SpinLock, &Irql);
+    DeviceExtension->RequestsBlocked = TRUE;
+    if (DeviceExtension->OutstandingRequests == 0)
+        KeSetEvent(&DeviceExtension->RequestsDrained, IO_NO_INCREMENT, FALSE);
+    else
+        KeClearEvent(&DeviceExtension->RequestsDrained);
+    KeReleaseSpinLock(&DeviceExtension->SpinLock, Irql);
+
+    /* Do not leave the adapter quiesced forever behind a frozen LUN queue. */
+    Timeout.QuadPart = -30LL * 10 * 1000 * 1000;
+    Status = KeWaitForSingleObject(&DeviceExtension->RequestsDrained,
+                                   Executive, KernelMode, FALSE, &Timeout);
+    if (Status == STATUS_TIMEOUT)
+        ScsiPortEndRequestDrain(DeviceExtension);
+
+    return Status;
+}
+
+VOID
+ScsiPortEndRequestDrain(
+    _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension)
+{
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&DeviceExtension->SpinLock, &Irql);
+    DeviceExtension->RequestsBlocked = FALSE;
+    KeReleaseSpinLock(&DeviceExtension->SpinLock, Irql);
+}
+
+static
+VOID
+SpiReleaseOutstandingRequest(
+    _In_ PSCSI_PORT_DEVICE_EXTENSION DeviceExtension)
+{
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&DeviceExtension->SpinLock, &Irql);
+    ASSERT(DeviceExtension->OutstandingRequests > 0);
+    if (--DeviceExtension->OutstandingRequests == 0)
+        KeSetEvent(&DeviceExtension->RequestsDrained, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&DeviceExtension->SpinLock, Irql);
+}
+
+
 
 static
 NTSTATUS
@@ -177,21 +233,44 @@ ScsiPortDispatchScsi(
     switch (Srb->Function)
     {
         case SRB_FUNCTION_SHUTDOWN:
-        case SRB_FUNCTION_FLUSH:
-            DPRINT("  SRB_FUNCTION_SHUTDOWN or FLUSH\n");
+            DPRINT("  SRB_FUNCTION_SHUTDOWN\n");
             if (portExt->CachesData == FALSE)
             {
-                /* All success here */
+                /* No write cache to flush. */
                 Srb->SrbStatus = SRB_STATUS_SUCCESS;
                 Irp->IoStatus.Status = STATUS_SUCCESS;
                 IoCompleteRequest(Irp, IO_NO_INCREMENT);
                 return STATUS_SUCCESS;
             }
-            /* Fall through to a usual execute operation */
+            /* Fall through to the miniport for cached shutdowns. */
+
+        case SRB_FUNCTION_FLUSH:
+            DPRINT("  SRB_FUNCTION_FLUSH\n");
+            /* Explicit flushes must always be delivered to HwStartIo. */
 
         case SRB_FUNCTION_EXECUTE_SCSI:
         case SRB_FUNCTION_IO_CONTROL:
             DPRINT("  SRB_FUNCTION_EXECUTE_SCSI or SRB_FUNCTION_IO_CONTROL\n");
+            /*
+             * Admission and drain share SpinLock: no request can slip in
+             * after the adapter has begun draining.
+             */
+            KeAcquireSpinLock(&portExt->SpinLock, &Irql);
+            if (portExt->RequestsBlocked &&
+                Srb->Function != SRB_FUNCTION_FLUSH &&
+                Srb->Function != SRB_FUNCTION_SHUTDOWN)
+            {
+                KeReleaseSpinLock(&portExt->SpinLock, Irql);
+                Srb->SrbStatus = SRB_STATUS_BUSY;
+                Irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+                Irp->IoStatus.Information = 0;
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return STATUS_DEVICE_NOT_READY;
+            }
+            ++portExt->OutstandingRequests;
+            KeClearEvent(&portExt->RequestsDrained);
+            KeReleaseSpinLock(&portExt->SpinLock, Irql);
+
             /* Mark IRP as pending in all cases */
             IoMarkIrpPending(Irp);
 
@@ -320,6 +399,7 @@ ScsiPortDispatchScsi(
                 NextIrp = IrpList;
                 IrpList = (PIRP)NextIrp->Tail.Overlay.ListEntry.Flink;
 
+                SpiReleaseOutstandingRequest(portExt);
                 IoCompleteRequest(NextIrp, 0);
             }
 
@@ -820,6 +900,7 @@ SpiProcessCompletedRequest(
 
         DPRINT("IoCompleting request IRP 0x%p\n", Irp);
 
+        SpiReleaseOutstandingRequest(DeviceExtension);
         IoCompleteRequest(Irp, IO_DISK_INCREMENT);
 
         /* Decrement number of active requests, and analyze the result */
@@ -913,6 +994,7 @@ Error:
 
             /* Return status that the device is not ready */
             Irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+            SpiReleaseOutstandingRequest(DeviceExtension);
             IoCompleteRequest(Irp, IO_DISK_INCREMENT);
         }
 
@@ -954,6 +1036,7 @@ Error:
                     ASSERT(FALSE);
 
                     KeReleaseSpinLockFromDpcLevel(&DeviceExtension->SpinLock);
+                    SpiReleaseOutstandingRequest(DeviceExtension);
                     IoCompleteRequest(Irp, IO_DISK_INCREMENT);
                     return;
 
@@ -978,6 +1061,7 @@ Error:
     }
 
     /* Complete the request */
+    SpiReleaseOutstandingRequest(DeviceExtension);
     IoCompleteRequest(Irp, IO_DISK_INCREMENT);
 }
 
@@ -1785,6 +1869,7 @@ ScsiPortStartIo(
         Irp->IoStatus.Information = 0;
         KeReleaseSpinLockFromDpcLevel(&DeviceExtension->SpinLock);
 
+        SpiReleaseOutstandingRequest(DeviceExtension);
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
     }
     else

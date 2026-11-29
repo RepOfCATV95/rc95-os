@@ -5501,13 +5501,23 @@ Arguments:
                         DeviceObject));
 
 
-            ClassAcquireRemoveLock(DeviceObject, (PIRP)(workItem));
+            {
+                ULONG removeState = ClassAcquireRemoveLock(DeviceObject, (PIRP)workItem);
 
-            //
-            // Queue a work item to write the threshold notification to the
-            // system event log.
-            //
-            IoQueueWorkItem(workItem, ClassLogThresholdEvent, DelayedWorkQueue, workItem);
+                if (removeState == NO_REMOVE) {
+                    //
+                    // Queue a work item to write the threshold notification to the
+                    // system event log.
+                    //
+                    IoQueueWorkItem(workItem, ClassLogThresholdEvent, DelayedWorkQueue, workItem);
+                } else {
+                    if (removeState != REMOVE_COMPLETE) {
+                        InterlockedExchange((PLONG)&(fdoExtension->FunctionSupportInfo->LBProvisioningData.SoftThresholdEventPending), 0);
+                        ClassReleaseRemoveLock(DeviceObject, (PIRP)workItem);
+                    }
+                    IoFreeWorkItem(workItem);
+                }
+            }
         }
         else
         {
@@ -5556,13 +5566,22 @@ Arguments:
                         "ClassQueueResourceExhaustionEventWorker: DO (%p), Queueing permanent resource exhaustion event work item.\n",
                         DeviceObject));
 
-            ClassAcquireRemoveLock(DeviceObject, (PIRP)(workItem));
+            {
+                ULONG removeState = ClassAcquireRemoveLock(DeviceObject, (PIRP)workItem);
 
-            //
-            // Queue a work item to write the threshold notification to the
-            // system event log.
-            //
-            IoQueueWorkItem(workItem, ClassLogResourceExhaustionEvent, DelayedWorkQueue, workItem);
+                if (removeState == NO_REMOVE) {
+                    //
+                    // Queue a work item to write the threshold notification to the
+                    // system event log.
+                    //
+                    IoQueueWorkItem(workItem, ClassLogResourceExhaustionEvent, DelayedWorkQueue, workItem);
+                } else {
+                    if (removeState != REMOVE_COMPLETE) {
+                        ClassReleaseRemoveLock(DeviceObject, (PIRP)workItem);
+                    }
+                    IoFreeWorkItem(workItem);
+                }
+            }
         }
         else
         {
@@ -5663,13 +5682,22 @@ Arguments:
                         "ClassQueueCapacityChangedEventWorker: DO (%p), Queueing capacity changed event work item.\n",
                         DeviceObject));
 
-            ClassAcquireRemoveLock(DeviceObject, (PIRP)(workItem));
+            {
+                ULONG removeState = ClassAcquireRemoveLock(DeviceObject, (PIRP)workItem);
 
-            //
-            // Queue a work item to write the threshold notification to the
-            // system event log.
-            //
-            IoQueueWorkItem(workItem, ClassLogCapacityChangedProcess, DelayedWorkQueue, workItem);
+                if (removeState == NO_REMOVE) {
+                    //
+                    // Queue a work item to write the capacity notification to the
+                    // system event log.
+                    //
+                    IoQueueWorkItem(workItem, ClassLogCapacityChangedProcess, DelayedWorkQueue, workItem);
+                } else {
+                    if (removeState != REMOVE_COMPLETE) {
+                        ClassReleaseRemoveLock(DeviceObject, (PIRP)workItem);
+                    }
+                    IoFreeWorkItem(workItem);
+                }
+            }
         }
         else
         {
@@ -5752,13 +5780,22 @@ Arguments:
                         "ClassQueueProvisioningTypeChangedEventWorker: DO (%p), Queueing LB provisioning type changed event work item.\n",
                         DeviceObject));
 
-            ClassAcquireRemoveLock(DeviceObject, (PIRP)(workItem));
+            {
+                ULONG removeState = ClassAcquireRemoveLock(DeviceObject, (PIRP)workItem);
 
-            //
-            // Queue a work item to write the threshold notification to the
-            // system event log.
-            //
-            IoQueueWorkItem(workItem, ClassLogProvisioningTypeChangedEvent, DelayedWorkQueue, workItem);
+                if (removeState == NO_REMOVE) {
+                    //
+                    // Queue a work item to write the provisioning notification to the
+                    // system event log.
+                    //
+                    IoQueueWorkItem(workItem, ClassLogProvisioningTypeChangedEvent, DelayedWorkQueue, workItem);
+                } else {
+                    if (removeState != REMOVE_COMPLETE) {
+                        ClassReleaseRemoveLock(DeviceObject, (PIRP)workItem);
+                    }
+                    IoFreeWorkItem(workItem);
+                }
+            }
         }
         else
         {
@@ -6119,14 +6156,23 @@ Arguments:
     ioLogMessageContextHeader->Reserved = 0;
     ioLogMessageContextHeader->ErrorCode = ErrorCode;
 
-    ClassAcquireRemoveLock(DeviceObject, (PIRP)(workItem));
+    {
+        ULONG removeState = ClassAcquireRemoveLock(DeviceObject, (PIRP)workItem);
 
-    //
-    // Queue a work item to write the system event log.
-    //
-    IoQueueWorkItem(workItem, ClasspLogIOEventWithContext, DelayedWorkQueue, ioLogMessageContextHeader);
+        if (removeState == NO_REMOVE) {
+            //
+            // Queue a work item to write the system event log.
+            //
+            IoQueueWorkItem(workItem, ClasspLogIOEventWithContext, DelayedWorkQueue, ioLogMessageContextHeader);
+            return;
+        }
 
-    return;
+        if (removeState != REMOVE_COMPLETE) {
+            ClassReleaseRemoveLock(DeviceObject, (PIRP)workItem);
+        }
+    }
+
+    goto __ClasspQueueLogIOEventWithContextWorker_Exit;
 
 __ClasspQueueLogIOEventWithContextWorker_ExitWithMessage:
 

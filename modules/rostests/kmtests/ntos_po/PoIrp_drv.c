@@ -110,6 +110,7 @@ TestUnload(
 static KEVENT TestDoneEvent;
 static PIRP RequestedPowerIrp;
 static PIRP RequestedPowerIrpReturned;
+static DEVICE_POWER_STATE ExpectedDevicePowerState = PowerDeviceD0;
 
 static
 VOID
@@ -126,13 +127,12 @@ RequestedPowerCompletion(
 
     ok_eq_pointer(DeviceObject, DeviceObject2);
     ok_eq_uint(MinorFunction, IRP_MN_SET_POWER);
-    ok_eq_uint(PowerState.DeviceState, PowerDeviceD0);
+    ok_eq_uint(PowerState.DeviceState, ExpectedDevicePowerState);
     ok_eq_pointer(Context, &RequestedPowerIrp);
     Irp = CONTAINING_RECORD(IoStatus, IRP, IoStatus);
     ok_eq_pointer(Irp, RequestedPowerIrp);
     ok_eq_ulongptr(IoStatus->Information, 7);
     ok_eq_hex(IoStatus->Status, STATUS_WAIT_3);
-    KeSetEvent(&TestDoneEvent, IO_NO_INCREMENT, FALSE);
 
     ok_eq_uint(Irp->StackCount, 5);
     ok_eq_uint(Irp->CurrentLocation, 4);
@@ -146,6 +146,7 @@ RequestedPowerCompletion(
     ok_eq_pointer(IoStackLocation->Parameters.Others.Argument2, (PVOID)(ULONG_PTR)MinorFunction);
     ok_eq_pointer(IoStackLocation->Parameters.Others.Argument3, (PVOID)(ULONG_PTR)PowerState.SystemState);
     ok_eq_pointer(IoStackLocation->Parameters.Others.Argument4, Context);
+    KeSetEvent(&TestDoneEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static
@@ -168,13 +169,16 @@ RequestedPowerIrpHandler(
     ok_eq_uint(IoStackLocation->MinorFunction, IRP_MN_SET_POWER);
     ok_eq_pointer(IoStackLocation->Context, RequestedPowerCompletion);
     ok_eq_uint(IoStackLocation->Parameters.Power.Type, DevicePowerState);
-    ok_eq_uint(IoStackLocation->Parameters.Power.State.DeviceState, PowerDeviceD0);
+    ok_eq_uint(IoStackLocation->Parameters.Power.State.DeviceState, ExpectedDevicePowerState);
 
     if (DeviceObject == DeviceObject1)
     {
         ok_eq_uint(Irp->CurrentLocation, 3);
         Irp->IoStatus.Information = 7;
         Irp->IoStatus.Status = STATUS_WAIT_3;
+        PoSetPowerState(DeviceObject,
+                        DevicePowerState,
+                        IoStackLocation->Parameters.Power.State);
         PoStartNextPowerIrp(Irp);
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_SUCCESS;
@@ -208,23 +212,41 @@ TestPoRequestPowerIrp(VOID)
 {
     NTSTATUS Status;
     POWER_STATE PowerState;
+    DEVICE_POWER_STATE PowerStates[] =
+    {
+        PowerDeviceD0,
+        PowerDeviceD3,
+        PowerDeviceD0
+    };
+    ULONG Index;
 
     KmtRegisterIrpHandler(IRP_MJ_POWER, NULL, RequestedPowerIrpHandler);
 
-    KeInitializeEvent(&TestDoneEvent, NotificationEvent, FALSE);
+    for (Index = 0; Index < RTL_NUMBER_OF(PowerStates); ++Index)
+    {
+        KeInitializeEvent(&TestDoneEvent, NotificationEvent, FALSE);
+        RequestedPowerIrp = NULL;
+        RequestedPowerIrpReturned = NULL;
+        ExpectedDevicePowerState = PowerStates[Index];
+        PowerState.DeviceState = ExpectedDevicePowerState;
 
-    PowerState.DeviceState = PowerDeviceD0;
-    Status = PoRequestPowerIrp(DeviceObject2,
-                               IRP_MN_SET_POWER,
-                               PowerState,
-                               RequestedPowerCompletion,
-                               &RequestedPowerIrp,
-                               &RequestedPowerIrpReturned);
-    ok(Status == STATUS_PENDING, "PoRequestPowerIrp returned %lx\n", Status);
-    ok_eq_pointer(RequestedPowerIrpReturned, RequestedPowerIrp);
+        Status = PoRequestPowerIrp(DeviceObject2,
+                                   IRP_MN_SET_POWER,
+                                   PowerState,
+                                   RequestedPowerCompletion,
+                                   &RequestedPowerIrp,
+                                   &RequestedPowerIrpReturned);
+        ok(Status == STATUS_PENDING, "PoRequestPowerIrp returned %lx\n", Status);
+        ok_eq_pointer(RequestedPowerIrpReturned, RequestedPowerIrp);
 
-    Status = KeWaitForSingleObject(&TestDoneEvent, Executive, KernelMode, FALSE, NULL);
-    ok(Status == STATUS_SUCCESS, "Status = %lx\n", Status);
+        Status = KeWaitForSingleObject(&TestDoneEvent,
+                                       Executive,
+                                       KernelMode,
+                                       FALSE,
+                                       NULL);
+        ok(Status == STATUS_SUCCESS, "Status = %lx\n", Status);
+    }
+
     KmtUnregisterIrpHandler(IRP_MJ_POWER, NULL, RequestedPowerIrpHandler);
 }
 
@@ -259,7 +281,35 @@ TestMessageHandler(
             IoDetachDevice(DeviceObject2);
             IoDeleteDevice(DeviceObject3);
             IoDetachDevice(DeviceObject1);
-            IoDeleteDevice(DeviceObject2);
+
+            /*
+             * IoDeleteDevice drains the idle-detection DPC registration.
+             * Exercise that teardown while the caller is system-affinity
+             * pinned, as happens on the shutdown path.
+             */
+            {
+                PULONG IdleCounter;
+
+                IdleCounter = PoRegisterDeviceForIdleDetection(DeviceObject2,
+                                                               1000,
+                                                               1000,
+                                                               PowerDeviceD3);
+                if (!skip(IdleCounter != NULL,
+                          "PoRegisterDeviceForIdleDetection unavailable\n"))
+                {
+                    KeSetSystemAffinityThread(1);
+                    IoDeleteDevice(DeviceObject2);
+                    ok(KeGetCurrentThread()->SystemAffinityActive,
+                       "IoDeleteDevice must preserve system affinity\n");
+                    ok_eq_ulongptr(KeGetCurrentThread()->Affinity, 1);
+                    KeRevertToUserAffinityThread();
+                }
+                else
+                {
+                    IoDeleteDevice(DeviceObject2);
+                }
+            }
+
             IoDeleteDevice(DeviceObject1);
 
             break;

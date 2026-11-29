@@ -83,6 +83,29 @@ Revision History:
 
 IO_COMPLETION_ROUTINE ClassCheckVerifyComplete;
 
+/*
+ * Keep the class device alive until a forwarded IRP has completed below us.
+ * The context is the device object on which the remove lock was acquired.
+ */
+NTSTATUS
+NTAPI
+ClasspReleaseRemoveLockCompletion(
+    IN PDEVICE_OBJECT DeviceObject,
+    IN PIRP Irp,
+    IN PVOID Context
+    )
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+
+    ClassReleaseRemoveLock((PDEVICE_OBJECT)Context, Irp);
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+
 
 ULONG ClassPnpAllowUnload = TRUE;
 ULONG ClassMaxInterleavePerCriticalIo = CLASS_MAX_INTERLEAVE_PER_CRITICAL_IO;
@@ -112,6 +135,7 @@ volatile ULONG TokenOperationListIdentifier = (ULONG)-1;
 //
 LIST_ENTRY IdlePowerFDOList = {0};
 KGUARDED_MUTEX IdlePowerFDOListMutex;
+KGUARDED_MUTEX PowerSettingNotificationMutex;
 
 //
 // Handle used to register for power setting notifications.
@@ -462,6 +486,7 @@ ClassInitialize(
     if (IdlePowerFDOList.Flink == NULL) {
         InitializeListHead(&IdlePowerFDOList);
         KeInitializeGuardedMutex(&IdlePowerFDOListMutex);
+        KeInitializeGuardedMutex(&PowerSettingNotificationMutex);
     }
 
     status = STATUS_SUCCESS;
@@ -932,7 +957,22 @@ ClassDispatchPnp(
             devInfo = &(initData->PdoData);
         }
 
-        ClassAcquireRemoveLock(DeviceObject, Irp);
+        {
+            ULONG isRemoved = ClassAcquireRemoveLock(DeviceObject, Irp);
+            if (isRemoved) {
+                //
+                // A failed rundown acquisition while removal is pending still
+                // requires the paired release. Once removal is complete, the
+                // device extension is no longer safe to access.
+                //
+                if (isRemoved != REMOVE_COMPLETE) {
+                    ClassReleaseRemoveLock(DeviceObject, Irp);
+                }
+                Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
+                ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
+                return STATUS_DEVICE_DOES_NOT_EXIST;
+            }
+        }
 
         TracePrint((TRACE_LEVEL_INFORMATION, TRACE_FLAG_PNP,  "ClassDispatchPnp (%p,%p): minor code %#x for %s %p\n",
                        DeviceObject, Irp,
@@ -1048,7 +1088,12 @@ ClassDispatchPnp(
 
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 completeRequest = FALSE;
 
@@ -1070,8 +1115,12 @@ ClassDispatchPnp(
                     //
 
                     IoCopyCurrentIrpStackLocationToNext(Irp);
-                    ClassReleaseRemoveLock(DeviceObject, Irp);
-
+                    IoSetCompletionRoutine(Irp,
+                                           ClasspReleaseRemoveLockCompletion,
+                                           DeviceObject,
+                                           TRUE,
+                                           TRUE,
+                                           TRUE);
                     status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                     completeRequest = FALSE;
                     break;
@@ -1212,7 +1261,12 @@ ClassDispatchPnp(
 
 
                     IoCopyCurrentIrpStackLocationToNext(Irp);
-                    ClassReleaseRemoveLock(DeviceObject, Irp);
+                    IoSetCompletionRoutine(Irp,
+                                           ClasspReleaseRemoveLockCompletion,
+                                           DeviceObject,
+                                           TRUE,
+                                           TRUE,
+                                           TRUE);
                     status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                     completeRequest = FALSE;
                 } else {
@@ -1757,8 +1811,12 @@ ClassDispatchPnp(
 
 
                     IoCopyCurrentIrpStackLocationToNext(Irp);
-
-                    ClassReleaseRemoveLock(DeviceObject, Irp);
+                    IoSetCompletionRoutine(Irp,
+                                           ClasspReleaseRemoveLockCompletion,
+                                           DeviceObject,
+                                           TRUE,
+                                           TRUE,
+                                           TRUE);
                     status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
 
                     completeRequest = FALSE;
@@ -2318,6 +2376,11 @@ NTSTATUS ClassPnpStartDevice(IN PDEVICE_OBJECT DeviceObject)
         // off so register for screen state notification if we haven't already
         // done so.
         //
+        //
+        // Device start can run concurrently for multiple FDOs. Serialize the
+        // global registration so only one callback handle is published.
+        //
+        KeAcquireGuardedMutex(&PowerSettingNotificationMutex);
         if (ScreenStateNotificationHandle == NULL) {
             PoRegisterPowerSettingCallback(DeviceObject,
                                             &GUID_CONSOLE_DISPLAY_STATE,
@@ -2325,6 +2388,7 @@ NTSTATUS ClassPnpStartDevice(IN PDEVICE_OBJECT DeviceObject)
                                             NULL,
                                             &ScreenStateNotificationHandle);
         }
+        KeReleaseGuardedMutex(&PowerSettingNotificationMutex);
     }
 
     //
@@ -2444,7 +2508,9 @@ ClassReadWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
     if (isRemoved) {
         Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
         Irp->IoStatus.Information = 0;
-        ClassReleaseRemoveLock(DeviceObject, Irp);
+        if (isRemoved != REMOVE_COMPLETE) {
+            ClassReleaseRemoveLock(DeviceObject, Irp);
+        }
         ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
         status = STATUS_DEVICE_DOES_NOT_EXIST;
     }
@@ -2606,7 +2672,29 @@ ClassReadWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
                             // 6. Finally ClassReadWrite gets to run again and accesses a freed fdoData when trying to
                             //    check/update idle-related fields.
                             //
-                            ClassAcquireRemoveLock(DeviceObject, (PVOID)&uniqueAddr);
+                            {
+                                ULONG removeState;
+
+                                removeState = ClassAcquireRemoveLock(DeviceObject, (PVOID)&uniqueAddr);
+                                if (removeState != NO_REMOVE) {
+                                    //
+                                    // The outer request may have completed while
+                                    // the transfer was being prepared. If rundown
+                                    // has started, do not submit work or touch the
+                                    // FDO-private data without a new reference.
+                                    //
+                                    if (removeState != REMOVE_COMPLETE) {
+                                        ClassReleaseRemoveLock(DeviceObject, (PVOID)&uniqueAddr);
+                                        ClassReleaseRemoveLock(DeviceObject, Irp);
+                                    }
+
+                                    Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
+                                    Irp->IoStatus.Information = 0;
+                                    ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
+                                    status = STATUS_DEVICE_DOES_NOT_EXIST;
+                                    goto Exit;
+                                }
+                            }
 
                             ClasspMarkIrpAsIdle(Irp, FALSE);
                             status = ServiceTransferRequest(DeviceObject, Irp, FALSE);
@@ -2624,7 +2712,12 @@ ClassReadWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
                          *  and the same irp will come back to us for the FDO.
                          */
                         IoCopyCurrentIrpStackLocationToNext(Irp);
-                        ClassReleaseRemoveLock(DeviceObject, Irp);
+                        IoSetCompletionRoutine(Irp,
+                                               ClasspReleaseRemoveLockCompletion,
+                                               DeviceObject,
+                                               TRUE,
+                                               TRUE,
+                                               TRUE);
                         status = IoCallDriver(lowerDeviceObject, Irp);
                     }
                 }
@@ -7268,7 +7361,9 @@ ClassDeviceControlDispatch(
     _Analysis_assume_(isRemoved);
     if(isRemoved) {
 
-        ClassReleaseRemoveLock(DeviceObject, Irp);
+        if (isRemoved != REMOVE_COMPLETE) {
+            ClassReleaseRemoveLock(DeviceObject, Irp);
+        }
 
         Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
         ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
@@ -7394,7 +7489,12 @@ ClassDeviceControl(
         nextStack = IoGetNextIrpStackLocation(Irp);
         nextStack->MinorFunction = 1;
 
-        ClassReleaseRemoveLock(DeviceObject, Irp);
+        IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
 
         status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
         goto SetStatusAndReturn;
@@ -7716,7 +7816,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
 
             } else {
@@ -7766,7 +7871,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
 
             } else {
@@ -7879,7 +7989,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
 
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
 
@@ -8049,7 +8164,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
             }
             else {
@@ -8107,7 +8227,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
 
             } else {
@@ -8137,7 +8262,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 goto SetStatusAndReturn;
 
@@ -8190,7 +8320,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 goto SetStatusAndReturn;
             }
@@ -8220,7 +8355,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
 
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 goto SetStatusAndReturn;
@@ -8330,7 +8470,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
             }
             break;
@@ -8397,7 +8542,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
             }
             else {
@@ -8466,7 +8616,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 FREE_POOL(srb);
                 break;
@@ -8538,7 +8693,12 @@ ClassDeviceControl(
 
                     IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                    ClassReleaseRemoveLock(DeviceObject, Irp);
+                    IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                     status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                     break;
                 }
@@ -8557,7 +8717,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 break;
             }
@@ -8600,7 +8765,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 FREE_POOL(srb);
                 break;
@@ -8639,7 +8809,12 @@ ClassDeviceControl(
 
                     IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                    ClassReleaseRemoveLock(DeviceObject, Irp);
+                    IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                     status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                     break;
                 }
@@ -8659,7 +8834,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
             }
 
@@ -8689,7 +8869,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 goto SetStatusAndReturn;
             }
@@ -8703,7 +8888,12 @@ ClassDeviceControl(
 
                 IoCopyCurrentIrpStackLocationToNext(Irp);
 
-                ClassReleaseRemoveLock(DeviceObject, Irp);
+                IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
                 status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
                 goto SetStatusAndReturn;
             }
@@ -8732,7 +8922,12 @@ ClassDeviceControl(
 
             IoCopyCurrentIrpStackLocationToNext(Irp);
 
-            ClassReleaseRemoveLock(DeviceObject, Irp);
+            IoSetCompletionRoutine(Irp,
+                                       ClasspReleaseRemoveLockCompletion,
+                                       DeviceObject,
+                                       TRUE,
+                                       TRUE,
+                                       TRUE);
             status = IoCallDriver(commonExtension->LowerDeviceObject, Irp);
             break;
         }
@@ -8783,7 +8978,9 @@ ClassShutdownFlush(
     _Analysis_assume_(isRemoved);
     if(isRemoved) {
 
-        ClassReleaseRemoveLock(DeviceObject, Irp);
+        if (isRemoved != REMOVE_COMPLETE) {
+            ClassReleaseRemoveLock(DeviceObject, Irp);
+        }
 
         Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
 
@@ -9411,7 +9608,9 @@ ClassInternalIoControl(
 
         Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
 
-        ClassReleaseRemoveLock(DeviceObject, Irp);
+        if (isRemoved != REMOVE_COMPLETE) {
+            ClassReleaseRemoveLock(DeviceObject, Irp);
+        }
 
         ClassCompleteRequest(DeviceObject, Irp, IO_NO_INCREMENT);
 
@@ -9438,7 +9637,12 @@ ClassInternalIoControl(
         IoCopyCurrentIrpStackLocationToNext(Irp);
     }
 
-    ClassReleaseRemoveLock(DeviceObject, Irp);
+    IoSetCompletionRoutine(Irp,
+                           ClasspReleaseRemoveLockCompletion,
+                           DeviceObject,
+                           TRUE,
+                           TRUE,
+                           TRUE);
 
     return IoCallDriver(commonExtension->LowerDeviceObject, Irp);
 } // end ClassInternalIoControl()
@@ -10666,6 +10870,16 @@ ClasspStartIo(
     )
 {
     PCOMMON_DEVICE_EXTENSION commonExtension = DeviceObject->DeviceExtension;
+    PVOID startIoLockTag;
+
+    //
+    // Use a per-invocation tag for the temporary reference below.  The
+    // removed-device path can call IoStartNextPacket(), which may invoke
+    // ClasspStartIo recursively before this invocation releases its
+    // reference.  A function-pointer tag would then be duplicated in the
+    // checked remove-lock tracker for the same device object.
+    //
+    startIoLockTag = &startIoLockTag;
 
     //
     // We're already holding the remove lock so just check the variable and
@@ -10676,19 +10890,13 @@ ClasspStartIo(
 
         Irp->IoStatus.Status = STATUS_DEVICE_DOES_NOT_EXIST;
 
-#ifdef _MSC_VER
-#pragma warning(suppress:4054) // okay to type cast function pointer to PIRP for this use case
-#endif
-        ClassAcquireRemoveLock(DeviceObject, (PIRP) ClasspStartIo);
+        ClassAcquireRemoveLock(DeviceObject, (PIRP)startIoLockTag);
 
         ClassReleaseRemoveLock(DeviceObject, Irp);
         ClassCompleteRequest(DeviceObject, Irp, IO_DISK_INCREMENT);
         IoStartNextPacket(DeviceObject, TRUE); // Some IO is cancellable
 
-#ifdef _MSC_VER
-#pragma warning(suppress:4054) // okay to type cast function pointer to PIRP for this use case
-#endif
-        ClassReleaseRemoveLock(DeviceObject, (PIRP) ClasspStartIo);
+        ClassReleaseRemoveLock(DeviceObject, (PIRP)startIoLockTag);
 
         return;
     }
