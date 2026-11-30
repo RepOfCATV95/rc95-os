@@ -141,3 +141,24 @@ as an empty file, missing BCD value, or end-of-directory.
 
 A gate is not complete because code compiles. It requires tests at the
 subsystem boundary and a boot integration test on each supported firmware.
+
+
+## 2.1 Platform dispatch ABI
+
+The common entry accepts a size-versioned `RC95LDR_PLATFORM_DISPATCH`
+record. BIOS and UEFI frontends provide the same three lifecycle operations:
+`Initialize`, `Boot`, and optional `Shutdown`. The common core validates
+the firmware kind, ABI version, required callbacks, and architecture mask
+before invoking any adapter code. A successful initialization is always
+paired with shutdown when the boot callback returns. An initialization
+callback that fails must clean up its own partial initialization.
+
+The BIOS Stage-Main coordinator and UEFI PE/COFF image entry both construct
+this record and enter through the same dispatcher. Their adapter callbacks
+own firmware-specific discovery and invoke the shared partition/BCD/filesystem/
+WINLOAD pipeline; the common dispatcher does not contain BIOS or UEFI protocol
+dependencies. Platform callbacks may
+advance `RC95LDR_BOOT_CONTEXT.CurrentStage` and record a precise
+`LastError`; the dispatcher preserves that error while propagating failures.
+A missing or incompatible adapter fails closed so the caller can retain an
+explicit legacy fallback.

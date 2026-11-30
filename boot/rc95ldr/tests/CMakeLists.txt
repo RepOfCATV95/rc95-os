@@ -635,3 +635,12 @@ set_target_properties(rc95ldr_setup_gpt_bcd_identity_tests PROPERTIES
     C_STANDARD 99 C_STANDARD_REQUIRED ON)
 add_test(NAME rc95ldr_setup_gpt_bcd_identity_tests
     COMMAND rc95ldr_setup_gpt_bcd_identity_tests)
+
+add_executable(rc95ldr_platform_dispatch_tests platform_dispatch_tests.c)
+target_link_libraries(rc95ldr_platform_dispatch_tests PRIVATE rc95ldr_core)
+target_include_directories(rc95ldr_platform_dispatch_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include)
+set_target_properties(rc95ldr_platform_dispatch_tests PROPERTIES
+    C_STANDARD 99 C_STANDARD_REQUIRED ON)
+add_test(NAME rc95ldr_platform_dispatch_tests
+    COMMAND rc95ldr_platform_dispatch_tests)

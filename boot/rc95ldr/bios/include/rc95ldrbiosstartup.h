@@ -18,6 +18,11 @@ extern "C" {
 
 typedef struct _RC95LDR_BIOS_STARTUP RC95LDR_BIOS_STARTUP;
 
+typedef struct _RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT
+{
+    RC95LDR_BIOS_STARTUP *Startup;
+} RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT;
+
 /*
  * Native i386 boot protocol: enter Rc95LdrBiosI386Entry with EAX set to
  * RC95LDR_BIOS_ENTRY_MAGIC and EBX set to a flat pointer to a fully populated
@@ -97,6 +102,13 @@ struct _RC95LDR_BIOS_STARTUP {
     const char *FirmwareMenuTitle;
     const char *const *FirmwareMenuItems;
 };
+
+/* Build the common-core dispatch record for the native BIOS coordinator.
+ * The caller owns DispatchContext and must keep it alive until dispatch returns. */
+RC95LDR_STATUS Rc95LdrBiosCreatePlatformDispatch(
+    RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT *DispatchContext,
+    RC95LDR_BIOS_STARTUP *Startup,
+    RC95LDR_PLATFORM_DISPATCH *Dispatch);
 
 /* Bind the firmware-menu BCD output directly to Startup->GraphicsModeDisabled.
  * Call before Rc95LdrRunBiosCandidateMenu/Rc95LdrRunBiosBootMenu. */

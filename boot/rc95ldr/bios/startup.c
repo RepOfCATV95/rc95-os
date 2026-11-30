@@ -51,6 +51,92 @@ BiosMenuReadKey(void *Context,uint32_t *Key)
     return Rc95LdrBiosReadKey(&S->TextContext,Key);
 }
 
+static RC95LDR_STATUS
+Rc95LdrBiosDispatchInitialize(void *Opaque, RC95LDR_BOOT_CONTEXT *BootContext)
+{
+    RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT *DispatchContext =
+        (RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT *)Opaque;
+    RC95LDR_BIOS_STARTUP *Startup;
+    RC95LDR_STATUS Status;
+
+    if (!DispatchContext || !DispatchContext->Startup || !BootContext)
+        return Rc95LdrInvalidParameter;
+    Startup = DispatchContext->Startup;
+    if (Startup->StructureSize < sizeof(*Startup) ||
+        Startup->Version != RC95LDR_BIOS_STARTUP_VERSION ||
+        !Startup->BiosServices || !Startup->MemoryReservations ||
+        !Startup->FirmwareMemoryRanges || !Startup->FirmwareMemoryCapacity ||
+        !Startup->BuildBootRequest || !Startup->ReleaseBootRequest ||
+        Startup->Platform.StructureSize <
+            offsetof(RC95LDR_WINLOAD_PLATFORM, TextUi) ||
+        Startup->Platform.Version != RC95LDR_WINLOAD_ABI_VERSION)
+        return Rc95LdrInvalidParameter;
+
+    Status = Rc95LdrBiosValidateServices(Startup->BiosServices);
+    if (Status != Rc95LdrSuccess)
+        return Status;
+    Startup->BootContext = *BootContext;
+    return Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+Rc95LdrBiosDispatchBoot(void *Opaque, RC95LDR_BOOT_CONTEXT *BootContext)
+{
+    RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT *DispatchContext =
+        (RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT *)Opaque;
+    RC95LDR_STATUS Status;
+    if (!DispatchContext || !DispatchContext->Startup || !BootContext)
+        return Rc95LdrInvalidParameter;
+    DispatchContext->Startup->BootContext = *BootContext;
+#if defined(_M_IX86) || defined(__i386__) || defined(_M_AMD64) || \
+    defined(_M_X64) || defined(_AMD64_) || defined(__x86_64__) || \
+    defined(__amd64__)
+    Status = Rc95LdrBiosInvokeNativeEntry(DispatchContext->Startup);
+#else
+    Status = Rc95LdrUnsupported;
+#endif
+    *BootContext = DispatchContext->Startup->BootContext;
+    return Status;
+}
+
+static RC95LDR_STATUS
+Rc95LdrBiosDispatchShutdown(void *Opaque, RC95LDR_BOOT_CONTEXT *BootContext)
+{
+    (void)Opaque;
+    (void)BootContext;
+    /* PrepareNativePlatform owns and unwinds its temporary mounts/providers. */
+    return Rc95LdrSuccess;
+}
+
+RC95LDR_STATUS
+Rc95LdrBiosCreatePlatformDispatch(
+    RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT *DispatchContext,
+    RC95LDR_BIOS_STARTUP *Startup,
+    RC95LDR_PLATFORM_DISPATCH *Dispatch)
+{
+    if (!DispatchContext || !Startup || !Dispatch)
+        return Rc95LdrInvalidParameter;
+
+    DispatchContext->Startup = Startup;
+    memset(Dispatch, 0, sizeof(*Dispatch));
+    Dispatch->StructureSize = sizeof(*Dispatch);
+    Dispatch->Version = RC95LDR_PLATFORM_DISPATCH_VERSION;
+    Dispatch->Platform = Rc95LdrPlatformBios;
+#if defined(RC95LDR_BIOS_NATIVE_I386)
+    Dispatch->ArchitectureMask = RC95LDR_PLATFORM_ARCH_I386;
+#elif defined(RC95LDR_BIOS_NATIVE_AMD64)
+    Dispatch->ArchitectureMask = RC95LDR_PLATFORM_ARCH_AMD64;
+#else
+    Dispatch->ArchitectureMask = RC95LDR_PLATFORM_ARCH_I386 |
+                                 RC95LDR_PLATFORM_ARCH_AMD64;
+#endif
+    Dispatch->PlatformContext = DispatchContext;
+    Dispatch->Initialize = Rc95LdrBiosDispatchInitialize;
+    Dispatch->Boot = Rc95LdrBiosDispatchBoot;
+    Dispatch->Shutdown = Rc95LdrBiosDispatchShutdown;
+    return Rc95LdrSuccess;
+}
+
 RC95LDR_STATUS
 Rc95LdrBiosBindFirmwareMenuOps(RC95LDR_BIOS_STARTUP *Startup,
                                RC95LDR_FIRMWARE_MENU_OPS *MenuOps)

@@ -1,6 +1,64 @@
 #include "include/rc95ldruefiimageboot.h"
 #include "include/rc95ldruefientry.h"
+#include "rc95ldrentry.h"
 #include <string.h>
+
+typedef struct _RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT
+{
+    EFI_HANDLE ImageHandle;
+    EFI_SYSTEM_TABLE *SystemTable;
+    RC95LDR_UEFI_IMAGE_CONTEXT Image;
+    RC95LDR_UEFI_NATIVE_DISCOVERY_CONTEXT Discovery;
+    RC95LDR_UEFI_IMAGE_BOOT_CONFIG *Configuration;
+} RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT;
+
+static RC95LDR_STATUS
+UefiDispatchInitialize(void *Opaque, RC95LDR_BOOT_CONTEXT *BootContext)
+{
+    RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT *Context =
+        (RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT *)Opaque;
+    (void)BootContext;
+    if (!Context || !Context->ImageHandle || !Context->SystemTable ||
+        !Context->Configuration)
+        return Rc95LdrInvalidParameter;
+    memset(&Context->Image, 0, sizeof(Context->Image));
+    memset(&Context->Discovery, 0, sizeof(Context->Discovery));
+    return Rc95LdrUefiInitializeImage(
+        Context->ImageHandle, Context->SystemTable, &Context->Image);
+}
+
+static RC95LDR_STATUS
+UefiDispatchBoot(void *Opaque, RC95LDR_BOOT_CONTEXT *BootContext)
+{
+    RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT *Context =
+        (RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT *)Opaque;
+    RC95LDR_UEFI_IMAGE_BOOT_CONFIG *C;
+    (void)BootContext;
+    if (!Context || !Context->Configuration)
+        return Rc95LdrInvalidParameter;
+    C = Context->Configuration;
+    Rc95LdrSetStage(BootContext, Rc95LdrStageBlockIo);
+    *C->Startup.BootContext = *BootContext;
+    {
+        RC95LDR_STATUS Status = Rc95LdrUefiNativeDiscoverAndStartWindows(
+            &Context->Discovery, &Context->Image, C->Architecture,
+            C->Partitions, C->PartitionCapacity,
+            C->Candidates, C->CandidateCapacity, &C->CandidateCount,
+            C->HiveBuffer, C->HiveCapacity, &C->Startup, &C->Result,
+            &C->SelectedInstallation, &C->SelectedEspIndex, C->TextUi);
+        *BootContext = *C->Startup.BootContext;
+        return Status;
+    }
+}
+
+static RC95LDR_STATUS
+UefiDispatchShutdown(void *Opaque, RC95LDR_BOOT_CONTEXT *BootContext)
+{
+    (void)Opaque;
+    (void)BootContext;
+    /* NativeDiscoverAndStartWindows tears down its discovery context itself. */
+    return Rc95LdrSuccess;
+}
 
 static int UefiArchitectureMatches(uint32_t Architecture)
 {
@@ -54,16 +112,20 @@ static EFI_STATUS UefiStatusFromLoaderStatus(RC95LDR_STATUS Status)
 EFI_STATUS EFIAPI
 Rc95LdrUefiImageEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
-    RC95LDR_UEFI_IMAGE_CONTEXT Image;
-    RC95LDR_UEFI_NATIVE_DISCOVERY_CONTEXT Discovery;
+    RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT Adapter;
+    RC95LDR_PLATFORM_DISPATCH Dispatch;
+    RC95LDR_BOOT_CONTEXT BootContext;
     RC95LDR_STATUS Status;
     uint32_t Architecture;
+    RC95LDR_ARCHITECTURE CoreArchitecture;
 
 #if defined(_M_IX86) || defined(__i386__)
     Architecture = Rc95LdrModuleI386;
+    CoreArchitecture = Rc95LdrArchitectureI386;
 #elif defined(_M_AMD64) || defined(_M_X64) || \
       defined(_AMD64_) || defined(__x86_64__) || defined(__amd64__)
     Architecture = Rc95LdrModuleAmd64;
+    CoreArchitecture = Rc95LdrArchitectureAmd64;
 #else
     (void)ImageHandle;
     (void)SystemTable;
@@ -75,35 +137,25 @@ Rc95LdrUefiImageEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     if (Status != Rc95LdrSuccess)
         return EFI_INVALID_PARAMETER;
 
-    memset(&Image, 0, sizeof(Image));
-    memset(&Discovery, 0, sizeof(Discovery));
-    Status = Rc95LdrUefiInitializeImage(ImageHandle, SystemTable, &Image);
-    if (Status != Rc95LdrSuccess)
-        return UefiStatusFromLoaderStatus(Status);
+    memset(&Adapter, 0, sizeof(Adapter));
+    Adapter.ImageHandle = ImageHandle;
+    Adapter.SystemTable = SystemTable;
+    Adapter.Configuration = &Rc95LdrUefiImageBootConfiguration;
 
-    /*
-     * NativeDiscoverAndStartWindows owns the full firmware transaction:
-     * Block I/O + Device Path inventory, GPT/MBR enumeration, ESP/BCD
-     * resolution, selected NTFS mount, provider scope, WINLOAD, and reverse
-     * cleanup. A successful kernel handoff is non-returning.
-     */
-    Status = Rc95LdrUefiNativeDiscoverAndStartWindows(
-        &Discovery, &Image, Architecture,
-        Rc95LdrUefiImageBootConfiguration.Partitions,
-        Rc95LdrUefiImageBootConfiguration.PartitionCapacity,
-        Rc95LdrUefiImageBootConfiguration.Candidates,
-        Rc95LdrUefiImageBootConfiguration.CandidateCapacity,
-        &Rc95LdrUefiImageBootConfiguration.CandidateCount,
-        Rc95LdrUefiImageBootConfiguration.HiveBuffer,
-        Rc95LdrUefiImageBootConfiguration.HiveCapacity,
-        &Rc95LdrUefiImageBootConfiguration.Startup,
-        &Rc95LdrUefiImageBootConfiguration.Result,
-        &Rc95LdrUefiImageBootConfiguration.SelectedInstallation,
-        &Rc95LdrUefiImageBootConfiguration.SelectedEspIndex,
-        Rc95LdrUefiImageBootConfiguration.TextUi);
+    memset(&Dispatch, 0, sizeof(Dispatch));
+    Dispatch.StructureSize = sizeof(Dispatch);
+    Dispatch.Version = RC95LDR_PLATFORM_DISPATCH_VERSION;
+    Dispatch.Platform = Rc95LdrPlatformUefi;
+    Dispatch.ArchitectureMask =
+        (CoreArchitecture == Rc95LdrArchitectureI386) ?
+        RC95LDR_PLATFORM_ARCH_I386 : RC95LDR_PLATFORM_ARCH_AMD64;
+    Dispatch.PlatformContext = &Adapter;
+    Dispatch.Initialize = UefiDispatchInitialize;
+    Dispatch.Boot = UefiDispatchBoot;
+    Dispatch.Shutdown = UefiDispatchShutdown;
 
-    /* This code is reached only when discovery/WINLOAD returned an error or
-       an explicitly recoverable status. Native discovery destroys its own
-       mounts and firmware inventory before returning. */
+    Rc95LdrInitializeContext(&BootContext, NULL);
+    Status = Rc95LdrDispatchPlatform(
+        &BootContext, &Dispatch, CoreArchitecture);
     return UefiStatusFromLoaderStatus(Status);
 }

@@ -24,6 +24,36 @@ Rc95LdrBiosStageMainInternal(
     const RC95LDR_BIOS_PLATFORM_PROVIDER *Provider,
     int Stage1HandoffActive);
 
+static RC95LDR_STATUS
+Rc95LdrBiosRunDispatchedEntry(RC95LDR_BIOS_STARTUP *Startup)
+{
+    RC95LDR_BIOS_PLATFORM_DISPATCH_CONTEXT DispatchContext;
+    RC95LDR_PLATFORM_DISPATCH Dispatch;
+    RC95LDR_BOOT_CONTEXT BootContext;
+    RC95LDR_STATUS Status;
+
+    if (!Startup)
+        return Rc95LdrInvalidParameter;
+
+    Rc95LdrInitializeContext(&BootContext, NULL);
+    Status = Rc95LdrBiosCreatePlatformDispatch(
+        &DispatchContext, Startup, &Dispatch);
+    if (Status != Rc95LdrSuccess)
+        return Status;
+
+#if defined(RC95LDR_BIOS_NATIVE_I386)
+    Status = Rc95LdrDispatchPlatform(
+        &BootContext, &Dispatch, Rc95LdrArchitectureI386);
+#elif defined(RC95LDR_BIOS_NATIVE_AMD64)
+    Status = Rc95LdrDispatchPlatform(
+        &BootContext, &Dispatch, Rc95LdrArchitectureAmd64);
+#else
+    Status = Rc95LdrUnsupported;
+#endif
+    Startup->BootContext = BootContext;
+    return Status;
+}
+
 static uint32_t
 Rc95LdrBiosStage1Crc32(const uint8_t *Bytes, size_t Length)
 {
@@ -356,7 +386,7 @@ Rc95LdrBiosStageMainInternal(uint8_t BootDrive,
         }
     }
     if (Status == Rc95LdrSuccess)
-        Status = Rc95LdrBiosInvokeNativeEntry(Startup);
+        Status = Rc95LdrBiosRunDispatchedEntry(Startup);
 #elif defined(RC95LDR_BIOS_NATIVE_AMD64)
     /* AMD64 uses the provider's long-mode BIOS thunk rather than the i386
        real-mode gateway, but its low-memory scratch window and the reserved
