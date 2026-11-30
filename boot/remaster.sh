@@ -118,21 +118,11 @@ read -e -r -p $'Please enter the file path of the ISO image that will be created
 echo
 
 
-## Retrieve the full paths to the 'isombr', 'isoboot', 'isobtrt' and 'efisys' files
-isombr_file=loader/isombr.bin
-isoboot_file=loader/isoboot.bin
-isobtrt_file=loader/isobtrt.bin
+## Retrieve the RC95LDR boot files from the ISO tree.
+hybrid_mbr_file=loader/rc95ldr-hybrid-mbr.bin
+etfsboot_file=loader/etfsboot.com
 efisys_file=loader/efisys.bin
-
-#choice 12 $'Please choose the ISO boot file: 1) isoboot.bin ; 2) isobtrt.bin\n[default: 1]: '
-choice YN $'Do you want the ReactOS media to wait for a key-press before booting [Y,N]? '
-echo
-ISOBOOT_PATH=$isoboot_file
-if [ "$REPLY" -eq 1 ]; then
-    ISOBOOT_PATH=$isoboot_file
-elif [ "$REPLY" -eq 2 ]; then
-    ISOBOOT_PATH=$isobtrt_file
-fi
+ISOBOOT_PATH=$etfsboot_file
 
 ## Enable (U)EFI boot support if possible: check the
 ## presence of '$efisys_file' in the ISO directory tree.
@@ -162,8 +152,7 @@ echo
 ## echo ${CMAKE_CURRENT_BINARY_DIR}/empty/boot.catalog 4
 cat > "$TMPDIR/bootfiles.sort" << EOF
 boot.catalog 4
-$INPUT_DIR/$isoboot_file 3
-$INPUT_DIR/$isobtrt_file 2
+$INPUT_DIR/$etfsboot_file 3
 $INPUT_DIR/$efisys_file 1
 EOF
 
@@ -217,7 +206,7 @@ echo
 
 echo "Patching the ISO image..."
 
-"$ISOHYBRID" -b "$INPUT_DIR/$isombr_file" -t 0x96 "$OUTPUT_ISO"; ERRLVL=$?
+"$ISOHYBRID" -b "$INPUT_DIR/$hybrid_mbr_file" -t 0x96 "$OUTPUT_ISO"; ERRLVL=$?
 echo
 
 if [ "$ERRLVL" -ne 0 ]; then

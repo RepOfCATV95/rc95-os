@@ -16,19 +16,17 @@ else()
     message(FATAL_ERROR "Unknown ARCH '" ${ARCH} "', cannot generate a valid UEFI boot image filename.")
 endif()
 
-## efisys.bin
-if(DEFINED EFI_PLATFORM_ID)
-    # The FAT boot sector is only built for x86/x64
-    if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
-        set(EFISYS_BOOT_SECTOR -boot ${CMAKE_CURRENT_BINARY_DIR}/freeldr/bootsect/fat.bin)
-        set(EFISYS_BOOT_SECTOR_DEPENDS fat)
-    endif()
-
+## efisys.bin (EFISYS: EFI/BOOT/boot<arch>.efi is RC95LDR, rc95ldr.efi)
+# UEFI firmware starts the removable-media path directly, so the EFISYS FAT
+# image carries no BIOS boot sector and has no FreeLoader dependency.
+# The final EFI application target is not available until its image link is implemented.
+if(DEFINED EFI_PLATFORM_ID AND TARGET rc95ldr_uefi)
     add_custom_target(efisys
         COMMAND native-fatten ${CMAKE_CURRENT_BINARY_DIR}/efisys.bin -format 2880 EFIBOOT
-            ${EFISYS_BOOT_SECTOR}
-            -mkdir EFI -mkdir EFI/BOOT -add $<TARGET_FILE:uefildr> EFI/BOOT/boot${EFI_PLATFORM_ID}.efi
-        DEPENDS native-fatten ${EFISYS_BOOT_SECTOR_DEPENDS} uefildr
+            -mkdir EFI -mkdir EFI/BOOT -mkdir EFI/rc95ldr
+            -add $<TARGET_FILE:rc95ldr_uefi> EFI/BOOT/boot${EFI_PLATFORM_ID}.efi
+            -add $<TARGET_FILE:rc95ldr_uefi> EFI/rc95ldr/rc95ldr.efi
+        DEPENDS native-fatten rc95ldr_uefi
         VERBATIM)
 endif()
 
@@ -37,11 +35,16 @@ endif()
 # arbitrary empty directories to the ISO image using mkisofs.
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/empty)
 
-# Retrieve the full paths to the generated files of the 'isombr', 'isoboot', 'isobtrt' and 'efisys' targets
-set(_isombr_file  ${CMAKE_CURRENT_BINARY_DIR}/freeldr/bootsect/isombr.bin)  # get_target_property(_isombr_file  isombr  LOCATION)
-set(_isoboot_file ${CMAKE_CURRENT_BINARY_DIR}/freeldr/bootsect/isoboot.bin) # get_target_property(_isoboot_file isoboot LOCATION)
-set(_isobtrt_file ${CMAKE_CURRENT_BINARY_DIR}/freeldr/bootsect/isobtrt.bin) # get_target_property(_isobtrt_file isobtrt LOCATION)
-if(DEFINED EFI_PLATFORM_ID)
+# Retrieve the full paths to the generated boot files.
+# - etfsboot.com must be the complete B95S + real-mode Stage-1 image.
+#   The legacy etfsmbr.bin loader has a different on-disk contract (it searches
+#   for /RC95LDR.SYS) and must never be substituted for that image.
+# - rc95ldr_bios_cd_image is the future image-generation target that validates
+#   and combines the CD Stage-0, B95S header, and linked real-mode Stage-1.
+# - BootCD and BootCDRegTest use that same noninteractive image.
+set(_hybrid_mbr_file ${CMAKE_CURRENT_BINARY_DIR}/rc95ldr/bootsect/hybrid_mbr.bin)
+set(_etfsboot_file ${CMAKE_CURRENT_BINARY_DIR}/rc95ldr/bios/rc95ldr_bios_cd_image.bin)
+if(TARGET efisys)
     set(_efisys_file  ${CMAKE_CURRENT_BINARY_DIR}/efisys.bin) # get_target_property(_efisys_file  efisys  LOCATION)
 endif()
 
@@ -64,10 +67,11 @@ endif()
 #
 set(ISO_SORT_FILE_DATA "\
 ${CMAKE_CURRENT_BINARY_DIR}/empty/boot.catalog 4
-${_isoboot_file} 3
-${_isobtrt_file} 2
 ")
-if(DEFINED EFI_PLATFORM_ID)
+if(TARGET rc95ldr_bios_cd_image)
+    string(APPEND ISO_SORT_FILE_DATA "${_etfsboot_file} 3\n")
+endif()
+if(TARGET efisys)
     string(APPEND ISO_SORT_FILE_DATA "${_efisys_file} 1\n")
 endif()
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/bootfiles.sort ${ISO_SORT_FILE_DATA})
@@ -89,21 +93,39 @@ set(ISO_BOOT_FILES_OPTIONS
 # ISO_BOOT_OPTIONS; ISO_BOOT_OPTIONS_REGTEST (only for BootCDRegTest)
 
 # BIOS-based PC boot entry and hybrid MBR (x86/x64 only)
-if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
+if((ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64") AND TARGET rc95ldr_bios_cd_image)
+    # The image target owns the complete El Torito contract, not just a
+    # standalone boot sector or a protected-mode library.
     set(ISO_BOOT_OPTIONS
-        -eltorito-platform x86 -eltorito-boot loader/isoboot.bin -no-emul-boot -boot-load-size 4)
+        -eltorito-platform x86 -eltorito-boot loader/etfsboot.com
+        -no-emul-boot -boot-load-seg 0x07C0 -boot-load-size 4)
     set(ISO_BOOT_OPTIONS_REGTEST
-        -eltorito-platform x86 -eltorito-boot loader/isobtrt.bin -no-emul-boot -boot-load-size 4)
+        -eltorito-platform x86 -eltorito-boot loader/etfsboot.com -no-emul-boot -boot-load-size 4)
 
-    set(ISO_HYBRID_DEPENDS isombr native-isohybrid)
-    set(ISO_HYBRID_BOOTCD
-        COMMAND native-isohybrid -b ${_isombr_file} -t 0x96 ${REACTOS_BINARY_DIR}/bootcd.iso)
-    set(ISO_HYBRID_BOOTCDREGTEST
-        COMMAND native-isohybrid -b ${_isombr_file} -t 0x96 ${REACTOS_BINARY_DIR}/bootcdregtest.iso)
+    if(TARGET rc95ldr_bios_hybrid_image)
+        set(ISO_HYBRID_DEPENDS rc95ldr_bios_hybrid_image native-isohybrid)
+        set(ISO_HYBRID_BOOTCD
+            COMMAND native-isohybrid -b ${_hybrid_mbr_file} -t 0x96 ${REACTOS_BINARY_DIR}/bootcd.iso)
+        set(ISO_HYBRID_BOOTCDREGTEST
+            COMMAND native-isohybrid -b ${_hybrid_mbr_file} -t 0x96 ${REACTOS_BINARY_DIR}/bootcdregtest.iso)
+    endif()
+endif()
+
+if(DEFINED EFI_PLATFORM_ID AND NOT TARGET rc95ldr_uefi)
+    message(WARNING
+        "RC95LDR UEFI image target rc95ldr_uefi is not defined. "
+        "The ISO will be generated without an EFI System Partition/UEFI boot entry.")
+endif()
+
+if((ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64") AND NOT TARGET rc95ldr_bios_cd_image)
+    message(WARNING
+        "RC95LDR BIOS El Torito image target rc95ldr_bios_cd_image is not defined. "
+        "The ISO will be generated without a BIOS boot entry; the legacy etfsmbr.bin "
+        "loader is intentionally not used as a substitute.")
 endif()
 
 # EFI boot entry
-if(DEFINED EFI_PLATFORM_ID)
+if(TARGET efisys)
     set(ISO_BOOT_EFI_OPTIONS
         -eltorito-platform efi -eltorito-boot loader/efisys.bin -no-emul-boot)
 
@@ -190,8 +212,22 @@ add_custom_target(livecd
     VERBATIM)
 
 
-if(DEFINED EFI_PLATFORM_ID)
+if(TARGET efisys)
     # For devices such as USB drives, add also the EFI boot image into efi/boot.
     add_cd_file(TARGET efisys FILE ${CMAKE_CURRENT_BINARY_DIR}/efisys.bin DESTINATION loader NO_CAB FOR bootcd regtest)
-    add_cd_file(TARGET uefildr DESTINATION efi/boot NO_CAB NAME_ON_CD boot${EFI_PLATFORM_ID}.efi FOR bootcd regtest)
+endif()
+
+if((ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64") AND TARGET rc95ldr_bios_cd_image)
+    # Complete B95S + Stage-1 El Torito image (BIOS, ISO 9660 medium only).
+    add_cd_file(FILE ${_etfsboot_file} DESTINATION loader NAME_ON_CD etfsboot.com NO_CAB FOR bootcd regtest)
+    add_dependencies(bootcd rc95ldr_bios_cd_image)
+    add_dependencies(bootcdregtest rc95ldr_bios_cd_image)
+
+    # VENEER, the BTRFS shim, is carried on the media for the installer.
+    if(TARGET veneer_bios)
+        add_cd_file(TARGET veneer_bios DESTINATION loader NAME_ON_CD veneer.exe NO_CAB FOR bootcd regtest)
+    endif()
+endif()
+if(DEFINED EFI_PLATFORM_ID AND TARGET veneer_uefi)
+    add_cd_file(TARGET veneer_uefi DESTINATION loader NAME_ON_CD veneer.efi NO_CAB FOR bootcd regtest)
 endif()

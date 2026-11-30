@@ -69,14 +69,19 @@ typedef struct _PARTENTRY
     ULARGE_INTEGER StartSector;
     ULARGE_INTEGER SectorCount;
 
-    BOOLEAN BootIndicator;  // NOTE: See comment for the PARTLIST::SystemPartition member.
-    UCHAR PartitionType;
-    ULONG OnDiskPartitionNumber; /* Enumerated partition number (primary partitions first, excluding the extended partition container, then the logical partitions) */
-    ULONG PartitionNumber;       /* Current partition number, only valid for the currently running NTOS instance */
-    ULONG PartitionIndex;        /* Index in the LayoutBuffer->PartitionEntry[] cached array of the corresponding DiskEntry */
+    BOOLEAN BootIndicator;  /* MBR active flag only; GPT has no MBR active flag */
+    UCHAR PartitionType;    /* MBR type byte; GPT identity is stored in the GUID fields below */
+    ULONG OnDiskPartitionNumber; /* Partition number reported by the disk layout */
+    ULONG PartitionNumber;       /* Current NTOS partition number */
+    ULONG PartitionIndex;        /* Index in LayoutBuffer or LayoutBufferEx, selected by IsGptPartition */
     WCHAR DeviceName[MAX_PATH];  ///< NT device name: "\Device\HarddiskM\PartitionN"
 
     BOOLEAN LogicalPartition;
+
+    /* TRUE for entries projected from a GPT layout; never an MBR partition. */
+    BOOLEAN IsGptPartition;
+    GUID GptPartitionType;
+    GUID GptPartitionId;
 
     /* Partition is partitioned disk space */
     BOOLEAN IsPartitioned;
@@ -140,14 +145,23 @@ typedef struct _DISKENTRY
 
     UNICODE_STRING DriverName;
 
+    /* Legacy MBR layout, retained for existing Setup partition operations. */
     PDRIVE_LAYOUT_INFORMATION LayoutBuffer;
-    // TODO: When adding support for GPT disks:
-    // Use PDRIVE_LAYOUT_INFORMATION_EX which indicates whether
-    // the disk is MBR, GPT, or unknown (uninitialized).
-    // Depending on the style, either use the MBR or GPT partition info.
 
-    LIST_ENTRY PrimaryPartListHead; /* List of primary partitions */
-    LIST_ENTRY LogicalPartListHead; /* List of logical partitions (Valid only for MBR-partitioned disks) */
+    /*
+     * Extended layout retained for GPT disks. Valid GPT partitions are
+     * projected into the separate read-only GptPartListHead inventory;
+     * this buffer remains the authoritative source of GUID and geometry.
+     */
+    PDRIVE_LAYOUT_INFORMATION_EX LayoutBufferEx;
+
+    /* Stable GPT disk identity copied from LayoutBufferEx->Gpt.DiskId. */
+    GUID GptDiskId;
+    BOOLEAN GptDiskIdValid;
+
+    LIST_ENTRY PrimaryPartListHead; /* MBR primary partitions only */
+    LIST_ENTRY LogicalPartListHead; /* MBR logical partitions only */
+    LIST_ENTRY GptPartListHead;     /* Read-only GPT inventory; never MBR-mutated */
 
     /* Pointer to the unique extended partition on this disk (Valid only for MBR-partitioned disks) */
     PPARTENTRY ExtendedPartition;

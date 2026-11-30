@@ -220,6 +220,7 @@ PopAtaLoadAddress(
     PUCHAR Base = Stack->CommandBase;
 
     PO_DUMP_ATA_ADDRESS Address;
+    BOOLEAN AddressValid;
 
     /*
      * Not an ASSERT: the call fills Address, which must exist in free builds

@@ -1,0 +1,805 @@
+/*
+ *  PROJECT:     CATV 95 Btrfs Disk Utility
+ *  LICENSE:     GPL-3.0-or-later
+ *  FILE:        boot/rc95ldr/mkbtrfs/mkbtrfs.c
+ *  PURPOSE:     mkbtrfs text UI (RC95LDR TextUI API) and BIOS application entry
+ *  COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+
+#include "mkbtrfs.h"
+#include <string.h>
+
+#ifdef RC95MKBTRFS_BIOS
+#include "rc95ldrbios.h"
+#endif
+
+#define UI_TEXT_MAX 1024u
+
+typedef struct _APP {
+    const RC95MKBTRFS_PLATFORM *Platform;
+    RC95MKBTRFS_DISK Disks[RC95MKBTRFS_MAX_DISKS];
+    uint32_t DiskCount;
+    uint32_t Current;
+    uint8_t *FormatWorkspace;           /* RC95MKBTRFS_FORMAT_WORKSPACE(16K) */
+    uint8_t *Scratch;                   /* RC95MKBTRFS_SCRATCH_SIZE */
+    const uint8_t *Vbr;                 /* NULL when unavailable */
+    const uint8_t *Mbr;
+    uint64_t Entropy;
+    char Text[UI_TEXT_MAX];
+    size_t TextLength;
+} APP;
+
+/* ---- small text helpers ------------------------------------------------ */
+static void
+TextReset(APP *A)
+{
+    A->Text[0] = 0;
+    A->TextLength = 0;
+}
+
+static void
+TextAdd(APP *A, const char *S)
+{
+    size_t N = strlen(S);
+    if (N > UI_TEXT_MAX - 1u - A->TextLength)
+        N = UI_TEXT_MAX - 1u - A->TextLength;
+    memcpy(A->Text + A->TextLength, S, N);
+    A->TextLength += N;
+    A->Text[A->TextLength] = 0;
+}
+
+static void
+TextAddU64(APP *A, uint64_t V)
+{
+    char Buffer[24];
+    Rc95MkBtrfsFormatU64(V, Buffer);
+    TextAdd(A, Buffer);
+}
+
+static void
+TextAddSize(APP *A, uint64_t Bytes)
+{
+    char Buffer[24];
+    Rc95MkBtrfsFormatSize(Bytes, Buffer);
+    TextAdd(A, Buffer);
+}
+
+static void
+Say(const APP *A, const char *S)
+{
+    A->Platform->TextUi->Write(A->Platform->TextUi->Context, S);
+}
+
+static const char *
+StatusName(RC95LDR_STATUS S)
+{
+    switch (S)
+    {
+        case Rc95LdrSuccess:          return "success";
+        case Rc95LdrInvalidParameter: return "invalid parameter";
+        case Rc95LdrUnsupported:      return "not supported here (GPT disk, read-only "
+                                             "device or 4K-sector boot sector)";
+        case Rc95LdrNotFound:         return "not found / no partition table / "
+                                             "target is not Btrfs";
+        case Rc95LdrBufferTooSmall:   return "too small or no free partition slot";
+        case Rc95LdrCorruptData:      return "partition table is damaged "
+                                             "(initialize the disk)";
+        case Rc95LdrOutOfBounds:      return "range outside the disk";
+        case Rc95LdrIoError:          return "disk I/O error";
+        case Rc95LdrAlreadyExists:    return "overlaps an existing partition";
+        default:                      return "failure";
+    }
+}
+
+static uint32_t
+WaitKey(APP *A)
+{
+    uint32_t Key = 0;
+    if (A->Platform->TextUiExt->ReadKey(A->Platform->TextUiExt->Context,
+                                        &Key) != Rc95LdrSuccess)
+        Key = RC95LDR_TEXTUI_KEY_ESCAPE;
+    A->Entropy = (A->Entropy * 6364136223846793005ull) + Key + 1442695040888963407ull;
+    return Key;
+}
+
+static void
+Pause(APP *A)
+{
+    Say(A, "\r\nPress any key to continue...");
+    WaitKey(A);
+}
+
+static void
+ShowFailure(APP *A, const char *Operation, RC95LDR_STATUS Status)
+{
+    TextReset(A);
+    TextAdd(A, Operation);
+    TextAdd(A, ": ");
+    TextAdd(A, StatusName(Status));
+    Rc95LdrTextUiShowError(A->Platform->TextUi, "mkbtrfs", A->Text, Status, 0,
+                           "Press any key to continue");
+    WaitKey(A);
+}
+
+static void
+ShowMessage(APP *A, const char *Title, const char *Message)
+{
+    Rc95LdrTextUiClear(A->Platform->TextUi);
+    Say(A, "\r\n  ");
+    Say(A, Title);
+    Say(A, "\r\n\r\n  ");
+    Say(A, Message);
+    Say(A, "\r\n");
+    Pause(A);
+}
+
+/* Menu with a custom hint and an optional block of text printed below it.
+ * Returns the selected index, or -1 when the user pressed ESC. */
+static int
+Menu(APP *A, const char *Title, const char *const *Items, size_t Count,
+     size_t Initial, const char *Extra)
+{
+    size_t Sel = Initial < Count ? Initial : 0;
+    for (;;)
+    {
+        uint32_t Key;
+        Rc95LdrTextUiShowBootMenu(A->Platform->TextUi, Title, Items, Count, Sel,
+                                  "UP/DOWN Select   ENTER Choose   ESC Back");
+        if (Extra && *Extra)
+        {
+            Say(A, "\r\n");
+            Say(A, Extra);
+        }
+        Key = WaitKey(A);
+        if (Key == RC95LDR_TEXTUI_KEY_UP)
+            Sel = Sel ? Sel - 1u : Count - 1u;
+        else if (Key == RC95LDR_TEXTUI_KEY_DOWN)
+            Sel = (Sel + 1u) % Count;
+        else if (Key == RC95LDR_TEXTUI_KEY_ENTER)
+            return (int)Sel;
+        else if (Key == RC95LDR_TEXTUI_KEY_ESCAPE)
+            return -1;
+    }
+}
+
+static int
+Confirm(APP *A, const char *Question)
+{
+    static const char *const Items[] = { "No, cancel", "Yes, continue" };
+    return Menu(A, Question, Items, 2, 0, NULL) == 1;
+}
+
+/* Line editor on the stream console. Returns 1 on ENTER, 0 on ESC. */
+static int
+ReadLine(APP *A, const char *Prompt, char *Buffer, size_t Max, int DigitsOnly)
+{
+    size_t Length = strlen(Buffer);
+    char Echo[2] = { 0, 0 };
+
+    Say(A, Prompt);
+    Say(A, Buffer);
+    for (;;)
+    {
+        uint32_t Key = WaitKey(A);
+        if (Key == RC95LDR_TEXTUI_KEY_ENTER || Key == '\r' || Key == '\n')
+        {
+            Say(A, "\r\n");
+            return 1;
+        }
+        if (Key == RC95LDR_TEXTUI_KEY_ESCAPE)
+            return 0;
+        if (Key == 8u || Key == 127u)
+        {
+            if (Length)
+            {
+                Buffer[--Length] = 0;
+                Say(A, "\b \b");
+            }
+        }
+        else if (Key >= 0x20u && Key < 0x7Fu && Length < Max &&
+                 (!DigitsOnly || (Key >= '0' && Key <= '9')) &&
+                 (DigitsOnly || Key != '/'))
+        {
+            Buffer[Length++] = (char)Key;
+            Buffer[Length] = 0;
+            Echo[0] = (char)Key;
+            Say(A, Echo);
+        }
+    }
+}
+
+static uint64_t
+ParseU64(const char *S)
+{
+    uint64_t V = 0;
+    while (*S >= '0' && *S <= '9')
+        V = V * 10u + (uint64_t)(*S++ - '0');
+    return V;
+}
+
+/* ---- disk layout text --------------------------------------------------- */
+static void
+DescribeDisk(APP *A, const RC95MKBTRFS_DISK *D)
+{
+    uint32_t I;
+
+    TextReset(A);
+    TextAdd(A, "  ");
+    TextAdd(A, D->Name);
+    TextAdd(A, "  ");
+    TextAddSize(A, D->Device.BlockCount * D->Device.BlockSize);
+    TextAdd(A, "  [");
+    TextAdd(A, Rc95MkBtrfsSchemeName(D->Scheme));
+    TextAdd(A, D->Damaged ? ", DAMAGED" : "");
+    TextAdd(A, D->Device.Write ? "]\r\n" : ", read-only]\r\n");
+    if (D->Scheme != Rc95MkBtrfsSchemeMbr)
+        return;
+    for (I = 0; I < RC95MKBTRFS_MBR_SLOTS; ++I)
+    {
+        const RC95MKBTRFS_PARTITION *P = &D->Partitions[I];
+        TextAdd(A, "  ");
+        TextAddU64(A, I + 1u);
+        if (!P->Present)
+        {
+            TextAdd(A, "  (free slot)\r\n");
+            continue;
+        }
+        TextAdd(A, P->Active ? "  * " : "    ");
+        TextAdd(A, Rc95MkBtrfsFileSystemName(P->FileSystem));
+        TextAdd(A, "  ");
+        TextAdd(A, Rc95MkBtrfsPartitionTypeName(P->Type));
+        TextAdd(A, "  ");
+        TextAddSize(A, P->SectorCount * D->Device.BlockSize);
+        TextAdd(A, "  @LBA ");
+        TextAddU64(A, P->StartLba);
+        TextAdd(A, "\r\n");
+    }
+}
+
+static RC95MKBTRFS_DISK *
+CurrentDisk(APP *A)
+{
+    return &A->Disks[A->Current];
+}
+
+static int
+SelectPartition(APP *A, const char *Title, int NeedBtrfs)
+{
+    const RC95MKBTRFS_DISK *D = CurrentDisk(A);
+    static char Labels[RC95MKBTRFS_MBR_SLOTS][64];
+    const char *Items[RC95MKBTRFS_MBR_SLOTS];
+    uint32_t Map[RC95MKBTRFS_MBR_SLOTS], N = 0, I;
+    int Choice;
+
+    if (D->Scheme != Rc95MkBtrfsSchemeMbr || D->Damaged)
+    {
+        ShowMessage(A, Title, D->Scheme == Rc95MkBtrfsSchemeGpt ?
+            "GPT disks are not edited by mkbtrfs. Initialize the disk first." :
+            "The disk has no usable MBR partition table.");
+        return -1;
+    }
+    for (I = 0; I < RC95MKBTRFS_MBR_SLOTS; ++I)
+    {
+        const RC95MKBTRFS_PARTITION *P = &D->Partitions[I];
+        if (!P->Present || P->FileSystem == Rc95MkBtrfsFsExtended ||
+            (NeedBtrfs && P->FileSystem != Rc95MkBtrfsFsBtrfs))
+            continue;
+        TextReset(A);
+        TextAddU64(A, I + 1u);
+        TextAdd(A, ": ");
+        TextAddSize(A, P->SectorCount * D->Device.BlockSize);
+        TextAdd(A, " ");
+        TextAdd(A, Rc95MkBtrfsFileSystemName(P->FileSystem));
+        strncpy(Labels[N], A->Text, sizeof(Labels[N]) - 1u);
+        Labels[N][sizeof(Labels[N]) - 1u] = 0;
+        Items[N] = Labels[N];
+        Map[N++] = I;
+    }
+    if (!N)
+    {
+        ShowMessage(A, Title, NeedBtrfs ?
+            "No Btrfs partition on this disk. Format one first." :
+            "There is no partition to select.");
+        return -1;
+    }
+    Choice = Menu(A, Title, Items, N, 0, NULL);
+    return Choice < 0 ? -1 : (int)Map[Choice];
+}
+
+/* ---- operations --------------------------------------------------------- */
+static void
+Refresh(APP *A)
+{
+    RC95LDR_STATUS S = Rc95MkBtrfsRefreshDisk(CurrentDisk(A), A->Scratch,
+                                              RC95MKBTRFS_SCRATCH_SIZE);
+    if (S != Rc95LdrSuccess)
+        ShowFailure(A, "Rereading the disk", S);
+}
+
+static int
+DoInitialize(APP *A)
+{
+    RC95LDR_STATUS S;
+    if (!Confirm(A, "Erase the partition table of this disk?"))
+        return 0;
+    S = Rc95MkBtrfsInitializeMbr(CurrentDisk(A), A->Mbr, A->Entropy,
+                                 A->Scratch, RC95MKBTRFS_SCRATCH_SIZE);
+    if (S != Rc95LdrSuccess)
+    {
+        ShowFailure(A, "Initialize disk", S);
+        return 0;
+    }
+    return 1;
+}
+
+static int
+DoCreate(APP *A, int Interactive)
+{
+    RC95MKBTRFS_DISK *D = CurrentDisk(A);
+    uint64_t FreeStart, FreeCount, Sectors = 0;
+    char Size[12] = "";
+    RC95LDR_STATUS S;
+    uint32_t Slot;
+
+    S = Rc95MkBtrfsFindFreeRange(D, 1, &FreeStart, &FreeCount);
+    if (S != Rc95LdrSuccess)
+    {
+        ShowFailure(A, "Create partition", S);
+        return 0;
+    }
+    if (Interactive)
+    {
+        uint64_t FreeBytes = FreeCount * D->Device.BlockSize;
+        Rc95LdrTextUiClear(A->Platform->TextUi);
+        Say(A, "\r\n  Create Btrfs partition\r\n\r\n  Largest free space: ");
+        TextReset(A);
+        TextAddSize(A, FreeBytes);
+        Say(A, A->Text);
+        Say(A, "\r\n  Size in MiB (empty = all, ESC = cancel).\r\n\r\n");
+        if (!ReadLine(A, "  Size (MiB): ", Size, 10, 1))
+            return 0;
+        if (Size[0])
+        {
+            uint64_t Bytes = ParseU64(Size) * 1024ull * 1024ull;
+            Sectors = Bytes / D->Device.BlockSize;
+            if (!Sectors || Sectors > FreeCount)
+            {
+                ShowFailure(A, "Create partition", Rc95LdrOutOfBounds);
+                return 0;
+            }
+        }
+    }
+    S = Rc95MkBtrfsCreatePartition(D, FreeStart, Sectors, RC95MKBTRFS_MBR_TYPE_BTRFS,
+                                   1, &Slot, A->Scratch,
+                                   RC95MKBTRFS_SCRATCH_SIZE);
+    if (S != Rc95LdrSuccess)
+    {
+        ShowFailure(A, "Create partition", S);
+        return 0;
+    }
+    return (int)Slot + 1;
+}
+
+static int
+DoDelete(APP *A)
+{
+    int Slot = SelectPartition(A, "Delete which partition?", 0);
+    RC95LDR_STATUS S;
+    if (Slot < 0 || !Confirm(A, "Delete it and erase its filesystem?"))
+        return 0;
+    S = Rc95MkBtrfsDeletePartition(CurrentDisk(A), (uint32_t)Slot, 1,
+                                   A->Scratch, RC95MKBTRFS_SCRATCH_SIZE);
+    if (S != Rc95LdrSuccess)
+    {
+        ShowFailure(A, "Delete partition", S);
+        return 0;
+    }
+    return 1;
+}
+
+static void
+Progress(void *Context, const char *Operation, uint32_t Percent)
+{
+    APP *A = (APP *)Context;
+    if (Percent == 0)
+        Rc95LdrTextUiShowProgress(A->Platform->TextUi, Operation);
+    Rc95LdrTextUiUpdateProgress(A->Platform->TextUi, Operation, Percent);
+}
+
+static int
+FormatSlot(APP *A, uint32_t Slot, uint32_t NodeSize, const char *Label)
+{
+    RC95MKBTRFS_DISK *D = CurrentDisk(A);
+    RC95MKBTRFS_PARTITION P = D->Partitions[Slot];
+    RC95MKBTRFS_FORMAT_OPTIONS O;
+    RC95MKBTRFS_FORMAT_RESULT R;
+    RC95LDR_STATUS S;
+
+    memset(&O, 0, sizeof(O));
+    O.StructureSize = sizeof(O);
+    O.NodeSize = NodeSize;
+    O.Label = Label;
+    O.Entropy = A->Entropy ^ ((uint64_t)D->Signature << 32);
+    O.UnixTime = A->Platform->GetUnixTime ?
+        A->Platform->GetUnixTime(A->Platform->Context) : 0;
+    O.Progress = Progress;
+    O.ProgressContext = A;
+    S = Rc95MkBtrfsFormat(&D->Device, P.StartLba, P.SectorCount, &O,
+                          A->FormatWorkspace,
+                          RC95MKBTRFS_FORMAT_WORKSPACE(RC95MKBTRFS_NODE_SIZE_BOOT_MAX),
+                          &R);
+    if (S == Rc95LdrSuccess)
+    {
+        Progress(A, "Verifying...", 95);
+        S = Rc95MkBtrfsVerify(&D->Device, P.StartLba, P.SectorCount,
+                              A->FormatWorkspace,
+                              RC95MKBTRFS_FORMAT_WORKSPACE(RC95MKBTRFS_NODE_SIZE_BOOT_MAX));
+    }
+    if (S != Rc95LdrSuccess)
+    {
+        ShowFailure(A, "Format", S);
+        return 0;
+    }
+    return 1;
+}
+
+static int
+ChooseNodeSize(APP *A, uint32_t *NodeSize)
+{
+    static const char *const Items[] = { "16 KiB nodes (default)", "8 KiB nodes",
+                                         "4 KiB nodes" };
+    int C = Menu(A, "Btrfs metadata node size", Items, 3, 0, NULL);
+    if (C < 0)
+        return 0;
+    *NodeSize = C == 0 ? 16384u : (C == 1 ? 8192u : 4096u);
+    return 1;
+}
+
+static int
+WriteBootSector(APP *A, uint32_t Slot, int Interactive)
+{
+    RC95MKBTRFS_DISK *D = CurrentDisk(A);
+    const RC95MKBTRFS_PARTITION *P = &D->Partitions[Slot];
+    RC95LDR_STATUS S;
+
+    if (!A->Vbr)
+    {
+        if (Interactive)
+            ShowMessage(A, "Write boot sector",
+                "This build of mkbtrfs has no Btrfs boot sector image "
+                "(BIOS boot sector binaries were not available).");
+        return 0;
+    }
+    S = Rc95MkBtrfsWriteVbr(&D->Device, P->StartLba, P->SectorCount, A->Vbr,
+                            RC95MKBTRFS_VBR_SIZE, A->Scratch,
+                            RC95MKBTRFS_SCRATCH_SIZE);
+    if (S == Rc95LdrSuccess)
+        S = Rc95MkBtrfsSetActivePartition(D, Slot, A->Scratch,
+                                          RC95MKBTRFS_SCRATCH_SIZE);
+    if (S != Rc95LdrSuccess)
+    {
+        ShowFailure(A, "Write boot sector", S);
+        return 0;
+    }
+    return 1;
+}
+
+static void
+DoFormat(APP *A)
+{
+    int Slot = SelectPartition(A, "Format which partition as Btrfs?", 0);
+    uint32_t NodeSize;
+    char Label[RC95MKBTRFS_LABEL_MAX + 1u] = "RC95";
+    const RC95MKBTRFS_PARTITION *P;
+
+    if (Slot < 0 || !ChooseNodeSize(A, &NodeSize))
+        return;
+    P = &CurrentDisk(A)->Partitions[Slot];
+    if (P->SectorCount * CurrentDisk(A)->Device.BlockSize < RC95MKBTRFS_MIN_VOLUME_BYTES)
+    {
+        ShowFailure(A, "Format", Rc95LdrBufferTooSmall);
+        return;
+    }
+    Rc95LdrTextUiClear(A->Platform->TextUi);
+    Say(A, "\r\n  Volume label (max 32 chars, ESC = cancel)\r\n\r\n");
+    if (!ReadLine(A, "  Label: ", Label, 32, 0))
+        return;
+    if (!Confirm(A, "ALL DATA on the partition will be LOST. Format?"))
+        return;
+    if (!FormatSlot(A, (uint32_t)Slot, NodeSize, Label))
+        return;
+    Refresh(A);
+    if (A->Vbr && Confirm(A, "Write the Btrfs boot sector and set active?"))
+    {
+        if (WriteBootSector(A, (uint32_t)Slot, 1))
+            Refresh(A);
+    }
+    ShowMessage(A, "Format complete",
+        "Empty Btrfs created. Copy VENEER.EXE and RC95LDR.SYS to its root "
+        "to make it bootable.");
+}
+
+static void
+DoWriteVbr(APP *A)
+{
+    int Slot = SelectPartition(A, "Write boot sector to which partition?", 1);
+    if (Slot < 0)
+        return;
+    if (!Confirm(A, "Overwrite the first 6 KiB of the partition?"))
+        return;
+    if (WriteBootSector(A, (uint32_t)Slot, 1))
+    {
+        Refresh(A);
+        ShowMessage(A, "Boot sector", "Btrfs boot sector written; partition set active.");
+    }
+}
+
+static void
+DoWriteMbr(APP *A)
+{
+    RC95LDR_STATUS S;
+    if (!A->Mbr)
+    {
+        ShowMessage(A, "MBR boot code", "No MBR boot code image in this build.");
+        return;
+    }
+    if (!Confirm(A, "Replace the MBR boot code (table is kept)?"))
+        return;
+    S = Rc95MkBtrfsWriteMbrBootCode(CurrentDisk(A), A->Mbr, RC95MKBTRFS_MBR_SIZE,
+                                    A->Scratch, RC95MKBTRFS_SCRATCH_SIZE);
+    if (S != Rc95LdrSuccess)
+        ShowFailure(A, "Write MBR boot code", S);
+    else
+        ShowMessage(A, "MBR boot code", "Boot code written.");
+}
+
+/* One-shot: new MBR, one Btrfs partition over the whole disk, format, boot. */
+static void
+DoWizard(APP *A)
+{
+    uint32_t NodeSize;
+    uint32_t Slot;
+    int Created;
+
+    if (!A->Mbr || !A->Vbr)
+    {
+        if (!Confirm(A, "No boot images in this build; disk will not boot. Continue?"))
+            return;
+    }
+    if (!ChooseNodeSize(A, &NodeSize))
+        return;
+    if (!Confirm(A, "THIS ERASES THE ENTIRE DISK. Create Btrfs boot disk?"))
+        return;
+    if (!DoInitialize(A))
+        return;
+    Created = DoCreate(A, 0);
+    if (!Created)
+        return;
+    Slot = (uint32_t)Created - 1u;
+    if (!FormatSlot(A, Slot, NodeSize, "RC95"))
+        return;
+    Refresh(A);
+    if (A->Vbr && !WriteBootSector(A, Slot, 0))
+        return;
+    Refresh(A);
+    ShowMessage(A, "Btrfs disk ready",
+        "Partition table, Btrfs and boot sector written. Copy VENEER.EXE and "
+        "RC95LDR.SYS to the root of the new volume.");
+}
+
+static void
+DoSelectDisk(APP *A)
+{
+    static char Labels[RC95MKBTRFS_MAX_DISKS][48];
+    const char *Items[RC95MKBTRFS_MAX_DISKS];
+    uint32_t I;
+    int C;
+
+    for (I = 0; I < A->DiskCount; ++I)
+    {
+        TextReset(A);
+        TextAdd(A, A->Disks[I].Name);
+        TextAdd(A, "  ");
+        TextAddSize(A, A->Disks[I].Device.BlockCount * A->Disks[I].Device.BlockSize);
+        strncpy(Labels[I], A->Text, sizeof(Labels[I]) - 1u);
+        Labels[I][sizeof(Labels[I]) - 1u] = 0;
+        Items[I] = Labels[I];
+    }
+    C = Menu(A, "Select disk", Items, A->DiskCount, A->Current, NULL);
+    if (C >= 0)
+        A->Current = (uint32_t)C;
+}
+
+static RC95LDR_STATUS
+LoadDisks(APP *A)
+{
+    const RC95MKBTRFS_PLATFORM *P = A->Platform;
+    uint32_t Count = 0, I;
+    RC95LDR_STATUS S = P->GetDiskCount(P->Context, &Count);
+
+    if (S != Rc95LdrSuccess)
+        return S;
+    for (I = 0; I < Count && A->DiskCount < RC95MKBTRFS_MAX_DISKS; ++I)
+    {
+        RC95LDR_BLOCK_DEVICE Device;
+        char Name[RC95MKBTRFS_NAME_MAX];
+        memset(&Device, 0, sizeof(Device));
+        memset(Name, 0, sizeof(Name));
+        if (P->OpenDisk(P->Context, I, &Device, Name) != Rc95LdrSuccess)
+            continue;
+        if (Rc95MkBtrfsOpenDisk(&Device, I, Name, A->Scratch,
+                                RC95MKBTRFS_SCRATCH_SIZE,
+                                &A->Disks[A->DiskCount]) == Rc95LdrSuccess)
+            ++A->DiskCount;
+    }
+    return A->DiskCount ? Rc95LdrSuccess : Rc95LdrNotFound;
+}
+
+RC95LDR_STATUS
+Rc95MkBtrfsRun(const RC95MKBTRFS_PLATFORM *Platform)
+{
+    static const char *const Items[] = {
+        "Select disk",
+        "Create Btrfs boot disk (wizard: erase disk, partition, format, boot)",
+        "Initialize disk (new empty MBR partition table)",
+        "Create Btrfs partition",
+        "Delete partition",
+        "Format partition as Btrfs",
+        "Write Btrfs boot sector (VBR) and set active",
+        "Write MBR boot code",
+        "Rescan disk",
+        "Exit"
+    };
+    static APP A;
+    RC95LDR_STATUS Status;
+    int Choice, Last = 0;
+
+    if (!Platform || Platform->StructureSize < sizeof(*Platform) ||
+        Platform->Version != RC95MKBTRFS_PLATFORM_VERSION ||
+        !Platform->TextUi || !Platform->TextUi->Write ||
+        !Platform->TextUi->Clear || !Platform->TextUiExt ||
+        !Platform->TextUiExt->ReadKey || !Platform->GetDiskCount ||
+        !Platform->OpenDisk || !Platform->Workspace ||
+        Platform->WorkspaceLength < RC95MKBTRFS_APP_WORKSPACE)
+        return Rc95LdrInvalidParameter;
+
+    memset(&A, 0, sizeof(A));
+    A.Platform = Platform;
+    A.FormatWorkspace = Platform->Workspace;
+    A.Scratch = Platform->Workspace +
+        RC95MKBTRFS_FORMAT_WORKSPACE(RC95MKBTRFS_NODE_SIZE_BOOT_MAX);
+    A.Entropy = Platform->GetEntropy ? Platform->GetEntropy(Platform->Context) : 0;
+
+    if (Platform->VbrImage)
+        A.Vbr = Platform->VbrImageLength == RC95MKBTRFS_VBR_SIZE ?
+                Platform->VbrImage : NULL;
+    else if (Rc95MkBtrfsEmbeddedVbrLength == RC95MKBTRFS_VBR_SIZE)
+        A.Vbr = Rc95MkBtrfsEmbeddedVbr;
+    if (Platform->MbrImage)
+        A.Mbr = Platform->MbrImageLength == RC95MKBTRFS_MBR_SIZE ?
+                Platform->MbrImage : NULL;
+    else if (Rc95MkBtrfsEmbeddedMbrLength == RC95MKBTRFS_MBR_SIZE)
+        A.Mbr = Rc95MkBtrfsEmbeddedMbr;
+
+    Status = LoadDisks(&A);
+    if (Status != Rc95LdrSuccess)
+    {
+        ShowMessage(&A, "mkbtrfs", "No usable disks were found.");
+        return Status;
+    }
+
+    for (;;)
+    {
+        DescribeDisk(&A, CurrentDisk(&A));
+        Choice = Menu(&A, "RC95LDR Btrfs Disk Utility (mkbtrfs)", Items,
+                      sizeof(Items) / sizeof(Items[0]), (size_t)Last, A.Text);
+        if (Choice < 0 || Choice == 9)
+            return Rc95LdrSuccess;
+        Last = Choice;
+        switch (Choice)
+        {
+            case 0: DoSelectDisk(&A); break;
+            case 1: DoWizard(&A); break;
+            case 2: if (DoInitialize(&A)) ShowMessage(&A, "Initialize", "New empty MBR written."); break;
+            case 3: if (DoCreate(&A, 1)) ShowMessage(&A, "Create partition", "Partition created and marked active."); break;
+            case 4: if (DoDelete(&A)) ShowMessage(&A, "Delete partition", "Partition deleted."); break;
+            case 5: DoFormat(&A); break;
+            case 6: DoWriteVbr(&A); break;
+            case 7: DoWriteMbr(&A); break;
+            case 8: Refresh(&A); break;
+            default: break;
+        }
+    }
+}
+
+#ifdef RC95MKBTRFS_BIOS
+/* ---- BIOS application entry -------------------------------------------- */
+#define BIOS_FIRST_DRIVE 0x80u
+
+typedef struct _BIOS_PLATFORM {
+    const RC95LDR_BIOS_SERVICES *Services;
+    RC95LDR_BIOS_DISK Disks[RC95MKBTRFS_MAX_DISKS];
+    RC95LDR_BIOS_BLOCK_CONTEXT Contexts[RC95MKBTRFS_MAX_DISKS];
+    uint32_t Count;
+} BIOS_PLATFORM;
+
+static BIOS_PLATFORM BiosPlatform;
+static RC95LDR_BIOS_TEXT BiosText;
+static RC95LDR_TEXTUI BiosUi;
+static RC95LDR_TEXTUI_EXT BiosUiExt;
+static RC95MKBTRFS_PLATFORM BiosApp;
+static uint8_t BiosWorkspace[RC95MKBTRFS_APP_WORKSPACE];
+
+static RC95LDR_STATUS
+BiosGetDiskCount(void *Context, uint32_t *Count)
+{
+    BIOS_PLATFORM *B = (BIOS_PLATFORM *)Context;
+    uint32_t Drive;
+    B->Count = 0;
+    for (Drive = 0; Drive < RC95MKBTRFS_MAX_DISKS; ++Drive)
+        if (Rc95LdrBiosProbeDisk(B->Services, (uint8_t)(BIOS_FIRST_DRIVE + Drive),
+                                 &B->Disks[B->Count]) == Rc95LdrSuccess)
+            ++B->Count;
+    *Count = B->Count;
+    return Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+BiosOpenDisk(void *Context, uint32_t Index, RC95LDR_BLOCK_DEVICE *Device,
+             char Name[RC95MKBTRFS_NAME_MAX])
+{
+    static const char Hex[] = "0123456789ABCDEF";
+    BIOS_PLATFORM *B = (BIOS_PLATFORM *)Context;
+    RC95LDR_STATUS S;
+    uint8_t Drive;
+
+    if (Index >= B->Count)
+        return Rc95LdrNotFound;
+    S = Rc95LdrBiosInitializeBlockDevice(B->Services, &B->Disks[Index],
+                                         &B->Contexts[Index], Device);
+    if (S != Rc95LdrSuccess)
+        return S;
+    Drive = B->Disks[Index].Drive;
+    memcpy(Name, "Disk 0 (80h)", 13);
+    Name[5] = (char)('0' + Index % 10u);
+    Name[8] = Hex[Drive >> 4];
+    Name[9] = Hex[Drive & 15u];
+    return Rc95LdrSuccess;
+}
+
+static uint64_t
+BiosEntropy(void *Context)
+{
+    const BIOS_PLATFORM *B = (const BIOS_PLATFORM *)Context;
+    uint64_t V = 0x243F6A8885A308D3ull;
+    uint32_t I;
+    for (I = 0; I < B->Count; ++I)
+        V = (V ^ B->Disks[I].BlockCount ^ B->Disks[I].Drive) * 0x100000001B3ull;
+    return V;
+}
+
+RC95LDR_STATUS
+Rc95MkBtrfsBiosMain(const struct _RC95LDR_BIOS_SERVICES *Services)
+{
+    RC95LDR_STATUS S = Rc95LdrBiosValidateServices(Services);
+    if (S != Rc95LdrSuccess)
+        return S;
+    memset(&BiosPlatform, 0, sizeof(BiosPlatform));
+    BiosPlatform.Services = Services;
+    S = Rc95LdrBiosInitializeTextUi(Services, &BiosText, &BiosUi, &BiosUiExt);
+    if (S != Rc95LdrSuccess)
+        return S;
+    memset(&BiosApp, 0, sizeof(BiosApp));
+    BiosApp.StructureSize = sizeof(BiosApp);
+    BiosApp.Version = RC95MKBTRFS_PLATFORM_VERSION;
+    BiosApp.Context = &BiosPlatform;
+    BiosApp.TextUi = &BiosUi;
+    BiosApp.TextUiExt = &BiosUiExt;
+    BiosApp.GetDiskCount = BiosGetDiskCount;
+    BiosApp.OpenDisk = BiosOpenDisk;
+    BiosApp.GetEntropy = BiosEntropy;
+    BiosApp.Workspace = BiosWorkspace;
+    BiosApp.WorkspaceLength = sizeof(BiosWorkspace);
+    return Rc95MkBtrfsRun(&BiosApp);
+}
+#endif
