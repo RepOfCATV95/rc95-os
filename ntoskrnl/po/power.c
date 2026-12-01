@@ -33,6 +33,7 @@ SYSTEM_POWER_CAPABILITIES PopCapabilities;
 static PVOID PopPowerButtonNotification;
 static PVOID PopLidNotification;
 static PVOID PopBatteryNotification;
+static BOOLEAN PopPnpNotificationsInitialized;
 
 /*
  * NT 5.x execution-state and Vista power-setting registrations share one
@@ -883,6 +884,57 @@ PoSleepSystem(
     return PopEnterSleepState(SystemState);
 }
 
+/* Power-state callbacks are defined below PoInitSystem(). */
+VOID
+NTAPI
+PopPerfIdleDpc(
+    _In_ PKDPC Dpc,
+    _In_ PVOID DeferredContext,
+    _In_ PVOID SystemArgument1,
+    _In_ PVOID SystemArgument2);
+
+VOID
+FASTCALL
+PopIdle0(
+    _In_ PPROCESSOR_POWER_STATE PowerState);
+
+/*
+ * Validate the per-processor state installed by PoInitializePrcb().
+ * Phase 1 runs after processor startup and must not publish a usable
+ * Power Manager until every online PRCB has its idle and performance
+ * objects initialized.
+ */
+static
+BOOLEAN
+PopValidatePrcbPowerState(
+    _In_ PKPRCB Prcb)
+{
+    if (Prcb == NULL)
+        return FALSE;
+
+    if (Prcb->PowerState.IdleFunction != PopIdle0 ||
+        Prcb->PowerState.Idle0KernelTimeLimit != 0xFFFFFFFF ||
+        Prcb->PowerState.CurrentThrottle != 100 ||
+        Prcb->PowerState.CurrentThrottleIndex != 0)
+    {
+        return FALSE;
+    }
+
+    if (Prcb->PowerState.PerfDpc.Type != DpcObject ||
+        Prcb->PowerState.PerfDpc.DeferredRoutine != PopPerfIdleDpc ||
+        Prcb->PowerState.PerfDpc.DeferredContext != Prcb ||
+        Prcb->PowerState.PerfDpc.Number !=
+            (USHORT)(Prcb->Number + MAXIMUM_PROCESSORS))
+    {
+        return FALSE;
+    }
+
+    if (Prcb->PowerState.PerfTimer.Header.Type != TimerSynchronizationObject)
+        return FALSE;
+
+    return TRUE;
+}
+
 CODE_SEG("INIT")
 BOOLEAN
 NTAPI
@@ -890,6 +942,8 @@ PoInitSystem(_In_ ULONG BootPhase)
 {
     PCHAR CommandLine;
     PCHAR Option;
+    ULONG ProcessorNumber;
+    PKPRCB Prcb;
     BOOLEAN ForceAcpiDisable = FALSE;
 
     /* Check if this is phase 1 init */
@@ -901,76 +955,104 @@ PoInitSystem(_In_ ULONG BootPhase)
         if (!PopPhase0Initialized)
             return FALSE;
 
-        /* Phase 1 may be retried after a registration or query failure. */
-        if (PopPowerButtonNotification != NULL &&
-            PopLidNotification != NULL &&
-            PopBatteryNotification != NULL)
+        /*
+         * Every processor must have completed PoInitializePrcb() before
+         * Power Manager phase 1 can proceed.  In particular, the idle loop
+         * dereferences IdleFunction and the performance worker relies on
+         * the DPC and timer being valid dispatcher objects.
+         */
+        for (ProcessorNumber = 0;
+             ProcessorNumber < KeNumberProcessors;
+             ProcessorNumber++)
         {
-            Status = PopQuerySystemPowerCapabilities();
-            if (!NT_SUCCESS(Status))
-                DPRINT1("Power capability retry failed (0x%08lx)\n", Status);
-            return TRUE;
+            Prcb = KiProcessorBlock[ProcessorNumber];
+            if (!PopValidatePrcbPowerState(Prcb))
+            {
+                DPRINT1("PoInitSystem(1): invalid PRCB power state for CPU %lu (PRCB %p)\n",
+                        ProcessorNumber,
+                        Prcb);
+                return FALSE;
+            }
         }
 
         /*
-         * Recover from any stale partial registration set before trying
-         * again.  Normal failure paths clear all three handles below.
+         * Device-interface notifications are optional power-policy inputs.
+         * A machine may have no button, lid, or battery interface, and a
+         * notification registration failure must not prevent kernel startup.
+         * Remember that the attempt was made so phase-1 retries do not
+         * repeatedly register the interfaces that did succeed.
          */
-        if (PopBatteryNotification != NULL)
+        if (!PopPnpNotificationsInitialized)
         {
-            IoUnregisterPlugPlayNotification(PopBatteryNotification);
-            PopBatteryNotification = NULL;
-        }
-        if (PopLidNotification != NULL)
-        {
-            IoUnregisterPlugPlayNotification(PopLidNotification);
-            PopLidNotification = NULL;
-        }
-        if (PopPowerButtonNotification != NULL)
-        {
-            IoUnregisterPlugPlayNotification(PopPowerButtonNotification);
-            PopPowerButtonNotification = NULL;
-        }
+            if (IopRootDeviceNode == NULL ||
+                IopRootDeviceNode->PhysicalDeviceObject == NULL ||
+                IopRootDeviceNode->PhysicalDeviceObject->DriverObject == NULL)
+            {
+                DPRINT("PoInitSystem(1): root PnP driver unavailable; "
+                       "skipping optional power notifications\n");
+            }
+            else
+            {
+                if (PopPowerButtonNotification == NULL)
+                {
+                    Status = IoRegisterPlugPlayNotification(
+                        EventCategoryDeviceInterfaceChange,
+                        PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+                        (PVOID)&GUID_DEVICE_SYS_BUTTON,
+                        IopRootDeviceNode->PhysicalDeviceObject->DriverObject,
+                        PopAddRemoveSysCapsCallback,
+                        (PVOID)(ULONG_PTR)PolicyDeviceSystemButton,
+                        &PopPowerButtonNotification);
+                    if (!NT_SUCCESS(Status))
+                    {
+                        PopPowerButtonNotification = NULL;
+                        DPRINT1("PoInitSystem(1): optional power-button "
+                                "notification unavailable (0x%08lx)\n",
+                                Status);
+                    }
+                }
 
-        if (IopRootDeviceNode == NULL ||
-            IopRootDeviceNode->PhysicalDeviceObject == NULL ||
-            IopRootDeviceNode->PhysicalDeviceObject->DriverObject == NULL)
-        {
-            return FALSE;
+                if (PopLidNotification == NULL)
+                {
+                    Status = IoRegisterPlugPlayNotification(
+                        EventCategoryDeviceInterfaceChange,
+                        PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+                        (PVOID)&GUID_DEVICE_LID,
+                        IopRootDeviceNode->PhysicalDeviceObject->DriverObject,
+                        PopAddRemoveSysCapsCallback,
+                        (PVOID)(ULONG_PTR)PolicyDeviceSystemButton,
+                        &PopLidNotification);
+                    if (!NT_SUCCESS(Status))
+                    {
+                        PopLidNotification = NULL;
+                        DPRINT1("PoInitSystem(1): optional lid notification "
+                                "unavailable (0x%08lx)\n",
+                                Status);
+                    }
+                }
+
+                if (PopBatteryNotification == NULL)
+                {
+                    Status = IoRegisterPlugPlayNotification(
+                        EventCategoryDeviceInterfaceChange,
+                        PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+                        (PVOID)&GUID_DEVICE_BATTERY,
+                        IopRootDeviceNode->PhysicalDeviceObject->DriverObject,
+                        PopAddRemoveSysCapsCallback,
+                        (PVOID)(ULONG_PTR)PolicyDeviceBattery,
+                        &PopBatteryNotification);
+                    if (!NT_SUCCESS(Status))
+                    {
+                        PopBatteryNotification = NULL;
+                        DPRINT1("PoInitSystem(1): optional battery notification "
+                                "unavailable (0x%08lx)\n",
+                                Status);
+                    }
+                }
+            }
+
+            PopPnpNotificationsInitialized = TRUE;
         }
-
-        /* Register power button notification. */
-        Status = IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
-                                                PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
-                                                (PVOID)&GUID_DEVICE_SYS_BUTTON,
-                                                IopRootDeviceNode->PhysicalDeviceObject->DriverObject,
-                                                PopAddRemoveSysCapsCallback,
-                                                (PVOID)(ULONG_PTR)PolicyDeviceSystemButton,
-                                                &PopPowerButtonNotification);
-        if (!NT_SUCCESS(Status))
-            goto Failure;
-
-        /* Register lid notification. */
-        Status = IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
-                                                PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
-                                                (PVOID)&GUID_DEVICE_LID,
-                                                IopRootDeviceNode->PhysicalDeviceObject->DriverObject,
-                                                PopAddRemoveSysCapsCallback,
-                                                (PVOID)(ULONG_PTR)PolicyDeviceSystemButton,
-                                                &PopLidNotification);
-        if (!NT_SUCCESS(Status))
-            goto Failure;
-
-        /* Register battery notification. */
-        Status = IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
-                                                PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
-                                                (PVOID)&GUID_DEVICE_BATTERY,
-                                                IopRootDeviceNode->PhysicalDeviceObject->DriverObject,
-                                                PopAddRemoveSysCapsCallback,
-                                                (PVOID)(ULONG_PTR)PolicyDeviceBattery,
-                                                &PopBatteryNotification);
-        if (!NT_SUCCESS(Status))
-            goto Failure;
 
         /*
          * Query only after the ACPI/PnP stack is available. Failure is
@@ -982,28 +1064,6 @@ PoInitSystem(_In_ ULONG BootPhase)
                     Status);
 
         return TRUE;
-
-Failure:
-        /* Never leave a partially registered notification set behind. */
-        if (PopBatteryNotification != NULL)
-        {
-            IoUnregisterPlugPlayNotification(PopBatteryNotification);
-            PopBatteryNotification = NULL;
-        }
-        if (PopLidNotification != NULL)
-        {
-            IoUnregisterPlugPlayNotification(PopLidNotification);
-            PopLidNotification = NULL;
-        }
-        if (PopPowerButtonNotification != NULL)
-        {
-            IoUnregisterPlugPlayNotification(PopPowerButtonNotification);
-            PopPowerButtonNotification = NULL;
-        }
-
-        DPRINT1("PoInitSystem(1): PnP notification registration failed (0x%08lx)\n",
-                Status);
-        return FALSE;
     }
 
     if (BootPhase != 0)

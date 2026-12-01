@@ -130,11 +130,21 @@ HalStartNextProcessor(
    return TRUE;
 }
 
+/*
+ * @implemented
+ */
 VOID
 NTAPI
 HalProcessorIdle(VOID)
 {
-    UNIMPLEMENTED;
+    /*
+     * The kernel idle loop expects this routine to return with interrupts
+     * enabled. STI's interrupt shadow makes the following HLT atomic with
+     * respect to maskable interrupts, so an interrupt cannot be serviced
+     * between enabling interrupts and entering the halted state.
+     */
+    _enable();
+    __halt();
 }
 
 /* EOF */

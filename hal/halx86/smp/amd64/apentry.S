@@ -1,34 +1,248 @@
 /*
- * PROJECT:     ReactOS Kernel
+ * PROJECT:     ReactOS HAL
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * PURPOSE:     AMD64 Application Processor (AP) spinup setup
- * COPYRIGHT:   Copyright 2023 Justin Miller <justin.miller@reactos.org>
+ * PURPOSE:     AMD64 Application Processor (AP) real-mode/long-mode trampoline
+ *
+ * The SIPI vector enters HalpAPEntry16 with CS:IP = physical-page:0000.
+ * HalStartNextProcessor copies this complete block to a page below 1 MB and
+ * fills HALP_AP_ENTRY_DATA. PageTableRoot must be a PML4 that contains the
+ * kernel mappings and an identity mapping for the low-stub pages.
+ *
+ * The low-memory data layout is deliberately fixed; keep it synchronized
+ * with HALP_AP_ENTRY_DATA in spinup.c:
+ *   00 Jump64Offset       ULONG  physical address of HalpAPEntry32
+ *   04 Jump64Selector     USHORT (8)
+ *   06 Reserved           USHORT
+ *   08 PageTableRoot      ULONG  physical PML4 address (below 4 GB)
+ *   0C GdtrPad            USHORT
+ *   0E GdtrLimit          USHORT
+ *   10 GdtrBase           ULONG  physical address of GDT
+ *   14 Reserved2          ULONG
+ *   18 ProcessorState     ULONG64 KPROCESSOR_STATE pointer
+ *   20 LoaderBlock        ULONG64 LOADER_PARAMETER_BLOCK pointer
+ *   28 PcrBase            ULONG64 base address for IA32_GS_BASE
+ *   30 Gdt                three 64-bit descriptors
+ *
+ * The temporary PML4 remains active after the transition. It must preserve
+ * the kernel's normal high-half mappings while adding the low-stub identity
+ * mapping, because execution continues in this copied page until the final
+ * jump to KiSystemStartup.
  */
 
 #include <asm.inc>
+#include <ksamd64.inc>
+
+#ifdef _USE_ML
+#define AP_EMIT8 DB
+#define AP_EMIT16 DW
+#define AP_EMIT32 DD
+#define AP_EMIT64 DQ
+#define AP_ALIGN ALIGN
+#else
+#define AP_EMIT8 .byte
+#define AP_EMIT16 .short
+#define AP_EMIT32 .long
+#define AP_EMIT64 .quad
+#define AP_ALIGN .align
+#endif
+
+
+#define ZERO_OFFSET(f) (f - HalpAPEntry16)
 
 PUBLIC HalpAPEntry16
 PUBLIC HalpAPEntryData
 PUBLIC HalpAPEntry32
 PUBLIC HalpAPEntry16End
 
+
+/*
+ * This part is copied verbatim to the SIPI page. Use instruction bytes for
+ * 16-bit real mode because this source is assembled in the AMD64 code mode.
+ */
 .code
 HalpAPEntry16:
+    AP_EMIT8 HEX(FA)                                   /* cli */
+    AP_EMIT8 HEX(FC)                                   /* cld */
+    AP_EMIT8 HEX(8C), HEX(C8)                          /* mov ax, cs */
+    AP_EMIT8 HEX(8E), HEX(D8)                          /* mov ds, ax */
+
+    /* Load the temporary GDT (base is a physical address below 1 MB). */
+    AP_EMIT8 HEX(66), HEX(0F), HEX(01), HEX(16)        /* lgdt fword ptr [disp16] */
+    AP_EMIT16 ZERO_OFFSET(HalpAPEntryData + HEX(0E))
+
+    /* Enable PAE before loading the PML4. */
+    AP_EMIT8 HEX(0F), HEX(20), HEX(E0)                 /* mov eax, cr4 */
+    AP_EMIT8 HEX(66), HEX(0D)                          /* or eax, CR4.PAE */
+    AP_EMIT32 HEX(20)
+    AP_EMIT8 HEX(0F), HEX(22), HEX(E0)                 /* mov cr4, eax */
+
+    AP_EMIT8 HEX(66), HEX(A1)                          /* mov eax, [PageTableRoot] */
+    AP_EMIT16 ZERO_OFFSET(HalpAPEntryData + HEX(08))
+    AP_EMIT8 HEX(0F), HEX(22), HEX(D8)                 /* mov cr3, eax */
+
+    /* Enable long mode and NX support. */
+    AP_EMIT8 HEX(66), HEX(B9)                          /* mov ecx, MSR_EFER */
+    AP_EMIT32 HEX(C0000080)
+    AP_EMIT8 HEX(0F), HEX(32)                          /* rdmsr */
+    AP_EMIT8 HEX(66), HEX(0D)                          /* or eax, EFER_LME | EFER_NXE */
+    AP_EMIT32 HEX(900)
+    AP_EMIT8 HEX(0F), HEX(30)                          /* wrmsr */
+
+    /* Paging and protected mode activate long mode with LME already set. */
+    AP_EMIT8 HEX(0F), HEX(20), HEX(C0)                 /* mov eax, cr0 */
+    AP_EMIT8 HEX(66), HEX(0D)                          /* or eax, CR0_PG | CR0_PE */
+    AP_EMIT32 HEX(80000001)
+    AP_EMIT8 HEX(0F), HEX(22), HEX(C0)                 /* mov cr0, eax */
+
+    /* Far jump through the low-memory pointer into the 64-bit code segment. */
+    AP_EMIT8 HEX(66), HEX(FF), HEX(2E)                 /* jmp fword ptr [disp16] */
+    AP_EMIT16 ZERO_OFFSET(HalpAPEntryData)
+
+AP_ALIGN 8
+
+HalpAPEntryData:
+    AP_EMIT32 0                                         /* Jump64Offset */
+    AP_EMIT16 8                                        /* Jump64Selector */
+    AP_EMIT16 0                                        /* Reserved */
+    AP_EMIT32 0                                         /* PageTableRoot */
+    AP_EMIT16 0                                        /* GdtrPad */
+    AP_EMIT16 0                                        /* GdtrLimit */
+    AP_EMIT32 0                                         /* GdtrBase */
+    AP_EMIT32 0                                         /* Reserved2 */
+    AP_EMIT64 0                                         /* ProcessorState */
+    AP_EMIT64 0                                         /* LoaderBlock */
+    AP_EMIT64 0                                         /* PcrBase */
+    AP_EMIT64 0                                         /* GDT: null descriptor */
+    AP_EMIT64 HEX(00209A0000000000)                     /* GDT: 64-bit ring-0 code */
+    AP_EMIT64 HEX(0000920000000000)                     /* GDT: ring-0 data */
+
+AP_ALIGN 16
+
+/*
+ * Long-mode entry. The low stub is identity mapped by PageTableRoot.
+ * RSP and the first argument are loaded from the KPROCESSOR_STATE context
+ * created by KeStartAllProcessors.
+ */
+.code64
+HalpAPEntry32:
     cli
+    cld
 
-    xor ax, ax
-	mov ds, ax
-	mov ss, ax
+    lea rbx, [rip + HalpAPEntryData]
+    mov rsi, qword ptr [rbx + HEX(18)]                 /* KPROCESSOR_STATE */
+    test rsi, rsi
+    jz HalpAPHalt
+
+    /* Load the AP's private descriptor tables. KDESCRIPTOR's hardware
+     * pseudo-descriptor starts at the Limit field (structure offset + 6).
+     */
+    lgdt fword ptr [rsi + PsGdtr + 6]
+    lidt fword ptr [rsi + PsIdtr + 6]
+
+    /* Re-load the cloned kernel page tables with the low stub mapped. */
+    mov eax, dword ptr [rbx + HEX(08)]
+    test eax, eax
+    jz HalpAPHalt
+    mov cr3, rax
+
+    /* Keep PAE enabled and use the BSP's paging/cache configuration. */
+    mov rax, qword ptr [rsi + PsCr4]
+    or eax, HEX(20)
+    mov cr4, rax
+
+    mov rax, qword ptr [rsi + PsCr0]
+    or eax, HEX(80000001)
+    mov cr0, rax
+
+    /* Restore the processor's debug registers. */
+    mov rax, qword ptr [rsi + PsKernelDr0]
+    mov dr0, rax
+    mov rax, qword ptr [rsi + PsKernelDr1]
+    mov dr1, rax
+    mov rax, qword ptr [rsi + PsKernelDr2]
+    mov dr2, rax
+    mov rax, qword ptr [rsi + PsKernelDr3]
+    mov dr3, rax
+    mov rax, qword ptr [rsi + PsKernelDr6]
+    mov dr6, rax
+    mov rax, qword ptr [rsi + PsKernelDr7]
+    mov dr7, rax
+
+    /* Install the AP's PCR in the architectural GS base before any kernel
+     * code can access GS:[...] (the startup code uses the PCR immediately).
+     */
+    mov rax, qword ptr [rbx + HEX(28)]
+    test rax, rax
+    jz HalpAPHalt
+    mov ecx, HEX(C0000101)                          /* IA32_GS_BASE */
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr
+    mov ecx, HEX(C0000102)                          /* IA32_KERNEL_GS_BASE */
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+
+    /* Initialize the floating-point/SSE control state before entering C. */
+    ldmxcsr dword ptr [rsi + PsMxCsr]
+
+    /* Install the AP's task and local descriptor registers. */
+    mov ax, word ptr [rsi + PsTr]
+    ltr ax
+    mov ax, word ptr [rsi + PsLdtr]
+    lldt ax
+
+    /* Far return loads the AP's kernel code selector from its context. */
+    movzx eax, word ptr [rsi + PsContextFrame + CxSegCs]
+    push rax
+    lea rax, [rip + HalpAPSegmentsReady]
+    push rax
+    AP_EMIT8 HEX(48), HEX(CB)                         /* retfq */
+
+HalpAPSegmentsReady:
+    /* Load the data selectors only after the AP's GDT is active. */
+    mov ax, word ptr [rsi + PsContextFrame + CxSegDs]
+    mov ds, ax
+    mov ax, word ptr [rsi + PsContextFrame + CxSegEs]
+    mov es, ax
+    mov ax, word ptr [rsi + PsContextFrame + CxSegFs]
     mov fs, ax
+    mov ax, word ptr [rsi + PsContextFrame + CxSegGs]
     mov gs, ax
+    mov ax, word ptr [rsi + PsContextFrame + CxSegSs]
+    mov ss, ax
 
+    /* The C startup routine expects the standard x64 entry stack layout. */
+    mov rsp, qword ptr [rsi + PsContextFrame + CxRsp]
+    mov r11, qword ptr [rsi + PsContextFrame + CxRip]
+    mov rcx, qword ptr [rsi + PsContextFrame + CxRcx]
+
+    /* Enter KiSystemStartup with interrupts still disabled. Other volatile
+     * registers are unspecified at this kernel entry point.
+     */
+    mov eax, dword ptr [rsi + PsContextFrame + CxEFlags]
+    push rax
+    popfq
+
+    xor eax, eax
+    xor edx, edx
+    xor ebx, ebx
+    xor ebp, ebp
+    xor r8, r8
+    xor r9, r9
+    xor r10, r10
+    xor r12, r12
+    xor r13, r13
+    xor r14, r14
+    xor r15, r15
+    jmp r11
+
+HalpAPHalt:
+    cli
+HalpAPHaltLoop:
     hlt
+    jmp HalpAPHaltLoop
 
 HalpAPEntry16End:
-.long HEX(0)
-HalpAPEntry32:
-.long HEX(0)
-HalpAPEntryData:
-.long HEX(0)
 
 END
