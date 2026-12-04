@@ -182,8 +182,8 @@ KiInitializeCpu(PKIPCR Pcr)
     if ((FeatureBits & REQUIRED_FEATURE_BITS) != REQUIRED_FEATURE_BITS)
     {
         /* If not, bugcheck system */
-        FrLdrDbgPrint("CPU doesn't have needed features! Has: 0x%x, required: 0x%x\n",
-                (ULONG64)FeatureBits, (ULONG64)REQUIRED_FEATURE_BITS);
+        FrLdrDbgPrint("CPU doesn't have needed features! Has: 0x%I64x, required: 0x%I64x\n",
+                FeatureBits, (ULONG64)REQUIRED_FEATURE_BITS);
         KeBugCheck(0);
     }
 
