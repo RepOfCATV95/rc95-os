@@ -165,9 +165,9 @@ KeStartAllProcessors(VOID)
         ProcessorState->SpecialRegisters.Cr4 = __readcr4();
         ProcessorState->SpecialRegisters.Cr8 = 0;
         ProcessorState->SpecialRegisters.MxCsr = INITIAL_MXCSR;
-        ProcessorState->SpecialRegisters.Gdtr.Base = (ULONG_PTR)APInfo->Gdt;
+        ProcessorState->SpecialRegisters.Gdtr.Base = APInfo->Gdt;
         ProcessorState->SpecialRegisters.Gdtr.Limit = sizeof(APInfo->Gdt) - 1;
-        ProcessorState->SpecialRegisters.Idtr.Base = (ULONG_PTR)APInfo->Idt;
+        ProcessorState->SpecialRegisters.Idtr.Base = APInfo->Idt;
         ProcessorState->SpecialRegisters.Idtr.Limit = sizeof(APInfo->Idt) - 1;
         ProcessorState->SpecialRegisters.Tr = KGDT64_SYS_TSS;
         ProcessorState->SpecialRegisters.Ldtr = 0;

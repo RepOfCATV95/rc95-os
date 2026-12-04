@@ -242,6 +242,7 @@ extern PVOID PowerSettingNotificationHandle;
 extern PVOID ScreenStateNotificationHandle;
 extern BOOLEAN ClasspScreenOff;
 extern KGUARDED_MUTEX IdlePowerFDOListMutex;
+extern KGUARDED_MUTEX PowerSettingNotificationMutex;
 extern ULONG DiskIdleTimeoutInMS;
 
 //
