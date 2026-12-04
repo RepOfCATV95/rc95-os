@@ -10,6 +10,7 @@
 /* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/rc95ldr/loaderblock.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -36,9 +37,9 @@ PVOID KiP0DoubleFaultStack = &KiP0DoubleFaultStackData[KERNEL_STACK_SIZE];
 
 ULONGLONG BootCycles, BootCyclesEnd;
 
-void KiInitializeSegments();
-void KiSystemCallEntry64();
-void KiSystemCallEntry32();
+VOID NTAPI KiInitializeSegments(VOID);
+VOID NTAPI KiSystemCallEntry64(VOID);
+VOID NTAPI KiSystemCallEntry32(VOID);
 
 /* FUNCTIONS *****************************************************************/
 
@@ -494,6 +495,17 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Boot cycles timestamp */
     BootCycles = __rdtsc();
+
+    if (*(PULONG)LoaderBlock == RC95LDR_RC95_LOADER_BLOCK_SIGNATURE)
+    {
+        LoaderBlock = KiRc95ConsumeLoaderBlock(LoaderBlock);
+        if (!LoaderBlock)
+        {
+            /* Throw a bugcheck at user if signature of RC95LDR is incorrect */
+            KeBugCheckEx(RC95LDR_INVALID_SIGNATURE, RC95LDR_RC95_LOADER_BLOCK_SIGNATURE,
+                         0, 0, 0);
+        }
+    }
 
     /* HACK */
     FrLdrDbgPrint = LoaderBlock->u.I386.CommonDataArea;

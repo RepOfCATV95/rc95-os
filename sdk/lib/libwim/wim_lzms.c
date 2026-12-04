@@ -16,7 +16,7 @@ WimLzmsCreate(const WIM_CODEC_OPTIONS *Options,
     WIM_LZMS_STATE *S;
     if (!Options || !State || Direction!=WIM_CODEC_DECODE ||
         !Options->ExpectedOutputSize ||
-        Options->ExpectedOutputSize>(1u<<30) ||
+        Options->ExpectedOutputSize>(UINT64_C(1)<<30) ||
         (Options->MaximumOutputSize &&
          Options->ExpectedOutputSize>Options->MaximumOutputSize))
         return WIM_CODEC_STATUS_INVALID_ARGUMENT;

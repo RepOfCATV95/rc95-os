@@ -46,13 +46,13 @@ WimWriterEncodeXpress(const uint8_t *Data,size_t Size,uint32_t ChunkSize,
         WIM_CODEC_INSTANCE *Codec=NULL;
         WIM_CODEC_STATUS Cs;
         if(InSize>ChunkSize)InSize=ChunkSize;
-        Bound=WimCodecMaximumCompressedSize(WIM_CODEC_XPRESS,InSize,ChunkSize);
+        Bound=WimCodecMaximumCompressedSize(WIM_CODEC_XPRESS_HUFFMAN,InSize,ChunkSize);
         if(!Bound){free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);return WIM_WRITER_UNSUPPORTED;}
         Compressed=(uint8_t*)malloc(Bound);
         if(!Compressed){free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);return WIM_WRITER_OUT_OF_MEMORY;}
         memset(&Opt,0,sizeof(Opt));Opt.StructureSize=sizeof(Opt);Opt.ChunkSize=ChunkSize;
         Opt.MaximumOutputSize=Bound;Opt.Allocator.Allocate=WimWriterAlloc;Opt.Allocator.Free=WimWriterFree;
-        Cs=WimCodecOpen(&Codec,WIM_CODEC_XPRESS,WIM_CODEC_ENCODE,&Opt);
+        Cs=WimCodecOpen(&Codec,WIM_CODEC_XPRESS_HUFFMAN,WIM_CODEC_ENCODE,&Opt);
         if(Cs==WIM_CODEC_STATUS_OK){
             Cs=WimCodecProcess(Codec,Data+Offset,InSize,&UsedIn,Compressed,Bound,&UsedOut,WIM_CODEC_PROCESS_FINAL);
             WimCodecClose(Codec);
@@ -86,7 +86,8 @@ WimWriterWriteResource(WIM_IO *Out,const void *Data,uint64_t Size,uint8_t Flags,
                        uint32_t ChunkSize,int Compress,WIM_RESOURCE_DESCRIPTOR *D)
 {
     uint64_t Pos;WIM_WRITER_STATUS S;WIM_WRITER_BUFFER Enc={0};int Any=0;
-    if(!D)return WIM_WRITER_INVALID_ARGUMENT;memset(D,0,sizeof(*D));
+    if(!D)return WIM_WRITER_INVALID_ARGUMENT;
+    memset(D,0,sizeof(*D));
     if(!Size)return WIM_WRITER_OK;
     if(!Data||Size>WIM_RESOURCE_SIZE_MASK||Size>(uint64_t)SIZE_MAX)return WIM_WRITER_INVALID_ARGUMENT;
     if(Compress&&Size>1){
@@ -161,7 +162,7 @@ WimWriterWrite(WIM_IO *Output,const WIM_WRITER_OPTIONS *Options)
     Result=WimWriterWriteResource(Output,Options->IntegrityTable,Options->IntegrityTableSize,0,ChunkSize,0,&IntegrityResource);if(Result!=WIM_WRITER_OK)goto Cleanup;
     memcpy(Header,WIM_HEADER_SIGNATURE,8);WimWriterPut32(Header+8,WIM_WRITER_HEADER_SIZE);
     Version=Options->Version?Options->Version:WIM_WRITER_DEFAULT_VERSION;WimWriterPut32(Header+12,Version);
-    WimWriterPut32(Header+16,Options->Flags);WimWriterPut32(Header+20,Compress?ChunkSize:0);
+    WimWriterPut32(Header+16,Options->Flags|(Compress?WIM_HEADER_FLAG_COMPRESSION:0u));WimWriterPut32(Header+20,Compress?ChunkSize:0);
     if(Options->Guid)memcpy(Header+24,Options->Guid,16);
     WimWriterPut16(Header+40,1);WimWriterPut16(Header+42,1);WimWriterPut32(Header+44,Options->ImageCount);
     WimWriterEncodeResource(Header+48,&LookupResource);WimWriterEncodeResource(Header+72,&XmlResource);

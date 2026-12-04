@@ -3192,7 +3192,6 @@ static void __stdcall scrub_thread(void* context) {
     KeQuerySystemTime(&time);
     Vcb->scrub.duration.QuadPart += time.QuadPart - Vcb->scrub.resume_time.QuadPart;
 
-end:
     ZwClose(Vcb->scrub.thread);
     Vcb->scrub.thread = NULL;
 

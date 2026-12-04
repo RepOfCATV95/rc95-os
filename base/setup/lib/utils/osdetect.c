@@ -18,6 +18,8 @@
 #include "partlist.h"
 #include "arcname.h"
 #include "osdetect.h"
+#include "rc95bcddevice.h"
+#include "rc95gptbcdidentity.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -62,6 +64,224 @@ typedef struct _ENUM_INSTALLS_DATA
     _In_ PPARTLIST PartList;
 } ENUM_INSTALLS_DATA, *PENUM_INSTALLS_DATA;
 
+
+/* Resolve a BCD MBR identity using the legacy signature + byte-offset pair. */
+static PPARTENTRY
+FindBcdMbrPartition(
+    _In_ PPARTLIST PartList,
+    _In_ const RC95LDR_PARTITION_IDENTITY* Identity)
+{
+    PLIST_ENTRY DiskLink, PartLink;
+    PDISKENTRY Disk;
+    PPARTENTRY Part, Match = NULL;
+    ULONGLONG Offset;
+
+    if (Identity->Kind != Rc95LdrPartitionIdMbr ||
+        Identity->MbrDiskSignature == 0 ||
+        Identity->MbrPartitionOffsetBytes == 0)
+        return NULL;
+
+    for (DiskLink = PartList->DiskListHead.Flink;
+         DiskLink != &PartList->DiskListHead; DiskLink = DiskLink->Flink)
+    {
+        Disk = CONTAINING_RECORD(DiskLink, DISKENTRY, ListEntry);
+        if (Disk->DiskStyle != PARTITION_STYLE_MBR || !Disk->LayoutBuffer ||
+            Disk->BytesPerSector == 0 ||
+            Disk->LayoutBuffer->Signature != Identity->MbrDiskSignature)
+            continue;
+
+        for (PartLink = Disk->PrimaryPartListHead.Flink;
+             PartLink != &Disk->PrimaryPartListHead; PartLink = PartLink->Flink)
+        {
+            Part = CONTAINING_RECORD(PartLink, PARTENTRY, ListEntry);
+            if (Part->StartSector.QuadPart > ((ULONGLONG)-1) / Disk->BytesPerSector)
+                continue;
+            Offset = Part->StartSector.QuadPart * Disk->BytesPerSector;
+            if (Offset == Identity->MbrPartitionOffsetBytes)
+            {
+                if (Match != NULL) return NULL;
+                Match = Part;
+            }
+        }
+
+        for (PartLink = Disk->LogicalPartListHead.Flink;
+             PartLink != &Disk->LogicalPartListHead; PartLink = PartLink->Flink)
+        {
+            Part = CONTAINING_RECORD(PartLink, PARTENTRY, ListEntry);
+            if (Part->StartSector.QuadPart > ((ULONGLONG)-1) / Disk->BytesPerSector)
+                continue;
+            Offset = Part->StartSector.QuadPart * Disk->BytesPerSector;
+            if (Offset == Identity->MbrPartitionOffsetBytes)
+            {
+                if (Match != NULL) return NULL;
+                Match = Part;
+            }
+        }
+    }
+    return Match;
+}
+
+/*
+ * Resolve GPT BCD identities using both GUIDs. The GPT disk GUID alone is
+ * not unique enough (cloned disks can share it), and a partition GUID alone
+ * is not sufficient without its containing disk identity. Compare the raw
+ * GUID bytes exactly as retained from the Windows GPT layout structures.
+ * Any duplicate exact pair is ambiguous and is rejected.
+ */
+static PPARTENTRY
+FindBcdGptPartition(
+    _In_ PPARTLIST PartList,
+    _In_ const RC95LDR_PARTITION_IDENTITY* Identity)
+{
+    RC95_GPT_BCD_RESOLVER Resolver;
+    PLIST_ENTRY DiskLink, PartLink;
+    PDISKENTRY Disk;
+    PPARTENTRY Part;
+
+    if (!PartList || !Identity ||
+        Identity->Kind != Rc95LdrPartitionIdGpt)
+    {
+        return NULL;
+    }
+
+    Rc95GptBcdResolverInitialize(&Resolver,
+                                 Identity->GptDiskGuid,
+                                 Identity->GptUniqueGuid);
+
+    for (DiskLink = PartList->DiskListHead.Flink;
+         DiskLink != &PartList->DiskListHead;
+         DiskLink = DiskLink->Flink)
+    {
+        Disk = CONTAINING_RECORD(DiskLink, DISKENTRY, ListEntry);
+        if (Disk->DiskStyle != PARTITION_STYLE_GPT)
+            continue;
+
+        for (PartLink = Disk->GptPartListHead.Flink;
+             PartLink != &Disk->GptPartListHead;
+             PartLink = PartLink->Flink)
+        {
+            Part = CONTAINING_RECORD(PartLink, PARTENTRY, ListEntry);
+            Rc95GptBcdResolverConsider(
+                &Resolver,
+                Disk->DiskStyle == PARTITION_STYLE_GPT,
+                Disk->GptDiskIdValid,
+                (const unsigned char *)&Disk->GptDiskId,
+                Part->IsGptPartition,
+                (const unsigned char *)&Part->GptPartitionId,
+                Part->Volume != NULL,
+                Part);
+        }
+    }
+
+    return (PPARTENTRY)Rc95GptBcdResolverGetResult(&Resolver);
+}
+
+static BOOLEAN
+IsSafeBcdSystemRoot(_In_opt_ PCWSTR SystemRoot)
+{
+    PCWSTR Component;
+    if (!SystemRoot || SystemRoot[0] != L'\\' || SystemRoot[1] == UNICODE_NULL)
+        return FALSE;
+    Component = SystemRoot + 1;
+    while (*Component)
+    {
+        PCWSTR End = Component;
+        SIZE_T Length;
+        while (*End && *End != L'\\')
+        {
+            if (*End == L':' || *End == L'*' || *End == L'?')
+                return FALSE;
+            ++End;
+        }
+        Length = (SIZE_T)(End - Component);
+        if (Length == 0 ||
+            (Length == 1 && Component[0] == L'.') ||
+            (Length == 2 && Component[0] == L'.' && Component[1] == L'.'))
+            return FALSE;
+        Component = (*End == L'\\') ? End + 1 : End;
+    }
+    return TRUE;
+}
+
+static NTSTATUS
+EnumerateBcdInstallation(
+    _In_ PENUM_INSTALLS_DATA Data,
+    _In_ PBOOT_STORE_ENTRY BootEntry)
+{
+    PBCD_NTOS_OPTIONS Options;
+    RC95BCD_ELEMENT_VIEW DeviceElement;
+    RC95BCD_PARTITION_DEVICE Device;
+    RC95LDR_STATUS BcdStatus;
+    PPARTENTRY PartEntry;
+    PNTOS_INSTALLATION NtOsInstall;
+    UNICODE_STRING SystemRootPath, VendorName;
+    WCHAR SystemRootBuffer[MAX_PATH], VendorNameBuffer[MAX_PATH];
+    ULONG DiskNumber = 0, PartitionNumber = 0;
+    PCWSTR PathComponent = NULL;
+    USHORT Machine;
+
+    if (BootEntry->OsOptionsLength < sizeof(BCD_NTOS_OPTIONS))
+        return STATUS_SUCCESS;
+    Options = (PBCD_NTOS_OPTIONS)BootEntry->OsOptions;
+    if (RtlCompareMemory(Options->Signature, BCD_NTOS_OPTIONS_SIGNATURE,
+                         sizeof(Options->Signature)) != sizeof(Options->Signature))
+        return STATUS_SUCCESS;
+    if (!IsSafeBcdSystemRoot(Options->SystemRoot) ||
+        !Options->ApplicationPath || !*Options->ApplicationPath ||
+        !Options->OsDevice || Options->OsDeviceLength < 8)
+        return STATUS_SUCCESS;
+
+    /* OSDevice locates SystemRoot; ApplicationDevice may identify the ESP. */
+    RtlZeroMemory(&DeviceElement, sizeof(DeviceElement));
+    DeviceElement.Kind = Rc95BcdElementDevice;
+    DeviceElement.DeviceType = Rc95LdrReadU32(Options->OsDevice);
+    DeviceElement.AdditionalOptions = Rc95LdrReadU32(Options->OsDevice + 4);
+    DeviceElement.DeviceData = Options->OsDevice + 8;
+    DeviceElement.DeviceDataLength = Options->OsDeviceLength - 8;
+    if (DeviceElement.DeviceType != RC95BCD_DEVICE_TYPE_PARTITION ||
+        DeviceElement.AdditionalOptions != 0)
+        return STATUS_SUCCESS;
+    BcdStatus = Rc95BcdDecodePartitionDevice(&DeviceElement, &Device);
+    if (BcdStatus != Rc95LdrSuccess)
+        return STATUS_SUCCESS;
+
+    /*
+     * MBR retains its signature + byte-offset lookup. GPT requires an exact
+     * disk-GUID + unique-partition-GUID pair; no ordinal or geometry fallback.
+     */
+    if (Device.Encoding == Rc95BcdPartitionMbr)
+        PartEntry = FindBcdMbrPartition(Data->PartList, &Device.Identity);
+    else if (Device.Encoding == Rc95BcdPartitionGpt)
+        PartEntry = FindBcdGptPartition(Data->PartList, &Device.Identity);
+    else
+        return STATUS_SUCCESS;
+    if (!PartEntry || !PartEntry->Volume)
+        return STATUS_SUCCESS;
+
+    if (!NT_SUCCESS(RtlStringCchPrintfW(SystemRootBuffer, ARRAYSIZE(SystemRootBuffer),
+                                        L"%s%s", PartEntry->DeviceName,
+                                        Options->SystemRoot)))
+        return STATUS_SUCCESS;
+    RtlInitUnicodeString(&SystemRootPath, SystemRootBuffer);
+    if (FindExistingNTOSInstall(Data->List, NULL, &SystemRootPath))
+        return STATUS_SUCCESS;
+
+    RtlInitEmptyUnicodeString(&VendorName, VendorNameBuffer, sizeof(VendorNameBuffer));
+    if (!IsValidNTOSInstallation(&SystemRootPath, &Machine, &VendorName))
+        return STATUS_SUCCESS;
+    if (!NtPathToDiskPartComponents(SystemRootPath.Buffer, &DiskNumber,
+                                    &PartitionNumber, &PathComponent))
+        return STATUS_SUCCESS;
+
+    NtOsInstall = AddNTOSInstallation(Data->List, BootEntry->FriendlyName,
+                                      Machine, VendorName.Buffer, L"",
+                                      &SystemRootPath, PathComponent,
+                                      DiskNumber, PartitionNumber);
+    if (NtOsInstall)
+        NtOsInstall->Volume = PartEntry->Volume;
+    return STATUS_SUCCESS;
+}
+
 // PENUM_BOOT_ENTRIES_ROUTINE
 static NTSTATUS
 NTAPI
@@ -85,9 +305,11 @@ EnumerateInstallations(
     WCHAR VendorNameBuffer[MAX_PATH];
 
 
-    /* We have a boot entry */
+    /* Native BCD entries carry a partition identity and volume-relative SystemRoot. */
+    if (Type == BootMgr)
+        return EnumerateBcdInstallation(Data, BootEntry);
 
-    /* Check for supported boot type "Windows2003" */
+    /* Legacy FreeLoader/NTLDR boot entry. */
     if (BootEntry->OsOptionsLength < sizeof(NTOS_OPTIONS) ||
         RtlCompareMemory(&BootEntry->OsOptions /* Signature */,
                          NTOS_OPTIONS_SIGNATURE,
@@ -594,7 +816,7 @@ FindExistingNTOSInstall(
          * NT paths must be the same. However, two ARC paths may be different
          * but resolve into the same NT path.
          */
-        if ( (SystemRootArcPath &&
+        if ( (SystemRootArcPath && *SystemRootArcPath &&
               RtlEqualUnicodeString(&NtOsInstall->SystemArcPath,
                                     &SystemArcPath, TRUE)) ||
              (SystemRootNtPath  &&
@@ -638,7 +860,7 @@ AddNTOSInstallation(
         return NtOsInstall;
     }
 
-    ArcPathLength = (wcslen(SystemRootArcPath) + 1) * sizeof(WCHAR);
+    ArcPathLength = ((SystemRootArcPath ? wcslen(SystemRootArcPath) : 0) + 1) * sizeof(WCHAR);
     // NtPathLength  = ROUND_UP(SystemRootNtPath->Length + sizeof(UNICODE_NULL), sizeof(WCHAR));
     NtPathLength  = SystemRootNtPath->Length + sizeof(UNICODE_NULL);
 
@@ -656,7 +878,10 @@ AddNTOSInstallation(
     RtlInitEmptyUnicodeString(&NtOsInstall->SystemArcPath,
                               (PWCHAR)(NtOsInstall + 1),
                               ArcPathLength);
-    RtlCopyMemory(NtOsInstall->SystemArcPath.Buffer, SystemRootArcPath, ArcPathLength);
+    if (SystemRootArcPath && *SystemRootArcPath)
+        RtlCopyMemory(NtOsInstall->SystemArcPath.Buffer, SystemRootArcPath, ArcPathLength);
+    else
+        NtOsInstall->SystemArcPath.Buffer[0] = UNICODE_NULL;
     NtOsInstall->SystemArcPath.Length = ArcPathLength - sizeof(UNICODE_NULL);
 
     RtlInitEmptyUnicodeString(&NtOsInstall->SystemNtPath,

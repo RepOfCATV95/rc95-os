@@ -226,7 +226,9 @@ static int add_named_stream(CAP_CONTEXT *c,CAP_NODE *n,const char *name,
 static wchar_t *capture_wide_path(const char *path)
 {
     int n=MultiByteToWideChar(CP_ACP,0,path,-1,NULL,0);wchar_t *w;
-    if(!n)return NULL;w=(wchar_t*)malloc((size_t)n*sizeof(wchar_t));if(!w)return NULL;
+    if(!n)return NULL;
+    w=(wchar_t*)malloc((size_t)n*sizeof(wchar_t));
+    if(!w)return NULL;
     if(!MultiByteToWideChar(CP_ACP,0,path,-1,w,n)){free(w);return NULL;}return w;
 }
 static int capture_ads(CAP_CONTEXT *c,CAP_NODE *n)
@@ -392,7 +394,10 @@ static int append_dentry(CAP_BUFFER *m,CAP_NODE *n)
     put64(fixed+40,n->ctime);put64(fixed+48,n->atime);put64(fixed+56,n->mtime);
     if(n->has_data)memcpy(fixed+64,n->sha1,20);
     put64(fixed+88,n->hardlink_group);
-    if(n->stream_count>UINT16_MAX)goto done;put16(fixed+96,(uint16_t)n->stream_count);put16(fixed+98,0);put16(fixed+100,(uint16_t)name.n);
+    if(n->stream_count>UINT16_MAX)goto done;
+    put16(fixed+96,(uint16_t)n->stream_count);
+    put16(fixed+98,0);
+    put16(fixed+100,(uint16_t)name.n);
     total=DENTRY_FIXED+name.n+2;pad=(8-(total&7))&7;put64(fixed,(uint64_t)(total+pad));
     if(!buf_append(m,fixed,sizeof(fixed))||!buf_append(m,name.p,name.n)||!buf_zero(m,2+pad))goto done;
     {

@@ -1,0 +1,89 @@
+#ifndef _RC95LDR_BIOS_PLATFORM_PROVIDER_H_
+#define _RC95LDR_BIOS_PLATFORM_PROVIDER_H_
+
+#include "rc95ldrbiosmemory.h"
+#include "rc95ldrbiosstage.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RC95LDR_BIOS_NATIVE_PROVIDER_VERSION 1u
+#define RC95LDR_BIOS_NATIVE_STARTUP_CONFIG_VERSION 1u
+
+/*
+ * Explicit wiring for the native BIOS startup transaction. The platform
+ * callbacks must accept the provider context passed as their Context argument;
+ * they may keep application state in an enclosing provider-owned object.
+ * Memory callbacks are always supplied by the BIOS allocator and are not
+ * copied from PlatformTemplate.
+ */
+typedef struct _RC95LDR_BIOS_NATIVE_STARTUP_CONFIG {
+    uint32_t StructureSize;
+    uint32_t Version;
+    RC95LDR_WINLOAD_PLATFORM PlatformTemplate;
+    RC95LDR_BUILD_BOOT_REQUEST BuildBootRequest;
+    RC95LDR_RELEASE_BOOT_REQUEST ReleaseBootRequest;
+    RC95LDR_BIOS_NTFS_BOOT_CONFIG *NtfsBoot;
+    RC95LDR_BIOS_BTRFS_BOOT_CONFIG *BtrfsBoot;
+    RC95LDR_RC95_NATIVE_PLATFORM_CONTEXT *NativeProvider;
+    RC95LDR_FIRMWARE_MENU_OPS *FirmwareMenuOps;
+    const char *FirmwareMenuTitle;
+    const char *const *FirmwareMenuItems;
+} RC95LDR_BIOS_NATIVE_STARTUP_CONFIG;
+
+/* Use as Configure callback with ConfigureContext pointing at a persistent
+ * RC95LDR_BIOS_NATIVE_STARTUP_CONFIG. This binds the actual NTFS/Btrfs
+ * transaction and WINLOAD callbacks without a hand-written startup shim. */
+RC95LDR_STATUS Rc95LdrBiosConfigureNativeStartup(
+    void *Configuration, RC95LDR_BIOS_STARTUP *Startup);
+
+/*
+ * Caller-owned backing store for the concrete i386 BIOS BuildPlatform.
+ * Keep this object, all pointed-to buffers, and callback-owned state alive
+ * until Rc95LdrBiosStageMain returns. Prefer Rc95LdrBiosConfigureNativeStartup
+ * as Configure; it binds the typed startup configuration below. The provider
+ * itself owns BIOS services, E820 storage and page allocation.
+ */
+typedef struct _RC95LDR_BIOS_NATIVE_PROVIDER_CONTEXT
+{
+    /* Must remain first: allocator callbacks receive this same context. */
+    RC95LDR_BIOS_MEMORY_ALLOCATOR Allocator;
+    uint32_t StructureSize;
+    uint32_t Version;
+    RC95LDR_BIOS_SERVICES Services;
+    RC95LDR_MEMORY_RESERVATION_SET Reservations;
+    RC95LDR_FIRMWARE_MEMORY_RANGE *FirmwareMemoryRanges;
+    size_t FirmwareMemoryCapacity;
+    RC95LDR_STATUS (*Configure)(
+        void *Context, RC95LDR_BIOS_STARTUP *Startup);
+    void *ConfigureContext;
+} RC95LDR_BIOS_NATIVE_PROVIDER_CONTEXT;
+
+/* Initialize the provider context before placing its address in
+ * RC95LDR_BIOS_PLATFORM_PROVIDER.Context. Configure must populate
+ * BuildBootRequest/ReleaseBootRequest and all non-memory WINLOAD callbacks.
+ */
+RC95LDR_STATUS Rc95LdrBiosInitializeNativeProvider(
+    RC95LDR_BIOS_NATIVE_PROVIDER_CONTEXT *Context,
+    RC95LDR_FIRMWARE_MEMORY_RANGE *FirmwareMemoryRanges,
+    size_t FirmwareMemoryCapacity,
+    RC95LDR_STATUS (*Configure)(void *, RC95LDR_BIOS_STARTUP *),
+    void *ConfigureContext);
+
+RC95LDR_STATUS Rc95LdrBiosBuildPlatform(
+    uint8_t BootDrive, RC95LDR_BIOS_STARTUP *Startup,
+    void *ProviderContext);
+
+void Rc95LdrBiosReleasePlatform(
+    uint8_t BootDrive, RC95LDR_BIOS_STARTUP *Startup,
+    void *ProviderContext);
+
+void Rc95LdrBiosInitializePlatformProvider(
+    RC95LDR_BIOS_PLATFORM_PROVIDER *Provider,
+    RC95LDR_BIOS_NATIVE_PROVIDER_CONTEXT *Context);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
