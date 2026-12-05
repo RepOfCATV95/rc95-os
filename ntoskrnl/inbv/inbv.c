@@ -398,7 +398,11 @@ InbvDrawText(
     /* Go into Bgfx side */
     Status = BgfxDrawText(10, 10, DisplayString, BV_COLOR_WHITE, BV_COLOR_BLACK, 3);
     if ( !NT_SUCCESS(Status) )
+    {
+        /* Do not print any string if failed */
         return FALSE;
+    }
+
     return TRUE;
 }
 
@@ -671,8 +675,11 @@ InbvIndicateProgress(VOID)
 {
     ULONG Percentage;
 
-    /* Advance RC95-OS BGK indeterminate animation when its display is active. */
-    BgfxAnimationTick();
+    /* Advance RC95-OS BGFX indeterminate animation when its display is active. */
+    if ( BGFXGraphicsActive )
+    {
+        BgfxAnimationTick();
+    }
 
     /* Increase progress */
     InbvProgressIndicator.Count++;
