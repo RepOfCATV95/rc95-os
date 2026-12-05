@@ -2,7 +2,7 @@
 include(ExternalProject)
 
 function(setup_host_tools)
-    list(APPEND HOST_TOOLS asmpp bin2c widl gendib cabman fatten hpp isohybrid mkhive mkisofs obj2bin spec2def geninc mkshelllink txt2nls utf16le xml2sdb)
+    list(APPEND HOST_TOOLS asmpp bin2c widl gendib cabman fatten hpp isohybrid mkhive mkisofs obj2bin spec2def geninc mkshelllink txt2nls utf16le wimage xml2sdb)
     if(NOT MSVC)
         list(APPEND HOST_TOOLS pefixup)
         if (ARCH STREQUAL "i386")
@@ -85,6 +85,25 @@ function(setup_host_tools)
         list(APPEND CMAKE_HOST_TOOLS_EXTRA_ARGS
             -DCMAKE_C_COMPILER=cl
             -DCMAKE_CXX_COMPILER=cl)
+    elseif(CMAKE_HOST_WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        if(HOST_ARCH STREQUAL "amd64")
+            set(HOST_COMPILER_PREFIX "x86_64-w64-mingw32-")
+        elseif(HOST_ARCH STREQUAL "i386")
+            set(HOST_COMPILER_PREFIX "i686-w64-mingw32-")
+        endif()
+        if(HOST_COMPILER_PREFIX)
+            find_program(HOST_TOOLS_C_COMPILER
+                NAMES "${HOST_COMPILER_PREFIX}gcc")
+            find_program(HOST_TOOLS_CXX_COMPILER
+                NAMES "${HOST_COMPILER_PREFIX}g++")
+            if(NOT HOST_TOOLS_C_COMPILER OR NOT HOST_TOOLS_CXX_COMPILER)
+                message(FATAL_ERROR
+                    "Could not find ${HOST_COMPILER_PREFIX}gcc and ${HOST_COMPILER_PREFIX}g++ for host-tools")
+            endif()
+            list(APPEND CMAKE_HOST_TOOLS_EXTRA_ARGS
+                -DCMAKE_C_COMPILER:FILEPATH=${HOST_TOOLS_C_COMPILER}
+                -DCMAKE_CXX_COMPILER:FILEPATH=${HOST_TOOLS_CXX_COMPILER})
+        endif()
     endif()
 
     if (MSVC_IDE)

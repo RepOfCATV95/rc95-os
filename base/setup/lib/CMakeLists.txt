@@ -39,6 +39,7 @@ list(APPEND SOURCE
 add_library(setuplib_static STATIC ${SOURCE})
 add_pch(setuplib_static precomp.h SOURCE)
 add_dependencies(setuplib_static xdk) # psdk
+target_link_libraries(setuplib_static PUBLIC rc95ldr_bcd)
 target_include_directories(setuplib_static INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_library(setuplib MODULE

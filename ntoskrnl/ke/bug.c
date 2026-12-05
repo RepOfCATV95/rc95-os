@@ -804,6 +804,13 @@ KeBugCheckWithTf(IN ULONG BugCheckCode,
             MessageId = BUGCODE_PSS_MESSAGE_SIGNATURE;
             break;
 
+        /* RC95LDR: Display unique message for RC95LDR-related errors */
+        case RC95LDR_INVALID_SIGNATURE:
+        //case RC95LDR_BGFX_INIT_FAILURE:
+
+            MessageId = RC95LDR_INVALID_SIGNATURE;
+            break;
+
         /* All other codes */
         default:
 

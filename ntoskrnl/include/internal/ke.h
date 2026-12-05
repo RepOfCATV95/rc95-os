@@ -773,6 +773,12 @@ KiSystemStartup(
     IN PLOADER_PARAMETER_BLOCK LoaderBlock
 );
 
+PLOADER_PARAMETER_BLOCK
+NTAPI
+KiRc95ConsumeLoaderBlock(
+    IN PVOID BootBlock
+);
+
 BOOLEAN
 NTAPI
 KiDeliverUserApc(PKTRAP_FRAME TrapFrame);

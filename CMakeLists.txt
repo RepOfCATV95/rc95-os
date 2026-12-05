@@ -134,7 +134,10 @@ if(NOT CMAKE_CROSSCOMPILING)
 
     if(MSVC)
         if(ARCH STREQUAL "i386")
-            add_definitions(/D_X86_ /D__i386__ /DWIN32 /D_WINDOWS)
+            if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+                add_definitions(/D_X86_ /D__i386__)
+            endif()
+            add_definitions(/DWIN32 /D_WINDOWS)
         elseif(ARCH STREQUAL "amd64")
             add_definitions(-D_AMD64_ -D__x86_64__ /DWIN32 -D_WINDOWS)
         elseif(ARCH STREQUAL "arm")
@@ -152,7 +155,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_subdirectory(sdk/tools)
     add_subdirectory(sdk/lib)
 
-    set(NATIVE_TARGETS asmpp bin2c widl gendib cabman fatten hpp isohybrid mkhive mkisofs obj2bin spec2def geninc mkshelllink utf16le xml2sdb)
+    set(NATIVE_TARGETS asmpp bin2c widl gendib cabman fatten hpp isohybrid mkhive mkisofs obj2bin spec2def geninc mkshelllink utf16le wimage xml2sdb)
     if(NOT MSVC)
         list(APPEND NATIVE_TARGETS pefixup)
         if (ARCH STREQUAL "i386")
@@ -244,7 +247,7 @@ Enable this if the module uses typeid or dynamic_cast. You will probably need to
     if(DLL_EXPORT_VERSION GREATER_EQUAL 0x600)
         add_definitions(-DNEW_VISTA)
         if(DLL_EXPORT_VERSION GREATER_EQUAL 0x601)
-            add_definitions(-DBT2_BOOT)
+            add_definitions(-DWIN7_BOOT)
         endif()
     endif()
 
@@ -366,7 +369,7 @@ Enable this if the module uses typeid or dynamic_cast. You will probably need to
 
     #begin with boot so reactos_cab target is defined before all other modules
     add_subdirectory(boot)
-    #add_subdirectory(bootloader)
+    add_subdirectory(bootloader)
     add_subdirectory(base)
     add_subdirectory(dll)
     add_subdirectory(drivers)

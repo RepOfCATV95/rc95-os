@@ -175,7 +175,7 @@ LzmsTokenDecode(LZMS_TOKEN_DECODER *d, const LZMS_TOKEN *t,
                 return LZMS_TOKEN_BAD_DISTANCE;
             distance = rawDistance << power;
             if (distance > UINT32_MAX - (1u << power) ||
-                (uint64_t)distance + (1u << power) >
+                (uint64_t)distance + ((uint64_t)1 << power) >
                     LzmsDictionaryAvailable(dict))
                 return LZMS_TOKEN_BAD_DISTANCE;
         } else {

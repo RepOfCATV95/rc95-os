@@ -102,12 +102,9 @@ C_ASSERT(sizeof(FAT32_BOOTSECTOR) == FAT32_BOOTSECTOR_SIZE);
 
 typedef struct _BTRFS_BOOTSECTOR
 {
-    UCHAR JumpBoot[3];
-    UCHAR ChunkMapSize;
-    UCHAR BootDrive;
-    ULONGLONG PartitionStartLBA;
-    UCHAR Fill[1521]; // 1536 - 15
-    USHORT BootSectorMagic;
+    UCHAR BootCode[0x1B0];
+    ULONG PartitionStartLBA;
+    UCHAR Fill[BTRFS_BOOTSECTOR_SIZE - 0x1B4];
 } BTRFS_BOOTSECTOR, *PBTRFS_BOOTSECTOR;
 C_ASSERT(sizeof(BTRFS_BOOTSECTOR) == BTRFS_BOOTSECTOR_SIZE);
 
@@ -136,7 +133,7 @@ typedef struct _NTFS_BOOTSECTOR
     UCHAR Checksum[4];
     UCHAR BootStrap[426];
     USHORT EndSector;
-    UCHAR BootCodeAndData[7680]; // The remainder of the boot sector (8192 - 512)
+    UCHAR BootCodeAndData[NTFS_BOOTSECTOR_SIZE - SECTORSIZE];
 } NTFS_BOOTSECTOR, *PNTFS_BOOTSECTOR;
 C_ASSERT(sizeof(NTFS_BOOTSECTOR) == NTFS_BOOTSECTOR_SIZE);
 
@@ -649,11 +646,18 @@ InstallBtrfsBootCode(
         goto Quit;
     }
 
-    /* Write new bootsector to RootPath */
-    ((PBTRFS_BOOTSECTOR)NewBootSector.BootCode)->PartitionStartLBA =
-        PartInfo.StartingOffset.QuadPart / SECTORSIZE;
+    /* Write the RC95LDR Btrfs boot image to the reserved partition area. */
+    if (PartInfo.StartingOffset.QuadPart < 0 ||
+        (ULONGLONG)PartInfo.StartingOffset.QuadPart / SECTORSIZE > 0xFFFFFFFFull)
+    {
+        Status = STATUS_INTEGER_OVERFLOW;
+        goto Quit;
+    }
 
-    /* Write sector 0 */
+    ((PBTRFS_BOOTSECTOR)NewBootSector.BootCode)->PartitionStartLBA =
+        (ULONG)((ULONGLONG)PartInfo.StartingOffset.QuadPart / SECTORSIZE);
+
+    /* Write the Btrfs boot image (twelve sectors). */
     FileOffset.QuadPart = 0ULL;
     Status = NtWriteFile(DstPath,
                          NULL,
@@ -714,7 +718,7 @@ InstallNtfsBootCode(
         return Status;
     }
 
-    /* Allocate and read the new bootsector (16 sectors) from SrcPath */
+    /* Allocate and read the new bootsector (eight sectors) from SrcPath */
     RtlInitUnicodeString(&Name, SrcPath);
     Status = ReadBootCodeFromFile(&NewBootSector, &Name, NTFS_BOOTSECTOR_SIZE);
     if (!NT_SUCCESS(Status))
@@ -729,7 +733,7 @@ InstallNtfsBootCode(
                   &((PNTFS_BOOTSECTOR)OrigBootSector.BootCode)->OEMID,
                   FIELD_OFFSET(NTFS_BOOTSECTOR, BootStrap) - FIELD_OFFSET(NTFS_BOOTSECTOR, OEMID));
 
-    /* Write sector 0 */
+    /* Write the NTFS boot image (eight sectors). */
     FileOffset.QuadPart = 0ULL;
     Status = NtWriteFile(DstPath,
                          NULL,

@@ -105,8 +105,18 @@ WimReaderOpenMemory(WIM_READER **Reader, const void *ImageBytes,
     HeaderSize = WimReadLe32(Image + 8);
     if (HeaderSize < WIM_HEADER_MIN_SIZE || HeaderSize > ImageSize)
         return WIM_READER_BAD_HEADER;
-    if (WimReadLe32(Image + 204) != WimReadCrc32(Image, 204))
-        return WIM_READER_BAD_HEADER;
+    /*
+     * The standard WIM header has no checksum: bytes 204..207 belong to its
+     * unused area and are zero in images made by Windows and wimlib. This
+     * library's own writer stores a CRC-32 of the first 204 bytes there, so a
+     * zero field (standard) or a matching CRC is accepted; anything else is
+     * a damaged header.
+     */
+    {
+        uint32_t Stored = WimReadLe32(Image + 204);
+        if (Stored != 0 && Stored != WimReadCrc32(Image, 204))
+            return WIM_READER_BAD_HEADER;
+    }
 
     R = (WIM_READER *)Options->Allocator.Allocate(
         Options->Allocator.Context, sizeof(*R));
@@ -354,7 +364,8 @@ WimReaderCompressionAlgorithm(uint32_t Flags)
     switch (Flags & WIM_HEADER_FLAG_COMPRESSION_MASK) {
     case WIM_HEADER_FLAG_COMPRESS_XPRESS:
     case WIM_HEADER_FLAG_COMPRESS_XPRESS_2:
-        return WIM_CODEC_XPRESS;
+        /* The WIM XPRESS flag selects XPRESS-Huffman, not plain LZ77. */
+        return WIM_CODEC_XPRESS_HUFFMAN;
     case WIM_HEADER_FLAG_COMPRESS_LZX:
         return WIM_CODEC_LZX;
     case WIM_HEADER_FLAG_COMPRESS_LZMS:

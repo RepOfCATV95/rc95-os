@@ -6,7 +6,7 @@
  * COPYRIGHT:   Copyright 2017-2018 Hermes Belusca-Maito
  */
 
-// TODO: Add support for NT 6.x family! (detection + BCD manipulation).
+/* NT 6.x Boot Manager stores use the binary BCD registry hive. */
 
 /* INCLUDES *****************************************************************/
 
@@ -15,6 +15,10 @@
 #include "bldrsup.h"
 #include "filesup.h"
 #include "inicache.h"
+#include "rc95bcd.h"
+#include "rc95bcddevice.h"
+
+#include <string.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -88,9 +92,33 @@ typedef struct _BOOT_STORE_INI_CONTEXT
 typedef struct _BOOT_STORE_BCDREG_CONTEXT
 {
     BOOT_STORE_CONTEXT Header;
-    ULONG PlaceHolder;
+    HANDLE PartitionDirectoryHandle;
+    CHAR StorePath[MAX_PATH];
+    WCHAR DefaultGuid[39];
+    PUCHAR Image;
+    PUCHAR Scratch;
+    PUCHAR VerifyBuffer;
+    SIZE_T ImageSize;
+    SIZE_T BufferCapacity;
+    RC95BCD_HIVE Hive;
+    RC95LDR_FILESYSTEM FileSystem;
+    RC95LDR_VOLUME Volume;
+    BOOLEAN Dirty;
 } BOOT_STORE_BCDREG_CONTEXT, *PBOOT_STORE_BCDREG_CONTEXT;
 
+
+static NTSTATUS
+OpenBcdBootLoaderStore(
+    _Out_ PVOID* Handle,
+    _In_ HANDLE PartitionDirectoryHandle,
+    _In_ BOOT_STORE_TYPE Type,
+    _In_ BOOT_STORE_OPENMODE OpenMode,
+    _In_ BOOT_STORE_ACCESS Access);
+static NTSTATUS CloseBcdBootLoaderStore(_In_ PVOID Handle);
+static NTSTATUS BcdEnumerateBootEntries(
+    IN PVOID Handle,
+    IN PENUM_BOOT_ENTRIES_ROUTINE EnumBootEntriesRoutine,
+    IN PVOID Parameter OPTIONAL);
 
 static NTSTATUS
 OpenIniBootLoaderStore(
@@ -125,10 +153,10 @@ NTOS_BOOT_LOADER_FILES NtosBootLoaders[] =
 {
     {FreeLdr, L"freeldr.sys\0" L"rosload.exe\0", L"freeldr.ini",
         OpenIniBootLoaderStore, CloseIniBootLoaderStore, (PENUM_BOOT_STORE_ENTRIES)FreeLdrEnumerateBootEntries},
-    {NtLdr  , L"ntldr\0" L"osloader.exe\0", L"boot.ini",
-        OpenIniBootLoaderStore, CloseIniBootLoaderStore, (PENUM_BOOT_STORE_ENTRIES)NtLdrEnumerateBootEntries  },
-//  {SetupLdr, L"setupldr\0" L"setupldr.bin\0" L"setupldr.exe\0", L"txtsetup.sif", UNIMPLEMENTED, UNIMPLEMENTED, UNIMPLEMENTED}
-//  {BootMgr , L"bootmgr", L"BCD", UNIMPLEMENTED, UNIMPLEMENTED, UNIMPLEMENTED}
+    {NtLdr, L"ntldr\0" L"osloader.exe\0", L"boot.ini",
+        OpenIniBootLoaderStore, CloseIniBootLoaderStore, (PENUM_BOOT_STORE_ENTRIES)NtLdrEnumerateBootEntries},
+    {BootMgr, L"bootmgr\0" L"EFI\\Microsoft\\Boot\\bootmgfw.efi\0", L"BCD",
+        OpenBcdBootLoaderStore, CloseBcdBootLoaderStore, BcdEnumerateBootEntries}
 };
 C_ASSERT(_countof(NtosBootLoaders) == BldrTypeMax);
 
@@ -140,7 +168,8 @@ enum BOOT_OPTION
 static const PCWSTR BootOptionNames[][2] =
 {
     {L"TimeOut", L"DefaultOS"}, // FreeLdr
-    {L"timeout", L"default"  }  // NtLdr
+    {L"timeout", L"default"  }, // NtLdr
+    {L"timeout", L"default"  }  // BootMgr
 };
 
 
@@ -158,6 +187,41 @@ FindBootStore( // By handle
 
     if (Type >= BldrTypeMax)
         return STATUS_INVALID_PARAMETER;
+
+    if (Type == BootMgr)
+    {
+        BOOLEAN HasLoader =
+            DoesFileExist(PartitionDirectoryHandle, L"bootmgr") ||
+            DoesFileExist(PartitionDirectoryHandle, L"EFI\\Microsoft\\Boot\\bootmgfw.efi");
+        PVOID BootStoreHandle = NULL;
+        BOOT_STORE_OPTIONS BootOptions;
+        NTSTATUS Status, CloseStatus;
+
+        /* A BCD filename alone is not a usable Boot Manager store. Open the
+           actual hive, validate its REGF structure, and require a readable
+           Boot Manager object before reporting that this partition is bootable. */
+        if (!HasLoader)
+            return STATUS_NOT_FOUND;
+
+        Status = OpenBcdBootLoaderStore(&BootStoreHandle,
+                                        PartitionDirectoryHandle,
+                                        BootMgr,
+                                        BS_OpenExisting,
+                                        BS_ReadAccess);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        Status = QueryBootStoreOptions(BootStoreHandle, &BootOptions);
+        CloseStatus = CloseBcdBootLoaderStore(BootStoreHandle);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (!NT_SUCCESS(CloseStatus))
+            return CloseStatus;
+
+        if (VersionNumber) *VersionNumber = 0;
+        return STATUS_SUCCESS;
+    }
+
 
     if (VersionNumber)
         *VersionNumber = 0;
@@ -760,6 +824,663 @@ OpenIniBootLoaderStore(
     return STATUS_SUCCESS;
 }
 
+static RC95LDR_STATUS
+BcdStatusFromNtStatus(NTSTATUS Status)
+{
+    if (NT_SUCCESS(Status)) return Rc95LdrSuccess;
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+        Status == STATUS_OBJECT_PATH_NOT_FOUND)
+        return Rc95LdrNotFound;
+    if (Status == STATUS_NO_MEMORY || Status == STATUS_INSUFFICIENT_RESOURCES)
+        return Rc95LdrOutOfMemory;
+    if (Status == STATUS_BUFFER_TOO_SMALL || Status == STATUS_BUFFER_OVERFLOW)
+        return Rc95LdrBufferTooSmall;
+    return Rc95LdrIoError;
+}
+
+static NTSTATUS
+BcdNtStatusFromRc95(RC95LDR_STATUS Status)
+{
+    switch (Status)
+    {
+        case Rc95LdrSuccess: return STATUS_SUCCESS;
+        case Rc95LdrNotFound: return STATUS_OBJECT_NAME_NOT_FOUND;
+        case Rc95LdrOutOfMemory: return STATUS_INSUFFICIENT_RESOURCES;
+        case Rc95LdrBufferTooSmall: return STATUS_BUFFER_TOO_SMALL;
+        case Rc95LdrInvalidParameter: return STATUS_INVALID_PARAMETER;
+        case Rc95LdrCorruptData:
+        case Rc95LdrInvalidImage: return STATUS_REGISTRY_CORRUPT;
+        case Rc95LdrUnsupported: return STATUS_NOT_SUPPORTED;
+        default: return STATUS_IO_DEVICE_ERROR;
+    }
+}
+
+static NTSTATUS
+BcdPathToUnicode(_In_ PCSTR Path, _Out_writes_(MAX_PATH) PWSTR Buffer)
+{
+    SIZE_T Index, Length;
+    if (Path == NULL || Buffer == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Length = strlen(Path);
+    if (Length == 0 || Length >= MAX_PATH)
+        return STATUS_NAME_TOO_LONG;
+    for (Index = 0; Index <= Length; ++Index)
+    {
+        if ((UCHAR)Path[Index] > 0x7f)
+            return STATUS_OBJECT_NAME_INVALID;
+        Buffer[Index] = (WCHAR)(UCHAR)Path[Index];
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+BcdOpenRelativeFile(
+    _In_ PBOOT_STORE_BCDREG_CONTEXT Store,
+    _In_ PCSTR Path,
+    _In_ ACCESS_MASK Access,
+    _In_ ULONG Disposition,
+    _Out_ PHANDLE FileHandle)
+{
+    WCHAR PathBuffer[MAX_PATH];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    IO_STATUS_BLOCK IoStatusBlock;
+    NTSTATUS Status = BcdPathToUnicode(Path, PathBuffer);
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlInitUnicodeString(&Name, PathBuffer);
+    InitializeObjectAttributes(&ObjectAttributes, &Name,
+        OBJ_CASE_INSENSITIVE, Store->PartitionDirectoryHandle, NULL);
+    Status = NtCreateFile(FileHandle, Access | SYNCHRONIZE,
+        &ObjectAttributes, &IoStatusBlock, NULL, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        Disposition, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+        NULL, 0);
+    return Status;
+}
+
+static RC95LDR_STATUS
+BcdFsOpenRead(_In_ PVOID Context, _In_ const char* Path,
+              _Out_ PVOID* Handle, _Out_ uint64_t* Size)
+{
+    PBOOT_STORE_BCDREG_CONTEXT Store = (PBOOT_STORE_BCDREG_CONTEXT)Context;
+    HANDLE FileHandle = NULL;
+    IO_STATUS_BLOCK IoStatusBlock;
+    FILE_STANDARD_INFORMATION FileInfo;
+    NTSTATUS Status;
+    if (Store == NULL || Handle == NULL || Size == NULL)
+        return Rc95LdrInvalidParameter;
+    *Handle = NULL; *Size = 0;
+    Status = BcdOpenRelativeFile(Store, Path,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_OPEN, &FileHandle);
+    if (!NT_SUCCESS(Status)) return BcdStatusFromNtStatus(Status);
+    Status = NtQueryInformationFile(FileHandle, &IoStatusBlock,
+        &FileInfo, sizeof(FileInfo), FileStandardInformation);
+    if (!NT_SUCCESS(Status) || FileInfo.EndOfFile.QuadPart < 0)
+    {
+        NtClose(FileHandle);
+        return BcdStatusFromNtStatus(NT_SUCCESS(Status) ?
+            STATUS_UNSUCCESSFUL : Status);
+    }
+    *Size = (uint64_t)FileInfo.EndOfFile.QuadPart;
+    *Handle = FileHandle;
+    return Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+BcdFsOpenWrite(_In_ PVOID Context, _In_ const char* Path, int Create,
+               _Out_ PVOID* Handle, _Out_ uint64_t* Size)
+{
+    PBOOT_STORE_BCDREG_CONTEXT Store = (PBOOT_STORE_BCDREG_CONTEXT)Context;
+    HANDLE FileHandle = NULL;
+    IO_STATUS_BLOCK IoStatusBlock;
+    FILE_STANDARD_INFORMATION FileInfo;
+    NTSTATUS Status;
+    if (Store == NULL || Handle == NULL || Size == NULL)
+        return Rc95LdrInvalidParameter;
+    *Handle = NULL; *Size = 0;
+    Status = BcdOpenRelativeFile(Store, Path,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+        FILE_WRITE_ATTRIBUTES, Create ? FILE_OPEN_IF : FILE_OPEN, &FileHandle);
+    if (!NT_SUCCESS(Status)) return BcdStatusFromNtStatus(Status);
+    Status = NtQueryInformationFile(FileHandle, &IoStatusBlock,
+        &FileInfo, sizeof(FileInfo), FileStandardInformation);
+    if (!NT_SUCCESS(Status) || FileInfo.EndOfFile.QuadPart < 0)
+    {
+        NtClose(FileHandle);
+        return BcdStatusFromNtStatus(NT_SUCCESS(Status) ?
+            STATUS_FILE_CORRUPT_ERROR : Status);
+    }
+    *Size = (uint64_t)FileInfo.EndOfFile.QuadPart;
+    *Handle = FileHandle;
+    return Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+BcdFsReadAt(_In_ PVOID Context, _In_ PVOID Handle, uint64_t Offset,
+            _Out_writes_bytes_(Length) void* Buffer, size_t Length)
+{
+    IO_STATUS_BLOCK IoStatusBlock;
+    LARGE_INTEGER ByteOffset;
+    NTSTATUS Status;
+    UNREFERENCED_PARAMETER(Context);
+    if (Handle == NULL || (Buffer == NULL && Length != 0) ||
+        Offset > MAXLONGLONG || Length > MAXULONG ||
+        Offset > (uint64_t)MAXLONGLONG - Length)
+        return Rc95LdrInvalidParameter;
+    ByteOffset.QuadPart = (LONGLONG)Offset;
+    Status = NtReadFile((HANDLE)Handle, NULL, NULL, NULL, &IoStatusBlock,
+                        Buffer, (ULONG)Length, &ByteOffset, NULL);
+    if (!NT_SUCCESS(Status)) return BcdStatusFromNtStatus(Status);
+    return (IoStatusBlock.Information == Length) ?
+        Rc95LdrSuccess : Rc95LdrIoError;
+}
+
+static RC95LDR_STATUS BcdFsResize(PVOID Context, PVOID Handle, uint64_t Size);
+
+static RC95LDR_STATUS
+BcdFsWriteAt(_In_ PVOID Context, _In_ PVOID Handle, uint64_t Offset,
+             _In_reads_bytes_(Length) const void* Buffer, size_t Length)
+{
+    IO_STATUS_BLOCK IoStatusBlock;
+    LARGE_INTEGER ByteOffset;
+    FILE_STANDARD_INFORMATION FileInfo;
+    NTSTATUS Status;
+    RC95LDR_STATUS BcdStatus;
+    UNREFERENCED_PARAMETER(Context);
+    if (Handle == NULL || (Buffer == NULL && Length != 0) ||
+        Offset > MAXLONGLONG || Length > MAXULONG ||
+        Offset > (uint64_t)MAXLONGLONG - Length)
+        return Rc95LdrInvalidParameter;
+
+    Status = NtQueryInformationFile((HANDLE)Handle, &IoStatusBlock,
+        &FileInfo, sizeof(FileInfo), FileStandardInformation);
+    if (!NT_SUCCESS(Status) || FileInfo.EndOfFile.QuadPart < 0)
+        return BcdStatusFromNtStatus(Status);
+    if (Offset > (uint64_t)FileInfo.EndOfFile.QuadPart)
+    {
+        BcdStatus = BcdFsResize(Context, Handle, Offset);
+        if (BcdStatus != Rc95LdrSuccess)
+            return BcdStatus;
+    }
+
+    ByteOffset.QuadPart = (LONGLONG)Offset;
+    Status = NtWriteFile((HANDLE)Handle, NULL, NULL, NULL, &IoStatusBlock,
+                         (PVOID)Buffer, (ULONG)Length, &ByteOffset, NULL);
+    if (!NT_SUCCESS(Status)) return BcdStatusFromNtStatus(Status);
+    return (IoStatusBlock.Information == Length) ?
+        Rc95LdrSuccess : Rc95LdrIoError;
+}
+
+static RC95LDR_STATUS
+BcdFsResize(_In_ PVOID Context, _In_ PVOID Handle, uint64_t Size)
+{
+    IO_STATUS_BLOCK IoStatusBlock;
+    FILE_STANDARD_INFORMATION FileInfo;
+    FILE_END_OF_FILE_INFORMATION EndOfFile;
+    UCHAR ZeroBuffer[4096];
+    uint64_t Offset;
+    NTSTATUS Status;
+    UNREFERENCED_PARAMETER(Context);
+    if (Handle == NULL || Size > MAXLONGLONG)
+        return Rc95LdrInvalidParameter;
+
+    Status = NtQueryInformationFile((HANDLE)Handle, &IoStatusBlock,
+        &FileInfo, sizeof(FileInfo), FileStandardInformation);
+    if (!NT_SUCCESS(Status))
+        return BcdStatusFromNtStatus(Status);
+    if (FileInfo.EndOfFile.QuadPart < 0)
+        return Rc95LdrCorruptData;
+
+    /* The RC95LDR filesystem contract requires explicit zero-fill on growth;
+       do not rely on filesystem-specific sparse/EOF extension semantics. */
+    Offset = (uint64_t)FileInfo.EndOfFile.QuadPart;
+    RtlZeroMemory(ZeroBuffer, sizeof(ZeroBuffer));
+    while (Offset < Size)
+    {
+        ULONG Chunk = (ULONG)((Size - Offset) > sizeof(ZeroBuffer) ?
+                              sizeof(ZeroBuffer) : (Size - Offset));
+        LARGE_INTEGER ByteOffset;
+        ByteOffset.QuadPart = (LONGLONG)Offset;
+        Status = NtWriteFile((HANDLE)Handle, NULL, NULL, NULL, &IoStatusBlock,
+                             ZeroBuffer, Chunk, &ByteOffset, NULL);
+        if (!NT_SUCCESS(Status))
+            return BcdStatusFromNtStatus(Status);
+        if (IoStatusBlock.Information != Chunk)
+            return Rc95LdrIoError;
+        Offset += Chunk;
+    }
+
+    EndOfFile.EndOfFile.QuadPart = (LONGLONG)Size;
+    Status = NtSetInformationFile((HANDLE)Handle, &IoStatusBlock,
+        &EndOfFile, sizeof(EndOfFile), FileEndOfFileInformation);
+    return BcdStatusFromNtStatus(Status);
+}
+
+
+static RC95LDR_STATUS
+BcdFsFlush(_In_ PVOID Context, _In_ PVOID Handle)
+{
+    IO_STATUS_BLOCK IoStatusBlock;
+    UNREFERENCED_PARAMETER(Context);
+    return BcdStatusFromNtStatus(NtFlushBuffersFile((HANDLE)Handle,
+                                                    &IoStatusBlock));
+}
+
+static void
+BcdFsClose(_In_ PVOID Context, _In_ PVOID Handle)
+{
+    UNREFERENCED_PARAMETER(Context);
+    if (Handle) NtClose((HANDLE)Handle);
+}
+
+static RC95LDR_STATUS
+BcdFsDeleteFile(_In_ PVOID Context, _In_ const char* Path)
+{
+    PBOOT_STORE_BCDREG_CONTEXT Store = (PBOOT_STORE_BCDREG_CONTEXT)Context;
+    HANDLE FileHandle = NULL;
+    IO_STATUS_BLOCK IoStatusBlock;
+    FILE_DISPOSITION_INFORMATION Disposition;
+    NTSTATUS Status;
+    Status = BcdOpenRelativeFile(Store, Path, DELETE, FILE_OPEN, &FileHandle);
+    if (!NT_SUCCESS(Status)) return BcdStatusFromNtStatus(Status);
+    Disposition.DeleteFile = TRUE;
+    Status = NtSetInformationFile(FileHandle, &IoStatusBlock,
+        &Disposition, sizeof(Disposition), FileDispositionInformation);
+    NtClose(FileHandle);
+    return BcdStatusFromNtStatus(Status);
+}
+
+static RC95LDR_STATUS
+BcdFsRenameReplace(_In_ PVOID Context, _In_ const char* Source,
+                   _In_ const char* Destination)
+{
+    PBOOT_STORE_BCDREG_CONTEXT Store = (PBOOT_STORE_BCDREG_CONTEXT)Context;
+    WCHAR DestinationBuffer[MAX_PATH];
+    UNICODE_STRING DestinationName;
+    HANDLE SourceHandle = NULL;
+    PFILE_RENAME_INFORMATION RenameInfo;
+    IO_STATUS_BLOCK IoStatusBlock;
+    SIZE_T Bytes;
+    NTSTATUS Status;
+    Status = BcdPathToUnicode(Destination, DestinationBuffer);
+    if (!NT_SUCCESS(Status)) return BcdStatusFromNtStatus(Status);
+    RtlInitUnicodeString(&DestinationName, DestinationBuffer);
+    Bytes = FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) +
+            DestinationName.Length;
+    RenameInfo = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY, Bytes);
+    if (RenameInfo == NULL) return Rc95LdrOutOfMemory;
+    Status = BcdOpenRelativeFile(Store, Source,
+        DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, &SourceHandle);
+    if (NT_SUCCESS(Status))
+    {
+        RenameInfo->ReplaceIfExists = TRUE;
+        RenameInfo->RootDirectory = Store->PartitionDirectoryHandle;
+        RenameInfo->FileNameLength = DestinationName.Length;
+        RtlCopyMemory(RenameInfo->FileName, DestinationName.Buffer,
+                      DestinationName.Length);
+        Status = NtSetInformationFile(SourceHandle, &IoStatusBlock,
+            RenameInfo, (ULONG)Bytes, FileRenameInformation);
+        NtClose(SourceHandle);
+    }
+    RtlFreeHeap(ProcessHeap, 0, RenameInfo);
+    return BcdStatusFromNtStatus(Status);
+}
+
+static NTSTATUS
+OpenBcdBootLoaderStore(
+    _Out_ PVOID* Handle,
+    _In_ HANDLE PartitionDirectoryHandle,
+    _In_ BOOT_STORE_TYPE Type,
+    _In_ BOOT_STORE_OPENMODE OpenMode,
+    _In_ BOOT_STORE_ACCESS Access)
+{
+    static const CHAR Paths[][MAX_PATH] =
+    {
+        "Boot\\BCD",
+        "EFI\\Microsoft\\Boot\\BCD"
+    };
+    PBOOT_STORE_BCDREG_CONTEXT Store;
+    HANDLE FileHandle = NULL;
+    uint64_t FileSize = 0;
+    ULONG Index;
+    NTSTATUS Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    RC95LDR_STATUS BcdStatus;
+
+    if (Handle == NULL || PartitionDirectoryHandle == NULL || Type != BootMgr)
+        return STATUS_INVALID_PARAMETER;
+    *Handle = NULL;
+    if (OpenMode != BS_CheckExisting && OpenMode != BS_OpenExisting &&
+        OpenMode != BS_OpenAlways)
+        return STATUS_NOT_SUPPORTED;
+
+    Store = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY, sizeof(*Store));
+    if (Store == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = NtDuplicateObject(NtCurrentProcess(), PartitionDirectoryHandle,
+        NtCurrentProcess(), &Store->PartitionDirectoryHandle, 0, 0,
+        DUPLICATE_SAME_ACCESS);
+    if (!NT_SUCCESS(Status)) goto Failure;
+
+    Store->Header.Type = BootMgr;
+    Store->Header.ReadOnly = !(Access & BS_WriteAccess);
+    Store->FileSystem.FileSystemContext = Store;
+    Store->FileSystem.OpenRead = BcdFsOpenRead;
+    Store->FileSystem.ReadAt = BcdFsReadAt;
+    Store->FileSystem.Close = BcdFsClose;
+    Store->FileSystem.DeleteFile = BcdFsDeleteFile;
+    Store->FileSystem.OpenWrite = BcdFsOpenWrite;
+    Store->FileSystem.WriteAt = BcdFsWriteAt;
+    Store->FileSystem.Resize = BcdFsResize;
+    Store->FileSystem.Flush = BcdFsFlush;
+    Store->FileSystem.RenameReplace = BcdFsRenameReplace;
+    Store->Volume.BlockDevice = NULL;
+    Store->Volume.FileSystem = &Store->FileSystem;
+
+    for (Index = 0; Index < RTL_NUMBER_OF(Paths); ++Index)
+    {
+        BcdStatus = BcdFsOpenRead(Store, Paths[Index], &FileHandle, &FileSize);
+        if (BcdStatus == Rc95LdrSuccess)
+        {
+            RtlStringCchCopyA(Store->StorePath, RTL_NUMBER_OF(Store->StorePath),
+                              Paths[Index]);
+            break;
+        }
+        if (BcdStatus != Rc95LdrNotFound)
+        {
+            Status = BcdNtStatusFromRc95(BcdStatus);
+            goto Failure;
+        }
+    }
+    if (FileHandle == NULL)
+    {
+        Status = STATUS_OBJECT_NAME_NOT_FOUND;
+        goto Failure;
+    }
+    if (FileSize < RC95BCD_HIVE_HEADER_SIZE ||
+        FileSize > 16u * 1024u * 1024u ||
+        FileSize > (uint64_t)((SIZE_T)-1 - 0x100000u))
+    {
+        Status = STATUS_BUFFER_TOO_SMALL;
+        goto Failure;
+    }
+    Store->ImageSize = (SIZE_T)FileSize;
+    Store->BufferCapacity = Store->ImageSize + 0x100000u;
+    Store->Image = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY,
+                                   Store->BufferCapacity);
+    Store->Scratch = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY,
+                                     Store->BufferCapacity);
+    Store->VerifyBuffer = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY,
+                                          Store->BufferCapacity);
+    if (!Store->Image || !Store->Scratch || !Store->VerifyBuffer)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Failure;
+    }
+    BcdStatus = BcdFsReadAt(Store, FileHandle, 0, Store->Image,
+                            Store->ImageSize);
+    BcdFsClose(Store, FileHandle);
+    FileHandle = NULL;
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = BcdNtStatusFromRc95(BcdStatus);
+        goto Failure;
+    }
+    BcdStatus = Rc95BcdOpenHive(Store->Image, Store->ImageSize, &Store->Hive);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = BcdNtStatusFromRc95(BcdStatus);
+        goto Failure;
+    }
+    *Handle = Store;
+    return STATUS_SUCCESS;
+
+Failure:
+    if (FileHandle) BcdFsClose(Store, FileHandle);
+    if (Store->Image) RtlFreeHeap(ProcessHeap, 0, Store->Image);
+    if (Store->Scratch) RtlFreeHeap(ProcessHeap, 0, Store->Scratch);
+    if (Store->VerifyBuffer) RtlFreeHeap(ProcessHeap, 0, Store->VerifyBuffer);
+    if (Store->PartitionDirectoryHandle)
+        NtClose(Store->PartitionDirectoryHandle);
+    RtlFreeHeap(ProcessHeap, 0, Store);
+    return Status;
+}
+
+static NTSTATUS
+CloseBcdBootLoaderStore(_In_ PVOID Handle)
+{
+    PBOOT_STORE_BCDREG_CONTEXT Store = (PBOOT_STORE_BCDREG_CONTEXT)Handle;
+    NTSTATUS Status = STATUS_SUCCESS;
+    RC95LDR_STATUS BcdStatus;
+
+    if (Store == NULL) return STATUS_INVALID_PARAMETER;
+    if (Store->Dirty && !Store->Header.ReadOnly)
+    {
+        BcdStatus = Rc95BcdCommitToVolume(&Store->Volume, Store->StorePath,
+            Store->Image, Store->ImageSize, Store->VerifyBuffer,
+            Store->BufferCapacity);
+        Status = BcdNtStatusFromRc95(BcdStatus);
+    }
+    if (Store->PartitionDirectoryHandle)
+        NtClose(Store->PartitionDirectoryHandle);
+    if (Store->Image) RtlFreeHeap(ProcessHeap, 0, Store->Image);
+    if (Store->Scratch) RtlFreeHeap(ProcessHeap, 0, Store->Scratch);
+    if (Store->VerifyBuffer) RtlFreeHeap(ProcessHeap, 0, Store->VerifyBuffer);
+    RtlFreeHeap(ProcessHeap, 0, Store);
+    return Status;
+}
+
+
+static NTSTATUS
+BcdGetStringElement(
+    _In_ const RC95BCD_HIVE* Hive,
+    _In_ ULONG ObjectCell,
+    _In_ ULONG ElementId,
+    _Out_ PCWSTR* StringValue,
+    _In_ BOOLEAN Required)
+{
+    RC95BCD_VALUE Value;
+    RC95BCD_ELEMENT_VIEW Element;
+    RC95LDR_STATUS Status;
+
+    *StringValue = NULL;
+    Status = Rc95BcdFindElement(Hive, ObjectCell, ElementId, &Value);
+    if (Status == Rc95LdrNotFound && !Required)
+        return STATUS_SUCCESS;
+    if (Status != Rc95LdrSuccess)
+        return STATUS_REGISTRY_CORRUPT;
+    Status = Rc95BcdDecodeElement(ElementId, &Value, &Element);
+    if (Status != Rc95LdrSuccess || Element.Kind != Rc95BcdElementString)
+        return STATUS_REGISTRY_CORRUPT;
+    *StringValue = (PCWSTR)Element.StringData;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+BcdFormatGuid(
+    _In_reads_bytes_(16) const UCHAR GuidBytes[16],
+    _Out_writes_(39) CHAR GuidText[39],
+    _Out_writes_(39) WCHAR GuidWide[39])
+{
+    RC95BCD_GUID Guid;
+    ULONG Index;
+    RC95LDR_STATUS Status = Rc95BcdReadGuid(GuidBytes, 16, &Guid);
+    if (Status != Rc95LdrSuccess)
+        return STATUS_REGISTRY_CORRUPT;
+    Status = (NTSTATUS)RtlStringCchPrintfA(
+        GuidText, 39, "{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+        Guid.Data1, Guid.Data2, Guid.Data3,
+        Guid.Data4[0], Guid.Data4[1], Guid.Data4[2], Guid.Data4[3],
+        Guid.Data4[4], Guid.Data4[5], Guid.Data4[6], Guid.Data4[7]);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    for (Index = 0; Index < 39; ++Index)
+        GuidWide[Index] = (WCHAR)(UCHAR)GuidText[Index];
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+BcdEnumerateOneEntry(
+    _In_ PBOOT_STORE_BCDREG_CONTEXT BootStore,
+    _In_reads_bytes_(16) const UCHAR GuidBytes[16],
+    _In_ PENUM_BOOT_ENTRIES_ROUTINE EnumBootEntriesRoutine,
+    _In_opt_ PVOID Parameter)
+{
+    union
+    {
+        ULONGLONG Alignment;
+        UCHAR Buffer[FIELD_OFFSET(BOOT_STORE_ENTRY, OsOptions) +
+                     sizeof(BCD_NTOS_OPTIONS)];
+    } EntryStorage;
+    PBOOT_STORE_ENTRY Entry = (PBOOT_STORE_ENTRY)EntryStorage.Buffer;
+    PBCD_NTOS_OPTIONS Options = (PBCD_NTOS_OPTIONS)Entry->OsOptions;
+    CHAR GuidText[39];
+    WCHAR GuidWide[39];
+    PCWSTR FriendlyName, ApplicationPath, SystemRoot, LoadOptions;
+    RC95BCD_VALUE TypeValue, ApplicationDevice, OsDevice;
+    RC95BCD_ELEMENT_VIEW DeviceElement;
+    uint32_t ObjectCell, DescriptionCell;
+    ULONG TypeCode;
+    NTSTATUS Status;
+    RC95LDR_STATUS BcdStatus;
+
+    Status = BcdFormatGuid(GuidBytes, GuidText, GuidWide);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    BcdStatus = Rc95BcdFindObject(&BootStore->Hive, GuidText, &ObjectCell);
+    if (BcdStatus != Rc95LdrSuccess)
+        return STATUS_REGISTRY_CORRUPT;
+    BcdStatus = Rc95BcdFindSubKey(&BootStore->Hive, ObjectCell,
+                                  "Description", &DescriptionCell);
+    if (BcdStatus == Rc95LdrSuccess)
+        BcdStatus = Rc95BcdFindValue(&BootStore->Hive, DescriptionCell,
+                                     "Type", &TypeValue);
+    if (BcdStatus != Rc95LdrSuccess || TypeValue.Type != 4u ||
+        TypeValue.Length != sizeof(ULONG))
+        return STATUS_REGISTRY_CORRUPT;
+    TypeCode = Rc95LdrReadU32(TypeValue.Data);
+    if (TypeCode != 0x10200003u)
+        return STATUS_SUCCESS; /* Other BCD application types are not OS entries. */
+
+    BcdStatus = Rc95BcdFindElement(&BootStore->Hive, ObjectCell,
+                                   0x11000001u, &ApplicationDevice);
+    if (BcdStatus == Rc95LdrSuccess)
+        BcdStatus = Rc95BcdFindElement(&BootStore->Hive, ObjectCell,
+                                       0x21000001u, &OsDevice);
+    if (BcdStatus != Rc95LdrSuccess)
+        return STATUS_REGISTRY_CORRUPT;
+    BcdStatus = Rc95BcdDecodeElement(0x11000001u, &ApplicationDevice,
+                                     &DeviceElement);
+    if (BcdStatus != Rc95LdrSuccess ||
+        DeviceElement.Kind != Rc95BcdElementDevice)
+        return STATUS_REGISTRY_CORRUPT;
+    BcdStatus = Rc95BcdDecodeElement(0x21000001u, &OsDevice,
+                                     &DeviceElement);
+    if (BcdStatus != Rc95LdrSuccess ||
+        DeviceElement.Kind != Rc95BcdElementDevice)
+        return STATUS_REGISTRY_CORRUPT;
+
+    Status = BcdGetStringElement(&BootStore->Hive, ObjectCell,
+                                 0x12000004u, &FriendlyName, FALSE);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdGetStringElement(&BootStore->Hive, ObjectCell,
+                                 0x12000002u, &ApplicationPath, TRUE);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdGetStringElement(&BootStore->Hive, ObjectCell,
+                                 0x22000002u, &SystemRoot, TRUE);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdGetStringElement(&BootStore->Hive, ObjectCell,
+                                 0x12000030u, &LoadOptions, FALSE);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    RtlZeroMemory(&EntryStorage, sizeof(EntryStorage));
+    Entry->Version = BootMgr;
+    Entry->BootEntryKey = MAKESTRKEY(GuidWide);
+    Entry->FriendlyName = FriendlyName ? FriendlyName : L"Windows";
+    Entry->BootFilePath = ApplicationPath;
+    Entry->OsOptionsLength = sizeof(*Options);
+    RtlCopyMemory(Options->Signature, BCD_NTOS_OPTIONS_SIGNATURE,
+                  sizeof(Options->Signature));
+    RtlCopyMemory(Options->ObjectGuid, GuidText, sizeof(Options->ObjectGuid));
+    Options->ApplicationDevice = ApplicationDevice.Data;
+    Options->ApplicationDeviceLength = ApplicationDevice.Length;
+    Options->OsDevice = OsDevice.Data;
+    Options->OsDeviceLength = OsDevice.Length;
+    Options->ApplicationPath = ApplicationPath;
+    Options->SystemRoot = SystemRoot;
+    Options->OsLoadOptions = LoadOptions;
+
+    return EnumBootEntriesRoutine(BootMgr, Entry, Parameter);
+}
+
+static NTSTATUS
+BcdEnumerateBootEntries(
+    IN PVOID Handle,
+    IN PENUM_BOOT_ENTRIES_ROUTINE EnumBootEntriesRoutine,
+    IN PVOID Parameter OPTIONAL)
+{
+    PBOOT_STORE_BCDREG_CONTEXT BootStore =
+        (PBOOT_STORE_BCDREG_CONTEXT)Handle;
+    static const CHAR BootManagerGuid[] =
+        "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+    RC95BCD_VALUE DefaultValue, OrderValue;
+    RC95BCD_ELEMENT_VIEW DefaultElement, OrderElement;
+    uint32_t BootManagerCell;
+    ULONG Index, Prior;
+    NTSTATUS Status;
+    RC95LDR_STATUS BcdStatus;
+    BOOLEAN HasDefault = FALSE;
+
+    if (BootStore == NULL || EnumBootEntriesRoutine == NULL)
+        return STATUS_INVALID_PARAMETER;
+    BcdStatus = Rc95BcdFindObject(&BootStore->Hive, BootManagerGuid,
+                                 &BootManagerCell);
+    if (BcdStatus != Rc95LdrSuccess)
+        return STATUS_REGISTRY_CORRUPT;
+
+    BcdStatus = Rc95BcdFindElement(&BootStore->Hive, BootManagerCell,
+                                   0x23000003u, &DefaultValue);
+    if (BcdStatus == Rc95LdrSuccess)
+    {
+        BcdStatus = Rc95BcdDecodeElement(0x23000003u, &DefaultValue,
+                                         &DefaultElement);
+        if (BcdStatus != Rc95LdrSuccess ||
+            DefaultElement.Kind != Rc95BcdElementObject)
+            return STATUS_REGISTRY_CORRUPT;
+        HasDefault = TRUE;
+    }
+    else if (BcdStatus != Rc95LdrNotFound)
+        return STATUS_REGISTRY_CORRUPT;
+
+    BcdStatus = Rc95BcdFindElement(&BootStore->Hive, BootManagerCell,
+                                   0x24000001u, &OrderValue);
+    if (BcdStatus == Rc95LdrSuccess)
+    {
+        BcdStatus = Rc95BcdDecodeElement(0x24000001u, &OrderValue,
+                                         &OrderElement);
+        if (BcdStatus != Rc95LdrSuccess ||
+            OrderElement.Kind != Rc95BcdElementObjectList)
+            return STATUS_REGISTRY_CORRUPT;
+        for (Index = 0; Index < OrderElement.ItemCount; ++Index)
+        {
+            const UCHAR *Guid = OrderElement.Items + Index * 16u;
+            for (Prior = 0; Prior < Index; ++Prior)
+                if (RtlCompareMemory(OrderElement.Items + Prior * 16u,
+                                    Guid, 16u) == 16u)
+                    return STATUS_REGISTRY_CORRUPT;
+            Status = BcdEnumerateOneEntry(BootStore, Guid,
+                                          EnumBootEntriesRoutine, Parameter);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+        return STATUS_SUCCESS;
+    }
+    if (BcdStatus != Rc95LdrNotFound)
+        return STATUS_REGISTRY_CORRUPT;
+    if (HasDefault)
+        return BcdEnumerateOneEntry(BootStore, DefaultElement.Data,
+                                    EnumBootEntriesRoutine, Parameter);
+    return STATUS_SUCCESS;
+}
+
 /**
  * @brief
  * Selectively changes the attributes of a file.
@@ -900,19 +1621,22 @@ OpenBootStoreByHandle(
     _In_ BOOT_STORE_OPENMODE OpenMode,
     _In_ BOOT_STORE_ACCESS Access)
 {
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
+    /* The BCD backend opens and validates the binary hive separately. */
 
-    if (Type >= BldrTypeMax || NtosBootLoaders[Type].Type >= BldrTypeMax)
+    if (Type >= BldrTypeMax)
+        return STATUS_INVALID_PARAMETER;
+    if (Type == BootMgr)
     {
-        DPRINT1("Loader type %d is currently unsupported!\n", NtosBootLoaders[Type].Type);
-        return STATUS_NOT_SUPPORTED;
+        if ((OpenMode == BS_CreateNew || OpenMode == BS_CreateAlways ||
+             OpenMode == BS_RecreateExisting) && !(Access & BS_WriteAccess))
+            return STATUS_ACCESS_DENIED;
+        if (OpenMode != BS_CheckExisting && !(Access & BS_ReadAccess))
+            return STATUS_ACCESS_DENIED;
+        return OpenBcdBootLoaderStore(Handle, PartitionDirectoryHandle,
+                                      Type, OpenMode, Access);
     }
+    if (NtosBootLoaders[Type].Type >= BldrTypeMax)
+        return STATUS_NOT_SUPPORTED;
 
     /*
      * Verify the access modes to perform the open actions.
@@ -948,17 +1672,11 @@ OpenBootStore_UStr(
     IO_STATUS_BLOCK IoStatusBlock;
     HANDLE PartitionDirectoryHandle;
 
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
+    /* The BCD backend opens and validates the binary hive separately. */
 
     if (Type >= BldrTypeMax || NtosBootLoaders[Type].Type >= BldrTypeMax)
     {
-        DPRINT1("Loader type %d is currently unsupported!\n", NtosBootLoaders[Type].Type);
+        DPRINT1("Loader type %d is currently unsupported!\n", Type);
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -969,7 +1687,7 @@ OpenBootStore_UStr(
                                NULL,
                                NULL);
     Status = NtOpenFile(&PartitionDirectoryHandle,
-                        FILE_LIST_DIRECTORY | FILE_ADD_FILE /* | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE*/ | SYNCHRONIZE,
+                        FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_TRAVERSE | SYNCHRONIZE,
                         &ObjectAttributes,
                         &IoStatusBlock,
                         FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -1018,19 +1736,14 @@ CloseBootStore(
     if (!BootStore)
         return STATUS_INVALID_PARAMETER;
 
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
+    /* The BCD backend opens and validates the binary hive separately. */
 
-    if (BootStore->Type >= BldrTypeMax || NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
-    {
-        DPRINT1("Loader type %d is currently unsupported!\n", NtosBootLoaders[BootStore->Type].Type);
+    if (BootStore->Type >= BldrTypeMax)
+        return STATUS_INVALID_PARAMETER;
+    if (BootStore->Type == BootMgr)
+        return CloseBcdBootLoaderStore(Handle);
+    if (NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
         return STATUS_NOT_SUPPORTED;
-    }
 
     return NtosBootLoaders[BootStore->Type].CloseBootStore(Handle /* BootStore */);
 }
@@ -1089,6 +1802,348 @@ CreateNTOSEntry(
     return STATUS_SUCCESS;
 }
 
+static int
+BcdGuidHexValue(CHAR Character)
+{
+    if (Character >= '0' && Character <= '9') return Character - '0';
+    if (Character >= 'a' && Character <= 'f') return Character - 'a' + 10;
+    if (Character >= 'A' && Character <= 'F') return Character - 'A' + 10;
+    return -1;
+}
+
+static NTSTATUS
+BcdParseGuidText(
+    _In_reads_(39) const CHAR GuidText[39],
+    _Out_writes_bytes_(16) UCHAR GuidBytes[16])
+{
+    UCHAR TextBytes[16];
+    ULONG Count = 0, Index;
+    int HighNibble = -1;
+
+    if (GuidText == NULL || GuidBytes == NULL ||
+        GuidText[0] != '{' || GuidText[37] != '}' ||
+        GuidText[38] != '\0')
+        return STATUS_INVALID_PARAMETER;
+
+    for (Index = 1; Index < 37; ++Index)
+    {
+        int Value;
+        if (Index == 9 || Index == 14 || Index == 19 || Index == 24)
+        {
+            if (GuidText[Index] != '-' || HighNibble != -1)
+                return STATUS_INVALID_PARAMETER;
+            continue;
+        }
+        Value = BcdGuidHexValue(GuidText[Index]);
+        if (Value < 0)
+            return STATUS_INVALID_PARAMETER;
+        if (HighNibble < 0)
+            HighNibble = Value;
+        else
+        {
+            if (Count >= RTL_NUMBER_OF(TextBytes))
+                return STATUS_INVALID_PARAMETER;
+            TextBytes[Count++] = (UCHAR)((HighNibble << 4) | Value);
+            HighNibble = -1;
+        }
+    }
+    if (Count != RTL_NUMBER_OF(TextBytes) || HighNibble != -1)
+        return STATUS_INVALID_PARAMETER;
+
+    GuidBytes[0] = TextBytes[3];
+    GuidBytes[1] = TextBytes[2];
+    GuidBytes[2] = TextBytes[1];
+    GuidBytes[3] = TextBytes[0];
+    GuidBytes[4] = TextBytes[5];
+    GuidBytes[5] = TextBytes[4];
+    GuidBytes[6] = TextBytes[7];
+    GuidBytes[7] = TextBytes[6];
+    RtlCopyMemory(GuidBytes + 8, TextBytes + 8, 8);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+BcdGetUtf16Length(
+    _In_ PCWSTR String,
+    _In_ size_t MaximumCharacters,
+    _Out_ size_t *ByteLength)
+{
+    size_t Characters;
+    NTSTATUS Status;
+    if (String == NULL || ByteLength == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Status = RtlStringCchLengthW(String, MaximumCharacters, &Characters);
+    if (!NT_SUCCESS(Status))
+        return STATUS_NAME_TOO_LONG;
+    if (Characters >= MAXULONG / sizeof(WCHAR))
+        return STATUS_NAME_TOO_LONG;
+    *ByteLength = (Characters + 1u) * sizeof(WCHAR);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+BcdValidateElementPayload(
+    _In_ ULONG ElementId,
+    _In_ ULONG RegistryType,
+    _In_reads_bytes_(Length) const void* Data,
+    _In_ ULONG Length)
+{
+    RC95BCD_VALUE Value;
+    RC95BCD_ELEMENT_VIEW Element;
+    RC95LDR_STATUS Status;
+    Value.Data = (const uint8_t*)Data;
+    Value.Length = Length;
+    Value.Type = RegistryType;
+    Value.KeyCell = 0;
+    Value.ValueCell = 0;
+    Status = Rc95BcdDecodeElement(ElementId, &Value, &Element);
+    return BcdNtStatusFromRc95(Status);
+}
+
+static NTSTATUS
+BcdValidatePartitionDevicePayload(
+    _In_ ULONG ElementId,
+    _In_reads_bytes_(Length) const UCHAR* Data,
+    _In_ ULONG Length)
+{
+    RC95BCD_VALUE Value;
+    RC95BCD_ELEMENT_VIEW Element;
+    RC95BCD_PARTITION_DEVICE Device;
+    RC95LDR_STATUS BcdStatus;
+    Value.Data = Data;
+    Value.Length = Length;
+    Value.Type = 3u;
+    Value.KeyCell = 0;
+    Value.ValueCell = 0;
+    BcdStatus = Rc95BcdDecodeElement(ElementId, &Value, &Element);
+    if (BcdStatus == Rc95LdrSuccess)
+        BcdStatus = Rc95BcdDecodePartitionDevice(&Element, &Device);
+    return BcdNtStatusFromRc95(BcdStatus);
+}
+
+static NTSTATUS
+BcdAddBootStoreEntry(
+    _Inout_ PBOOT_STORE_BCDREG_CONTEXT Store,
+    _In_ PBOOT_STORE_ENTRY BootEntry)
+{
+    static const CHAR BootManagerGuid[] =
+        "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+    PBCD_NTOS_OPTIONS Options;
+    RC95BCD_HIVE Hive;
+    RC95BCD_KEY_INFO Root;
+    RC95BCD_VALUE TypeValue;
+    RC95LDR_STATUS BcdStatus;
+    NTSTATUS Status;
+    uint32_t ObjectsCell, ObjectCell, DescriptionCell, BootManagerCell;
+    size_t OriginalSize, NewSize;
+    size_t FriendlyNameLength, ApplicationPathLength;
+    size_t SystemRootLength, LoadOptionsLength;
+    PCWSTR EffectiveLoadOptions;
+    ULONG TypeCode;
+    UCHAR ObjectGuidBytes[16];
+
+    if (Store == NULL || BootEntry == NULL ||
+        BootEntry->Version != BootMgr ||
+        BootEntry->OsOptionsLength < sizeof(BCD_NTOS_OPTIONS) ||
+        BootEntry->FriendlyName == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (Store->Header.ReadOnly)
+        return STATUS_ACCESS_DENIED;
+
+    Options = (PBCD_NTOS_OPTIONS)BootEntry->OsOptions;
+    if (RtlCompareMemory(Options->Signature, BCD_NTOS_OPTIONS_SIGNATURE,
+                         sizeof(Options->Signature)) != sizeof(Options->Signature) ||
+        Options->ObjectGuid[38] != '\0' ||
+        Options->ApplicationDevice == NULL ||
+        Options->OsDevice == NULL ||
+        Options->ApplicationPath == NULL ||
+        Options->SystemRoot == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Status = BcdParseGuidText(Options->ObjectGuid, ObjectGuidBytes);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = BcdGetUtf16Length(BootEntry->FriendlyName, MAX_PATH,
+                                &FriendlyNameLength);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdGetUtf16Length(Options->ApplicationPath, MAX_PATH,
+                               &ApplicationPathLength);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdGetUtf16Length(Options->SystemRoot, MAX_PATH,
+                               &SystemRootLength);
+    if (!NT_SUCCESS(Status)) return Status;
+    EffectiveLoadOptions = Options->OsLoadOptions ?
+                            Options->OsLoadOptions : L"";
+    Status = BcdGetUtf16Length(EffectiveLoadOptions, 2048,
+                               &LoadOptionsLength);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    Status = BcdValidatePartitionDevicePayload(0x11000001u,
+        Options->ApplicationDevice, Options->ApplicationDeviceLength);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdValidatePartitionDevicePayload(0x21000001u,
+        Options->OsDevice, Options->OsDeviceLength);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdValidateElementPayload(0x12000002u, 3u,
+        Options->ApplicationPath, (ULONG)ApplicationPathLength);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdValidateElementPayload(0x22000002u, 3u,
+        Options->SystemRoot, (ULONG)SystemRootLength);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdValidateElementPayload(0x12000030u, 3u,
+        EffectiveLoadOptions, (ULONG)LoadOptionsLength);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = BcdValidateElementPayload(0x12000004u, 3u,
+        BootEntry->FriendlyName, (ULONG)FriendlyNameLength);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    OriginalSize = Store->ImageSize;
+    RtlCopyMemory(Store->VerifyBuffer, Store->Image, OriginalSize);
+
+    /* Reserve one additional HBIN in the candidate image before creating
+       keys and values. Every subsequent mutation still uses its own
+       transactional scratch copy. */
+    BcdStatus = Rc95BcdGrowHiveBins(Store->Image, Store->BufferCapacity,
+        Store->Scratch, Store->BufferCapacity, 0x10000u, &NewSize);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = BcdNtStatusFromRc95(BcdStatus);
+        goto Rollback;
+    }
+    Store->ImageSize = NewSize;
+    BcdStatus = Rc95BcdOpenHive(Store->Image, Store->ImageSize, &Hive);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = BcdNtStatusFromRc95(BcdStatus);
+        goto Rollback;
+    }
+    BcdStatus = Rc95BcdGetRootKey(&Hive, &Root);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = STATUS_REGISTRY_CORRUPT;
+        goto Rollback;
+    }
+    BcdStatus = Rc95BcdFindSubKey(&Hive, Root.Cell, "Objects", &ObjectsCell);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = STATUS_REGISTRY_CORRUPT;
+        goto Rollback;
+    }
+
+    BcdStatus = Rc95BcdFindObject(&Hive, Options->ObjectGuid, &ObjectCell);
+    if (BcdStatus == Rc95LdrNotFound)
+    {
+        BcdStatus = Rc95BcdCreateWindowsLoaderObject(
+            Store->Image, Store->ImageSize, Store->Scratch,
+            Store->BufferCapacity, ObjectsCell, Options->ObjectGuid,
+            Options->ApplicationDevice, Options->ApplicationDeviceLength,
+            Options->OsDevice, Options->OsDeviceLength,
+            Options->ApplicationPath, (ULONG)ApplicationPathLength,
+            Options->SystemRoot, (ULONG)SystemRootLength,
+            EffectiveLoadOptions, (ULONG)LoadOptionsLength, &ObjectCell);
+        if (BcdStatus != Rc95LdrSuccess)
+        {
+            Status = BcdNtStatusFromRc95(BcdStatus);
+            goto Rollback;
+        }
+    }
+    else if (BcdStatus == Rc95LdrSuccess)
+    {
+        BcdStatus = Rc95BcdOpenHive(Store->Image, Store->ImageSize, &Hive);
+        if (BcdStatus != Rc95LdrSuccess)
+        {
+            Status = BcdNtStatusFromRc95(BcdStatus);
+            goto Rollback;
+        }
+        BcdStatus = Rc95BcdFindSubKey(&Hive, ObjectCell, "Description",
+                                      &DescriptionCell);
+        if (BcdStatus == Rc95LdrSuccess)
+            BcdStatus = Rc95BcdFindValue(&Hive, DescriptionCell, "Type",
+                                         &TypeValue);
+        if (BcdStatus != Rc95LdrSuccess || TypeValue.Type != 4u ||
+            TypeValue.Length != sizeof(ULONG))
+        {
+            Status = STATUS_OBJECT_TYPE_MISMATCH;
+            goto Rollback;
+        }
+        TypeCode = Rc95LdrReadU32(TypeValue.Data);
+        if (TypeCode != 0x10200003u)
+        {
+            Status = STATUS_OBJECT_TYPE_MISMATCH;
+            goto Rollback;
+        }
+
+        BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
+            Store->Scratch, Store->BufferCapacity, ObjectCell, 0x11000001u,
+            Options->ApplicationDevice, Options->ApplicationDeviceLength);
+        if (BcdStatus == Rc95LdrSuccess)
+            BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
+                Store->Scratch, Store->BufferCapacity, ObjectCell, 0x21000001u,
+                Options->OsDevice, Options->OsDeviceLength);
+        if (BcdStatus == Rc95LdrSuccess)
+            BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
+                Store->Scratch, Store->BufferCapacity, ObjectCell, 0x12000002u,
+                Options->ApplicationPath, (ULONG)ApplicationPathLength);
+        if (BcdStatus == Rc95LdrSuccess)
+            BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
+                Store->Scratch, Store->BufferCapacity, ObjectCell, 0x22000002u,
+                Options->SystemRoot, (ULONG)SystemRootLength);
+        if (BcdStatus == Rc95LdrSuccess)
+            BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
+                Store->Scratch, Store->BufferCapacity, ObjectCell, 0x12000030u,
+                EffectiveLoadOptions, (ULONG)LoadOptionsLength);
+        if (BcdStatus != Rc95LdrSuccess)
+        {
+            Status = BcdNtStatusFromRc95(BcdStatus);
+            goto Rollback;
+        }
+    }
+    else
+    {
+        Status = BcdNtStatusFromRc95(BcdStatus);
+        goto Rollback;
+    }
+
+    BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
+        Store->Scratch, Store->BufferCapacity, ObjectCell, 0x12000004u,
+        BootEntry->FriendlyName, (ULONG)FriendlyNameLength);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = BcdNtStatusFromRc95(BcdStatus);
+        goto Rollback;
+    }
+
+    BcdStatus = Rc95BcdOpenHive(Store->Image, Store->ImageSize, &Hive);
+    if (BcdStatus == Rc95LdrSuccess)
+        BcdStatus = Rc95BcdFindObject(&Hive, BootManagerGuid, &BootManagerCell);
+    if (BcdStatus == Rc95LdrSuccess)
+        BcdStatus = Rc95BcdSetBootManagerSelection(Store->Image,
+            Store->ImageSize, Store->Scratch, Store->BufferCapacity,
+            BootManagerCell, ObjectGuidBytes);
+    if (BcdStatus == Rc95LdrSuccess)
+        BcdStatus = Rc95BcdValidateHiveBins(Store->Image, Store->ImageSize);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = BcdNtStatusFromRc95(BcdStatus);
+        goto Rollback;
+    }
+
+    BcdStatus = Rc95BcdOpenHive(Store->Image, Store->ImageSize, &Store->Hive);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = BcdNtStatusFromRc95(BcdStatus);
+        goto Rollback;
+    }
+    Store->Dirty = TRUE;
+    return STATUS_SUCCESS;
+
+Rollback:
+    RtlCopyMemory(Store->Image, Store->VerifyBuffer, OriginalSize);
+    Store->ImageSize = OriginalSize;
+    (void)Rc95BcdOpenHive(Store->Image, Store->ImageSize, &Store->Hive);
+    return Status;
+}
+
 NTSTATUS
 AddBootStoreEntry(
     IN PVOID Handle,
@@ -1100,13 +2155,7 @@ AddBootStoreEntry(
     if (!BootStore || !BootEntry)
         return STATUS_INVALID_PARAMETER;
 
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
+    /* The BCD backend opens and validates the binary hive separately. */
 
     //
     // FIXME!!
@@ -1114,6 +2163,9 @@ AddBootStoreEntry(
 
     // if (BootStore->Type >= BldrTypeMax || NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
 
+    if (BootStore->Type == BootMgr)
+        return BcdAddBootStoreEntry((PBOOT_STORE_BCDREG_CONTEXT)BootStore,
+                                    BootEntry);
     if (BootStore->Type == FreeLdr)
     {
         if (BootEntry->Version != FreeLdr)
@@ -1197,13 +2249,7 @@ DeleteBootStoreEntry(
     if (!BootStore)
         return STATUS_INVALID_PARAMETER;
 
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
+    /* The BCD backend opens and validates the binary hive separately. */
 
     //
     // FIXME!!
@@ -1212,7 +2258,7 @@ DeleteBootStoreEntry(
     // if (BootStore->Type >= BldrTypeMax || NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
     if (BootStore->Type != FreeLdr)
     {
-        DPRINT1("Loader type %d is currently unsupported!\n", NtosBootLoaders[BootStore->Type].Type);
+        DPRINT1("Loader type %d is currently unsupported!\n", BootStore->Type);
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -1231,22 +2277,20 @@ ModifyBootStoreEntry(
     if (!BootStore || !BootEntry)
         return STATUS_INVALID_PARAMETER;
 
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
+    /* The BCD backend opens and validates the binary hive separately. */
 
     //
     // FIXME!!
     //
 
     // if (BootStore->Type >= BldrTypeMax || NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
+    if (BootStore->Type == BootMgr)
+        return BcdAddBootStoreEntry((PBOOT_STORE_BCDREG_CONTEXT)BootStore,
+                                    BootEntry);
+
     if (BootStore->Type != FreeLdr)
     {
-        DPRINT1("Loader type %d is currently unsupported!\n", NtosBootLoaders[BootStore->Type].Type);
+        DPRINT1("Loader type %d is currently unsupported!\n", BootStore->Type);
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -1266,13 +2310,7 @@ QueryBootStoreEntry(
     if (!BootStore)
         return STATUS_INVALID_PARAMETER;
 
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
+    /* The BCD backend opens and validates the binary hive separately. */
 
     //
     // FIXME!!
@@ -1281,7 +2319,7 @@ QueryBootStoreEntry(
     // if (BootStore->Type >= BldrTypeMax || NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
     if (BootStore->Type != FreeLdr)
     {
-        DPRINT1("Loader type %d is currently unsupported!\n", NtosBootLoaders[BootStore->Type].Type);
+        DPRINT1("Loader type %d is currently unsupported!\n", BootStore->Type);
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -1297,57 +2335,78 @@ QueryBootStoreOptions(
 /* , IN PULONG BootOptionsLength */ )
 {
     PBOOT_STORE_CONTEXT BootStore = (PBOOT_STORE_CONTEXT)Handle;
-    PCWSTR TimeoutStr;
-
-    if (!BootStore || !BootOptions)
+    if (BootStore == NULL || BootOptions == NULL)
         return STATUS_INVALID_PARAMETER;
-
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
-
-    //
-    // FIXME!!
-    //
-
-    // if (BootStore->Type >= BldrTypeMax || NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
-    if (BootStore->Type != FreeLdr && BootStore->Type != NtLdr)
-    {
-        DPRINT1("Loader type %d is currently unsupported!\n", BootStore->Type);
-        return STATUS_NOT_SUPPORTED;
-    }
 
     BootOptions->Timeout = 0;
     BootOptions->CurrentBootEntryKey = 0;
     BootOptions->NextBootEntryKey = 0;
 
-    if (IniGetKey(((PBOOT_STORE_INI_CONTEXT)BootStore)->OptionsIniSection,
-                  BootOptionNames[BootStore->Type][BO_TimeOut],
-                  &TimeoutStr) && TimeoutStr)
+    if (BootStore->Type == BootMgr)
     {
-        BootOptions->Timeout = _wtoi(TimeoutStr);
+        PBOOT_STORE_BCDREG_CONTEXT BcdStore =
+            (PBOOT_STORE_BCDREG_CONTEXT)BootStore;
+        static const CHAR BootManagerGuid[] =
+            "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+        RC95BCD_VALUE Value;
+        RC95BCD_ELEMENT_VIEW Element;
+        uint32_t BootManagerCell;
+        RC95LDR_STATUS BcdStatus;
+
+        BcdStatus = Rc95BcdFindObject(&BcdStore->Hive, BootManagerGuid,
+                                      &BootManagerCell);
+        if (BcdStatus != Rc95LdrSuccess)
+            return STATUS_REGISTRY_CORRUPT;
+
+        BcdStatus = Rc95BcdFindElement(&BcdStore->Hive, BootManagerCell,
+                                       0x25000004u, &Value);
+        if (BcdStatus == Rc95LdrSuccess)
+        {
+            BcdStatus = Rc95BcdDecodeElement(0x25000004u, &Value, &Element);
+            if (BcdStatus != Rc95LdrSuccess ||
+                Element.Kind != Rc95BcdElementInteger ||
+                Element.IntegerValue > MAXULONG)
+                return STATUS_REGISTRY_CORRUPT;
+            BootOptions->Timeout = (ULONG)Element.IntegerValue;
+        }
+        else if (BcdStatus != Rc95LdrNotFound)
+            return STATUS_REGISTRY_CORRUPT;
+
+        BcdStatus = Rc95BcdFindElement(&BcdStore->Hive, BootManagerCell,
+                                       0x23000003u, &Value);
+        if (BcdStatus == Rc95LdrSuccess)
+        {
+            BcdStatus = Rc95BcdDecodeElement(0x23000003u, &Value, &Element);
+            if (BcdStatus != Rc95LdrSuccess ||
+                Element.Kind != Rc95BcdElementObject)
+                return STATUS_REGISTRY_CORRUPT;
+            {
+                CHAR GuidText[39];
+                NTSTATUS Status = BcdFormatGuid(Value.Data, GuidText,
+                                                BcdStore->DefaultGuid);
+                if (!NT_SUCCESS(Status)) return Status;
+            }
+            BootOptions->NextBootEntryKey =
+                MAKESTRKEY(BcdStore->DefaultGuid);
+        }
+        else if (BcdStatus != Rc95LdrNotFound)
+            return STATUS_REGISTRY_CORRUPT;
+        return STATUS_SUCCESS;
     }
 
-    IniGetKey(((PBOOT_STORE_INI_CONTEXT)BootStore)->OptionsIniSection,
-              BootOptionNames[BootStore->Type][BO_DefaultOS],
-              (PCWSTR*)&BootOptions->NextBootEntryKey);
+    if (BootStore->Type != FreeLdr && BootStore->Type != NtLdr)
+        return STATUS_NOT_SUPPORTED;
 
-    /*
-     * NOTE: BootOptions->CurrentBootEntryKey is an informative field only.
-     * It indicates which boot entry has been selected for starting the
-     * current OS instance. Such information is NOT stored in the INI file,
-     * but has to be determined via other means. On UEFI the 'BootCurrent'
-     * environment variable does that. Otherwise, one could heuristically
-     * determine it by comparing the boot path and options of each entry
-     * with those used by the current OS instance.
-     * Since we currently do not need this information (and it can be costly
-     * to determine), BootOptions->CurrentBootEntryKey is not evaluated.
-     */
-
+    {
+        PCWSTR TimeoutStr;
+        if (IniGetKey(((PBOOT_STORE_INI_CONTEXT)BootStore)->OptionsIniSection,
+                      BootOptionNames[BootStore->Type][BO_TimeOut],
+                      &TimeoutStr) && TimeoutStr)
+            BootOptions->Timeout = _wtoi(TimeoutStr);
+        IniGetKey(((PBOOT_STORE_INI_CONTEXT)BootStore)->OptionsIniSection,
+                  BootOptionNames[BootStore->Type][BO_DefaultOS],
+                  (PCWSTR*)&BootOptions->NextBootEntryKey);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1358,39 +2417,145 @@ SetBootStoreOptions(
     IN ULONG FieldsToChange)
 {
     PBOOT_STORE_CONTEXT BootStore = (PBOOT_STORE_CONTEXT)Handle;
-
-    if (!BootStore || !BootOptions)
+    if (BootStore == NULL || BootOptions == NULL)
         return STATUS_INVALID_PARAMETER;
 
-    /*
-     * NOTE: Currently we open & map the loader configuration file without
-     * further tests. It's OK as long as we only deal with FreeLdr's freeldr.ini
-     * and NTLDR's boot.ini files. But as soon as we'll implement support for
-     * BOOTMGR detection, the "configuration file" will be the BCD registry
-     * hive and then, we'll have instead to mount the hive & open it.
-     */
-
-    //
-    // FIXME!!
-    //
-
-    // if (BootStore->Type >= BldrTypeMax || NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
-    if (BootStore->Type != FreeLdr && BootStore->Type != NtLdr)
+    if (BootStore->Type == BootMgr)
     {
-        DPRINT1("Loader type %d is currently unsupported!\n", NtosBootLoaders[BootStore->Type].Type);
-        return STATUS_NOT_SUPPORTED;
+        PBOOT_STORE_BCDREG_CONTEXT BcdStore =
+            (PBOOT_STORE_BCDREG_CONTEXT)BootStore;
+        static const CHAR BootManagerGuid[] =
+            "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+        UCHAR GuidBytes[16];
+        UCHAR TimeoutBytes[8];
+        CHAR GuidText[39];
+        PCWSTR GuidWide;
+        size_t GuidCharacters;
+        uint32_t BootManagerCell, LoaderCell, LoaderDescriptionCell;
+        ULONG Index;
+        RC95BCD_VALUE LoaderTypeValue;
+        size_t OriginalSize, NewSize;
+        RC95BCD_HIVE Hive;
+        RC95LDR_STATUS BcdStatus;
+        NTSTATUS Status = STATUS_SUCCESS;
+        uint64_t TimeoutValue = BootOptions->Timeout;
+
+        if (BcdStore->Header.ReadOnly)
+            return STATUS_ACCESS_DENIED;
+        if ((FieldsToChange & BOOT_OPTIONS_NEXT_BOOTENTRY_KEY) != 0)
+        {
+            GuidWide = (PCWSTR)BootOptions->NextBootEntryKey;
+            if (GuidWide == NULL)
+                return STATUS_INVALID_PARAMETER;
+            Status = RtlStringCchLengthW(GuidWide, 39, &GuidCharacters);
+            if (!NT_SUCCESS(Status) || GuidCharacters != 38)
+                return STATUS_INVALID_PARAMETER;
+            for (Index = 0; Index < 38; ++Index)
+            {
+                if (GuidWide[Index] > 0x7f)
+                    return STATUS_INVALID_PARAMETER;
+                GuidText[Index] = (CHAR)GuidWide[Index];
+            }
+            GuidText[38] = '\0';
+            Status = BcdParseGuidText(GuidText, GuidBytes);
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+
+        if (FieldsToChange & ~(BOOT_OPTIONS_TIMEOUT |
+                               BOOT_OPTIONS_NEXT_BOOTENTRY_KEY))
+            return STATUS_INVALID_PARAMETER;
+        OriginalSize = BcdStore->ImageSize;
+        RtlCopyMemory(BcdStore->VerifyBuffer, BcdStore->Image, OriginalSize);
+        if (FieldsToChange != 0)
+        {
+            BcdStatus = Rc95BcdGrowHiveBins(BcdStore->Image,
+                BcdStore->BufferCapacity, BcdStore->Scratch,
+                BcdStore->BufferCapacity, 0x10000u, &NewSize);
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStore->ImageSize = NewSize;
+            else
+                Status = BcdNtStatusFromRc95(BcdStatus);
+        }
+        if (NT_SUCCESS(Status) && (FieldsToChange & BOOT_OPTIONS_TIMEOUT))
+        {
+            for (Index = 0; Index < sizeof(TimeoutBytes); ++Index)
+                TimeoutBytes[Index] = (UCHAR)(TimeoutValue >> (Index * 8));
+            BcdStatus = Rc95BcdOpenHive(BcdStore->Image,
+                BcdStore->ImageSize, &Hive);
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStatus = Rc95BcdFindObject(&Hive, BootManagerGuid,
+                                               &BootManagerCell);
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStatus = Rc95BcdUpsertElement(BcdStore->Image,
+                    BcdStore->ImageSize, BcdStore->Scratch,
+                    BcdStore->BufferCapacity, BootManagerCell, 0x25000004u,
+                    TimeoutBytes, sizeof(TimeoutBytes));
+            if (BcdStatus != Rc95LdrSuccess)
+                Status = BcdNtStatusFromRc95(BcdStatus);
+        }
+        if (NT_SUCCESS(Status) &&
+            (FieldsToChange & BOOT_OPTIONS_NEXT_BOOTENTRY_KEY))
+        {
+            BcdStatus = Rc95BcdOpenHive(BcdStore->Image,
+                BcdStore->ImageSize, &Hive);
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStatus = Rc95BcdFindObject(&Hive, BootManagerGuid,
+                                               &BootManagerCell);
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStatus = Rc95BcdFindObject(&Hive, GuidText, &LoaderCell);
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStatus = Rc95BcdFindSubKey(&Hive, LoaderCell,
+                    "Description", &LoaderDescriptionCell);
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStatus = Rc95BcdFindValue(&Hive, LoaderDescriptionCell,
+                    "Type", &LoaderTypeValue);
+            if (BcdStatus == Rc95LdrSuccess &&
+                (LoaderTypeValue.Type != 4u ||
+                 LoaderTypeValue.Length != sizeof(ULONG) ||
+                 Rc95LdrReadU32(LoaderTypeValue.Data) != 0x10200003u))
+                BcdStatus = Rc95LdrCorruptData;
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStatus = Rc95BcdSetBootManagerSelection(
+                    BcdStore->Image, BcdStore->ImageSize,
+                    BcdStore->Scratch, BcdStore->BufferCapacity,
+                    BootManagerCell, GuidBytes);
+            if (BcdStatus != Rc95LdrSuccess)
+                Status = BcdNtStatusFromRc95(BcdStatus);
+        }
+        if (NT_SUCCESS(Status))
+        {
+            BcdStatus = Rc95BcdValidateHiveBins(BcdStore->Image,
+                                                BcdStore->ImageSize);
+            if (BcdStatus == Rc95LdrSuccess)
+                BcdStatus = Rc95BcdOpenHive(BcdStore->Image,
+                    BcdStore->ImageSize, &BcdStore->Hive);
+            if (BcdStatus != Rc95LdrSuccess)
+                Status = BcdNtStatusFromRc95(BcdStatus);
+        }
+        if (!NT_SUCCESS(Status))
+        {
+            RtlCopyMemory(BcdStore->Image, BcdStore->VerifyBuffer,
+                          OriginalSize);
+            BcdStore->ImageSize = OriginalSize;
+            (void)Rc95BcdOpenHive(BcdStore->Image, OriginalSize,
+                                  &BcdStore->Hive);
+            return Status;
+        }
+        if (FieldsToChange != 0)
+            BcdStore->Dirty = TRUE;
+        return STATUS_SUCCESS;
     }
 
-    // if (BootOptions->Length < sizeof(*BootOptions))
-    //     return STATUS_INVALID_PARAMETER;
+    if (BootStore->Type != FreeLdr && BootStore->Type != NtLdr)
+        return STATUS_NOT_SUPPORTED;
 
     if (FieldsToChange & BOOT_OPTIONS_TIMEOUT)
     {
         WCHAR TimeoutStr[15];
-        RtlStringCchPrintfW(TimeoutStr, ARRAYSIZE(TimeoutStr), L"%d", BootOptions->Timeout);
+        RtlStringCchPrintfW(TimeoutStr, ARRAYSIZE(TimeoutStr), L"%d",
+                            BootOptions->Timeout);
         IniAddKey(((PBOOT_STORE_INI_CONTEXT)BootStore)->OptionsIniSection,
-                  BootOptionNames[BootStore->Type][BO_TimeOut],
-                  TimeoutStr);
+                  BootOptionNames[BootStore->Type][BO_TimeOut], TimeoutStr);
     }
     if (FieldsToChange & BOOT_OPTIONS_NEXT_BOOTENTRY_KEY)
     {
@@ -1398,7 +2563,6 @@ SetBootStoreOptions(
                   BootOptionNames[BootStore->Type][BO_DefaultOS],
                   (PCWSTR)BootOptions->NextBootEntryKey);
     }
-
     return STATUS_SUCCESS;
 }
 
@@ -1712,9 +2876,8 @@ EnumerateBootStoreEntries(
 
     if (BootStore->Type >= BldrTypeMax || NtosBootLoaders[BootStore->Type].Type >= BldrTypeMax)
     {
-        DPRINT1("Loader type %d is currently unsupported!\n", NtosBootLoaders[BootStore->Type].Type);
-        /**/return STATUS_SUCCESS;/**/
-        // return STATUS_INVALID_PARAMETER;
+        DPRINT1("Loader type %d is currently unsupported!\n", BootStore->Type);
+        return STATUS_NOT_SUPPORTED;
     }
 
     return NtosBootLoaders[BootStore->Type].EnumBootStoreEntries(
