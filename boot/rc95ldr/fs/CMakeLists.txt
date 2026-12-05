@@ -42,6 +42,13 @@ if(NOT TARGET libwim)
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../sdk/lib/libwim
                      ${CMAKE_CURRENT_BINARY_DIR}/libwim)
 endif()
+# libwim includes psdk headers (minwindef.h -> winnt.h) that the XDK target
+# generates into the build tree. The SDK's own libwim consumer runs late enough
+# to see them, but the boot tree adds libwim early, so make the ordering
+# explicit instead of relying on incidental sibling build order.
+if(TARGET xdk)
+    add_dependencies(libwim xdk)
+endif()
 add_library(rc95ldr_fs_wim STATIC wim_provider.c wimboot_store.c)
 target_include_directories(rc95ldr_fs_wim PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include

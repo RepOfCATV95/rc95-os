@@ -186,9 +186,13 @@ def check_abi_assertion_parity(gas_adapter: pathlib.Path,
         result = {}
         for name, expression in matches:
             # GAS and MASM spell the same conditional operators differently.
-            normalized = re.sub(r"\s+", "", expression.upper())
+            # Rewrite whole-word operators before stripping whitespace, or the
+            # space-separated MASM forms (NE 32 / OR) fuse into the next token
+            # and never match.
+            normalized = expression.upper()
             normalized = re.sub(r"\bNE\b", "!=", normalized)
             normalized = re.sub(r"\bOR\b", "||", normalized)
+            normalized = re.sub(r"\s+", "", normalized)
             result[name.upper()] = normalized
         return result
 
@@ -202,19 +206,24 @@ def check_abi_assertion_parity(gas_adapter: pathlib.Path,
         if gas_assertions[name] != masm_assertions[name]:
             fail(f"GAS/MASM ABI assertion expression differs for {name}")
 
-    required_expressions = {
-        "RC95LDR_BIOS_AMD64_ADAPTER_XMM_OFF_XMM6": "0!=0",
-        "RC95LDR_BIOS_AMD64_ADAPTER_XMM_OFF_XMM10": "64!=64",
-        "RC95LDR_BIOS_AMD64_ADAPTER_XMM_OFF_XMM14": "128!=128",
-        "RC95LDR_BIOS_AMD64_ADAPTER_SYSV_CALL_RESERVE": "8!=8||40!=40",
-        "RC95LDR_BIOS_AMD64_ADAPTER_WIN64_CALL_RESERVE": "8!=8||40!=40",
-        "RC95LDR_BIOS_AMD64_ADAPTER_FRAME_OFF_RFLAGS": "296!=296",
-        "RC95LDR_BIOS_AMD64_ADAPTER_BASIC_RAX_OFFSET": "112!=112",
+    # Assertion lines group several operands with OR, so validate the exact
+    # name/value pairs anywhere in the normalized assertion set instead of
+    # assuming one assertion per line.
+    joined_assertions = "||".join(
+        f"{name}{expression}" for name, expression in gas_assertions.items())
+    required_pairs = {
+        "RC95LDR_BIOS_AMD64_ADAPTER_XMM_OFF_XMM6": "0",
+        "RC95LDR_BIOS_AMD64_ADAPTER_XMM_OFF_XMM10": "64",
+        "RC95LDR_BIOS_AMD64_ADAPTER_XMM_OFF_XMM14": "128",
+        "RC95LDR_BIOS_AMD64_ADAPTER_SYSV_CALL_RESERVE": "8",
+        "RC95LDR_BIOS_AMD64_ADAPTER_WIN64_CALL_RESERVE": "40",
+        "RC95LDR_BIOS_AMD64_ADAPTER_FRAME_OFF_RFLAGS": "296",
+        "RC95LDR_BIOS_AMD64_ADAPTER_BASIC_RAX_OFFSET": "112",
     }
-    for name, expected in required_expressions.items():
-        if gas_assertions.get(name) != expected:
-            fail(f"required ABI assertion {name} has unexpected expression "
-                 f"{gas_assertions.get(name)!r}; expected {expected!r}")
+    for name, expected_value in required_pairs.items():
+        if f"{name}!={expected_value}" not in joined_assertions:
+            fail(f"required ABI assertion {name} is missing the pinned "
+                 f"value {expected_value}")
 
 
 
@@ -342,9 +351,9 @@ def check_rejects_mutations(gas_path: pathlib.Path, masm_path: pathlib.Path,
         for adapter_path in (gas_adapter, masm_adapter):
             source = adapter_path.read_text(encoding="utf-8")
             for register in gpr_names:
-                replacement = "r14" if register != "r14" else "r15"
-                before = f"rc95ldr_bios_amd64_gpr_{register} * 8"
-                after = f"rc95ldr_bios_amd64_gpr_{replacement} * 8"
+                replacement = "R14" if register != "r14" else "R15"
+                before = f"RC95LDR_BIOS_AMD64_GPR_{register.upper()} * 8"
+                after = f"RC95LDR_BIOS_AMD64_GPR_{replacement} * 8"
                 if source.count(before) != 1:
                     fail(f"self-test fixture missing unique {register.upper()} slot in {adapter_path}")
                 mutated_path = pathlib.Path(directory) / f"gpr-slot-mutation-{mutation_index}.asm"

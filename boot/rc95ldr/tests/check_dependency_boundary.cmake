@@ -15,7 +15,17 @@ file(GLOB_RECURSE _rc95ldr_files LIST_DIRECTORIES FALSE
     "${RC95LDR_SOURCE_DIR}/CMakeLists.txt")
 
 set(_violations "")
+get_filename_component(_checker_self
+    "${CMAKE_CURRENT_LIST_DIR}/check_dependency_boundary.cmake" REALPATH)
 foreach(_file IN LISTS _rc95ldr_files)
+    # This checker contains the forbidden patterns as regular expressions; do
+    # not report its own source as a dependency violation. The test passes
+    # RC95LDR_SOURCE_DIR with unresolved ".." components, so compare
+    # canonical paths instead of the literal glob results.
+    get_filename_component(_real_file "${_file}" REALPATH)
+    if(_real_file STREQUAL "${_checker_self}")
+        continue()
+    endif()
     file(READ "${_file}" _contents)
 
     if(_contents MATCHES "#[ \t]*include[ \t]*[<\"]freeldr\\.h[>\"]")

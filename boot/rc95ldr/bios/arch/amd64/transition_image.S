@@ -1,7 +1,9 @@
 ; RC95LDR AMD64 RT64 transition image (MASM/ML64).
 ; Fail-closed format/bootstrap artifact only; no CPU mode switch is present.
-#include "../../include/rc95ldrbiosamd64abi.h"
+; asm.inc must come first: it defines HEX() for the MASM dialect, which the
+; shared ABI header relies on for hexadecimal constants.
 #include <asm.inc>
+#include "../../include/rc95ldrbiosamd64abi.h"
 
 IMAGE SEGMENT ALIGN(16) 'CODE'
 PUBLIC Rc95LdrBiosAmd64TransitionImageStart

@@ -390,11 +390,16 @@ NTAPI
 InbvDrawText(
     _In_ PCSTR DisplayString)
 {
+    NTSTATUS Status;
+
     if (!BGFXGraphicsActive || !InbvBootDriverInstalled)
         return FALSE;
 
     /* Go into Bgfx side */
-    BgfxDrawText(10, 10, DisplayString, BV_COLOR_WHITE, BV_COLOR_BLACK, 3);
+    Status = BgfxDrawText(10, 10, DisplayString, BV_COLOR_WHITE, BV_COLOR_BLACK, 3);
+    if ( !NT_SUCCESS(Status) )
+        return FALSE;
+    return TRUE;
 }
 
 BOOLEAN
@@ -828,6 +833,9 @@ NtDrawText(
 {
     NTSTATUS Status;
     UNICODE_STRING CapturedString;
+    OEM_STRING OemString;
+    ULONG OemLength;
+    KPROCESSOR_MODE PreviousMode;
 
     if (!BGFXGraphicsActive)
     {
@@ -845,7 +853,7 @@ NtDrawText(
         return STATUS_PRIVILEGE_NOT_HELD;
 
     /* Capture the string */
-    Status = ProbeAndCaptureUnicodeString(&CapturedString, PreviousMode, Text);
+    Status = ProbeAndCaptureUnicodeString(&CapturedString, PreviousMode, DisplayString);
     if (!NT_SUCCESS(Status))
         return Status;
 

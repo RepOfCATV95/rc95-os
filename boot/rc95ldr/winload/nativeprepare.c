@@ -1,9 +1,6 @@
 #include "rc95ldrnativeprepare.h"
 #include <string.h>
 #include <stdio.h>
-#ifdef _BLDR_
-#include "rc95ldrcmboot.h"
-#endif
 
 static int
 Rc95LdrContainsOptionInsensitive(const char *Text,size_t Length,const char *Option)
@@ -309,9 +306,7 @@ RC95LDR_STATUS Rc95LdrPrepareNativeLoaderBlock(
     const RC95LDR_NATIVE_PREPARE_REQUEST *request,
     RC95LDR_NATIVE_PREPARE_RESULT *result)
 {
-#ifndef _BLDR_
     RC95LDR_SYSTEM_HIVE hive;
-#endif
     RC95LDR_NATIVE_LOADER_INPUT input;
     RC95LDR_RC95_LOADER_INPUT rc95BlockInput;
     RC95LDR_LOADED_MODULE modules[RC95LDR_MODULE_MAX];
@@ -368,11 +363,9 @@ RC95LDR_STATUS Rc95LdrPrepareNativeLoaderBlock(
     if(request->BaseInput->ModuleCount>RC95LDR_MODULE_MAX||
        (request->BaseInput->ModuleCount&&!request->BaseInput->Modules))
         return Rc95LdrInvalidParameter;
-#ifndef _BLDR_
     memset(&hive,0,sizeof(hive));
     status=Rc95LdrOpenSystemHive(request->SystemHiveBytes,request->SystemHiveSize,&hive);
     if(status!=Rc95LdrSuccess)return ReportNativePrepareFailure(request,result,"opening and validating the SYSTEM registry hive",status);
-#endif
     if(request->BaseInput->ModuleCount)
         memcpy(modules,request->BaseInput->Modules,
             request->BaseInput->ModuleCount*sizeof(modules[0]));
@@ -452,12 +445,7 @@ RC95LDR_STATUS Rc95LdrPrepareNativeLoaderBlock(
     memset(&state,0,sizeof(state));state.Request=request;
     state.Modules=modules;state.BaseCount=request->BaseInput->ModuleCount;
      state.RegistryPaths=result->DriverRegistryPaths;
-#ifdef _BLDR_
-    status=Rc95LdrCmEnumerateBootDrivers(request->SystemHiveBytes,
-        request->SystemHiveSize,LoadHiveDriver,&state);
-#else
     status=Rc95LdrHiveEnumerateBootDrivers(&hive,LoadHiveDriver,&state);
-#endif
     if(status!=Rc95LdrSuccess)return ReportNativePrepareFailure(request,result,"enumerating and loading SYSTEM-hive boot-start drivers",status);
     status=LoadI386MultiprocessorHalDriver(&state);
     if(status!=Rc95LdrSuccess)return ReportNativePrepareFailure(request,result,"adding the architecture-specific multiprocessor HAL driver",status);

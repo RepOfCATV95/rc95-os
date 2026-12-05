@@ -346,21 +346,20 @@ path resolution, ordinary `$DATA` stream reads, and full boot-volume file
 access are outstanding. The host suite includes dedicated geometry, runlist,
 record, MFT-volume, and index-root tests.
 
-This is an extraction of portable components, not yet a standalone
-bootable replacement image. The BIOS and UEFI entry points, production
-firmware protocol callbacks, NTFS volume implementation, and some
-winload/Configuration Manager integration remain in the FreeLoader/rosload
-build. Those files are retained intentionally until the independent entry
-and native NTFS path can complete an end-to-end Windows boot. Do not remove
-the compatibility bridge based solely on the new library boundaries.
+This is a standalone component tree with host regression coverage, not yet a
+firmware-qualified bootable replacement image. The native BIOS and UEFI entry
+points, platform providers, filesystem mounts, and WINLOAD orchestration are
+implemented as RC95LDR-owned components; the remaining work is linking the
+final per-architecture executable and image targets and running end-to-end
+firmware boot qualification. Do not remove the legacy FreeLoader build from the
+product until those targets are linked and boot-tested.
 
-The production winload sources are now compiled once into the explicit
-`rc95ldr_winload_freeldr` compatibility library with `_BLDR_` enabled. The
-`rosload` and `uefildr` source lists no longer inject each winload source
-individually; they link this library and retain only the
-`cmbootadapter.c`/platform shims that still require FreeLoader's heap and
-Configuration Manager services. The standalone `rc95ldr_winload_policy`
-remains the host-testable, FreeLoader-independent policy build.
+The production winload sources are compiled into the standalone
+`rc95ldr_winload_policy` library, which is host-testable and FreeLoader
+independent. Boot-start driver discovery uses RC95LDR's own validated SYSTEM
+hive parser (`Rc95LdrHiveEnumerateBootDrivers`) rather than FreeLoader's
+Configuration Manager shim, so the portable policy has no FreeLoader heap,
+hive, or ARC dependency.
 \n\n## WINLOAD startup coordinator (in progress)\n\nThe shared WINLOAD policy now has a startup coordinator in\n`winload/entry.c`. Separate BIOS and UEFI policy-facing shims validate the\nfirmware identity and call that coordinator. The coordinator initializes the\nboot context, asks the firmware boot manager to construct a versioned\n`RC95LDR_WINLOAD_REQUEST`, invokes the common image/native-preparation\npolicy, and releases request-owned resources on every return path.\n\nThe shims are currently static-library components, not standalone executable\nimages. A real BIOS loader entry/transition and a UEFI PE/COFF `EfiMain` are\nstill required, as are concrete BIOS and UEFI implementations of file access,\npage allocation/free, memory-map translation, native preparation, console,\nand final architecture handoff. The UEFI adapter must perform a fresh memory\nmap acquisition and retry `ExitBootServices` on a changed map key without\nallocating or printing between the successful map acquisition and exit. BIOS\nmust provide equivalent ownership and reservation guarantees without calling\nFreeLoader APIs. Do not remove ROSLOAD/UEFILDR or describe either shim as a\nbootable WINLOAD binary until those implementations are linked and boot-tested.\n
 
 ## Independent BIOS platform backend (initial implementation)

@@ -168,7 +168,7 @@ if(ARCH STREQUAL "amd64" AND MSVC)
     # This object is deliberately not invoked: the MSVC flat-image packaging
     # path remains separate work, and the transition entry is still fail-stop.
     add_asm_files(rc95ldr_bios_transition_image_amd64_asm
-        arch/amd64/transition_image.asm)
+        arch/amd64/transition_image.S)
     target_sources(rc95ldr_bios_platform PRIVATE
         ${rc95ldr_bios_module_transfer_amd64_asm}
         ${rc95ldr_bios_transition_adapter_amd64_asm}

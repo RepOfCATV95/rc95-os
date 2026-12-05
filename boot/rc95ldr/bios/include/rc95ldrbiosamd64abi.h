@@ -2,11 +2,17 @@
  * RC95LDR AMD64 BIOS transition ABI offsets.
  *
  * Intentionally contains only preprocessor definitions: it is included by
- * C, GNU as (.S), and the MASM-preprocessed assembly sources. Keep values
- * unsuffixed so the same tokens are accepted by both assembler dialects.
+ * C, GNU as (.S), and the MASM-preprocessed assembly sources. Hexadecimal
+ * values use HEX() so each dialect receives a token it accepts: asm.inc
+ * defines HEX() as 0##x##h for MASM and 0x##x for GNU as, while C falls back
+ * to the standard 0x##x form below.
  */
 #ifndef _RC95LDR_BIOS_AMD64_ABI_H_
 #define _RC95LDR_BIOS_AMD64_ABI_H_
+
+#ifndef HEX
+#define HEX(x) 0x##x
+#endif
 
 #define RC95LDR_BIOS_AMD64_PACKET_OFF_SIGNATURE       0
 #define RC95LDR_BIOS_AMD64_PACKET_OFF_STRUCTURE_SIZE  4
@@ -25,25 +31,25 @@
 #define RC95LDR_BIOS_AMD64_PACKET_REGISTERS_OFFSET     80
 #define RC95LDR_BIOS_AMD64_PACKET_SIZE                 120
 
-#define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_OFFSET 0x0000
-#define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_LENGTH 0x1000
-#define RC95LDR_BIOS_AMD64_ISLAND_OFFSET           0x1000
-#define RC95LDR_BIOS_AMD64_ISLAND_LENGTH           0x1000
-#define RC95LDR_BIOS_AMD64_STACK_OFFSET            0x2000
-#define RC95LDR_BIOS_AMD64_STACK_LENGTH            0x1000
-#define RC95LDR_BIOS_AMD64_DESCRIPTOR_OFFSET       0x3000
-#define RC95LDR_BIOS_AMD64_DESCRIPTOR_LENGTH       0x1000
-#define RC95LDR_BIOS_AMD64_PACKET_OFFSET           0x4000
-#define RC95LDR_BIOS_AMD64_PACKET_LENGTH           0x1000
-#define RC95LDR_BIOS_AMD64_STATE_OFFSET            0x5000
-#define RC95LDR_BIOS_AMD64_STATE_LENGTH            0x1000
-#define RC95LDR_BIOS_AMD64_WORKSPACE_LENGTH        0x8000
+#define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_OFFSET HEX(0000)
+#define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_LENGTH HEX(1000)
+#define RC95LDR_BIOS_AMD64_ISLAND_OFFSET           HEX(1000)
+#define RC95LDR_BIOS_AMD64_ISLAND_LENGTH           HEX(1000)
+#define RC95LDR_BIOS_AMD64_STACK_OFFSET            HEX(2000)
+#define RC95LDR_BIOS_AMD64_STACK_LENGTH            HEX(1000)
+#define RC95LDR_BIOS_AMD64_DESCRIPTOR_OFFSET       HEX(3000)
+#define RC95LDR_BIOS_AMD64_DESCRIPTOR_LENGTH       HEX(1000)
+#define RC95LDR_BIOS_AMD64_PACKET_OFFSET           HEX(4000)
+#define RC95LDR_BIOS_AMD64_PACKET_LENGTH           HEX(1000)
+#define RC95LDR_BIOS_AMD64_STATE_OFFSET            HEX(5000)
+#define RC95LDR_BIOS_AMD64_STATE_LENGTH            HEX(1000)
+#define RC95LDR_BIOS_AMD64_WORKSPACE_LENGTH        HEX(8000)
 
 
 /* Flat real-mode island image layout, relative to the workspace base. */
 
 /* Relocatable long-mode transition image header and relocation records. */
-#define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_SIGNATURE       0x34365452
+#define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_SIGNATURE       HEX(34365452)
 #define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_VERSION         1
 #define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_HEADER_SIZE     32
 #define RC95LDR_BIOS_AMD64_TRANSITION_IMAGE_OFF_SIGNATURE   0
@@ -147,13 +153,13 @@
 #define RC95LDR_BIOS_AMD64_GPR_R15                         15
 
 /* CPU_STATE.Flags capture-completion bitmap; zeroed state is never restorable. */
-#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_GPRS              0x00000001
-#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_CONTROL           0x00000002
-#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_MSR               0x00000004
-#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_SEGMENTS          0x00000008
-#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_TABLES             0x00000010
-#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_PLATFORM           0x00000020
-#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_REQUIRED           0x0000003F
+#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_GPRS              HEX(00000001)
+#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_CONTROL           HEX(00000002)
+#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_MSR               HEX(00000004)
+#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_SEGMENTS          HEX(00000008)
+#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_TABLES            HEX(00000010)
+#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_PLATFORM          HEX(00000020)
+#define RC95LDR_BIOS_AMD64_STATE_CAPTURE_REQUIRED          HEX(0000003F)
 
 /* Monotonic transition milestones; FAILED is terminal and non-returning. */
 #define RC95LDR_BIOS_AMD64_PHASE_PREPARED                   0
@@ -163,7 +169,7 @@
 #define RC95LDR_BIOS_AMD64_PHASE_RETURN_PROTECTED           4
 #define RC95LDR_BIOS_AMD64_PHASE_RETURN_LONG_MODE           5
 #define RC95LDR_BIOS_AMD64_PHASE_RESTORED                   6
-#define RC95LDR_BIOS_AMD64_PHASE_FAILED                     0xFFFFFFFF
+#define RC95LDR_BIOS_AMD64_PHASE_FAILED                     HEX(FFFFFFFF)
 
 #define RC95LDR_BIOS_AMD64_STATE_OFF_GPR               0
 #define RC95LDR_BIOS_AMD64_STATE_OFF_RIP               128
