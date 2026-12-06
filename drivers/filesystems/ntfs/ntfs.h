@@ -144,6 +144,15 @@ typedef struct
 
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION, NTFS_VCB, *PNTFS_VCB;
 
+/* $Volume\$VOLUME_INFORMATION flags (value of NtfsInfo.Flags) */
+#define NTFS_VOLUME_IS_DIRTY            0x0001
+#define NTFS_VOLUME_RESIZE_LOG_FILE     0x0002
+#define NTFS_VOLUME_UPGRADE_ON_MOUNT    0x0004
+#define NTFS_VOLUME_MOUNTED_ON_NT4      0x0008
+#define NTFS_VOLUME_DELETE_USN_UNDERWAY 0x0010
+#define NTFS_VOLUME_REPAIR_OBJECT_ID    0x0020
+#define NTFS_VOLUME_MODIFIED_BY_CHKDSK  0x8000
+
 #define VCB_VOLUME_LOCKED       0x0001
 /* Volume dismounted: everything but raw volume access is refused */
 #define VCB_VOLUME_DISMOUNTED   0x0002

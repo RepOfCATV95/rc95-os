@@ -1,4 +1,4 @@
-add_library(ntfslib ntfslib.c bootsect.c files.c mft.c logfile.c ntfslib.h mft.h logfile.h data.h refdata.h)
+add_library(ntfslib ntfslib.c bootsect.c chkdsk.c files.c mft.c logfile.c usnjrnl.c ntfslib.h mft.h logfile.h data.h refdata.h)
 add_dependencies(ntfslib psdk)
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_compile_options(ntfslib PRIVATE -Wno-shift-overflow)

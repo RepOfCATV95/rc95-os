@@ -4,10 +4,11 @@
  * FILE:        lib/fslib/ntfslib/files.c
  * PURPOSE:     NTFS metadata builder
  *
- * Builds MFT records 0..35 into one buffer, then writes the MFT and the
+ * Builds MFT records 0..36 into one buffer, then writes the MFT and the
  * auxiliary streams ($LogFile, $AttrDef, $UpCase, $Secure:$SDS/$SDH,
  * $MFT:$BITMAP, the cluster $Bitmap, the root $I30 index, the TxF payloads).
- * Records 0..15 are the reserved system files; 24..35 are the $Extend subtree.
+ * Records 0..15 are the reserved system files; 24..35 are the $Extend subtree;
+ * record 36 is the optional $Extend\$UsnJrnl change journal.
  * Directory index entries are copied from each child's own $FILE_NAME in the
  * buffer, so the two copies always agree.
  *
@@ -53,7 +54,8 @@
 #define MREC_TXFBLF     33   /* $TxfLog/$TxfLog.blf */
 #define MREC_CONT1      34   /* $TxfLog/$TxfLogContainer...0001 */
 #define MREC_CONT2      35   /* $TxfLog/$TxfLogContainer...0002 */
-#define MREC_COUNT      36   /* records materialized in the build buffer */
+#define MREC_USNJRNL    36   /* $Extend/$UsnJrnl (only when NtfsFormatData.CreateUsnJournal) */
+#define MREC_COUNT      37   /* records materialized in the build buffer */
 
 /* File attribute (STD_INFO / FILE_NAME) flags. */
 #define FA_HIDDEN   0x0002u
@@ -195,7 +197,7 @@ MkInit(OUT MK_REC *Rec,
        IN  ULONG   RecordNumber,
        IN  USHORT  Flags)
 {
-    USHORT UsaCount = (USHORT)(MFT_RECORD_SIZE / BYTES_PER_SECTOR + 1);
+    USHORT UsaCount = (USHORT)(MFT_RECORD_SIZE / NTFS_USA_STRIDE + 1);
 
     RtlZeroMemory(Buf, MFT_RECORD_SIZE);
     Rec->Buf        = Buf;
@@ -344,7 +346,7 @@ MkFinalize(IN MK_REC *Rec)
     WR16(Buf, UsaOff, USN_VALUE);
     for (Sector = 0; Sector + 1 < UsaCount; Sector++)
     {
-        PBYTE Tail = Buf + (Sector + 1) * BYTES_PER_SECTOR - 2;
+        PBYTE Tail = Buf + (Sector + 1) * NTFS_USA_STRIDE - 2;
 
         WR16(Buf, UsaOff + (Sector + 1) * 2, RD16(Tail, 0));
         WR16(Tail, 0, USN_VALUE);
@@ -656,13 +658,13 @@ VOID
 MkIndxFixup(IN OUT PBYTE Blk,
             IN     ULONG BlkSize)
 {
-    USHORT UsaCount = (USHORT)(BlkSize / BYTES_PER_SECTOR + 1);
+    USHORT UsaCount = (USHORT)(BlkSize / NTFS_USA_STRIDE + 1);
     ULONG  Sector;
 
     WR16(Blk, 0x28, USN_VALUE);
     for (Sector = 0; Sector + 1 < UsaCount; Sector++)
     {
-        PBYTE Tail = Blk + (Sector + 1) * BYTES_PER_SECTOR - 2;
+        PBYTE Tail = Blk + (Sector + 1) * NTFS_USA_STRIDE - 2;
 
         WR16(Blk, 0x28 + (Sector + 1) * 2, RD16(Tail, 0));
         WR16(Tail, 0, USN_VALUE);
@@ -678,7 +680,7 @@ MkViewIndxBlock(OUT PBYTE                Blk,
 {
     ULONG  P;
     ULONG  Index;
-    USHORT UsaCount = (USHORT)(INDEX_RECORD_SIZE / BYTES_PER_SECTOR + 1);
+    USHORT UsaCount = (USHORT)(INDEX_RECORD_SIZE / NTFS_USA_STRIDE + 1);
 
     RtlZeroMemory(Blk, INDEX_RECORD_SIZE);
     RtlCopyMemory(Blk + 0x00, "INDX", 4);
@@ -729,7 +731,7 @@ MkRootIndxBlock(OUT PBYTE        Blk,
 {
     ULONG  P;
     ULONG  Index;
-    USHORT UsaCount = (USHORT)(INDEX_RECORD_SIZE / BYTES_PER_SECTOR + 1);
+    USHORT UsaCount = (USHORT)(INDEX_RECORD_SIZE / NTFS_USA_STRIDE + 1);
 
     RtlZeroMemory(Blk, INDEX_RECORD_SIZE);
     RtlCopyMemory(Blk + 0x00, "INDX", 4);
@@ -1015,7 +1017,7 @@ WriteMetafiles(VOID)
             }
             MkAddResident(&Rec, AttributeVolumeName, NULL, 0, 0, VName, VLen);
         }
-        /* $VOLUME_INFORMATION: version 3.1, flags 0 (the 0x80 dirty bit left clear). */
+        /* $VOLUME_INFORMATION: version 3.1, flags 0 (VOLUME_IS_DIRTY left clear). */
         RtlZeroMemory(Val, 12);
         Val[0x08] = NTFS_MAJOR_VERSION;
         Val[0x09] = NTFS_MINOR_VERSION;
@@ -1218,6 +1220,28 @@ WriteMetafiles(VOID)
         MkAddResident(&Rec, AttributeIndexRoot, L"$R", 2, 0, Val, Len);
         MkFinalize(&Rec);
 
+        /* Record 36: $UsnJrnl - the change journal. Windows creates it lazily
+         * (fsutil usn createjournal), so it is only built when requested. The
+         * attributes are ordered by name: $J (sparse, no clusters yet; the
+         * journal grows by writing past the end) then $Max. */
+        if (NtfsFormatData.CreateUsnJournal)
+        {
+            NTFS_USN_MAX UsnMax;
+
+            NtfsLibUsnBuildMax(&UsnMax, Now);   /* UsnId = creation stamp, never 0 */
+
+            MkInit(&Rec, REC_BUF(MREC_USNJRNL), MREC_USNJRNL, MFT_RECORD_IN_USE);
+            MkStdInfo(Val, FA_HIDDEN | FA_SYSTEM, Now, 0x101);
+            MkAddResident(&Rec, AttributeStandardInformation, NULL, 0, 0, Val, 72);
+            Len = MkFileName(Val, MFT_REFERENCE(MREC_EXTEND), FA_HIDDEN | FA_SYSTEM,
+                             0, 0, Now, L"$UsnJrnl", FILE_NAME_POSIX);
+            MkAddResident(&Rec, AttributeFileName, NULL, 0, RA_INDEXED, Val, Len);
+            MkAddNonResident(&Rec, AttributeData, L"$J", 2, ATTR_IS_SPARSE, Runs, 0,
+                             (ULONGLONG)-1, 0, 0, 0);
+            MkAddResident(&Rec, AttributeData, L"$Max", 4, 0, (const BYTE *)&UsnMax, sizeof(UsnMax));
+            MkFinalize(&Rec);
+        }
+
         /* Records 12..15: reserved stubs - in use, 0 hard links, short STD_INFO,
          * embedded default descriptor 0x101, empty resident unnamed $DATA. */
         for (i = 12; i <= 15; i++)
@@ -1362,8 +1386,13 @@ WriteMetafiles(VOID)
          * $Deleted < $ObjId < $Quota < $Reparse < $RmMetadata). The directory
          * bit is set in FILE_NAME but not in STD_INFO. */
         {
-            static const ULONG ExtendOrder[] =
-                { MREC_DELETED, MREC_OBJID, MREC_QUOTA, MREC_REPARSE, MREC_RMMETA };
+            /* "$USNJRNL" collates after "$RMMETADATA". */
+            ULONG ExtendOrder[6] =
+                { MREC_DELETED, MREC_OBJID, MREC_QUOTA, MREC_REPARSE, MREC_RMMETA, 0 };
+            ULONG ExtendCount = 5;
+
+            if (NtfsFormatData.CreateUsnJournal)
+                ExtendOrder[ExtendCount++] = MREC_USNJRNL;
 
             MkInit(&Rec, REC_BUF(MREC_EXTEND), MREC_EXTEND, MFT_RECORD_IN_USE | MFT_RECORD_IS_DIRECTORY);
             MkStdInfo(Val, FA_HIDDEN | FA_SYSTEM, Now, 0x101);
@@ -1371,7 +1400,7 @@ WriteMetafiles(VOID)
             Len = MkFileName(Val, MFT_REFERENCE(MREC_ROOT), FA_HIDDEN | FA_SYSTEM | FA_DIR,
                              0, 0, Now, L"$Extend", FILE_NAME_WIN32_AND_DOS);
             MkAddResident(&Rec, AttributeFileName, NULL, 0, RA_INDEXED, Val, Len);
-            Len = MkI30RootWithEntries(Val, Mft, ExtendOrder, ARR_SIZE(ExtendOrder));
+            Len = MkI30RootWithEntries(Val, Mft, ExtendOrder, ExtendCount);
             MkAddResident(&Rec, AttributeIndexRoot, L"$I30", 4, 0, Val, Len);
             MkFinalize(&Rec);
         }
@@ -1402,8 +1431,9 @@ WriteMetafiles(VOID)
 
     /* --- Emit everything to disk ---------------------------------------- */
 
-    /* Zero the whole reserved $MFT region, then lay the 36 built records over
-     * the start of it. Records 16..23 and 36+ are left zero (no FILE record). */
+    /* Zero the whole reserved $MFT region, then lay the 37 built records over
+     * the start of it. Records 16..23 and 36+ (36 unless the journal was
+     * requested) are left zero (no FILE record). */
     Status = WriteZerosToClusters(LAYOUT.MftLcn, LAYOUT.MftClusters);
     if (!NT_SUCCESS(Status)) { DPRINT1("ERROR: clear $MFT (Status %lx)\n", Status); goto done; }
 
@@ -1483,7 +1513,7 @@ WriteMetafiles(VOID)
         if (!NT_SUCCESS(Status)) { DPRINT1("ERROR: write $SDH (Status %lx)\n", Status); goto done; }
     }
 
-    /* $MFT:$BITMAP - records 0..15 and 24..35 in use. */
+    /* $MFT:$BITMAP - records 0..15 and 24..35 in use (+ 36 for $UsnJrnl). */
     {
         ULONG Size = LAYOUT.MftBitmapClusters * BYTES_PER_CLUSTER;
         PBYTE Buf = RtlAllocateHeap(RtlGetProcessHeap(), 0, Size);
@@ -1491,6 +1521,8 @@ WriteMetafiles(VOID)
         RtlZeroMemory(Buf, Size);
         Buf[0] = 0xFF; Buf[1] = 0xFF;   /* records 0..15  */
         Buf[3] = 0xFF; Buf[4] = 0x0F;   /* records 24..35 */
+        if (NtfsFormatData.CreateUsnJournal)
+            Buf[4] |= 0x10;             /* record 36 */
         Status = WriteAt(LAYOUT.MftBitmapLcn, Buf, Size);
         FREE(Buf);
         if (!NT_SUCCESS(Status)) { DPRINT1("ERROR: write $MFT:$BITMAP (Status %lx)\n", Status); goto done; }

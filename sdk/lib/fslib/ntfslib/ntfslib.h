@@ -244,6 +244,10 @@ typedef struct _NTFS_LAYOUT
 // The $SDS descriptor mirror is stored NTFS_SDS_MIRROR bytes after the primary.
 #define NTFS_SDS_MIRROR  0x40000
 
+// Upper bound on the size of the default descriptor set stored in $SDS (the real
+// set is ~0x3A0 bytes); the allocation reserves this much past the mirror offset.
+#define NTFS_SDS_MAX_CONTENT  0x1000
+
 // Shared across all ntfslib translation units. The single definition lives in
 // ntfslib.c; every other file sees it through this extern declaration.
 typedef struct _NTFS_FORMAT_DATA
@@ -255,6 +259,7 @@ typedef struct _NTFS_FORMAT_DATA
     ULONGLONG               FormatTime;   // Single timestamp stamped on every record
     ULONG                   HiddenSectors;// Partition start LBA (BPB field; the VBR needs it to boot)
     NTFS_LAYOUT             Layout;
+    BOOLEAN                 CreateUsnJournal; // Create $Extend\$UsnJrnl at format time (off by default, like Windows)
 } NTFS_FORMAT_DATA;
 
 extern NTFS_FORMAT_DATA NtfsFormatData;
@@ -490,6 +495,216 @@ typedef struct _INDEX_ENTRY_HEADER
 } INDEX_ENTRY_HEADER, *PINDEX_ENTRY_HEADER;
 
 
+/* $VOLUME_INFORMATION flags ************************************************/
+
+#define VOLUME_IS_DIRTY             0x0001
+#define VOLUME_RESIZE_LOG_FILE      0x0002
+#define VOLUME_UPGRADE_ON_MOUNT     0x0004
+#define VOLUME_MOUNTED_ON_NT4       0x0008
+#define VOLUME_DELETE_USN_UNDERWAY  0x0010
+#define VOLUME_REPAIR_OBJECT_ID     0x0020
+#define VOLUME_MODIFIED_BY_CHKDSK   0x8000
+
+
+/* $LogFile (LFS) STRUCTURES *************************************************/
+
+// Update sequence arrays always use a 512-byte stride, independent of the
+// physical sector size.
+#define NTFS_USA_STRIDE  512
+
+#define LFS_MAGIC_RSTR  0x52545352UL  // 'RSTR' restart page (little-endian)
+#define LFS_MAGIC_RCRD  0x44524352UL  // 'RCRD' log record page
+#define LFS_MAGIC_CHKD  0x444B4843UL  // 'CHKD' page rewritten by chkdsk
+
+#define LFS_DEFAULT_PAGE_SIZE        4096
+#define LFS_MIN_FILE_SIZE            (256 * 1024)
+#define LFS_RESTART_VOLUME_IS_CLEAN  0x0002
+#define LFS_NO_CLIENT                0xFFFF
+#define LFS_CLIENT_RECORD_SIZE       160
+#define LFS_RECORD_HEADER_SIZE       0x30
+#define LFS_RECORD_MULTI_PAGE        0x0001
+
+#include <pshpack1.h>
+
+typedef struct _LFS_RESTART_PAGE_HEADER
+{
+    ULONG      Magic;               // 0x00
+    USHORT     UsaOffset;           // 0x04
+    USHORT     UsaCount;            // 0x06
+    ULONGLONG  ChkdskLsn;           // 0x08
+    ULONG      SystemPageSize;      // 0x10
+    ULONG      LogPageSize;         // 0x14
+    USHORT     RestartAreaOffset;   // 0x18
+    SHORT      MinorVersion;        // 0x1A
+    SHORT      MajorVersion;        // 0x1C
+} LFS_RESTART_PAGE_HEADER, *PLFS_RESTART_PAGE_HEADER;
+
+typedef struct _LFS_RESTART_AREA
+{
+    ULONGLONG  CurrentLsn;              // 0x00
+    USHORT     LogClients;              // 0x08
+    USHORT     ClientFreeList;          // 0x0A
+    USHORT     ClientInUseList;         // 0x0C
+    USHORT     Flags;                   // 0x0E
+    ULONG      SeqNumberBits;           // 0x10
+    USHORT     RestartAreaLength;       // 0x14
+    USHORT     ClientArrayOffset;       // 0x16
+    ULONGLONG  FileSize;                // 0x18
+    ULONG      LastLsnDataLength;       // 0x20
+    USHORT     LogRecordHeaderLength;   // 0x24
+    USHORT     LogPageDataOffset;       // 0x26
+    ULONG      RestartLogOpenCount;     // 0x28
+    ULONG      Reserved;                // 0x2C
+} LFS_RESTART_AREA, *PLFS_RESTART_AREA;
+
+typedef struct _LFS_CLIENT_RECORD
+{
+    ULONGLONG  OldestLsn;           // 0x00
+    ULONGLONG  ClientRestartLsn;    // 0x08
+    USHORT     PrevClient;          // 0x10
+    USHORT     NextClient;          // 0x12
+    USHORT     SeqNumber;           // 0x14
+    BYTE       Reserved[6];         // 0x16
+    ULONG      ClientNameLength;    // 0x1C (bytes)
+    WCHAR      ClientName[64];      // 0x20
+} LFS_CLIENT_RECORD, *PLFS_CLIENT_RECORD;
+
+typedef struct _LFS_RECORD_PAGE_HEADER
+{
+    ULONG      Magic;               // 0x00
+    USHORT     UsaOffset;           // 0x04
+    USHORT     UsaCount;            // 0x06
+    ULONGLONG  LastLsnOrFileOffset; // 0x08
+    ULONG      Flags;               // 0x10
+    USHORT     PageCount;           // 0x14
+    USHORT     PagePosition;        // 0x16
+    USHORT     NextRecordOffset;    // 0x18
+    USHORT     Reserved[3];         // 0x1A
+    ULONGLONG  LastEndLsn;          // 0x20
+} LFS_RECORD_PAGE_HEADER, *PLFS_RECORD_PAGE_HEADER;
+
+typedef struct _LFS_RECORD_HEADER
+{
+    ULONGLONG  ThisLsn;             // 0x00
+    ULONGLONG  ClientPreviousLsn;   // 0x08
+    ULONGLONG  ClientUndoNextLsn;   // 0x10
+    ULONG      ClientDataLength;    // 0x18
+    USHORT     ClientSeqNumber;     // 0x1C
+    USHORT     ClientIndex;         // 0x1E
+    ULONG      RecordType;          // 0x20
+    ULONG      TransactionId;       // 0x24
+    USHORT     Flags;               // 0x28
+    USHORT     Reserved[3];         // 0x2A
+} LFS_RECORD_HEADER, *PLFS_RECORD_HEADER;
+
+#include <poppack.h>
+
+// Offset (in bytes, inside $LogFile) that an LSN refers to.
+#define LFS_LSN_TO_OFFSET(Lsn, SeqBits) \
+    ((((ULONGLONG)(Lsn)) & ((1ULL << (64 - (SeqBits))) - 1)) << 3)
+
+typedef struct _NTFS_LOG_INFO
+{
+    BOOLEAN    Uninitialized;       // Whole log is 0xFF: a driver reinitializes it on mount
+    BOOLEAN    RestartPageValid[2];
+    BOOLEAN    ChkdskTouched;       // A restart page carries the 'CHKD' signature
+    ULONG      ChosenRestartPage;   // 0/1, or 0xFFFFFFFF when none is usable
+    BOOLEAN    CleanShutdown;       // RESTART_VOLUME_IS_CLEAN is set
+    BOOLEAN    NeedsRecovery;       // Log was not shut down cleanly
+    BOOLEAN    Partial;             // Only a prefix of the log was supplied
+    ULONG      SystemPageSize;
+    ULONG      LogPageSize;
+    ULONG      SeqNumberBits;
+    ULONG      OpenCount;
+    ULONGLONG  FileSize;
+    ULONGLONG  CurrentLsn;
+    ULONGLONG  ClientRestartLsn;
+    ULONGLONG  ClientOldestLsn;
+    ULONG      RecordPages;         // Pages after the restart pages
+    ULONG      RecordPagesValid;
+    ULONG      RecordPagesBlank;    // All-0xFF (never written)
+    ULONG      RecordPagesTorn;     // Update-sequence mismatch (interrupted write)
+    ULONG      RecordPagesBad;
+    ULONG      Records;             // Log records walked
+    ULONG      RecordsBad;          // Records failing structural/LSN checks
+    ULONGLONG  HighestLsn;
+} NTFS_LOG_INFO, *PNTFS_LOG_INFO;
+
+
+/* USN JOURNAL STRUCTURES ****************************************************/
+
+#define NTFS_USN_DEFAULT_MAX_SIZE   (32ULL * 1024 * 1024)
+#define NTFS_USN_DEFAULT_ALLOC_DELTA (4ULL * 1024 * 1024)
+#define NTFS_USN_MAX_RECORD_LENGTH  0x400
+
+#include <pshpack1.h>
+
+// $Extend\$UsnJrnl:$Max
+typedef struct _NTFS_USN_MAX
+{
+    ULONGLONG  MaximumSize;
+    ULONGLONG  AllocationDelta;
+    ULONGLONG  UsnId;
+    LONGLONG   LowestValidUsn;
+} NTFS_USN_MAX, *PNTFS_USN_MAX;
+
+// $Extend\$UsnJrnl:$J record (major version 2)
+typedef struct _NTFS_USN_RECORD_V2
+{
+    ULONG      RecordLength;        // 0x00
+    USHORT     MajorVersion;        // 0x04
+    USHORT     MinorVersion;        // 0x06
+    ULONGLONG  FileReference;       // 0x08
+    ULONGLONG  ParentReference;     // 0x10
+    LONGLONG   Usn;                 // 0x18
+    LONGLONG   TimeStamp;           // 0x20
+    ULONG      Reason;              // 0x28
+    ULONG      SourceInfo;          // 0x2C
+    ULONG      SecurityId;          // 0x30
+    ULONG      FileAttributes;      // 0x34
+    USHORT     FileNameLength;      // 0x38 (bytes)
+    USHORT     FileNameOffset;      // 0x3A
+    WCHAR      FileName[1];         // 0x3C
+} NTFS_USN_RECORD_V2, *PNTFS_USN_RECORD_V2;
+
+#include <poppack.h>
+
+typedef struct _NTFS_USN_WALK_INFO
+{
+    ULONGLONG  Records;
+    ULONGLONG  BadRecords;
+    LONGLONG   FirstUsn;            // -1 until a record is seen
+    LONGLONG   LastUsn;
+    ULONG      Consumed;            // Bytes of the last buffer fully processed
+} NTFS_USN_WALK_INFO, *PNTFS_USN_WALK_INFO;
+
+
+/* BOOT SECTOR CHECK RESULTS *************************************************/
+
+typedef struct _NTFS_BOOT_INFO
+{
+    ULONG      BytesPerSector;
+    ULONG      SectorsPerCluster;
+    ULONG      ClusterBytes;
+    ULONG      MftRecordSize;
+    ULONG      IndexRecordSize;
+    ULONGLONG  SectorCount;         // Addressable sectors (backup sector sits right after)
+    ULONGLONG  ClusterCount;
+    ULONGLONG  MftLcn;
+    ULONGLONG  MftMirrLcn;
+    ULONGLONG  SerialNumber;
+} NTFS_BOOT_INFO, *PNTFS_BOOT_INFO;
+
+typedef struct _NTFS_BOOT_CHECK
+{
+    BOOLEAN         PrimaryValid;
+    BOOLEAN         BackupValid;
+    BOOLEAN         Mismatch;       // Both valid but differ (ignoring HiddenSectors)
+    BOOLEAN         Repaired;
+    NTFS_BOOT_INFO  Info;           // From whichever copy is valid (primary preferred)
+} NTFS_BOOT_CHECK, *PNTFS_BOOT_CHECK;
+
+
 /* PROTOTYPES ****************************************************************/
 
 ULONG
@@ -518,5 +733,95 @@ WriteBootSector(VOID);
 
 NTSTATUS
 WriteMetafiles(VOID);
+
+// bootsect.c
+
+NTSTATUS
+NtfsLibCheckBootSector(IN const BOOT_SECTOR *BootSector,
+                       IN ULONGLONG          VolumeBytes,
+                       OUT PNTFS_BOOT_INFO   Info);
+
+// Examines the primary boot sector and the backup in the last sector of the
+// volume. With Repair set (and a writable handle), a bad copy is rebuilt from
+// the good one.
+NTSTATUS
+NtfsLibCheckBootSectors(IN HANDLE            Disk,
+                        IN ULONGLONG         VolumeBytes,
+                        IN ULONG             BytesPerSector,
+                        IN BOOLEAN           Repair,
+                        OUT PNTFS_BOOT_CHECK Result);
+
+// logfile.c
+
+// Verifies and strips the update sequence array of a multi-sector record
+// (stride NTFS_USA_STRIDE). STATUS_DATA_ERROR means a sector tail does not
+// match the sequence number (torn write); STATUS_DISK_CORRUPT_ERROR means the
+// array itself is malformed.
+NTSTATUS
+NtfsLibFixupRead(IN OUT PBYTE Record,
+                 IN ULONG     Size);
+
+// Bumps the sequence number and protects the sector tails before a write.
+NTSTATUS
+NtfsLibFixupWrite(IN OUT PBYTE Record,
+                  IN ULONG     Size);
+
+// Parses a $LogFile image (restart pages + log record pages). Read-only.
+NTSTATUS
+NtfsLibLogParse(IN const BYTE      *Log,
+                IN ULONGLONG        Length,
+                IN ULONGLONG        FullSize,
+                OUT PNTFS_LOG_INFO  Info);
+
+// usnjrnl.c
+
+VOID
+NtfsLibUsnBuildMax(OUT PNTFS_USN_MAX Max,
+                   IN ULONGLONG      UsnId);
+
+BOOLEAN
+NtfsLibUsnMaxIsValid(IN const NTFS_USN_MAX *Max,
+                     IN LONGLONG            JournalDataSize);
+
+// Validates one record at the start of Buffer. Expected is the stream offset
+// the record must carry as its USN (or -1 to skip that check).
+NTSTATUS
+NtfsLibUsnValidateRecord(IN const BYTE *Buffer,
+                         IN ULONG       Available,
+                         IN LONGLONG    ExpectedUsn,
+                         OUT PULONG     RecordLength);
+
+// Walks Buffer (which starts at stream offset BaseUsn). Info->Consumed tells
+// the caller how far to advance; a trailing partial record is left for the
+// next call.
+VOID
+NtfsLibUsnWalk(IN const BYTE         *Buffer,
+               IN ULONG               Length,
+               IN LONGLONG            BaseUsn,
+               IN OUT PNTFS_USN_WALK_INFO Info);
+
+// Enables/disables creation of $Extend\$UsnJrnl by the next NtfsFormat().
+VOID
+NtfsLibSetUsnJournalOnFormat(IN BOOLEAN Enable);
+
+// chkdsk.c
+
+// Read-only structural verification of an NTFS volume handle (used by
+// NtfsFormat to validate its own output). Returns STATUS_SUCCESS when no
+// inconsistencies are found.
+NTSTATUS
+NtfsLibVerifyVolume(IN HANDLE    Disk,
+                    IN ULONGLONG VolumeBytes);
+
+NTSTATUS
+NtfsLibChkdsk(IN HANDLE            Disk,
+              IN ULONGLONG         VolumeBytes,
+              IN PFMIFSCALLBACK    Callback,
+              IN BOOLEAN           Fix,
+              IN BOOLEAN           Online,
+              IN BOOLEAN           CheckOnlyIfDirty,
+              IN BOOLEAN           ScanDrive,
+              IN BOOLEAN           Verbose,
+              OUT PBOOLEAN         ErrorsRemain);
 
 #endif

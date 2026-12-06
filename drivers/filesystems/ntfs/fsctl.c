@@ -398,6 +398,15 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
         NtfsInfo->MajorVersion = VolumeInfo->MajorVersion;
         NtfsInfo->MinorVersion = VolumeInfo->MinorVersion;
         NtfsInfo->Flags = VolumeInfo->Flags;
+
+        /* The flag is set while the volume is mounted for writing and cleared on a
+         * clean dismount, so seeing it here means the last session did not end cleanly
+         * (or chkdsk still has work to do). This driver does not replay $LogFile, so
+         * the metadata may be inconsistent until chkdsk has run. */
+        if (VolumeInfo->Flags & NTFS_VOLUME_IS_DIRTY)
+        {
+            DPRINT1("WARNING: NTFS volume is marked dirty (unclean shutdown); run chkdsk /f\n");
+        }
     }
 
     if (NT_SUCCESS(Status))
@@ -613,6 +622,32 @@ NtfsVerifyVolume(PDEVICE_OBJECT DeviceObject,
     UNREFERENCED_PARAMETER(Irp);
     DPRINT1("NtfsVerifyVolume() called\n");
     return STATUS_WRONG_VOLUME;
+}
+
+
+/*
+ * FUNCTION: FSCTL_IS_VOLUME_DIRTY - reports the dirty state recorded in $Volume
+ * at mount time, so tools (autochk, chkdsk) can tell whether the volume needs
+ * checking without reading the raw metadata themselves.
+ */
+static
+NTSTATUS
+NtfsIsVolumeDirty(PDEVICE_EXTENSION DeviceExt,
+                  PIRP Irp)
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    PULONG Result = (PULONG)Irp->AssociatedIrp.SystemBuffer;
+
+    if (Result == NULL ||
+        Stack->Parameters.FileSystemControl.OutputBufferLength < sizeof(ULONG))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    *Result = (DeviceExt->NtfsInfo.Flags & NTFS_VOLUME_IS_DIRTY) ? NTFS_VOLUME_IS_DIRTY : 0;
+    Irp->IoStatus.Information = sizeof(ULONG);
+
+    return STATUS_SUCCESS;
 }
 
 
@@ -1410,6 +1445,10 @@ NtfsUserFsRequest(PDEVICE_OBJECT DeviceObject,
 
         case FSCTL_GET_NTFS_VOLUME_DATA:
             Status = GetNfsVolumeData(DeviceExt, Irp);
+            break;
+
+        case FSCTL_IS_VOLUME_DIRTY:
+            Status = NtfsIsVolumeDirty(DeviceExt, Irp);
             break;
 
         case FSCTL_GET_NTFS_FILE_RECORD:

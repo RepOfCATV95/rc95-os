@@ -766,6 +766,7 @@ NtfsFindMftRecord(
     ULONG RecordOffset;
     ULONG IndexBlockSize;
     SIZE_T FileNameLen;
+    BOOLEAN IndexRootEndFound;
 
     FileNameLen = strlen(FileName);
 
@@ -793,18 +794,131 @@ NtfsFindMftRecord(
             return FALSE;
         }
 
-        NtfsReadAttribute(Volume, IndexRootCtx, 0, IndexRecord, Volume->IndexRecordSize);
+        /*
+         * $I30 INDEX_ROOT is resident. Its ValueLength, not the volume's
+         * index-record size, is the authoritative readable boundary.
+         */
+        if (IndexRootCtx->Record.IsNonResident ||
+            IndexRootCtx->Record.Length <
+                FIELD_OFFSET(NTFS_ATTR_RECORD, Resident.ValueOffset) +
+                sizeof(IndexRootCtx->Record.Resident.ValueOffset) ||
+            IndexRootCtx->Record.Resident.ValueOffset >
+                IndexRootCtx->Record.Length ||
+            IndexRootCtx->Record.Resident.ValueLength >
+                IndexRootCtx->Record.Length -
+                    IndexRootCtx->Record.Resident.ValueOffset ||
+            IndexRootCtx->Record.Resident.ValueLength <
+                sizeof(NTFS_INDEX_ROOT) ||
+            IndexRootCtx->Record.Resident.ValueLength >
+                Volume->IndexRecordSize)
+        {
+            TRACE("Invalid $I30 INDEX_ROOT attribute bounds\n");
+            NtfsReleaseAttributeContext(IndexRootCtx);
+            FrLdrTempFree(IndexRecord, TAG_NTFS_INDEX_REC);
+            FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
+            return FALSE;
+        }
+
+        if (NtfsReadAttribute(Volume, IndexRootCtx, 0, IndexRecord,
+                             IndexRootCtx->Record.Resident.ValueLength) !=
+            IndexRootCtx->Record.Resident.ValueLength)
+        {
+            TRACE("Failed to read complete $I30 INDEX_ROOT\n");
+            NtfsReleaseAttributeContext(IndexRootCtx);
+            FrLdrTempFree(IndexRecord, TAG_NTFS_INDEX_REC);
+            FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
+            return FALSE;
+        }
+
         IndexRoot = (PNTFS_INDEX_ROOT)IndexRecord;
-        IndexEntry = (PNTFS_INDEX_ENTRY)((PCHAR)&IndexRoot->IndexHeader + IndexRoot->IndexHeader.EntriesOffset);
-        /* Index root is always resident. */
-        IndexEntryEnd = (PNTFS_INDEX_ENTRY)(IndexRecord + IndexRootCtx->Record.Resident.ValueLength);
+        {
+            ULONG HeaderOffset = FIELD_OFFSET(NTFS_INDEX_ROOT, IndexHeader);
+            ULONG ValueLength = IndexRootCtx->Record.Resident.ValueLength;
+            ULONG EntriesOffset = IndexRoot->IndexHeader.EntriesOffset;
+            ULONG IndexLength = IndexRoot->IndexHeader.IndexLength;
+
+            if (IndexRoot->Type != NTFS_ATTR_TYPE_FILENAME ||
+                (IndexRoot->IndexHeader.Flags & ~NTFS_LARGE_INDEX) != 0 ||
+                EntriesOffset < sizeof(NTFS_INDEX_HEADER) ||
+                EntriesOffset > IndexLength ||
+                IndexLength > ValueLength - HeaderOffset ||
+                IndexRoot->IndexHeader.AllocatedSize < IndexLength ||
+                IndexRoot->IndexBlockSize != Volume->IndexRecordSize)
+            {
+                TRACE("Invalid $I30 INDEX_ROOT header\n");
+                NtfsReleaseAttributeContext(IndexRootCtx);
+                FrLdrTempFree(IndexRecord, TAG_NTFS_INDEX_REC);
+                FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
+                return FALSE;
+            }
+
+            IndexEntry = (PNTFS_INDEX_ENTRY)
+                ((PCHAR)&IndexRoot->IndexHeader + EntriesOffset);
+            IndexEntryEnd = (PNTFS_INDEX_ENTRY)
+                ((PCHAR)&IndexRoot->IndexHeader + IndexLength);
+        }
         NtfsReleaseAttributeContext(IndexRootCtx);
 
-        TRACE("IndexRecordSize: %x IndexBlockSize: %x\n", Volume->IndexRecordSize, IndexRoot->IndexBlockSize);
+        TRACE("IndexRecordSize: %x IndexBlockSize: %x\n",
+              Volume->IndexRecordSize, IndexRoot->IndexBlockSize);
 
-        while (IndexEntry < IndexEntryEnd &&
-               !(IndexEntry->Flags & NTFS_INDEX_ENTRY_END))
+        IndexRootEndFound = FALSE;
+        while ((PCHAR)IndexEntry < (PCHAR)IndexEntryEnd)
         {
+            ULONG EntryLength;
+            ULONG FileNameLength;
+            ULONG MinimumKeyLength;
+
+            if ((ULONG)((PCHAR)IndexEntryEnd - (PCHAR)IndexEntry) <
+                FIELD_OFFSET(NTFS_INDEX_ENTRY, FileName))
+            {
+                TRACE("Truncated $I30 INDEX_ROOT entry header\n");
+                FrLdrTempFree(IndexRecord, TAG_NTFS_INDEX_REC);
+                FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
+                return FALSE;
+            }
+            EntryLength = IndexEntry->Length;
+
+            if (EntryLength < FIELD_OFFSET(NTFS_INDEX_ENTRY, FileName) ||
+                EntryLength > (ULONG)((PCHAR)IndexEntryEnd -
+                                      (PCHAR)IndexEntry) ||
+                IndexEntry->KeyLength > EntryLength -
+                    FIELD_OFFSET(NTFS_INDEX_ENTRY, FileName))
+            {
+                TRACE("Invalid $I30 INDEX_ROOT entry bounds\n");
+                FrLdrTempFree(IndexRecord, TAG_NTFS_INDEX_REC);
+                FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
+                return FALSE;
+            }
+
+            if (IndexEntry->Flags & NTFS_INDEX_ENTRY_END)
+            {
+                IndexRootEndFound = TRUE;
+                break;
+            }
+
+            if (IndexEntry->KeyLength <
+                FIELD_OFFSET(NTFS_FILE_NAME_ATTR, FileNameLength) +
+                sizeof(IndexEntry->FileName.FileNameLength))
+            {
+                TRACE("Truncated $I30 INDEX_ROOT filename key\n");
+                FrLdrTempFree(IndexRecord, TAG_NTFS_INDEX_REC);
+                FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
+                return FALSE;
+            }
+
+            FileNameLength = IndexEntry->FileName.FileNameLength;
+            MinimumKeyLength =
+                FIELD_OFFSET(NTFS_FILE_NAME_ATTR, FileName) +
+                FileNameLength * sizeof(WCHAR);
+            if (IndexEntry->KeyLength < MinimumKeyLength)
+            {
+                TRACE("Invalid $I30 INDEX_ROOT filename length\n");
+                FrLdrTempFree(IndexRecord, TAG_NTFS_INDEX_REC);
+                FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
+                return FALSE;
+            }
+
             if (NtfsCompareFileName(FileName, FileNameLen, IndexEntry))
             {
                 *OutMFTIndex = (IndexEntry->Data.Directory.IndexedFile & NTFS_MFT_MASK);
@@ -813,7 +927,15 @@ NtfsFindMftRecord(
                 FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
                 return TRUE;
             }
-            IndexEntry = (PNTFS_INDEX_ENTRY)((PCHAR)IndexEntry + IndexEntry->Length);
+            IndexEntry = (PNTFS_INDEX_ENTRY)((PCHAR)IndexEntry + EntryLength);
+        }
+
+        if (!IndexRootEndFound)
+        {
+            TRACE("Missing $I30 INDEX_ROOT end entry\n");
+            FrLdrTempFree(IndexRecord, TAG_NTFS_INDEX_REC);
+            FrLdrTempFree(MftRecord, TAG_NTFS_MFT);
+            return FALSE;
         }
 
         if (IndexRoot->IndexHeader.Flags & NTFS_LARGE_INDEX)
