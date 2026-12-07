@@ -22,7 +22,7 @@
  * FILE:            tools/mkhive/mkhive.h
  * PURPOSE:         Hive maker
  * PROGRAMMERS:     Eric Kohl
- *                  Hervé Poussineau
+ *                  HervÃ© Poussineau
  */
 
 #pragma once
@@ -54,9 +54,30 @@ unsigned char BitScanForward(ULONG * Index, unsigned long Mask);
 unsigned char BitScanReverse(ULONG * const Index, unsigned long Mask);
 #define RtlFillMemoryUlong(dst, len, val) memset(dst, val, len)
 
-#ifdef _M_AMD64
+/* Provide 64-bit bit-scan operations for the host compiler. */
+#if defined(_M_AMD64) && defined(_MSC_VER)
 #define BitScanForward64 _BitScanForward64
 #define BitScanReverse64 _BitScanReverse64
+#elif defined(_M_AMD64) && defined(__GNUC__)
+static __inline unsigned char
+BitScanForward64(ULONG *Index, unsigned long long Mask)
+{
+    if (Mask == 0)
+        return 0;
+
+    *Index = (ULONG)__builtin_ctzll(Mask);
+    return 1;
+}
+
+static __inline unsigned char
+BitScanReverse64(ULONG *Index, unsigned long long Mask)
+{
+    if (Mask == 0)
+        return 0;
+
+    *Index = 63 - (ULONG)__builtin_clzll(Mask);
+    return 1;
+}
 #endif
 
 typedef DWORD REGSAM;

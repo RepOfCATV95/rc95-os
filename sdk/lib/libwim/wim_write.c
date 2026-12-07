@@ -1,7 +1,8 @@
 /*
- * PROJECT: RC95-OS libwim
- * LICENSE: GPL-3.0-or-later
- * PURPOSE: Serialize single-part WIM resources with optional XPRESS chunks.
+ *  PROJECT: CATV 95 libwim
+ *  LICENSE: GPL-3.0-or-later
+ *  PURPOSE: Serialize single-part WIM resources with optional XPRESS chunks.
+ *  COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 #include <stdlib.h>
 #include <string.h>
@@ -16,19 +17,108 @@
 
 typedef struct _WIM_WRITER_BUFFER { uint8_t *Data; size_t Size, Capacity; } WIM_WRITER_BUFFER;
 
-static void WimWriterPut16(uint8_t *P,uint16_t V){P[0]=(uint8_t)V;P[1]=(uint8_t)(V>>8);}
-static void WimWriterPut32(uint8_t *P,uint32_t V){WimWriterPut16(P,(uint16_t)V);WimWriterPut16(P+2,(uint16_t)(V>>16));}
-static void WimWriterPut64(uint8_t *P,uint64_t V){WimWriterPut32(P,(uint32_t)V);WimWriterPut32(P+4,(uint32_t)(V>>32));}
-static uint32_t WimWriterCrc32(const uint8_t *D,size_t N)
-{uint32_t C=0xFFFFFFFFu;size_t I;unsigned B;for(I=0;I<N;I++){C^=D[I];for(B=0;B<8;B++)C=(C>>1)^(0xEDB88320u&(0u-(C&1u)));}return ~C;}
-static int WimWriterBufferAppend(WIM_WRITER_BUFFER *B,const void *P,size_t N)
-{size_t Need,Cap;uint8_t *Q;if(N>SIZE_MAX-B->Size)return 0;Need=B->Size+N;if(Need>B->Capacity){Cap=B->Capacity?B->Capacity:256;while(Cap<Need){if(Cap>SIZE_MAX/2){Cap=Need;break;}Cap*=2;}Q=(uint8_t*)realloc(B->Data,Cap);if(!Q)return 0;B->Data=Q;B->Capacity=Cap;}if(N){if(P)memcpy(B->Data+B->Size,P,N);else memset(B->Data+B->Size,0,N);}B->Size=Need;return 1;}
-static WIM_WRITER_STATUS WimWriterAlign(WIM_IO *Out)
-{uint64_t Pos;uint8_t Z[8]={0};size_t N;if(WimIoTell(Out,&Pos)!=WIM_IO_OK)return WIM_WRITER_IO_ERROR;N=(size_t)((8-(Pos&7))&7);return WimIoWriteExact(Out,Z,N)==WIM_IO_OK?WIM_WRITER_OK:WIM_WRITER_IO_ERROR;}
-static void *WimWriterAlloc(void *C,size_t N){(void)C;return malloc(N);}
-static void WimWriterFree(void *C,void *P){(void)C;free(P);}
+static void WimWriterPut16(uint8_t *P,uint16_t V)
+{
+    P[0]=(uint8_t)V;
+    P[1]=(uint8_t)(V>>8);
+}
 
-static WIM_WRITER_STATUS
+static void WimWriterPut32(uint8_t *P,uint32_t V)
+{
+    WimWriterPut16(P,(uint16_t)V);
+    WimWriterPut16(P+2,(uint16_t)(V>>16));
+}
+
+static void WimWriterPut64(uint8_t *P,uint64_t V)
+{
+    WimWriterPut32(P,(uint32_t)V);
+    WimWriterPut32(P+4,(uint32_t)(V>>32));
+}
+
+static uint32_t WimWriterCrc32(const uint8_t *D,size_t N)
+{
+    uint32_t C = 0xFFFFFFFFu;
+    size_t I;
+    unsigned B;
+
+    for (I=0;I<N;I++)
+    {
+        C ^= D[I];
+        for (B=0;B<8;B++)
+        {
+            C = (C>>1)^(0xEDB88320u&(0u-(C&1u)));
+        }
+    }
+    return ~C;
+}
+
+static int WimWriterBufferAppend(WIM_WRITER_BUFFER *B,const void *P,size_t N)
+{
+    size_t Need,Cap;
+    uint8_t *Q;
+
+    if(N>SIZE_MAX-B->Size)
+        return 0;
+    Need=B->Size+N;
+    if(Need>B->Capacity)
+    {
+        Cap=B->Capacity?B->Capacity:256;
+        while(Cap<Need)
+        {
+            if(Cap>SIZE_MAX/2)
+            {
+                Cap=Need;break;
+            }
+            Cap*=2;
+        }
+
+        Q=(uint8_t*)realloc(B->Data,Cap);
+        if(!Q)
+        {
+            return 0;
+        }
+
+        B->Data=Q;
+        B->Capacity=Cap;
+    }
+    if(N)
+    {
+        if (P)
+            memcpy(B->Data+B->Size,P,N);
+        else
+            memset(B->Data+B->Size,0,N);
+    }
+    B->Size=Need;
+    return 1;
+}
+
+static WIM_WRITER_STATUS WimWriterAlign(WIM_IO *Out)
+{
+    uint64_t Pos;
+    uint8_t Z[8]={0};
+    size_t N;
+
+    if (WimIoTell(Out,&Pos)!=WIM_IO_OK)
+        return WIM_WRITER_IO_ERROR;
+
+    N=(size_t)((8-(Pos&7))&7);
+    return WimIoWriteExact(Out,Z,N)==WIM_IO_OK?WIM_WRITER_OK:WIM_WRITER_IO_ERROR;
+}
+
+static void *WimWriterAlloc(void *C,size_t N)
+{
+    (void)C;
+    return malloc(N);
+}
+
+static void WimWriterFree(void *C,void *P)
+{
+    (void)C;
+    free(P);
+}
+
+static
+WIM_WRITER_STATUS
 WimWriterEncodeXpress(const uint8_t *Data,size_t Size,uint32_t ChunkSize,
                       WIM_WRITER_BUFFER *Encoded,int *AnyCompressed)
 {
@@ -39,7 +129,8 @@ WimWriterEncodeXpress(const uint8_t *Data,size_t Size,uint32_t ChunkSize,
     if(Entries64>SIZE_MAX/EntrySize)return WIM_WRITER_SIZE_OVERFLOW;
     TableSize=(size_t)Entries64*EntrySize;
     if(!WimWriterBufferAppend(Encoded,NULL,TableSize))return WIM_WRITER_OUT_OF_MEMORY;
-    for(I=0;I<Chunks64;I++){
+    for(I=0;I<Chunks64;I++)
+    {
         size_t InSize=Size-Offset,Bound,UsedIn=0,UsedOut=0;
         uint8_t *Compressed=NULL;
         WIM_CODEC_OPTIONS Opt;
@@ -53,30 +144,64 @@ WimWriterEncodeXpress(const uint8_t *Data,size_t Size,uint32_t ChunkSize,
         memset(&Opt,0,sizeof(Opt));Opt.StructureSize=sizeof(Opt);Opt.ChunkSize=ChunkSize;
         Opt.MaximumOutputSize=Bound;Opt.Allocator.Allocate=WimWriterAlloc;Opt.Allocator.Free=WimWriterFree;
         Cs=WimCodecOpen(&Codec,WIM_CODEC_XPRESS,WIM_CODEC_ENCODE,&Opt);
-        if(Cs==WIM_CODEC_STATUS_OK){
+        if(Cs==WIM_CODEC_STATUS_OK)
+        {
             Cs=WimCodecProcess(Codec,Data+Offset,InSize,&UsedIn,Compressed,Bound,&UsedOut,WIM_CODEC_PROCESS_FINAL);
             WimCodecClose(Codec);
         }
-        if(Cs!=WIM_CODEC_STATUS_STREAM_END||UsedIn!=InSize||UsedOut==0){
+        if(Cs!=WIM_CODEC_STATUS_STREAM_END||UsedIn!=InSize||UsedOut==0)
+        {
             free(Compressed);free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);
             return Cs==WIM_CODEC_STATUS_OUT_OF_MEMORY?WIM_WRITER_OUT_OF_MEMORY:WIM_WRITER_UNSUPPORTED;
         }
-        if(UsedOut>=InSize){
-            if(!WimWriterBufferAppend(&Payload,Data+Offset,InSize)){free(Compressed);free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);return WIM_WRITER_OUT_OF_MEMORY;}
-        }else{
-            if(!WimWriterBufferAppend(&Payload,Compressed,UsedOut)){free(Compressed);free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);return WIM_WRITER_OUT_OF_MEMORY;}
+        if(UsedOut>=InSize)
+        {
+            if(!WimWriterBufferAppend(&Payload,Data+Offset,InSize))
+            {
+                free(Compressed);
+                free(Encoded->Data);
+                memset(Encoded,0,sizeof(*Encoded));
+                free(Payload.Data);
+                return WIM_WRITER_OUT_OF_MEMORY;
+            }
+        }
+        else
+        {
+            if(!WimWriterBufferAppend(&Payload,Compressed,UsedOut))
+            {
+                free(Compressed);
+                free(Encoded->Data);
+                memset(Encoded,0,sizeof(*Encoded));
+                free(Payload.Data);
+                return WIM_WRITER_OUT_OF_MEMORY;
+            }
             *AnyCompressed=1;
         }
         free(Compressed);
-        if(I+1<Chunks64){
+        if(I+1<Chunks64)
+        {
             size_t TablePos=(size_t)I*EntrySize;
-            if(EntrySize==4&&Payload.Size>UINT32_MAX){free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);return WIM_WRITER_SIZE_OVERFLOW;}
-            if(EntrySize==4)WimWriterPut32(Encoded->Data+TablePos,(uint32_t)Payload.Size);
-            else WimWriterPut64(Encoded->Data+TablePos,(uint64_t)Payload.Size);
+            if(EntrySize==4&&Payload.Size>UINT32_MAX)
+            {
+                free(Encoded->Data);
+                memset(Encoded,0,sizeof(*Encoded));
+                free(Payload.Data);
+                return WIM_WRITER_SIZE_OVERFLOW;
+            }
+            if(EntrySize==4)
+                WimWriterPut32(Encoded->Data+TablePos,(uint32_t)Payload.Size);
+            else
+                WimWriterPut64(Encoded->Data+TablePos,(uint64_t)Payload.Size);
         }
         Offset+=InSize;
     }
-    if(!WimWriterBufferAppend(Encoded,Payload.Data,Payload.Size)){free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);return WIM_WRITER_OUT_OF_MEMORY;}
+    if(!WimWriterBufferAppend(Encoded,Payload.Data,Payload.Size))
+    {
+        free(Encoded->Data);
+        memset(Encoded,0,sizeof(*Encoded));
+        free(Payload.Data);
+        return WIM_WRITER_OUT_OF_MEMORY;
+    }
     free(Payload.Data);
     return WIM_WRITER_OK;
 }
@@ -107,7 +232,11 @@ WimWriterWriteResource(WIM_IO *Out,const void *Data,uint64_t Size,uint8_t Flags,
     free(Enc.Data);return S;
 }
 static void WimWriterEncodeResource(uint8_t *P,const WIM_RESOURCE_DESCRIPTOR *D)
-{WimWriterPut64(P,D->CompressedSize|((uint64_t)D->Flags<<56));WimWriterPut64(P+8,D->Offset);WimWriterPut64(P+16,D->OriginalSize);}
+{
+    WimWriterPut64(P,D->CompressedSize|((uint64_t)D->Flags<<56));
+    WimWriterPut64(P+8,D->Offset);
+    WimWriterPut64(P+16,D->OriginalSize);
+}
 
 WIM_WRITER_STATUS
 WimWriterWrite(WIM_IO *Output,const WIM_WRITER_OPTIONS *Options)
@@ -170,5 +299,8 @@ WimWriterWrite(WIM_IO *Output,const WIM_WRITER_OPTIONS *Options)
     if(WimIoSeek(Output,0,WIM_IO_SEEK_BEGIN)!=WIM_IO_OK||
        WimIoWriteExact(Output,Header,sizeof(Header))!=WIM_IO_OK||WimIoFlush(Output)!=WIM_IO_OK){Result=WIM_WRITER_IO_ERROR;goto Cleanup;}
     Result=WIM_WRITER_OK;
-Cleanup:free(LookupBytes);free(BlobResources);return Result;
+Cleanup:
+    free(LookupBytes);
+    free(BlobResources);
+    return Result;
 }

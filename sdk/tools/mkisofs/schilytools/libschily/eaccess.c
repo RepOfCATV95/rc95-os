@@ -24,6 +24,9 @@ static	UConst char sccsid[] =
  */
 
 #include <schily/unistd.h>
+#ifdef __MINGW32__
+#include <io.h>
+#endif
 #include <schily/standard.h>
 #include <schily/errno.h>
 #include <schily/schily.h>

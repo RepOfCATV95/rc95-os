@@ -26,6 +26,9 @@
 #include <schily/standard.h>
 #include <schily/sigblk.h>
 #include <schily/unistd.h>
+#ifdef __MINGW32__
+#include <io.h>
+#endif
 #include <schily/stdlib.h>
 #include <schily/string.h>
 #include <schily/avoffset.h>
