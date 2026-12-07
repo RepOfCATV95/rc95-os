@@ -85,11 +85,14 @@ in implementation strategy, the MS-WIM/MS-XCA format rules remain authoritative.
 
 ## Required libwim integration and validation
 
-- Keep XPRESS-Huffman and LZX as separate providers and separate decoder state.
-- XPRESS-Huffman is not the XPRESS resource algorithm selected by WIM header
-  compression flags. Do not advertise `WIM_CODEC_CAP_WIM_CHUNKS` for it or route
-  WIM XPRESS resources to it. Its provider advertises decode only; encoding and
-  streaming remain unsupported.
+- Keep XPRESS-Huffman, plain XPRESS (LZ77) and LZX as separate providers and
+  separate decoder state.
+- **The WIM XPRESS header flag selects XPRESS-Huffman**, not plain LZ77. (Plain
+  LZ77 is the MS-XCA variant used by `RtlCompressBuffer(COMPRESSION_FORMAT_XPRESS)`
+  and is kept as `WIM_CODEC_XPRESS`; real WIM resources never use it.) The
+  XPRESS-Huffman provider therefore advertises `WIM_CODEC_CAP_DECODE |
+  WIM_CODEC_CAP_ENCODE | WIM_CODEC_CAP_WIM_CHUNKS`, and the reader, WIMCORE and
+  the writer route the header flag to it. Streaming remains unsupported.
 - Decode exactly the caller-supplied expected output size, enforce the maximum
   output size before every write, and reject invalid trees, block sizes,
   offsets, lengths, truncated words, and non-progressing blocks.
@@ -107,20 +110,29 @@ in implementation strategy, the MS-WIM/MS-XCA format rules remain authoritative.
 
 ## Current implementation status
 
-`wim_xpress_huffman.c` now contains a checked, one-shot XPRESS-Huffman block
-decoder. `libwim_xpress_huffman_unittest` checks a 3000-byte reference-generated
-vector and a 4088-byte Windows Prefetch compressed page. The implementation is
-an initial milestone,
-not yet validated by a completed repository build. It does not implement
-streaming or encoding and is not wired into WIM XPRESS resource dispatch.
-`wim_lzx.c` now contains an initial bounded WIM-specific 32 KiB chunk decoder
-with verbatim, aligned, and uncompressed block handling, per-chunk tree and
-recent-offset reset, and E8 postprocessing. `libwim_lzx_unittest` covers a hand-built uncompressed-block chunk, truncation,
-a hand-encoded verbatim block with complete canonical trees, a two-block
-uncompressed chunk, and E8 address translation. The aligned-offset path and
-independent compressed-vector differential comparison remain outstanding.
-The latest repository workflow compiled `wim_lzx.c` and linked the LZX test
-executable, but the overall build failed in unrelated Btrfs and hibernation
-sources (`DEV_ITEM`/`device` member mismatches, `BOOL`,
-`PO_BTRFS_DEVICE_ENTRY`, and `MAXULONGLONG`); therefore this is not a passing
-repository build or a conformance claim.
+`xpress_huff.c` is the XPRESS-Huffman core: a checked one-shot decoder that
+models the format's 32-bit bit reader exactly (so interleaved length bytes and
+block boundaries fall where the format puts them), and a greedy/lazy
+hash-chain encoder with length-limited (15-bit) canonical Huffman coding that
+always emits a complete code. `wim_xpress_huffman.c` is the codec-provider
+adapter. Interop was verified in both directions against wimlib used as a
+black box (`tests/xh_interop.c`, `tests/rewrite_test.c`): wimlib decodes every
+stream this encoder produces (single chunk, levels 1/5/9, random, zero-run,
+text and long-range-repeat data), this decoder decodes wimlib's streams at
+chunk sizes 4 KiB-64 KiB, and a WIM re-packed through libwim verifies and
+extracts under `wimlib-imagex`. Compression ratio is within 0.1% of wimlib
+level 50 on the compressible test streams.
+
+Some producers (wimlib among them) append one spare 16-bit word after the last
+symbol. The provider tolerates up to 8 bytes of such padding; larger
+disagreement between chunk framing and stream end is rejected.
+
+The 4-byte length form (16-bit length field equal to zero followed by a
+32-bit value) is implemented in the decoder but cannot be produced by the
+encoder, whose blocks are at most 65536 bytes; it has no external vector.
+
+`wim_lzx.c` is unchanged by this work. It decodes wimlib-produced LZX WIMs in
+`tests/core_boot_test.c` (all blobs of a 3 MB multi-file image match the
+independent reader and verify by SHA-1), which covers the previously pending
+differential comparison for the verbatim/aligned paths that wimlib's encoder
+chose to emit.

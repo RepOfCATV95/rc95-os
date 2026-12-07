@@ -1,6 +1,6 @@
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-    add_compile_options(/Ox /Ob2 /Ot /Oy)
+    add_compile_options(/Ox /Ob2 /Ot /Oy-)
     # Avoid spam in clang-cl as it doesn't support /GT
     if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
         add_compile_options(/GT)

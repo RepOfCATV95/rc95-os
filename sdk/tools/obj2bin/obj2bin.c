@@ -13,52 +13,133 @@ Usage(void)
 }
 
 static
+unsigned int
+GetSectionAlignment(DWORD Characteristics)
+{
+    unsigned int AlignmentCode;
+
+    AlignmentCode = (Characteristics & IMAGE_SCN_ALIGN_MASK) >> 20;
+    if (AlignmentCode == 0)
+        return 1;
+
+    return 1u << (AlignmentCode - 1);
+}
+
+static
+int
+AlignOutputAddress(unsigned int Address,
+                   unsigned int Alignment,
+                   unsigned int *AlignedAddress)
+{
+    unsigned int Mask;
+
+    Mask = Alignment - 1;
+    if (Address > 0xffffffffu - Mask)
+        return 0;
+
+    *AlignedAddress = (Address + Mask) & ~Mask;
+    return 1;
+}
+
+static
 int
 RelocateSection(
     char *pData,
     IMAGE_SECTION_HEADER *pSectionHeader,
     PIMAGE_SYMBOL pSymbols,
-    unsigned int iOffset)
+    const unsigned int *pSectionOffsets,
+    const unsigned char *pSectionIncluded,
+    unsigned short nSectionCount,
+    unsigned int nBaseAddress,
+    unsigned int nOutputSectionAddress)
 {
-    unsigned int i, nOffset;
+    unsigned int i, nOffset, nRelocationBase, nRelocationAddress;
     PIMAGE_RELOCATION pReloc;
+    PIMAGE_SYMBOL pSymbol;
     char *pSection;
     WORD *p16;
     DWORD *p32;
 
     pSection = pData + pSectionHeader->PointerToRawData;
-
-    /* Calculate pointer to relocation table */
     pReloc = (PIMAGE_RELOCATION)(pData + pSectionHeader->PointerToRelocations);
 
-    /* Loop all relocations */
     for (i = 0; i < pSectionHeader->NumberOfRelocations; i++)
     {
         nOffset = pReloc->VirtualAddress - pSectionHeader->VirtualAddress;
+        pSymbol = &pSymbols[pReloc->SymbolTableIndex];
 
-        if (nOffset > pSectionHeader->SizeOfRawData) continue;
+        if (pReloc->Type == IMAGE_REL_I386_ABSOLUTE)
+        {
+            pReloc++;
+            continue;
+        }
+
+        if (pSymbol->SectionNumber > 0 &&
+            pSymbol->SectionNumber <= (SHORT)nSectionCount &&
+            pSectionIncluded[pSymbol->SectionNumber])
+        {
+            nRelocationBase = pSectionOffsets[pSymbol->SectionNumber];
+        }
+        else if (pSymbol->SectionNumber == -1)
+        {
+            nRelocationBase = 0;
+        }
+        else
+        {
+            fprintf(stderr, "Unresolved or omitted COFF symbol section %d\n",
+                    pSymbol->SectionNumber);
+            return 0;
+        }
+
+        nRelocationAddress = nOutputSectionAddress + nOffset;
 
         switch (pReloc->Type)
         {
-            case IMAGE_REL_I386_ABSOLUTE:
-            case 16:
+            case IMAGE_REL_I386_DIR16:
+                if (nOffset > pSectionHeader->SizeOfRawData ||
+                    sizeof(WORD) > pSectionHeader->SizeOfRawData - nOffset)
+                    return 0;
                 p16 = (void*)(pSection + nOffset);
-                *p16 += (WORD)(pSymbols[pReloc->SymbolTableIndex].Value + iOffset);
+                *p16 = (WORD)(*p16 + pSymbol->Value + nRelocationBase);
                 break;
 
             case IMAGE_REL_I386_REL16:
+                if (nOffset > pSectionHeader->SizeOfRawData ||
+                    sizeof(WORD) > pSectionHeader->SizeOfRawData - nOffset)
+                    return 0;
                 p16 = (void*)(pSection + nOffset);
-                *p16 += (WORD)(pSymbols[pReloc->SymbolTableIndex].Value + iOffset);
+                *p16 = (WORD)(*p16 + pSymbol->Value + nRelocationBase -
+                              nRelocationAddress);
                 break;
 
             case IMAGE_REL_I386_DIR32:
+                if (nOffset > pSectionHeader->SizeOfRawData ||
+                    sizeof(DWORD) > pSectionHeader->SizeOfRawData - nOffset)
+                    return 0;
                 p32 = (void*)(pSection + nOffset);
-                *p32 += (DWORD)(pSymbols[pReloc->SymbolTableIndex].Value + iOffset);
+                *p32 += pSymbol->Value + nRelocationBase;
+                break;
+
+            case IMAGE_REL_I386_DIR32NB:
+                if (nOffset > pSectionHeader->SizeOfRawData ||
+                    sizeof(DWORD) > pSectionHeader->SizeOfRawData - nOffset)
+                    return 0;
+                p32 = (void*)(pSection + nOffset);
+                *p32 += pSymbol->Value + nRelocationBase - nBaseAddress;
+                break;
+
+            case IMAGE_REL_I386_REL32:
+                if (nOffset > pSectionHeader->SizeOfRawData ||
+                    sizeof(DWORD) > pSectionHeader->SizeOfRawData - nOffset)
+                    return 0;
+                p32 = (void*)(pSection + nOffset);
+                *p32 += pSymbol->Value + nRelocationBase -
+                        nRelocationAddress;
                 break;
 
             default:
-                printf("Unknown relocation type %u, address 0x%x\n",
-                       pReloc->Type, (unsigned)pReloc->VirtualAddress);
+                fprintf(stderr, "Unknown relocation type %u, address 0x%x\n",
+                        pReloc->Type, (unsigned)pReloc->VirtualAddress);
                 return 0;
         }
 
@@ -79,6 +160,11 @@ int main(int argc, char *argv[])
     unsigned int i;
     char *pData;
     PIMAGE_SYMBOL pSymbols;
+    unsigned int *pSectionOffsets;
+    unsigned char *pSectionIncluded;
+    unsigned long nOutputAddress;
+    unsigned int nAlignedAddress, nCurrentOutputAddress, nPadding;
+    static const unsigned char ZeroPadding[8192] = { 0 };
 
     if ((argc != 4) || (strcmp(argv[1], "--help") == 0))
     {
@@ -137,41 +223,111 @@ int main(int argc, char *argv[])
     pSymbols = (void*)(pData + pFileHeader->PointerToSymbolTable);
     pSectionHeader = (void*)(((char*)(pFileHeader + 1)) + pFileHeader->SizeOfOptionalHeader);
 
-    /* Loop all sections */
+    pSectionOffsets = calloc((size_t)pFileHeader->NumberOfSections + 1,
+                             sizeof(*pSectionOffsets));
+    pSectionIncluded = calloc((size_t)pFileHeader->NumberOfSections + 1,
+                              sizeof(*pSectionIncluded));
+    if (!pSectionOffsets || !pSectionIncluded)
+    {
+        free(pSectionOffsets);
+        free(pSectionIncluded);
+        free(pData);
+        fclose(pDestFile);
+        fprintf(stderr, "Failed to allocate section relocation map\n");
+        return -8;
+    }
+
+    /* First pass: determine the flat output base of every emitted section.
+       COFF relocations may refer forward or backward across code sections. */
+    nOutputAddress = nBaseAddress;
     for (i = 0; i < pFileHeader->NumberOfSections; i++)
     {
-        /* Check if this is a section with executable code */
         if (((pSectionHeader->Characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) ==
              (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) &&
             (pSectionHeader->SizeOfRawData != 0))
         {
-            if (!RelocateSection(pData,
-                                 pSectionHeader,
-                                 pSymbols,
-                                 nBaseAddress))
+            if (!AlignOutputAddress((unsigned int)nOutputAddress,
+                                    GetSectionAlignment(pSectionHeader->Characteristics),
+                                    &nAlignedAddress))
             {
+                free(pSectionOffsets);
+                free(pSectionIncluded);
+                free(pData);
+                fclose(pDestFile);
+                fprintf(stderr, "Section alignment exceeds 32-bit address space\n");
+                return -9;
+            }
+            nOutputAddress = nAlignedAddress;
+            pSectionOffsets[i + 1] = (unsigned int)nOutputAddress;
+            pSectionIncluded[i + 1] = 1;
+            if (nOutputAddress > 0xffffffffUL -
+                                 pSectionHeader->SizeOfRawData)
+            {
+                free(pSectionOffsets);
+                free(pSectionIncluded);
+                free(pData);
+                fclose(pDestFile);
+                fprintf(stderr, "Flat image exceeds 32-bit address space\n");
+                return -9;
+            }
+            nOutputAddress += pSectionHeader->SizeOfRawData;
+        }
+        pSectionHeader++;
+    }
+
+    /* Second pass: relocate each section using the output base belonging to
+       the referenced symbol's section, then append it in COFF section order. */
+    pSectionHeader = (void*)(((char*)(pFileHeader + 1)) + pFileHeader->SizeOfOptionalHeader);
+    nCurrentOutputAddress = (unsigned int)nBaseAddress;
+    for (i = 0; i < pFileHeader->NumberOfSections; i++)
+    {
+        if (pSectionIncluded[i + 1])
+        {
+            nPadding = pSectionOffsets[i + 1] - nCurrentOutputAddress;
+            if (nPadding != 0 &&
+                (nPadding > sizeof(ZeroPadding) ||
+                 fwrite(ZeroPadding, nPadding, 1, pDestFile) != 1))
+            {
+                free(pSectionOffsets);
+                free(pSectionIncluded);
+                free(pData);
+                fclose(pDestFile);
+                fprintf(stderr, "Failed to write section alignment padding\n");
+                return -10;
+            }
+            nCurrentOutputAddress += nPadding;
+
+            if (!RelocateSection(pData, pSectionHeader, pSymbols,
+                                 pSectionOffsets, pSectionIncluded,
+                                 pFileHeader->NumberOfSections,
+                                 (unsigned int)nBaseAddress,
+                                 pSectionOffsets[i + 1]))
+            {
+                free(pSectionOffsets);
+                free(pSectionIncluded);
                 free(pData);
                 fclose(pDestFile);
                 return -7;
             }
 
-            /* Write the section to the destination file */
             if (!fwrite(pData + pSectionHeader->PointerToRawData,
                         pSectionHeader->SizeOfRawData, 1, pDestFile))
             {
+                free(pSectionOffsets);
+                free(pSectionIncluded);
                 free(pData);
                 fclose(pDestFile);
                 fprintf(stderr, "Failed to write %u bytes to destination file\n",
                         (unsigned int)pSectionHeader->SizeOfRawData);
                 return -6;
             }
-
-            nBaseAddress += pSectionHeader->SizeOfRawData;
+            nCurrentOutputAddress += pSectionHeader->SizeOfRawData;
         }
-
         pSectionHeader++;
     }
 
+    free(pSectionOffsets);
+    free(pSectionIncluded);
     free(pData);
     fclose(pDestFile);
 

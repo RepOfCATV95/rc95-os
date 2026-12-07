@@ -19,7 +19,7 @@ add_rostests_file(TARGET libwim_writer_unittest)
 add_executable(libwim_capture_unittest capture.c)
 target_link_libraries(libwim_capture_unittest libwim)
 set_module_type(libwim_capture_unittest win32cui)
-add_importlibs(libwim_capture_unittest msvcrt kernel32)
+add_importlibs(libwim_capture_unittest advapi32 msvcrt kernel32)
 add_rostests_file(TARGET libwim_capture_unittest)
 
 add_executable(libwim_xpress_unittest xpress.c)

@@ -16,5 +16,8 @@
 #include <libwim/wim_write.h>
 #include <libwim/wim_capture.h>
 #include <libwim/sha1.h>
+#include <libwim/xpress_huff.h>
+#include <libwim/wimcore.h>
+#include <libwim/wimboot.h>
 
 #endif /* _LIBWIM_LIBWIM_H_ */

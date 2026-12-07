@@ -33,7 +33,6 @@ echo *                                                                          
 echo *                       ReactOS ISO Remastering Script                        *
 echo *                                                                             *
 echo *******************************************************************************
-echo.
 
 :: Newline macro, see https://stackoverflow.com/a/6379940
 (set \n=^
@@ -73,22 +72,15 @@ set "MKISOFS=%TOOL_PATH%"
 
 
 set /p INPUT_DIR="Please enter the path of the directory tree to image into the ISO:!\n!"
-echo.
 set /p OUTPUT_ISO="Please enter the file path of the ISO image that will be created:!\n!"
-echo.
 
 
-:: Retrieve the full paths to the 'isombr', 'isoboot', 'isobtrt' and 'efisys' files
-set isombr_file=loader/isombr.bin
-set isoboot_file=loader/isoboot.bin
-set isobtrt_file=loader/isobtrt.bin
+:: Retrieve the RC95LDR boot files from the ISO tree
+set hybrid_mbr_file=loader/rc95ldr-hybrid-mbr.bin
+set etfsboot_file=loader/etfsboot.com
+set ISOBOOT_PATH=%etfsboot_file%
 set efisys_file=loader/efisys.bin
 
-set ISOBOOT_PATH=%isoboot_file%
-::CHOICE /c 12 /n /m "Please choose the ISO boot file: 1) isoboot.bin ; 2) isobtrt.bin!\n![default: 1]: "
-CHOICE /c YN /n /m "Do you want the ReactOS media to wait for a key-press before booting [Y,N]? "
-echo.
-if errorlevel 2 set ISOBOOT_PATH=%isobtrt_file%
 
 :: Enable (U)EFI boot support if possible: check the
 :: presence of %efisys_file% in the ISO directory tree.
@@ -104,17 +96,14 @@ echo ISO boot file: '%ISOBOOT_PATH%'
 if defined ISO_BOOT_EFI_OPTIONS (
     echo EFI boot file: '%efisys_file%'
 )
-echo.
 
 
 set DUPLICATES_ONCE=
 CHOICE /c YN /n /m "Do you want to store duplicated files only once (reduces the size!\n!of the ISO image) [Y,N]? "
-echo.
 if %ERRORLEVEL% equ 1 set DUPLICATES_ONCE=-duplicates-once
 
 
 echo Creating the ISO image...
-echo.
 
 :: Create a mkisofs sort file to specify an explicit ordering for the boot files
 :: to place them at the beginning of the image (makes ISO image analysis easier).
@@ -125,8 +114,7 @@ echo.
     ::echo ${CMAKE_CURRENT_BINARY_DIR}/empty/boot.catalog 4
     echo boot.catalog 4
     :: NOTE: Convert forward to backslashes.
-    echo %INPUT_DIR%\%isoboot_file:/=\% 3
-    echo %INPUT_DIR%\%isobtrt_file:/=\% 2
+echo %INPUT_DIR%\%etfsboot_file:/=\% 3
     echo %INPUT_DIR%\%efisys_file:/=\% 1
 ) > "%TEMP%\bootfiles.sort"
 
@@ -140,7 +128,6 @@ echo.
     -hide boot.catalog -sort "%TEMP%\bootfiles.sort" ^
     %DUPLICATES_ONCE% -no-cache-inodes "%INPUT_DIR%"
 :: -graft-points -path-list "some/directory/iso_image.lst"
-echo.
 
 if errorlevel 1 (
 del "%TEMP%\bootfiles.sort"
@@ -150,7 +137,6 @@ del "%TEMP%\bootfiles.sort"
 del "%TEMP%\bootfiles.sort"
     echo The ISO image "%OUTPUT_ISO%" has been successfully created.
 )
-echo.
 
 
 :: Check whether ISOHYBRID is also available and if so, propose to post-process
@@ -173,14 +159,12 @@ set "ISOHYBRID=%TOOL_PATH%"
 
 
 CHOICE /c YN /n /m "Do you want to post-process the ISO image to allow hybrid booting!\n!as a CD-ROM or as a hard disk [Y,N]? "
-echo.
 if %ERRORLEVEL% neq 1 goto :Success
 
 echo Patching the ISO image...
 
 :: NOTE: Convert forward to backslashes.
-"%ISOHYBRID%" -b %INPUT_DIR%\%isombr_file:/=\% -t 0x96 "%OUTPUT_ISO%"
-echo.
+"%ISOHYBRID%" -b %INPUT_DIR%\%hybrid_mbr_file:/=\% -t 0x96 "%OUTPUT_ISO%"
 
 if errorlevel 1 (
     echo An error %ERRORLEVEL% happened while patching the ISO image "%OUTPUT_ISO%".

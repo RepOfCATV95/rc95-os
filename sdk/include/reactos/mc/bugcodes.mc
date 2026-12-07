@@ -1749,3 +1749,17 @@ SymbolicName=KERNEL_SECURITY_CHECK_FAILURE
 Language=English
 A critical kernel security check failed.
 .
+
+MessageId=0x4444
+Severity=Success
+Facility=System
+SymbolicName=RC95LDR_INVALID_SIGNATURE
+Language=English
+
+The Republic of CATV 95 has detected that its associated bootloader information is presumably fake.
+To fix this problem, you need to restore the genuine copy of RC95LDR by booting into CATV 95 Setup
+and clicking Repair Install.
+
+Refer to the Republic of CATV 95 Discord Server for more information on
+how to troubleshoot Stop Errors.
+.

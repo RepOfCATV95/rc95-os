@@ -11,6 +11,10 @@
 /* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
+#include "../bgk/include/bgfx.h"
+#include "../bgk/include/bgfx_animation.h"
+#include "../bgk/include/bgfx_font.h"
+#include "../bgk/include/bgfx_framebuffer.h"
 #include "inbv/logo.h"
 
 /* GLOBALS *******************************************************************/
@@ -383,6 +387,27 @@ InbvDisplayString(
 
 BOOLEAN
 NTAPI
+InbvDrawText(
+    _In_ PCSTR DisplayString)
+{
+    NTSTATUS Status;
+
+    if (!BGFXGraphicsActive || !InbvBootDriverInstalled)
+        return FALSE;
+
+    /* Go into Bgfx side */
+    Status = BgfxDrawText(10, 10, DisplayString, BV_COLOR_WHITE, BV_COLOR_BLACK, 3);
+    if ( !NT_SUCCESS(Status) )
+    {
+        /* Do not print any string if failed */
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+BOOLEAN
+NTAPI
 InbvEnableDisplayString(
     _In_ BOOLEAN Enable)
 {
@@ -420,6 +445,13 @@ NTAPI
 InbvNotifyDisplayOwnershipLost(
     _In_ INBV_RESET_DISPLAY_PARAMETERS Callback)
 {
+
+    if (BGFXGraphicsActive)
+    {
+        /* Kill the BGFX framework */
+        KillBGFXEngine();
+    }
+
     /* Check if we're installed */
     if (InbvBootDriverInstalled)
     {
@@ -643,6 +675,12 @@ InbvIndicateProgress(VOID)
 {
     ULONG Percentage;
 
+    /* Advance RC95-OS BGFX indeterminate animation when its display is active. */
+    if ( BGFXGraphicsActive )
+    {
+        BgfxAnimationTick();
+    }
+
     /* Increase progress */
     InbvProgressIndicator.Count++;
 
@@ -707,6 +745,9 @@ InbvUpdateProgressBar(
     _In_ ULONG Percentage)
 {
     ULONG TotalProgress;
+
+    /* Time-throttled; harmless when BGK animation is not active. */
+    BgfxAnimationTick();
 
     /* Make sure the progress bar is enabled, that we own and are installed */
     if (ShowProgressBar &&
@@ -784,6 +825,83 @@ NtDisplayString(IN PUNICODE_STRING DisplayString)
     ExFreePoolWithTag(OemString.Buffer, TAG_OSTR);
 
     Status = STATUS_SUCCESS;
+
+Quit:
+    /* Free the captured string */
+    ReleaseCapturedUnicodeString(&CapturedString, PreviousMode);
+
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+NtDrawText(
+    _In_ PUNICODE_STRING DisplayString)
+{
+    NTSTATUS Status;
+    UNICODE_STRING CapturedString;
+    OEM_STRING OemString;
+    ULONG OemLength;
+    KPROCESSOR_MODE PreviousMode;
+
+    if (!BGFXGraphicsActive)
+    {
+        /* Jump into legacy INBV way of printing text on BOOTVID mode */
+        return NtDisplayString(DisplayString);
+    }
+
+    PAGED_CODE();
+
+    PreviousMode = ExGetPreviousMode();
+
+
+    /* We require the TCB privilege */
+    if (!SeSinglePrivilegeCheck(SeTcbPrivilege, PreviousMode))
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    /* Capture the string */
+    Status = ProbeAndCaptureUnicodeString(&CapturedString, PreviousMode, DisplayString);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* Do not display the string if it is empty */
+    if (CapturedString.Length == 0 || CapturedString.Buffer == NULL)
+    {
+        Status = STATUS_SUCCESS;
+        goto Quit;
+    }
+
+    /*
+     * Convert the string since INBV understands only ANSI/OEM. Allocate the
+     * string buffer in non-paged pool because INBV passes it down to BOOTVID.
+     * We cannot perform the allocation using RtlUnicodeStringToOemString()
+     * since its allocator uses PagedPool.
+     */
+    OemLength = RtlUnicodeStringToOemSize(&CapturedString);
+    if (OemLength > MAXUSHORT)
+    {
+        Status = STATUS_BUFFER_OVERFLOW;
+        goto Quit;
+    }
+    RtlInitEmptyAnsiString((PANSI_STRING)&OemString, NULL, (USHORT)OemLength);
+    OemString.Buffer = ExAllocatePoolWithTag(NonPagedPool, OemLength, TAG_OSTR);
+    if (OemString.Buffer == NULL)
+    {
+        Status = STATUS_NO_MEMORY;
+        goto Quit;
+    }
+    Status = RtlUnicodeStringToOemString(&OemString, &CapturedString, FALSE);
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(OemString.Buffer, TAG_OSTR);
+        goto Quit;
+    }
+
+    /* Display the string */
+    InbvDrawText(OemString.Buffer);
+
+    /* Free the string buffer */
+    ExFreePoolWithTag(OemString.Buffer, TAG_OSTR);
 
 Quit:
     /* Free the captured string */
