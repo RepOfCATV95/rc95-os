@@ -21,6 +21,10 @@
 
 #include "videoprt.h"
 
+#include <arc/arc.h>
+#include <ndk/kefuncs.h>
+#include <ndk/ketypes.h>
+
 #define NDEBUG
 #include <debug.h>
 
@@ -1222,9 +1226,81 @@ VideoPortGetDeviceData(
    IN PMINIPORT_QUERY_DEVICE_ROUTINE CallbackRoutine,
    IN PVOID Context)
 {
-   TRACE_(VIDEOPRT, "VideoPortGetDeviceData\n");
-   UNIMPLEMENTED;
-   return ERROR_INVALID_FUNCTION;
+   PCONFIGURATION_COMPONENT_DATA Root;
+   PCONFIGURATION_COMPONENT_DATA Entry = NULL;
+   CONFIGURATION_CLASS ComponentClass;
+   CONFIGURATION_TYPE ComponentType;
+   VP_STATUS Status;
+
+   TRACE_(VIDEOPRT, "VideoPortGetDeviceData(%u)\\n", DeviceDataType);
+
+   if (!CallbackRoutine)
+      return ERROR_INVALID_PARAMETER;
+
+   if (!KeLoaderBlock || !KeLoaderBlock->ConfigurationRoot)
+      return ERROR_DEV_NOT_EXIST;
+
+   Root = KeLoaderBlock->ConfigurationRoot;
+
+   switch (DeviceDataType)
+   {
+      case VpMachineData:
+         Entry = Root;
+         return CallbackRoutine(HwDeviceExtension,
+                                Context,
+                                DeviceDataType,
+                                Entry->ComponentEntry.Identifier,
+                                Entry->ComponentEntry.IdentifierLength,
+                                Entry->ConfigurationData,
+                                Entry->ComponentEntry.ConfigurationDataLength,
+                                &Entry->ComponentEntry,
+                                sizeof(Entry->ComponentEntry));
+
+      case VpBusData:
+         ComponentClass = AdapterClass;
+         ComponentType = MultiFunctionAdapter;
+         break;
+
+      case VpControllerData:
+         ComponentClass = ControllerClass;
+         ComponentType = DisplayController;
+         break;
+
+      case VpMonitorData:
+         ComponentClass = PeripheralClass;
+         ComponentType = MonitorPeripheral;
+         break;
+
+      case VpCmosData:
+      default:
+         return ERROR_DEV_NOT_EXIST;
+   }
+
+   while ((Entry = KeFindConfigurationNextEntry(Root,
+                                                  ComponentClass,
+                                                  ComponentType,
+                                                  NULL,
+                                                  &Entry)) != NULL)
+   {
+      Status = CallbackRoutine(HwDeviceExtension,
+                               Context,
+                               DeviceDataType,
+                               Entry->ComponentEntry.Identifier,
+                               Entry->ComponentEntry.IdentifierLength,
+                               Entry->ConfigurationData,
+                               Entry->ComponentEntry.ConfigurationDataLength,
+                               &Entry->ComponentEntry,
+                               sizeof(Entry->ComponentEntry));
+
+      if (Status == NO_ERROR)
+         return NO_ERROR;
+
+      /* A miniport may decline one component and continue searching. */
+      if (Status != ERROR_DEV_NOT_EXIST)
+         return Status;
+   }
+
+   return ERROR_DEV_NOT_EXIST;
 }
 
 /*
