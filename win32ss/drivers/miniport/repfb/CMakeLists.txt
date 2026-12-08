@@ -1,12 +1,1 @@
-list(APPEND SOURCE
-    repfb.c
-    repfb.h)
 
-add_library(repfb MODULE ${SOURCE} repfb.rc)
-set_module_type(repfb kernelmodedriver)
-add_importlibs(repfb videoprt)
-add_pch(repfb repfb.h SOURCE)
-target_link_libraries(repfb libcntpr)
-
-add_cd_file(TARGET repfb DESTINATION reactos/system32/drivers FOR all)
-add_registry_inf(repfb_reg.inf)
