@@ -39,6 +39,10 @@ endif()
 
 if((ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64") AND TARGET rc95ldr_bios_cd_image)
     # Complete B95S + Stage-1 El Torito image (BIOS, ISO 9660 medium only).
+    # boot/etfsboot.com is the ISO 9660 boot sector the El Torito catalog points
+    # at (boot/boot_images.cmake). The loader/ copy keeps older tooling working;
+    # identical content, one image build.
+    add_cd_file(FILE ${_etfsboot_file} DESTINATION boot NAME_ON_CD etfsboot.com NO_CAB FOR bootcd regtest)
     add_cd_file(FILE ${_etfsboot_file} DESTINATION loader NAME_ON_CD etfsboot.com NO_CAB FOR bootcd regtest)
     add_dependencies(bootcd rc95ldr_bios_cd_image)
     add_dependencies(bootcdregtest rc95ldr_bios_cd_image)
@@ -51,8 +55,10 @@ if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
         add_dependencies(bootcd rc95ldr_veneer_bios_image)
         add_dependencies(bootcdregtest rc95ldr_veneer_bios_image)
     endif()
-    if(TARGET mkbtrfs_bios)
-        add_cd_file(TARGET mkbtrfs_bios
+    # mkbtrfs is the native PE module (entry Rc95MkBtrfsModuleEntry) that the BIOS
+    # module loader runs; its target is declared in rc95ldr/mkbtrfs.
+    if(TARGET mkbtrfs)
+        add_cd_file(TARGET mkbtrfs
             DESTINATION loader NO_CAB NAME_ON_CD mkbtrfs.exe FOR bootcd regtest)
     endif()
 endif()
@@ -87,3 +93,20 @@ if((ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64") AND TARGET rc95ldr_bootsect A
     add_dependencies(bootcd rc95ldr_bootsect)
     add_dependencies(bootcdregtest rc95ldr_bootsect)
 endif()
+
+# \boot\boot.sdi: the RAM disk container named by the BCD {ramdiskoptions}
+# object (ramdisksdipath). The WIM it hosts is sources\boot.wim, referenced by
+# the loader's ramdisk device. Generated, deterministic, no binary in the tree.
+if(NOT Python3_EXECUTABLE)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+endif()
+set(_rc95ldr_boot_sdi ${CMAKE_BINARY_DIR}/boot/boot.sdi)
+add_custom_command(
+    OUTPUT ${_rc95ldr_boot_sdi}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/rc95ldr/tools/mksdi.py
+            --output ${_rc95ldr_boot_sdi}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/rc95ldr/tools/mksdi.py
+    VERBATIM)
+add_custom_target(rc95ldr_boot_sdi DEPENDS ${_rc95ldr_boot_sdi})
+add_cd_file(FILE ${_rc95ldr_boot_sdi} TARGET rc95ldr_boot_sdi
+    DESTINATION boot NO_CAB FOR bootcd regtest)

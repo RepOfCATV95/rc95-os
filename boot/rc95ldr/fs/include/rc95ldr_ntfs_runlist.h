@@ -30,6 +30,17 @@ RC95LDR_STATUS Rc95LdrNtfsDecodeRunlist(
     size_t RunCapacity,
     size_t *RunCount,
     uint64_t *NextVcn);
+/* Encode a VCN-contiguous run array (starting at VCN 0) as NTFS mapping pairs,
+ * including the terminating zero byte. LCNs are partition-relative cluster
+ * numbers; deltas are stored as minimal signed little-endian integers. Sparse
+ * runs are encoded with a zero-width offset. Returns Rc95LdrBufferTooSmall if
+ * Output cannot hold the result; *EncodedLength then holds the required size. */
+RC95LDR_STATUS Rc95LdrNtfsEncodeRunlist(
+    const RC95LDR_NTFS_RUN *Runs,
+    size_t RunCount,
+    uint8_t *Output,
+    size_t OutputCapacity,
+    size_t *EncodedLength);
 #ifdef __cplusplus
 }
 #endif

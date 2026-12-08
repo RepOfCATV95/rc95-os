@@ -176,3 +176,70 @@ Rc95LdrNtfsAppendRunlistExtent(const RC95LDR_NTFS_RUN *Extent,
     *NextVcn=Cursor;
     return Rc95LdrSuccess;
 }
+
+static unsigned NtfsUnsignedBytes(uint64_t V)
+{
+    unsigned N = 1u;
+    while (N < 8u && (V >> (N * 8u))) ++N;
+    return N;
+}
+
+static unsigned NtfsSignedBytes(int64_t V)
+{
+    unsigned N = 1u;
+    while (N < 8u) {
+        int64_t Limit = INT64_C(1) << (N * 8u - 1u);
+        if (V >= -Limit && V < Limit) break;
+        ++N;
+    }
+    return N;
+}
+
+RC95LDR_STATUS
+Rc95LdrNtfsEncodeRunlist(const RC95LDR_NTFS_RUN *Runs, size_t RunCount,
+                         uint8_t *Output, size_t OutputCapacity,
+                         size_t *EncodedLength)
+{
+    size_t I, Position = 0;
+    uint64_t Vcn = 0, Previous = 0;
+    int Overflow = 0;
+    if (!EncodedLength || (!Runs && RunCount)) return Rc95LdrInvalidParameter;
+    for (I = 0; I < RunCount; ++I) {
+        const RC95LDR_NTFS_RUN *R = &Runs[I];
+        unsigned LB, OB = 0, K;
+        uint64_t Unsigned;
+        int64_t Delta = 0;
+        if (!R->ClusterCount || R->Sparse > 1u || R->Vcn != Vcn ||
+            R->ClusterCount > (uint64_t)INT64_MAX - Vcn ||
+            (!R->Sparse && R->Lcn > (uint64_t)INT64_MAX))
+            return Rc95LdrInvalidParameter;
+        LB = NtfsUnsignedBytes(R->ClusterCount);
+        /* A leading high bit would make the length look signed to some
+         * parsers; NTFS lengths are unsigned, so no extra byte is needed. */
+        if (!R->Sparse) {
+            Delta = (int64_t)R->Lcn - (int64_t)Previous;
+            OB = NtfsSignedBytes(Delta);
+        }
+        if (Position > SIZE_MAX - (1u + LB + OB)) return Rc95LdrIntegerOverflow;
+        if (Output && Position <= OutputCapacity &&
+            OutputCapacity - Position >= 1u + LB + OB) {
+            Output[Position] = (uint8_t)((OB << 4) | LB);
+            Unsigned = R->ClusterCount;
+            for (K = 0; K < LB; ++K)
+                Output[Position + 1u + K] = (uint8_t)(Unsigned >> (K * 8u));
+            for (K = 0; K < OB; ++K)
+                Output[Position + 1u + LB + K] = (uint8_t)((uint64_t)Delta >> (K * 8u));
+        } else {
+            Overflow = 1;
+        }
+        Position += 1u + LB + OB;
+        Vcn += R->ClusterCount;
+        if (!R->Sparse) Previous = R->Lcn;
+    }
+    if (Position == SIZE_MAX) return Rc95LdrIntegerOverflow;
+    if (Output && Position < OutputCapacity && !Overflow) Output[Position] = 0;
+    else Overflow = 1;
+    Position += 1u;
+    *EncodedLength = Position;
+    return Overflow ? Rc95LdrBufferTooSmall : Rc95LdrSuccess;
+}

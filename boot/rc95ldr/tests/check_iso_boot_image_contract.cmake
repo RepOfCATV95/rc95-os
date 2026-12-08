@@ -51,4 +51,27 @@ if(_contents MATCHES "if[ \t\\r\\n]*\\([ \t]*TARGET rc95ldr_bootsect AND TARGET 
     message(FATAL_ERROR "ISO boot eligibility must not be inferred from a boot-sector target and a library/image target")
 endif()
 
+# El Torito must point at the boot/ copy of the boot sector, and that copy has
+# to actually be staged; otherwise the catalog names a file that is not there.
+string(REGEX MATCHALL "-eltorito-boot boot/etfsboot\\.com" _eltorito_boot "${_contents}")
+list(LENGTH _eltorito_boot _eltorito_boot_count)
+if(NOT _eltorito_boot_count EQUAL 2)
+    message(FATAL_ERROR "El Torito entries (ISO and regtest) must both use boot/etfsboot.com")
+endif()
+if(_contents MATCHES "-eltorito-boot loader/etfsboot\\.com")
+    message(FATAL_ERROR "El Torito must not point at the legacy loader/etfsboot.com path")
+endif()
+if(NOT _rc95ldr_contents MATCHES "DESTINATION boot NAME_ON_CD etfsboot\\.com")
+    message(FATAL_ERROR "boot/etfsboot.com is not staged on the ISO")
+endif()
+if(NOT _contents MATCHES "EFI/Microsoft/Boot/BCD")
+    message(FATAL_ERROR "efisys.bin must carry EFI/Microsoft/Boot/BCD")
+endif()
+if(_rc95ldr_contents MATCHES "TARGET mkbtrfs_bios")
+    message(FATAL_ERROR "mkbtrfs.exe must be staged from the real mkbtrfs target")
+endif()
+if(NOT _rc95ldr_contents MATCHES "TARGET mkbtrfs[ \t\r\n]+DESTINATION loader NO_CAB NAME_ON_CD mkbtrfs\\.exe")
+    message(FATAL_ERROR "mkbtrfs.exe is not staged into loader/")
+endif()
+
 message(STATUS "RC95LDR ISO boot image contract: complete BIOS CD image required")

@@ -753,3 +753,54 @@ add_test(NAME rc95ldr_setup_gpt_bcd_identity_contract_tests
         -DSOURCE_ROOT=${REACTOS_SOURCE_DIR}
         -P ${CMAKE_CURRENT_LIST_DIR}/../check_setup_gpt_bcd_identity_contract.cmake)
 
+
+add_executable(rc95ldr_ntfs_write_tests ../ntfs_write_tests.c)
+target_link_libraries(rc95ldr_ntfs_write_tests PRIVATE rc95ldr_fs_ntfs_geometry)
+target_include_directories(rc95ldr_ntfs_write_tests PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../../fs/include
+    ${CMAKE_CURRENT_LIST_DIR}/../../core/include)
+set_target_properties(rc95ldr_ntfs_write_tests PROPERTIES
+    C_STANDARD 99 C_STANDARD_REQUIRED ON)
+add_test(NAME rc95ldr_ntfs_write_tests COMMAND rc95ldr_ntfs_write_tests)
+
+add_executable(rc95ldr_ramdisk_wim_tests ../ramdisk_wim_tests.c)
+target_link_libraries(rc95ldr_ramdisk_wim_tests PRIVATE rc95ldr_fs_wim)
+target_include_directories(rc95ldr_ramdisk_wim_tests PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../../core/include
+    ${CMAKE_CURRENT_LIST_DIR}/../../fs/include
+    ${CMAKE_CURRENT_LIST_DIR}/../../../../sdk/include
+    ${CMAKE_CURRENT_LIST_DIR}/../../../../sdk/include/reactos/libs)
+set_target_properties(rc95ldr_ramdisk_wim_tests PROPERTIES
+    C_STANDARD 99 C_STANDARD_REQUIRED ON)
+add_test(NAME rc95ldr_ramdisk_wim_tests COMMAND rc95ldr_ramdisk_wim_tests)
+
+add_executable(rc95ldr_sdi_file_tests ../sdi_file_tests.c)
+target_link_libraries(rc95ldr_sdi_file_tests PRIVATE rc95ldr_fs_wim)
+target_include_directories(rc95ldr_sdi_file_tests PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../../core/include
+    ${CMAKE_CURRENT_LIST_DIR}/../../fs/include
+    ${CMAKE_CURRENT_LIST_DIR}/../../../../sdk/include
+    ${CMAKE_CURRENT_LIST_DIR}/../../../../sdk/include/reactos/libs)
+set_target_properties(rc95ldr_sdi_file_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+add_test(NAME rc95ldr_mksdi_generate
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/../../tools/mksdi.py
+            --output ${CMAKE_CURRENT_BINARY_DIR}/boot.sdi)
+set_tests_properties(rc95ldr_mksdi_generate PROPERTIES FIXTURES_SETUP rc95ldr_boot_sdi)
+add_test(NAME rc95ldr_sdi_file_tests
+    COMMAND rc95ldr_sdi_file_tests ${CMAKE_CURRENT_BINARY_DIR}/boot.sdi)
+set_tests_properties(rc95ldr_sdi_file_tests PROPERTIES FIXTURES_REQUIRED rc95ldr_boot_sdi)
+
+add_test(NAME rc95ldr_hivebcd_contract
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/../check_hivebcd_contract.py
+            ${CMAKE_CURRENT_LIST_DIR}/../../../bootdata/hivebcd.inf)
+foreach(_layout_arch IN ITEMS i386 amd64)
+    add_test(NAME rc95ldr_iso_layout_${_layout_arch}
+        COMMAND ${CMAKE_COMMAND}
+            -S ${CMAKE_CURRENT_LIST_DIR}/../iso_layout
+            -B ${CMAKE_CURRENT_BINARY_DIR}/iso_layout_${_layout_arch}
+            -DBOOT_DIR=${CMAKE_CURRENT_LIST_DIR}/../../.. -DARCH=${_layout_arch})
+endforeach()
+add_test(NAME rc95ldr_iso_boot_image_contract
+    COMMAND ${CMAKE_COMMAND}
+        -DBOOT_IMAGES_CMAKE=${CMAKE_CURRENT_LIST_DIR}/../../../boot_images.cmake
+        -P ${CMAKE_CURRENT_LIST_DIR}/../check_iso_boot_image_contract.cmake)

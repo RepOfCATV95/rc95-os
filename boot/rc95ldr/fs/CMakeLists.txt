@@ -18,7 +18,7 @@ set_target_properties(rc95ldr_fs_btrfs PROPERTIES
     C_STANDARD 99
     C_STANDARD_REQUIRED ON)
 
-add_library(rc95ldr_fs_ntfs_geometry STATIC ntfs_geometry.c ntfs_runlist.c ntfs_record.c ntfs_volume.c ntfs_index.c ntfs_stream.c ntfs_file.c ntfs_provider.c wimboot.c)
+add_library(rc95ldr_fs_ntfs_geometry STATIC ntfs_geometry.c ntfs_runlist.c ntfs_record.c ntfs_volume.c ntfs_index.c ntfs_stream.c ntfs_file.c ntfs_provider.c ntfs_write.c wimboot.c)
 target_include_directories(rc95ldr_fs_ntfs_geometry PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../core/include)
@@ -49,7 +49,7 @@ endif()
 if(TARGET xdk)
     add_dependencies(libwim xdk)
 endif()
-add_library(rc95ldr_fs_wim STATIC wim_provider.c wimboot_store.c)
+add_library(rc95ldr_fs_wim STATIC wim_provider.c wimboot_store.c ramdisk_wim.c)
 target_include_directories(rc95ldr_fs_wim PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../core/include

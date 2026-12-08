@@ -2,6 +2,7 @@
 #include "rc95ldr_ntfs_volume.h"
 #include "rc95ldr_ntfs_index.h"
 #include "rc95ldr_ntfs_stream.h"
+#include "ntfs_provider_internal.h"
 #include <string.h>
 
 #define NTFS_ATTR_DATA 0x80u
@@ -40,7 +41,7 @@ Rc95LdrNtfsFileSystemWorkspaceSize(
     return Rc95LdrSuccess;
 }
 
-static RC95LDR_STATUS
+RC95LDR_STATUS
 NtfsProviderDecodePath(const char *Path, uint16_t *Wide, size_t Capacity,
                        size_t *Characters)
 {
@@ -85,7 +86,7 @@ NtfsProviderDecodePath(const char *Path, uint16_t *Wide, size_t Capacity,
     return Rc95LdrSuccess;
 }
 
-static RC95LDR_STATUS
+RC95LDR_STATUS
 NtfsProviderResolvePath(const RC95LDR_NTFS_VOLUME *V, const uint16_t *Path,
                         size_t PathCharacters, uint8_t *Scratch,
                         size_t ScratchLength, uint64_t *Reference)
@@ -136,7 +137,7 @@ NtfsProviderResolvePath(const RC95LDR_NTFS_VOLUME *V, const uint16_t *Path,
     return Rc95LdrInvalidImage;
 }
 
-static RC95LDR_NTFS_FILE_SLOT *
+RC95LDR_NTFS_FILE_SLOT *
 NtfsProviderFindSlot(RC95LDR_NTFS_PROVIDER_CONTEXT *C, void *Handle)
 {
     size_t I;
@@ -149,18 +150,16 @@ NtfsProviderFindSlot(RC95LDR_NTFS_PROVIDER_CONTEXT *C, void *Handle)
     return NULL;
 }
 
-static RC95LDR_STATUS
-NtfsProviderOpen(void *Opaque, const char *Path, void **Handle,
-                 uint64_t *FileSize)
+RC95LDR_STATUS
+NtfsProviderOpenInternal(RC95LDR_NTFS_PROVIDER_CONTEXT *C, const char *Path,
+                         int Writable, int Create, void **Handle,
+                         uint64_t *FileSize)
 {
-    RC95LDR_NTFS_PROVIDER_CONTEXT *C = Opaque;
     RC95LDR_NTFS_FILE_SLOT *Slot = NULL;
     uint16_t Wide[RC95LDR_NTFS_PROVIDER_MAX_PATH];
-    size_t Characters = 0, I, RecordBytes;
+    size_t Characters = 0, I;
     uint64_t Reference = 0;
-    RC95LDR_NTFS_ATTRIBUTE Data;
     RC95LDR_STATUS S;
-    uint8_t *Record, *Extension;
     if (!C || !C->Initialized || !Path || !Handle || !FileSize)
         return Rc95LdrInvalidParameter;
     *Handle = NULL; *FileSize = 0;
@@ -170,18 +169,72 @@ NtfsProviderOpen(void *Opaque, const char *Path, void **Handle,
     S = NtfsProviderDecodePath(Path, Wide,
         RC95LDR_NTFS_PROVIDER_MAX_PATH, &Characters);
     if (S != Rc95LdrSuccess) return S;
+    S = NtfsProviderResolvePath(C->Volume, Wide, Characters, Slot->Scratch,
+                                Slot->ScratchLength, &Reference);
+    if (S == Rc95LdrNotFound && Create)
+        return Rc95LdrUnsupported; /* File creation is not implemented. */
+    if (S != Rc95LdrSuccess) return S;
+    if (Writable) {
+        /* A mutating handle must be the only handle on its file: other
+         * handles cache resident data and sizes and would go stale. */
+        for (I = 0; I < RC95LDR_NTFS_PROVIDER_MAX_OPEN_FILES; ++I)
+            if (C->Slots[I].InUse && C->Slots[I].Reference == Reference)
+                return Rc95LdrUnsupported;
+    } else {
+        for (I = 0; I < RC95LDR_NTFS_PROVIDER_MAX_OPEN_FILES; ++I)
+            if (C->Slots[I].InUse && C->Slots[I].Writable &&
+                C->Slots[I].Reference == Reference)
+                return Rc95LdrUnsupported;
+    }
+    S = NtfsProviderLoadSlot(C, Slot, Reference, Writable);
+    if (S != Rc95LdrSuccess) return S;
+    Slot->Reference = Reference;
+    Slot->Writable = Writable ? 1u : 0u;
+    Slot->Owner = C;
+    Slot->InUse = 1u;
+    *Handle = Slot;
+    *FileSize = Slot->FileSize;
+    return Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+NtfsProviderOpen(void *Opaque, const char *Path, void **Handle,
+                 uint64_t *FileSize)
+{
+    return NtfsProviderOpenInternal((RC95LDR_NTFS_PROVIDER_CONTEXT *)Opaque,
+                                    Path, 0, 0, Handle, FileSize);
+}
+
+/* Reads the FILE record for Reference and (re)builds the slot's view of the
+ * unnamed $DATA stream. Does not touch Owner/InUse/Reference/Writable. */
+RC95LDR_STATUS
+NtfsProviderLoadSlot(RC95LDR_NTFS_PROVIDER_CONTEXT *C,
+                     RC95LDR_NTFS_FILE_SLOT *Slot, uint64_t Reference,
+                     int Writable)
+{
+    size_t RecordBytes;
+    RC95LDR_NTFS_ATTRIBUTE Data;
+    RC95LDR_STATUS S;
+    uint8_t *Record, *Extension;
     RecordBytes = C->Volume->Geometry.FileRecordBytes;
     Record = Slot->Scratch;
     Extension = Record + RecordBytes;
-    S = NtfsProviderResolvePath(C->Volume, Wide, Characters, Record,
-                                Slot->ScratchLength, &Reference);
-    if (S != Rc95LdrSuccess) return S;
     S = Rc95LdrNtfsReadMftRecordByReference(C->Volume, Reference,
                                             Record, RecordBytes);
     if (S != Rc95LdrSuccess) return S;
     S = Rc95LdrNtfsFindAttribute(Record, RecordBytes,
         C->Volume->Geometry.BytesPerSector, NTFS_ATTR_DATA, &Data);
     if (S != Rc95LdrSuccess) return S;
+    if (Writable) {
+        RC95LDR_NTFS_ATTRIBUTE List;
+        if ((Reference & UINT64_C(0x0000ffffffffffff)) < 24u)
+            return Rc95LdrUnsupported; /* NTFS metadata files stay read-only. */
+        S = Rc95LdrNtfsFindAttribute(Record, RecordBytes,
+            C->Volume->Geometry.BytesPerSector, RC95LDR_NTFS_ATTRIBUTE_LIST,
+            &List);
+        if (S == Rc95LdrSuccess) return Rc95LdrUnsupported;
+        if (S != Rc95LdrNotFound) return S;
+    }
 
     /* WIMBoot pointer files carry a WOF reparse point and a sparse, empty
      * $DATA. Detect them before the plain-file checks below, which would
@@ -202,6 +255,8 @@ NtfsProviderOpen(void *Opaque, const char *Path, void **Handle,
             if (RS == Rc95LdrSuccess) {
                 void *WimHandle = NULL;
                 uint64_t WimSize = 0;
+                if (Writable)
+                    return Rc95LdrUnsupported; /* pointer files are read-only */
                 if (!C->WimBoot || !C->WimBoot->Open ||
                     !C->WimBoot->ReadAt || !C->WimBoot->Close)
                     return Rc95LdrUnsupported;
@@ -224,10 +279,6 @@ NtfsProviderOpen(void *Opaque, const char *Path, void **Handle,
                 Slot->FileSize = WimSize;
                 Slot->Resident = 0u;
                 memset(&Slot->Stream, 0, sizeof(Slot->Stream));
-                Slot->Owner = C;
-                Slot->InUse = 1u;
-                *Handle = Slot;
-                *FileSize = Slot->FileSize;
                 return Rc95LdrSuccess;
             }
             /* Not WOF-tagged: ordinary open path. Other WOF variants
@@ -262,10 +313,6 @@ NtfsProviderOpen(void *Opaque, const char *Path, void **Handle,
         Slot->FileSize = Slot->Stream.DataSize;
         Slot->Resident = 0u;
     }
-    Slot->Owner = C;
-    Slot->InUse = 1u;
-    *Handle = Slot;
-    *FileSize = Slot->FileSize;
     return Rc95LdrSuccess;
 }
 

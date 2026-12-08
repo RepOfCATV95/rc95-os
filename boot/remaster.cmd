@@ -77,7 +77,7 @@ set /p OUTPUT_ISO="Please enter the file path of the ISO image that will be crea
 
 :: Retrieve the RC95LDR boot files from the ISO tree
 set hybrid_mbr_file=loader/rc95ldr-hybrid-mbr.bin
-set etfsboot_file=loader/etfsboot.com
+set etfsboot_file=boot/etfsboot.com
 set ISOBOOT_PATH=%etfsboot_file%
 set efisys_file=loader/efisys.bin
 

@@ -20,14 +20,24 @@ endif()
 # UEFI firmware starts the removable-media path directly, so the EFISYS FAT
 # image carries no BIOS boot sector and has no FreeLoader dependency.
 # The final EFI application target is not available until its image link is implemented.
+# EFI/catv95/Boot/BCD is the UEFI BCD store built from hivebcd.inf (see
+# create_registry_hives); it is where RC95LDR looks on a GPT EFI System Partition.
+set(_efisys_bcd_file ${CMAKE_BINARY_DIR}/boot/bootdata/uefi/BCD)
 if(DEFINED EFI_PLATFORM_ID AND TARGET rc95ldr_uefi)
     add_custom_target(efisys
         COMMAND native-fatten ${CMAKE_CURRENT_BINARY_DIR}/efisys.bin -format 2880 EFIBOOT
             -mkdir EFI -mkdir EFI/BOOT -mkdir EFI/rc95ldr
+            -mkdir EFI/catv95 -mkdir EFI/catv95/Boot
             -add $<TARGET_FILE:rc95ldr_uefi> EFI/BOOT/boot${EFI_PLATFORM_ID}.efi
             -add $<TARGET_FILE:rc95ldr_uefi> EFI/rc95ldr/rc95ldr.efi
+            -add ${_efisys_bcd_file} EFI/catv95/Boot/BCD
         DEPENDS native-fatten rc95ldr_uefi
         VERBATIM)
+    # bootdata is configured after this file; create_registry_hives adds the
+    # same dependency when it runs second.
+    if(TARGET bcd_hive_uefi)
+        add_dependencies(efisys bcd_hive_uefi)
+    endif()
 endif()
 
 
@@ -97,10 +107,10 @@ if((ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64") AND TARGET rc95ldr_bios_cd_im
     # The image target owns the complete El Torito contract, not just a
     # standalone boot sector or a protected-mode library.
     set(ISO_BOOT_OPTIONS
-        -eltorito-platform x86 -eltorito-boot loader/etfsboot.com
+        -eltorito-platform x86 -eltorito-boot boot/etfsboot.com
         -no-emul-boot -boot-load-seg 0x07C0 -boot-load-size 68)
     set(ISO_BOOT_OPTIONS_REGTEST
-        -eltorito-platform x86 -eltorito-boot loader/etfsboot.com
+        -eltorito-platform x86 -eltorito-boot boot/etfsboot.com
         -no-emul-boot -boot-load-seg 0x07C0 -boot-load-size 68)
 
     if(TARGET rc95ldr_bios_hybrid_image)

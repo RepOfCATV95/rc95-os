@@ -66,6 +66,23 @@ if(RC95LDR_BUILD_TESTS)
 endif()
 
 if(RC95LDR_BUILD_TESTS)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME rc95ldr_hivebcd_contract
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_hivebcd_contract.py
+                ${CMAKE_SOURCE_DIR}/boot/bootdata/hivebcd.inf)
+    endif()
+    foreach(_layout_arch IN ITEMS i386 amd64)
+        add_test(NAME rc95ldr_iso_layout_${_layout_arch}
+            COMMAND ${CMAKE_COMMAND}
+                -S ${CMAKE_CURRENT_SOURCE_DIR}/tests/iso_layout
+                -B ${CMAKE_CURRENT_BINARY_DIR}/iso_layout_${_layout_arch}
+                -DBOOT_DIR=${CMAKE_SOURCE_DIR}/boot -DARCH=${_layout_arch})
+    endforeach()
+endif()
+
+if(RC95LDR_BUILD_TESTS)
     add_test(NAME rc95ldr_setup_bcd_install_contract
         COMMAND ${CMAKE_COMMAND}
             -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}

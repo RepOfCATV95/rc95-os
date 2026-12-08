@@ -286,80 +286,18 @@ static RC95LDR_STATUS UefiDecodeRamdiskSdiOptions(
 #define RC95LDR_UEFI_MAX_SDI_IMAGE (64u * 1024u * 1024u)
 #define RC95LDR_SDI_HEADER_MINIMUM 4096u
 
-#define RC95LDR_SDI_HEADER_SIZE 4096u
-#define RC95LDR_SDI_TOC_OFFSET 1024u
-#define RC95LDR_SDI_TOC_ENTRY_SIZE 64u
-#define RC95LDR_SDI_TOC_ENTRIES 8u
-#define RC95LDR_SDI_TYPE_BOOT 0x544f4f42u
-#define RC95LDR_SDI_TYPE_LOAD 0x44414f4cu
-#define RC95LDR_SDI_TYPE_PART 0x54524150u
-#define RC95LDR_SDI_TYPE_DISK 0x4b534944u
-static uint64_t UefiSdiReadU64(const uint8_t *P)
-{
-    return (uint64_t)Rc95LdrReadU32(P)|((uint64_t)Rc95LdrReadU32(P+4)<<32);
-}
-static int UefiSdiRangeValid(uint64_t O,uint64_t N,size_t T)
-{
-    return N!=0&&O>=RC95LDR_SDI_HEADER_SIZE&&O<=(uint64_t)T&&N<=(uint64_t)T-O;
-}
+/* The parser lives in core (rc95ldr_sdi.h) so BIOS and UEFI share one
+ * implementation. UEFI keeps its historical 64 MiB bound and, because the
+ * native handoff can only describe a partition or disk ramdisk, rejects a
+ * WIM-carrying SDI here instead of silently mis-describing it. */
 RC95LDR_STATUS Rc95LdrUefiParseSdiImage(
     const void *Image,size_t ImageSize,RC95LDR_SDI_IMAGE_INFO *Info)
 {
-    const uint8_t *B=(const uint8_t*)Image;
-    uint32_t I,Type; size_t J; int Part=0,Disk=0,Boot=0;
-    if(!Image||!Info)return Rc95LdrInvalidParameter;
-    memset(Info,0,sizeof(*Info));
-    if(ImageSize<RC95LDR_SDI_HEADER_SIZE||ImageSize>RC95LDR_UEFI_MAX_SDI_IMAGE)
-        return Rc95LdrCorruptData;
-    if(memcmp(B,"$SDI0001",8)!=0)return Rc95LdrInvalidImage;
-    Info->MemoryType=Rc95LdrReadU32(B+8);
-    if(Info->MemoryType!=1u&&Info->MemoryType!=2u)return Rc95LdrCorruptData;
-    Info->BootCodeOffset=UefiSdiReadU64(B+16); Info->BootCodeSize=UefiSdiReadU64(B+24);
-    if((Info->BootCodeOffset==0)!=(Info->BootCodeSize==0))return Rc95LdrCorruptData;
-    if(Info->BootCodeSize&&!UefiSdiRangeValid(Info->BootCodeOffset,Info->BootCodeSize,ImageSize))
-        return Rc95LdrCorruptData;
-    memcpy(Info->RuntimeGuid,B+80,16);
-    Info->PageAlignmentFactor=Rc95LdrReadU32(B+112);
-    if(Info->PageAlignmentFactor>0x10000u)return Rc95LdrCorruptData;
-    for(I=0;I<8u;++I){
-        const uint8_t *E=B+1024u+(size_t)I*64u;
-        RC95LDR_SDI_SECTION *S=&Info->Sections[I];
-        Type=Rc95LdrReadU32(E); S->Type=Type; S->Attributes=Rc95LdrReadU32(E+8);
-        S->Offset=UefiSdiReadU64(E+16); S->Size=UefiSdiReadU64(E+24);
-        if(!Type){if(S->Offset||S->Size||S->Attributes)return Rc95LdrCorruptData;continue;}
-        if(Type!=RC95LDR_SDI_TYPE_BOOT&&Type!=RC95LDR_SDI_TYPE_LOAD&&
-           Type!=RC95LDR_SDI_TYPE_PART&&Type!=RC95LDR_SDI_TYPE_DISK)
-            return Rc95LdrUnsupported;
-        if(!UefiSdiRangeValid(S->Offset,S->Size,ImageSize))return Rc95LdrCorruptData;
-        if(Type==RC95LDR_SDI_TYPE_BOOT)Boot=1;
-        if(Type==RC95LDR_SDI_TYPE_PART){
-            if(Part)return Rc95LdrCorruptData;
-            Part=1;
-            Info->RamdiskOffset=S->Offset;Info->RamdiskSize=S->Size;
-            Info->RamdiskKind=Rc95LdrSdiRamdiskPartition;Info->RamdiskPartitionType=E[32];
-        }
-        if(Type==RC95LDR_SDI_TYPE_DISK){
-            if(Disk)return Rc95LdrCorruptData;
-            Disk=1;
-            if(!Part){Info->RamdiskOffset=S->Offset;Info->RamdiskSize=S->Size;
-                Info->RamdiskKind=Rc95LdrSdiRamdiskDisk;}
-        }
-        for(J=0;J<I;++J){
-            const RC95LDR_SDI_SECTION *P=&Info->Sections[J];
-            if(P->Type&&S->Offset<P->Offset+P->Size&&P->Offset<S->Offset+S->Size)
-                return Rc95LdrCorruptData;
-        }
-    }
-    if(!Info->RamdiskSize)return Rc95LdrCorruptData;
-    if(Info->BootCodeSize){
-        int Found=0;
-        for(I=0;I<8u;++I)if(Info->Sections[I].Type==RC95LDR_SDI_TYPE_BOOT&&
-            Info->Sections[I].Offset==Info->BootCodeOffset&&
-            Info->Sections[I].Size==Info->BootCodeSize)Found=1;
-        if(!Found)return Rc95LdrCorruptData;
-    }else if(Boot)return Rc95LdrCorruptData;
-    for(I=0;I<8u;++I)if(Info->Sections[I].Type)++Info->SectionCount;
-    return Rc95LdrSuccess;
+    RC95LDR_STATUS Status=Rc95LdrSdiParse(Image,ImageSize,
+        RC95LDR_UEFI_MAX_SDI_IMAGE,Info);
+    if(Status==Rc95LdrSuccess&&Info->RamdiskKind==Rc95LdrSdiRamdiskWim)
+        return Rc95LdrUnsupported;
+    return Status;
 }
 RC95LDR_STATUS Rc95LdrUefiValidateSdiImage(const void *Image,size_t ImageSize)
 {

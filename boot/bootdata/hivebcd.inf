@@ -7,8 +7,13 @@ BCD,"BCD00000000\Description\Control","TreatAtSystem",0x00010001,1
 BCD,"BCD00000000\Description\Control","KeyName",,"BCD00000000"
 
 ; RC95LDR's production UEFI path boots the RC95-OS image directly from
-; sources\boot.wim and does not consume this BCD object. Keep this entry for
-; the separate BCD-based loader path; its application remains WINLOAD.
+; sources\boot.wim and does not consume this BCD object. This entry describes
+; the BCD-based loader path: WINLOAD is started with the WIM as a RAM disk.
+;
+; One source, two stores. The build derives the BIOS store (boot\BCD) from this
+; file by replacing the single occurrence of winload.efi with winload.exe; the
+; UEFI store (efi\microsoft\boot\BCD, efi\boot\BCD) uses it unchanged. Nothing
+; else may differ between them (see tests/check_hivebcd_contract.py).
 ;
 ; CATV 95 Boot Manager
 ;
@@ -25,15 +30,32 @@ BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\2500000
 ; CATV 95 Boot Loader
 ;
 BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Description","Type",0x00010001,0x10200003                                       ; identifier={winload}
-BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\11000001","Element",0x1,\                                              ; device=boot
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\11000001","Element",0x1,\                                              ; device=ramdisk=[boot]\sources\boot.wim,{ramdiskoptions}
+    e0,34,55,ae,24,a9,6c,46,b8,36,75,85,39,a3,ee,3a,\
+    04,00,00,00,00,00,00,00,a8,00,00,00,00,00,00,00,\
     00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
-    05,00,00,00,\
-    00,00,00,00,\
-    48,00,00,00,\
-    00,00,00,00,\
-    00,00,00,00,\
-    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
-    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00
+    00,00,00,00,00,00,00,00,03,00,00,00,00,00,00,00,\
+    80,00,00,00,00,00,00,00,38,00,00,00,5c,00,73,00,\
+    6f,00,75,00,72,00,63,00,65,00,73,00,5c,00,62,00,\
+    6f,00,6f,00,74,00,2e,00,77,00,69,00,6d,00,00,00,\
+    05,00,00,00,00,00,00,00,48,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\21000001","Element",0x1,\                                              ; osdevice=ramdisk=[boot]\sources\boot.wim,{ramdiskoptions}
+    e0,34,55,ae,24,a9,6c,46,b8,36,75,85,39,a3,ee,3a,\
+    04,00,00,00,00,00,00,00,a8,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,03,00,00,00,00,00,00,00,\
+    80,00,00,00,00,00,00,00,38,00,00,00,5c,00,73,00,\
+    6f,00,75,00,72,00,63,00,65,00,73,00,5c,00,62,00,\
+    6f,00,6f,00,74,00,2e,00,77,00,69,00,6d,00,00,00,\
+    05,00,00,00,00,00,00,00,48,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00
 BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\12000002","Element",,"\WINNT\system32\winload.efi"                     ; BCD application path (WINLOAD)
 BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\12000004","Element",,"CATV 95 Setup"                                   ; description
 BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\12000005","Element",,"en-US"                                           ; locale="en-US"
@@ -43,6 +65,19 @@ BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\2200000
 BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\26000010","Element",0x1,0x01                                           ; detecthal=Yes
 BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\26000022","Element",0x1,0x01                                           ; winpe=Yes
 BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\260000b0","Element",0x1,0x01                                           ; ems=Yes
+
+;
+; Ramdisk Options (ramdiskoptions)
+;
+BCD,"BCD00000000\Objects\{ae5534e0-a924-466c-b836-758539a3ee3a}\Description","Type",0x00010001,0x30000000                                       ; identifier={ramdiskoptions}
+BCD,"BCD00000000\Objects\{ae5534e0-a924-466c-b836-758539a3ee3a}\Elements\31000003","Element",0x1,\                                              ; ramdisksdidevice=boot
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    05,00,00,00,00,00,00,00,48,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00
+BCD,"BCD00000000\Objects\{ae5534e0-a924-466c-b836-758539a3ee3a}\Elements\32000004","Element",,"\boot\boot.sdi"                                           ; ramdisksdipath=\boot\boot.sdi
 
 ;
 ; Global Settings

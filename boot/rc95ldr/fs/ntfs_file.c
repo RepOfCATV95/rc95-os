@@ -99,10 +99,13 @@ static RC95LDR_STATUS NtfsRouteIndexEntry(void *Opaque,
         return Rc95LdrSuccess;
     }
     if(!C->BranchChosen&&Compare<0){
-        if(!(Entry->Flags&RC95LDR_NTFS_INDEX_ENTRY_NODE))
-            return Rc95LdrCorruptData;
-        C->ChildVcn=Entry->ChildVcn;C->HaveChild=1;
+        /* The target sorts before this key. In a leaf there is nothing
+         * further to descend into, so the name is simply absent (this used
+         * to be reported as corruption, turning every miss into an error). */
         C->BranchChosen=1;
+        if(Entry->Flags&RC95LDR_NTFS_INDEX_ENTRY_NODE){
+            C->ChildVcn=Entry->ChildVcn;C->HaveChild=1;
+        }
     }else if(!C->BranchChosen&&
              (Entry->Flags&RC95LDR_NTFS_INDEX_ENTRY_NODE)){
         C->ChildVcn=Entry->ChildVcn;C->HaveChild=1;

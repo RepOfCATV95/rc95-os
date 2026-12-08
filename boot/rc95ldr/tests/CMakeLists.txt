@@ -144,7 +144,7 @@ target_include_directories(rc95ldr_fat32_tests PRIVATE
 set_target_properties(rc95ldr_fat32_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
 add_test(NAME rc95ldr_fat32_tests COMMAND rc95ldr_fat32_tests)
 
-foreach(_ntfs_test IN ITEMS ntfs_geometry ntfs_runlist ntfs_record ntfs_index ntfs_volume)
+foreach(_ntfs_test IN ITEMS ntfs_geometry ntfs_runlist ntfs_record ntfs_index ntfs_volume ntfs_write)
     add_executable(rc95ldr_${_ntfs_test}_tests ${CMAKE_CURRENT_SOURCE_DIR}/${_ntfs_test}_tests.c)
     target_link_libraries(rc95ldr_${_ntfs_test}_tests PRIVATE rc95ldr_fs_ntfs_geometry)
     target_include_directories(rc95ldr_${_ntfs_test}_tests PRIVATE
@@ -809,3 +809,31 @@ target_include_directories(rc95ldr_kernel_switches_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../winload/include)
 set_target_properties(rc95ldr_kernel_switches_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
 add_test(NAME rc95ldr_kernel_switches_tests COMMAND rc95ldr_kernel_switches_tests)
+
+add_executable(rc95ldr_ramdisk_wim_tests ramdisk_wim_tests.c)
+target_link_libraries(rc95ldr_ramdisk_wim_tests PRIVATE rc95ldr_fs_wim)
+target_include_directories(rc95ldr_ramdisk_wim_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../fs/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../sdk/include)
+set_target_properties(rc95ldr_ramdisk_wim_tests PROPERTIES
+    C_STANDARD 99 C_STANDARD_REQUIRED ON)
+add_test(NAME rc95ldr_ramdisk_wim_tests COMMAND rc95ldr_ramdisk_wim_tests)
+
+add_executable(rc95ldr_sdi_file_tests sdi_file_tests.c)
+target_link_libraries(rc95ldr_sdi_file_tests PRIVATE rc95ldr_fs_wim)
+target_include_directories(rc95ldr_sdi_file_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../fs/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../sdk/include)
+set_target_properties(rc95ldr_sdi_file_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME rc95ldr_mksdi_generate
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/mksdi.py
+                --output ${CMAKE_CURRENT_BINARY_DIR}/boot.sdi)
+    set_tests_properties(rc95ldr_mksdi_generate PROPERTIES FIXTURES_SETUP rc95ldr_boot_sdi)
+    add_test(NAME rc95ldr_sdi_file_tests
+        COMMAND rc95ldr_sdi_file_tests ${CMAKE_CURRENT_BINARY_DIR}/boot.sdi)
+    set_tests_properties(rc95ldr_sdi_file_tests PROPERTIES FIXTURES_REQUIRED rc95ldr_boot_sdi)
+endif()

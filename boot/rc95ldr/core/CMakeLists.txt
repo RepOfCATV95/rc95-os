@@ -4,6 +4,7 @@ add_library(rc95ldr_core STATIC
     rc95ldrdiscover.c
     volumeprovider.c
     ramdisk.c
+    sdi.c
     rc95ldrmodule.c
     rc95ldr_appsvc.c
 )

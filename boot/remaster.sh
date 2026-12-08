@@ -120,7 +120,7 @@ echo
 
 ## Retrieve the RC95LDR boot files from the ISO tree.
 hybrid_mbr_file=loader/rc95ldr-hybrid-mbr.bin
-etfsboot_file=loader/etfsboot.com
+etfsboot_file=boot/etfsboot.com
 efisys_file=loader/efisys.bin
 ISOBOOT_PATH=$etfsboot_file
 

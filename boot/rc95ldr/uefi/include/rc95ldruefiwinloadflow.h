@@ -45,20 +45,7 @@ RC95LDR_STATUS Rc95LdrUefiResolveBcdRamdiskOptions(
     const RC95LDR_WINDOWS_INSTALLATION *Installation,
     const void *HiveImage, size_t HiveImageSize,
     uint32_t *ObjectCell);
-#define RC95LDR_SDI_MAX_SECTIONS 8u
-typedef enum _RC95LDR_SDI_RAMDISK_KIND {
-    Rc95LdrSdiRamdiskNone=0, Rc95LdrSdiRamdiskPartition=1, Rc95LdrSdiRamdiskDisk=2
-} RC95LDR_SDI_RAMDISK_KIND;
-typedef struct _RC95LDR_SDI_SECTION {
-    uint32_t Type, Attributes;
-    uint64_t Offset, Size;
-} RC95LDR_SDI_SECTION;
-typedef struct _RC95LDR_SDI_IMAGE_INFO {
-    uint32_t MemoryType, PageAlignmentFactor, SectionCount, RamdiskKind;
-    uint8_t RuntimeGuid[16], RamdiskPartitionType, Reserved[7];
-    uint64_t BootCodeOffset, BootCodeSize, RamdiskOffset, RamdiskSize;
-    RC95LDR_SDI_SECTION Sections[RC95LDR_SDI_MAX_SECTIONS];
-} RC95LDR_SDI_IMAGE_INFO;
+#include "rc95ldr_sdi.h"
 RC95LDR_STATUS Rc95LdrUefiParseSdiImage(
     const void *Image, size_t ImageSize, RC95LDR_SDI_IMAGE_INFO *Info);
 RC95LDR_STATUS Rc95LdrUefiValidateSdiImage(
