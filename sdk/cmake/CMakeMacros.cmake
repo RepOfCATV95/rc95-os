@@ -454,18 +454,37 @@ endfunction()
 
 # Create module_clean targets
 function(add_clean_target _target)
-    set(_clean_working_directory ${CMAKE_CURRENT_BINARY_DIR})
-    if(CMAKE_GENERATOR STREQUAL "Unix Makefiles" OR CMAKE_GENERATOR STREQUAL "MinGW Makefiles")
+    # Imported targets (including FindPython3 targets) must not
+    # receive project-specific clean targets.
+    if(NOT TARGET "${_target}")
+        return()
+    endif()
+
+    get_target_property(_is_imported "${_target}" IMPORTED)
+    if(_is_imported)
+        return()
+    endif()
+
+    # CMake reserves namespaced targets such as Python3::Interpreter.
+    if("${_target}" MATCHES "::")
+        return()
+    endif()
+
+    set(_clean_working_directory "${CMAKE_CURRENT_BINARY_DIR}")
+
+    if(CMAKE_GENERATOR STREQUAL "Unix Makefiles" OR
+       CMAKE_GENERATOR STREQUAL "MinGW Makefiles")
         set(_clean_command make clean)
     elseif(CMAKE_GENERATOR STREQUAL "NMake Makefiles")
         set(_clean_command nmake /nologo clean)
     elseif(CMAKE_GENERATOR STREQUAL "Ninja")
-        set(_clean_command ninja -t clean ${_target})
-        set(_clean_working_directory ${REACTOS_BINARY_DIR})
+        set(_clean_command ninja -t clean "${_target}")
+        set(_clean_working_directory "${REACTOS_BINARY_DIR}")
     endif()
-    add_custom_target(${_target}_clean
+
+    add_custom_target("${_target}_clean"
         COMMAND ${_clean_command}
-        WORKING_DIRECTORY ${_clean_working_directory}
+        WORKING_DIRECTORY "${_clean_working_directory}"
         COMMENT "Cleaning ${_target}")
 endfunction()
 
