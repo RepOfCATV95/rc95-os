@@ -1,0 +1,59 @@
+; Installation file for the Republic of CATV 95 General Framebuffer
+;
+; This is a software/manual installation INF for the firmware-provided
+; framebuffer miniport. The adapter is not enumerated by a PCI or ACPI
+; hardware ID: FreeLoader publishes its UEFI GOP framebuffer as an ARC
+; display-controller resource, which repfb.sys discovers through VideoPort.
+;
+; The build-time repfb_reg.inf separately installs the service registry
+; settings for normal ReactOS system images.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider    = %ReactOS%
+DriverVer   = 02/25/2019,6.0.6003.20489
+
+[DefaultInstall]
+OptionDesc  = %DeviceDesc%
+CopyFiles   = REPFb.DriverFiles
+AddReg      = REPFb.Device.AddReg
+
+[DefaultInstall.Services]
+AddService  = repfb, 0x00000002, REPFb.Service
+
+[DestinationDirs]
+DefaultDestDir    = 12
+REPFb.DriverFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+repfb.sys = 1
+
+[REPFb.DriverFiles]
+repfb.sys
+
+[REPFb.Service]
+DisplayName      = %DeviceDesc%
+Description      = %ServiceDesc%
+ServiceType      = 1
+StartType        = 1
+ErrorControl     = 1
+LoadOrderGroup   = "Video"
+ServiceBinary    = %12%\repfb.sys
+
+[REPFb.Device.AddReg]
+HKR,, Device Description, 0, %DeviceDesc%
+HKR,, InstalledDisplayDrivers, 0x00010000, framebuf
+HKR,, VgaCompatible, 0x00010001, 0
+HKR,, Attach.ToDesktop, 0x00010001, 1
+HKR,, Attach.PrimaryDevice, 0x00010001, 1
+
+[Strings]
+ReactOS     = "Republic of CATV 95"
+DeviceDesc  = "Republic of CATV 95 General Framebuffer"
+ServiceDesc = "UEFI GOP firmware framebuffer miniport"
+DiskName    = "Republic of CATV 95 Framebuffer Driver Installation"
