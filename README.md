@@ -1,8 +1,5 @@
 > [!IMPORTANT]
-> RC95-OS is in active development until February 15, 2027. The builds on the [Releases](https://github.com/RepOfCATV95/rc95-os/releases) page are only 32-bit pre-releases for testing: run them only on a spare hardware, virtual machine or bare metal PC without important data in it.
-
-> [!NOTE]
-> This repo will be retired by February 15, 2027. Please visit CATV 95 fork of LiberNT(https://github.com/RepOfCATV95/LiberNT-V2)
+> RC95-OS is in active development since November 19, 2026. The builds on the [Releases](https://github.com/RepOfCATV95/rc95-os/releases) page are only 32-bit pre-releases for testing: run them only on a spare hardware, virtual machine or bare metal PC without important data in it.
 
 <div align="center">
 # [RC95-OS](https://catv95.com)
