@@ -563,6 +563,7 @@ acpi_create_volatile_registry_tables(void)
     }
     /* Dump DSDT table */
     Status = acpi_create_registry_table(KeyHandle, OutTable, L"DSDT");
+    AcpiPutTable(OutTable);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("acpi_dump_table_to_registry() for DSDT failed (Status 0x%08lx)\n", Status);
@@ -578,6 +579,7 @@ acpi_create_volatile_registry_tables(void)
     }
     /* Dump FACS table */
     Status = acpi_create_registry_table(KeyHandle, OutTable, L"FACS");
+    AcpiPutTable(OutTable);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("acpi_dump_table_to_registry() for FACS failed (Status 0x%08lx)\n", Status);
@@ -593,6 +595,7 @@ acpi_create_volatile_registry_tables(void)
     }
     /* Dump FADT table */
     Status = acpi_create_registry_table(KeyHandle, OutTable, L"FADT");
+    AcpiPutTable(OutTable);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("acpi_dump_table_to_registry() for FADT failed (Status 0x%08lx)\n", Status);

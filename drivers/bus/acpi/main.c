@@ -344,6 +344,12 @@ ACPIDispatchDeviceControl(
                SupportedStates |= ACPI_SYSTEM_POWER_S1_SUPPORTED;
            }
            /* S2 and S3 need processor-state restoration that is not implemented. */
+           if (ACPI_SUCCESS(AcpiGetSleepTypeData(ACPI_STATE_S4,
+                                                  &SleepTypeA,
+                                                  &SleepTypeB)))
+           {
+               SupportedStates |= ACPI_SYSTEM_POWER_S4_SUPPORTED;
+           }
            if (ACPI_SUCCESS(AcpiGetSleepTypeData(ACPI_STATE_S5,
                                                   &SleepTypeA,
                                                   &SleepTypeB)))

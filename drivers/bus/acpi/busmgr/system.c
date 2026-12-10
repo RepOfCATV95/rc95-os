@@ -89,19 +89,9 @@ acpi_system_add (
 	for (i=0; i<ACPI_S_STATE_COUNT; i++) {
 		UINT8 type_a, type_b;
 		status = AcpiGetSleepTypeData(i, &type_a, &type_b);
-		switch (i) {
-		case ACPI_STATE_S4:
-			if (/*AcpiGbl_FACS->S4bios_f &&*/
-			    0 != AcpiGbl_FADT.SmiCommand) {
-				DPRINT(" S4bios\n");
-				system->states[i] = 1;
-			}
-			/* no break */
-		default:
-			if (ACPI_SUCCESS(status)) {
-				system->states[i] = 1;
-				DPRINT(" S%d", i);
-			}
+		if (ACPI_SUCCESS(status)) {
+			system->states[i] = 1;
+			DPRINT(" S%d", i);
 		}
 	}
 
@@ -314,6 +304,7 @@ acpi_system_suspend(
 	UINT32		state)
 {
 	if (state != ACPI_STATE_S1 &&
+	    state != ACPI_STATE_S4 &&
 	    state != ACPI_STATE_S5)
 		return AE_NOT_IMPLEMENTED;
 
@@ -336,6 +327,7 @@ acpi_suspend (
 	ACPI_STATUS leaveStatus;
 
 	if (state != ACPI_STATE_S1 &&
+	    state != ACPI_STATE_S4 &&
 	    state != ACPI_STATE_S5)
 		return AE_NOT_IMPLEMENTED;
 
@@ -346,12 +338,33 @@ acpi_suspend (
 	/* AcpiEnterSleepState requires interrupts disabled. */
 	_disable();
 	status = acpi_system_suspend(state);
+
+	/*
+	 * S5 is soft-off and must never run the wake path. S4, in contrast,
+	 * resumes through the OS hibernation image; when that image is restored,
+	 * execution continues here and the normal ACPICA wake sequence runs.
+	 */
+	if (state == ACPI_STATE_S5)
+	{
+		_enable();
+		if (ACPI_SUCCESS(status))
+		{
+			DPRINT1("ACPI: S5 entry returned without powering off\n");
+			return AE_ERROR;
+		}
+
+		return status;
+	}
+
+	/*
+	 * Run the ACPICA wake cleanup after returning from the hardware path.
+	 * The sleep implementation can disable GPEs before a later register
+	 * access fails, so cleanup is also required for a failed entry attempt.
+	 */
 	wakeStatus = AcpiLeaveSleepStatePrep((UINT8)state);
 	_enable();
 
 	leaveStatus = AcpiLeaveSleepState((UINT8)state);
-	if (state > ACPI_STATE_S1)
-		acpi_system_restore_state(state);
 
 	if (ACPI_FAILURE(status))
 		return status;

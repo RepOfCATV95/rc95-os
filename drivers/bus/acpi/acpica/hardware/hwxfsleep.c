@@ -64,6 +64,103 @@ AcpiHwSleepDispatch (
     UINT8                   SleepState,
     UINT32                  FunctionId);
 
+static ACPI_STATUS
+AcpiHwValidateSleepRegisters (
+    void)
+{
+    ACPI_STATUS             Status;
+    UINT64                  Address;
+
+
+    /*
+     * Validate the register set selected by the FADT. Do this before
+     * executing _PTS so an invalid sleep mechanism cannot leave the
+     * platform half-prepared for a transition that cannot be attempted.
+     */
+    if (AcpiGbl_ReducedHardware)
+    {
+        if ((AcpiGbl_FADT.SleepControl.BitWidth < 8) ||
+            (AcpiGbl_FADT.SleepControl.BitOffset != 0) ||
+            (AcpiGbl_FADT.SleepStatus.BitWidth < 8) ||
+            (AcpiGbl_FADT.SleepStatus.BitOffset != 0))
+        {
+            return (AE_BAD_VALUE);
+        }
+
+        Status = AcpiHwValidateRegister (&AcpiGbl_FADT.SleepControl,
+            8, &Address);
+        if (ACPI_FAILURE (Status))
+        {
+            return (Status);
+        }
+
+        Status = AcpiHwValidateRegister (&AcpiGbl_FADT.SleepStatus,
+            8, &Address);
+        return (Status);
+    }
+
+#if (!ACPI_REDUCED_HARDWARE)
+    if ((AcpiGbl_FADT.XPm1aControlBlock.BitWidth < 16) ||
+        (AcpiGbl_FADT.XPm1aControlBlock.BitOffset != 0) ||
+        (AcpiGbl_XPm1aStatus.BitWidth < 16) ||
+        (AcpiGbl_XPm1aStatus.BitOffset != 0))
+    {
+        return (AE_BAD_VALUE);
+    }
+
+    Status = AcpiHwValidateRegister (&AcpiGbl_FADT.XPm1aControlBlock,
+        16, &Address);
+    if (ACPI_FAILURE (Status))
+    {
+        return (Status);
+    }
+
+    Status = AcpiHwValidateRegister (&AcpiGbl_XPm1aStatus,
+        16, &Address);
+    if (ACPI_FAILURE (Status))
+    {
+        return (Status);
+    }
+
+    if (AcpiGbl_FADT.XPm1bControlBlock.Address)
+    {
+        if ((AcpiGbl_FADT.XPm1bControlBlock.BitWidth < 16) ||
+            (AcpiGbl_FADT.XPm1bControlBlock.BitOffset != 0))
+        {
+            return (AE_BAD_VALUE);
+        }
+
+        Status = AcpiHwValidateRegister (
+            &AcpiGbl_FADT.XPm1bControlBlock, 16, &Address);
+        if (ACPI_FAILURE (Status))
+        {
+            return (Status);
+        }
+    }
+
+    if (AcpiGbl_XPm1bStatus.Address)
+    {
+        if ((AcpiGbl_XPm1bStatus.BitWidth < 16) ||
+            (AcpiGbl_XPm1bStatus.BitOffset != 0))
+        {
+            return (AE_BAD_VALUE);
+        }
+
+        Status = AcpiHwValidateRegister (&AcpiGbl_XPm1bStatus,
+            16, &Address);
+        if (ACPI_FAILURE (Status))
+        {
+            return (Status);
+        }
+    }
+
+    return (AE_OK);
+#else
+    return (AE_NOT_EXIST);
+#endif
+}
+
+
 /*
  * Dispatch table used to efficiently branch to the various sleep
  * functions.
@@ -353,6 +450,14 @@ AcpiEnterSleepStatePrep (
 
     ACPI_FUNCTION_TRACE (AcpiEnterSleepStatePrep);
 
+
+    Status = AcpiHwValidateSleepRegisters ();
+    if (ACPI_FAILURE (Status))
+    {
+        ACPI_ERROR ((AE_INFO,
+            "Invalid hardware sleep register configuration"));
+        return_ACPI_STATUS (Status);
+    }
 
     Status = AcpiGetSleepTypeData (SleepState,
         &AcpiGbl_SleepTypeA, &AcpiGbl_SleepTypeB);

@@ -270,5 +270,8 @@ AcpiDsInitializeObjects (
     ACPI_DEBUG_PRINT ((ACPI_DB_DISPATCH, "%u Methods, %u Regions\n",
         Info.MethodCount, Info.OpRegionCount));
 
+    /* Release the table reference acquired by AcpiGetTableByIndex */
+
+    AcpiPutTable (Table);
     return_ACPI_STATUS (AE_OK);
 }

@@ -592,6 +592,7 @@ AcpiInstallMethod (
     /* First AML opcode in the table must be a control method */
 
     ParserState.Aml = Buffer + sizeof (ACPI_TABLE_HEADER);
+    ParserState.AmlEnd = Buffer + Table->Length;
     Opcode = AcpiPsPeekOpcode (&ParserState);
     if (Opcode != AML_METHOD_OP)
     {
@@ -602,7 +603,21 @@ AcpiInstallMethod (
 
     ParserState.Aml += AcpiPsGetOpcodeSize (Opcode);
     ParserState.PkgEnd = AcpiPsGetNextPackageEnd (&ParserState);
+    if ((ParserState.PkgEnd > ParserState.AmlEnd) ||
+        (ParserState.PkgEnd < ParserState.Aml))
+    {
+        return (AE_AML_PACKAGE_LIMIT);
+    }
     Path = AcpiPsGetNextNamestring (&ParserState);
+
+    /*
+     * Path can be NULL, and Aml can be PkgEnd which combined with the Aml++
+     * a few lines below will cause AmlLength to underflow.
+     */
+    if (!Path || (ParserState.Aml >= ParserState.PkgEnd))
+    {
+        return (AE_AML_PACKAGE_LIMIT);
+    }
 
     MethodFlags = *ParserState.Aml++;
     AmlStart = ParserState.Aml;

@@ -149,6 +149,7 @@ AcpiEvDeleteGpeBlock (
     ACPI_GPE_BLOCK_INFO     *GpeBlock)
 {
     ACPI_STATUS             Status;
+    ACPI_STATUS             ReleaseStatus;
     ACPI_CPU_FLAGS          Flags;
 
 
@@ -166,7 +167,7 @@ AcpiEvDeleteGpeBlock (
     Status = AcpiHwDisableGpeBlock (GpeBlock->XruptBlock, GpeBlock, NULL);
     if (ACPI_FAILURE (Status))
     {
-        return_ACPI_STATUS (Status);
+        goto UnlockAndExit;
     }
 
     if (!GpeBlock->Previous && !GpeBlock->Next)
@@ -210,7 +211,11 @@ AcpiEvDeleteGpeBlock (
     ACPI_FREE (GpeBlock);
 
 UnlockAndExit:
-    Status = AcpiUtReleaseMutex (ACPI_MTX_EVENTS);
+    ReleaseStatus = AcpiUtReleaseMutex (ACPI_MTX_EVENTS);
+    if (ACPI_SUCCESS (Status))
+    {
+        Status = ReleaseStatus;
+    }
     return_ACPI_STATUS (Status);
 }
 
@@ -388,6 +393,21 @@ AcpiEvCreateGpeBlock (
     if (!RegisterCount)
     {
         return_ACPI_STATUS (AE_OK);
+    }
+
+    /*
+     * GpeCount and GPE numbers are 16-bit values. Reject blocks that cannot
+     * be represented, and prevent overflow when calculating the final
+     * status/enable register address.
+     */
+    if ((RegisterCount > (ACPI_UINT16_MAX / ACPI_GPE_REGISTER_WIDTH)) ||
+        (GpeBlockBaseNumber >
+            (ACPI_UINT16_MAX -
+                ((RegisterCount * ACPI_GPE_REGISTER_WIDTH) - 1))) ||
+        (Address > (ACPI_UINT64_MAX -
+            (((UINT64) RegisterCount * 2) - 1))))
+    {
+        return_ACPI_STATUS (AE_BAD_PARAMETER);
     }
 
     /* Allocate a new GPE block */

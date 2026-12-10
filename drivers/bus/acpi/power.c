@@ -29,7 +29,8 @@ BusValidateSystemPowerState(
             break;
 
         case PowerSystemHibernate:
-            return STATUS_NOT_IMPLEMENTED;
+            AcpiState = ACPI_STATE_S4;
+            break;
 
         default:
             return STATUS_INVALID_PARAMETER;
@@ -131,8 +132,8 @@ Bus_FDO_Power (
                     goto CompletePowerIrp;
 
                 case PowerSystemHibernate:
-                    status = STATUS_NOT_IMPLEMENTED;
-                    goto CompletePowerIrp;
+                    AcpiState = ACPI_STATE_S4;
+                    goto EnterSystemSleepState;
 
                 case PowerSystemShutdown:
                     AcpiState = ACPI_STATE_S5;

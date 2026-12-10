@@ -104,7 +104,8 @@ AcpiNsExecuteTable (
 
     if (Table->Length < sizeof (ACPI_TABLE_HEADER))
     {
-        return_ACPI_STATUS (AE_BAD_HEADER);
+        Status = AE_BAD_HEADER;
+        goto ReleaseTable;
     }
 
     AmlStart = (UINT8 *) Table + sizeof (ACPI_TABLE_HEADER);
@@ -113,7 +114,7 @@ AcpiNsExecuteTable (
     Status = AcpiTbGetOwnerId (TableIndex, &OwnerId);
     if (ACPI_FAILURE (Status))
     {
-        return_ACPI_STATUS (Status);
+        goto ReleaseTable;
     }
 
     /* Create, initialize, and link a new temporary method object */
@@ -121,7 +122,8 @@ AcpiNsExecuteTable (
     MethodObj = AcpiUtCreateInternalObject (ACPI_TYPE_METHOD);
     if (!MethodObj)
     {
-        return_ACPI_STATUS (AE_NO_MEMORY);
+        Status = AE_NO_MEMORY;
+        goto ReleaseTable;
     }
 
     /* Allocate the evaluation information block */
@@ -173,6 +175,9 @@ Cleanup:
     }
     ACPI_FREE (Info);
     AcpiUtRemoveReference (MethodObj);
+
+ReleaseTable:
+    AcpiPutTable (Table);
     return_ACPI_STATUS (Status);
 }
 
@@ -218,7 +223,8 @@ AcpiNsOneCompleteParse (
 
     if (Table->Length < sizeof (ACPI_TABLE_HEADER))
     {
-        return_ACPI_STATUS (AE_BAD_HEADER);
+        Status = AE_BAD_HEADER;
+        goto ReleaseTable;
     }
 
     AmlStart = (UINT8 *) Table + sizeof (ACPI_TABLE_HEADER);
@@ -227,7 +233,7 @@ AcpiNsOneCompleteParse (
     Status = AcpiTbGetOwnerId (TableIndex, &OwnerId);
     if (ACPI_FAILURE (Status))
     {
-        return_ACPI_STATUS (Status);
+        goto ReleaseTable;
     }
 
     /* Create and init a Root Node */
@@ -235,7 +241,8 @@ AcpiNsOneCompleteParse (
     ParseRoot = AcpiPsCreateScopeOp (AmlStart);
     if (!ParseRoot)
     {
-        return_ACPI_STATUS (AE_NO_MEMORY);
+        Status = AE_NO_MEMORY;
+        goto ReleaseTable;
     }
 
     /* Create and initialize a new walk state */
@@ -244,7 +251,8 @@ AcpiNsOneCompleteParse (
     if (!WalkState)
     {
         AcpiPsFreeOp (ParseRoot);
-        return_ACPI_STATUS (AE_NO_MEMORY);
+        Status = AE_NO_MEMORY;
+        goto ReleaseTable;
     }
 
     Status = AcpiDsInitAmlWalk (WalkState, ParseRoot, NULL,
@@ -286,6 +294,9 @@ AcpiNsOneCompleteParse (
 
 Cleanup:
     AcpiPsDeleteParseTree (ParseRoot);
+
+ReleaseTable:
+    AcpiPutTable (Table);
     return_ACPI_STATUS (Status);
 }
 

@@ -1119,6 +1119,7 @@ AcpiTbLoadTable (
     Status = AcpiNsLoadTable (TableIndex, ParentNode);
     if (ACPI_FAILURE (Status))
     {
+        AcpiPutTable (Table);
         return_ACPI_STATUS (Status);
     }
 
@@ -1136,6 +1137,10 @@ AcpiTbLoadTable (
     /* Invoke table handler */
 
     AcpiTbNotifyTable (ACPI_TABLE_EVENT_LOAD, Table);
+
+    /* Release the table reference acquired by AcpiGetTableByIndex */
+
+    AcpiPutTable (Table);
     return_ACPI_STATUS (Status);
 }
 
@@ -1175,17 +1180,22 @@ AcpiTbInstallAndLoadTable (
 
     /* Install the table and load it into the namespace */
 
+    if (!TableIndex)
+    {
+        return_ACPI_STATUS (AE_BAD_PARAMETER);
+    }
+
     Status = AcpiTbInstallStandardTable (Address, Flags, Table, TRUE,
         Override, &i);
     if (ACPI_FAILURE (Status))
     {
-        goto Exit;
+        return_ACPI_STATUS (Status);
     }
 
-    Status = AcpiTbLoadTable (i, AcpiGbl_RootNode);
+    /* The table is installed; return its index even if namespace loading fails */
 
-Exit:
     *TableIndex = i;
+    Status = AcpiTbLoadTable (i, AcpiGbl_RootNode);
     return_ACPI_STATUS (Status);
 }
 
@@ -1226,6 +1236,7 @@ AcpiTbUnloadTable (
     if (ACPI_SUCCESS (Status))
     {
         AcpiTbNotifyTable (ACPI_TABLE_EVENT_UNLOAD, Table);
+        AcpiPutTable (Table);
     }
 
     /* Delete the portion of the namespace owned by this table */

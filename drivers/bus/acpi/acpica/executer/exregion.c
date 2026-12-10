@@ -84,6 +84,8 @@ AcpiExSystemMemorySpaceHandler (
     UINT32                  Length;
     ACPI_SIZE               MapLength;
     ACPI_SIZE               PageBoundaryMapLength;
+    UINT64                  RegionOffset;
+    UINT64                  MappingOffset;
 #ifdef ACPI_MISALIGNMENT_NOT_SUPPORTED
     UINT32                  Remainder;
 #endif
@@ -136,12 +138,29 @@ AcpiExSystemMemorySpaceHandler (
 #endif
 
     /*
-     * Does the request fit into the cached memory mapping?
-     * Is 1) Address below the current mapping? OR
-     *    2) Address beyond the current mapping?
+     * Validate the request against the declared Operation Region without
+     * forming RegionAddress + RegionLength, which can overflow.
+     */
+    if (Address < MemInfo->Address)
+    {
+        return_ACPI_STATUS (AE_AML_REGION_LIMIT);
+    }
+
+    RegionOffset = (UINT64) (Address - MemInfo->Address);
+    if (RegionOffset > (UINT64) MemInfo->Length ||
+        (UINT64) Length > (UINT64) MemInfo->Length - RegionOffset)
+    {
+        return_ACPI_STATUS (AE_AML_REGION_LIMIT);
+    }
+
+    /*
+     * Does the request fit into the cached memory mapping? Use a
+     * subtraction-based check so the mapping end cannot wrap.
      */
     if (!Mm || (Address < Mm->PhysicalAddress) ||
-        ((UINT64) Address + Length > (UINT64) Mm->PhysicalAddress + Mm->Length))
+        ((UINT64) (Address - Mm->PhysicalAddress) > (UINT64) Mm->Length) ||
+        ((UINT64) Length > (UINT64) Mm->Length -
+            (UINT64) (Address - Mm->PhysicalAddress)))
     {
         /*
          * The request cannot be resolved by the current memory mapping.
@@ -162,7 +181,9 @@ AcpiExSystemMemorySpaceHandler (
                 continue;
             }
 
-            if ((UINT64) Address + Length > (UINT64) Mm->PhysicalAddress + Mm->Length)
+            MappingOffset = (UINT64) (Address - Mm->PhysicalAddress);
+            if (MappingOffset > (UINT64) Mm->Length ||
+                (UINT64) Length > (UINT64) Mm->Length - MappingOffset)
             {
                 continue;
             }
@@ -187,8 +208,12 @@ AcpiExSystemMemorySpaceHandler (
          * end of the region. However, we will never map more than one
          * page, nor will we cross a page boundary.
          */
+        /*
+         * RegionOffset was validated above. The subtraction is therefore
+         * safe and yields the remaining bytes in the declared region.
+         */
         MapLength = (ACPI_SIZE)
-            ((MemInfo->Address + MemInfo->Length) - Address);
+            ((UINT64) MemInfo->Length - RegionOffset);
 
         /*
          * If mapping the entire remaining portion of the region will cross
@@ -201,12 +226,13 @@ AcpiExSystemMemorySpaceHandler (
          * one page, which is similar to the original code that used a 4k
          * maximum window.
          */
-        PageBoundaryMapLength = (ACPI_SIZE)
-            (ACPI_ROUND_UP (Address, ACPI_DEFAULT_PAGE_SIZE) - Address);
-        if (PageBoundaryMapLength == 0)
-        {
-            PageBoundaryMapLength = ACPI_DEFAULT_PAGE_SIZE;
-        }
+        /*
+         * Compute the bytes remaining in this page using the low address
+         * bits. Rounding the physical address up could itself overflow at
+         * the top of the physical address space.
+         */
+        PageBoundaryMapLength = ACPI_DEFAULT_PAGE_SIZE -
+            (ACPI_SIZE) (Address & (ACPI_DEFAULT_PAGE_SIZE - 1));
 
         if (MapLength > PageBoundaryMapLength)
         {

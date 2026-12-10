@@ -181,7 +181,8 @@ AcpiHwValidateRegister (
     UINT8                   MaxBitWidth,
     UINT64                  *Address)
 {
-    UINT8                   BitWidth;
+    UINT32                  BitWidth;
+    UINT32                  RegisterBitWidth;
     UINT8                   AccessWidth;
 
 
@@ -222,11 +223,24 @@ AcpiHwValidateRegister (
         return (AE_SUPPORT);
     }
 
+    /*
+     * A register with no bits is invalid. Keep the intermediate width in
+     * UINT32 so malformed GAS offsets/widths cannot wrap the validation.
+     */
+
+    if (!Reg->BitWidth)
+    {
+        ACPI_ERROR ((AE_INFO, "Invalid zero-width GAS register"));
+        return (AE_SUPPORT);
+    }
+
+    RegisterBitWidth = (UINT32) Reg->BitOffset + (UINT32) Reg->BitWidth;
+
     /* Validate the BitWidth, convert AccessWidth into number of bits */
 
     AccessWidth = AcpiHwGetAccessBitWidth (*Address, Reg, MaxBitWidth);
-    BitWidth = ACPI_ROUND_UP (Reg->BitOffset + Reg->BitWidth, AccessWidth);
-    if (MaxBitWidth < BitWidth)
+    BitWidth = ACPI_ROUND_UP (RegisterBitWidth, AccessWidth);
+    if (BitWidth > MaxBitWidth)
     {
         ACPI_WARNING ((AE_INFO,
             "Requested bit width 0x%X is smaller than register bit width 0x%X",

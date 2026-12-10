@@ -392,10 +392,14 @@ AcpiLoadTable (
 
     /* Install the table and load it into the namespace */
 
+    /* Keep the output index deterministic if installation fails */
+
+    TableIndex = 0xFFFFFFFF;
+
     ACPI_INFO (("Host-directed Dynamic ACPI Table Load:"));
     Status = AcpiTbInstallAndLoadTable (ACPI_PTR_TO_PHYSADDR (Table),
         ACPI_TABLE_ORIGIN_EXTERNAL_VIRTUAL, Table, FALSE, &TableIndex);
-    if (TableIdx)
+    if (TableIdx && TableIndex != 0xFFFFFFFF)
     {
         *TableIdx = TableIndex;
     }
@@ -433,7 +437,7 @@ ACPI_STATUS
 AcpiUnloadParentTable (
     ACPI_HANDLE             Object)
 {
-    ACPI_NAMESPACE_NODE     *Node = ACPI_CAST_PTR (ACPI_NAMESPACE_NODE, Object);
+    ACPI_NAMESPACE_NODE     *Node;
     ACPI_STATUS             Status = AE_NOT_EXIST;
     ACPI_OWNER_ID           OwnerId;
     UINT32                  i;
@@ -445,6 +449,12 @@ AcpiUnloadParentTable (
     /* Parameter validation */
 
     if (!Object)
+    {
+        return_ACPI_STATUS (AE_BAD_PARAMETER);
+    }
+
+    Node = AcpiNsValidateHandle (Object);
+    if (!Node)
     {
         return_ACPI_STATUS (AE_BAD_PARAMETER);
     }

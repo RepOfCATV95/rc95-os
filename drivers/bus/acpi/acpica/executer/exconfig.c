@@ -234,6 +234,9 @@ AcpiExLoadTableOp (
     Status = AcpiExAddTable (TableIndex, &DdbHandle);
     if (ACPI_FAILURE (Status))
     {
+        AcpiExExitInterpreter ();
+        (void) AcpiTbUnloadTable (TableIndex);
+        AcpiExEnterInterpreter ();
         return_ACPI_STATUS (Status);
     }
 
@@ -356,6 +359,10 @@ AcpiExLoadOp (
     ACPI_FUNCTION_TRACE (ExLoadOp);
 
 
+    /* Invalid index means that installation did not complete */
+
+    TableIndex = 0xFFFFFFFF;
+
     if (Target->Common.DescriptorType == ACPI_DESC_TYPE_NAMED)
     {
         Target = AcpiNsGetAttachedObject (ACPI_CAST_PTR (ACPI_NAMESPACE_NODE, Target));
@@ -397,6 +404,13 @@ AcpiExLoadOp (
             }
         }
 
+        /* The region must contain at least a complete ACPI table header */
+
+        if (ObjDesc->Region.Length < sizeof (ACPI_TABLE_HEADER))
+        {
+            return_ACPI_STATUS (AE_INVALID_TABLE_LENGTH);
+        }
+
         /* Get the table header first so we can get the table length */
 
         TableHeader = ACPI_ALLOCATE (sizeof (ACPI_TABLE_HEADER));
@@ -407,19 +421,27 @@ AcpiExLoadOp (
 
         Status = AcpiExRegionRead (ObjDesc, sizeof (ACPI_TABLE_HEADER),
             ACPI_CAST_PTR (UINT8, TableHeader));
-        Length = TableHeader->Length;
-        ACPI_FREE (TableHeader);
-
         if (ACPI_FAILURE (Status))
         {
+            ACPI_FREE (TableHeader);
             return_ACPI_STATUS (Status);
         }
+
+        Length = TableHeader->Length;
+        ACPI_FREE (TableHeader);
 
         /* Must have at least an ACPI table header */
 
         if (Length < sizeof (ACPI_TABLE_HEADER))
         {
             return_ACPI_STATUS (AE_INVALID_TABLE_LENGTH);
+        }
+
+        /* Do not read beyond the declared SystemMemory operation region */
+
+        if (Length > ObjDesc->Region.Length)
+        {
+            return_ACPI_STATUS (AE_AML_BUFFER_LIMIT);
         }
 
         /*
@@ -513,9 +535,16 @@ AcpiExLoadOp (
     AcpiExEnterInterpreter ();
     if (ACPI_FAILURE (Status))
     {
-        /* Delete allocated table buffer */
+        /*
+         * If installation failed, ownership remains with this function.
+         * If installation succeeded, the root table descriptor retains the
+         * buffer even when namespace loading fails.
+         */
 
-        ACPI_FREE (Table);
+        if (TableIndex == 0xFFFFFFFF)
+        {
+            ACPI_FREE (Table);
+        }
         return_ACPI_STATUS (Status);
     }
 
@@ -529,6 +558,9 @@ AcpiExLoadOp (
     Status = AcpiExAddTable (TableIndex, &DdbHandle);
     if (ACPI_FAILURE (Status))
     {
+        AcpiExExitInterpreter ();
+        (void) AcpiTbUnloadTable (TableIndex);
+        AcpiExEnterInterpreter ();
         return_ACPI_STATUS (Status);
     }
 

@@ -96,6 +96,10 @@ AcpiExSetupRegion (
     ACPI_STATUS             Status = AE_OK;
     ACPI_OPERAND_OBJECT     *RgnDesc;
     UINT8                   SpaceId;
+    UINT64                  AccessOffset;
+    UINT64                  RegionLength;
+    UINT64                  AccessWidth;
+    UINT64                  RoundedLength;
 
 
     ACPI_FUNCTION_TRACE_U32 (ExSetupRegion, FieldDatumByteOffset);
@@ -170,22 +174,45 @@ AcpiExSetupRegion (
      * length of one field datum (access width) must fit within the region.
      * (Region length is specified in bytes)
      */
-    if (RgnDesc->Region.Length <
-        (ObjDesc->CommonField.BaseByteOffset + FieldDatumByteOffset +
-        ObjDesc->CommonField.AccessByteWidth))
+    /*
+     * Perform all offset arithmetic in 64 bits. The AML field offsets and
+     * region length are stored in 32-bit fields, but their sum can exceed
+     * UINT32_MAX before the bounds check is evaluated.
+     */
+    AccessOffset = (UINT64) ObjDesc->CommonField.BaseByteOffset +
+        (UINT64) FieldDatumByteOffset;
+    RegionLength = (UINT64) RgnDesc->Region.Length;
+    AccessWidth = (UINT64) ObjDesc->CommonField.AccessByteWidth;
+    if (!AccessWidth)
+    {
+        return_ACPI_STATUS (AE_AML_OPERAND_VALUE);
+    }
+
+    if (AccessOffset > RegionLength ||
+        AccessWidth > RegionLength - AccessOffset)
     {
         if (AcpiGbl_EnableInterpreterSlack)
         {
             /*
-             * Slack mode only:  We will go ahead and allow access to this
-             * field if it is within the region length rounded up to the next
-             * access width boundary. ACPI_SIZE cast for 64-bit compile.
+             * Slack mode permits an access within the region length rounded
+             * up to the next access-width boundary. Keep the calculation
+             * widened so the rounding and comparison cannot wrap.
              */
-            if (ACPI_ROUND_UP (RgnDesc->Region.Length,
-                    ObjDesc->CommonField.AccessByteWidth) >=
-                ((ACPI_SIZE) ObjDesc->CommonField.BaseByteOffset +
-                    ObjDesc->CommonField.AccessByteWidth +
-                    FieldDatumByteOffset))
+            RoundedLength = RegionLength;
+            if (RegionLength % AccessWidth)
+            {
+                RoundedLength += AccessWidth -
+                    (RegionLength % AccessWidth);
+                if (RoundedLength < RegionLength)
+                {
+                    /* Saturate if rounding would overflow UINT64. */
+                    RoundedLength = (UINT64) -1;
+                }
+            }
+
+            if (AccessOffset <= RoundedLength &&
+                AccessWidth <= RoundedLength - AccessOffset &&
+                AccessOffset <= ACPI_UINT32_MAX)
             {
                 return_ACPI_STATUS (AE_OK);
             }
@@ -255,6 +282,7 @@ AcpiExAccessRegion (
     ACPI_STATUS             Status;
     ACPI_OPERAND_OBJECT     *RgnDesc;
     UINT32                  RegionOffset;
+    UINT64                  RegionOffset64;
 
 
     ACPI_FUNCTION_TRACE (ExAccessRegion);
@@ -278,9 +306,13 @@ AcpiExAccessRegion (
      * 3) The current offset into the field
      */
     RgnDesc = ObjDesc->CommonField.RegionObj;
-    RegionOffset =
-        ObjDesc->CommonField.BaseByteOffset +
-        FieldDatumByteOffset;
+    RegionOffset64 = (UINT64) ObjDesc->CommonField.BaseByteOffset +
+        (UINT64) FieldDatumByteOffset;
+    if (RegionOffset64 > ACPI_UINT32_MAX)
+    {
+        return_ACPI_STATUS (AE_AML_REGION_LIMIT);
+    }
+    RegionOffset = (UINT32) RegionOffset64;
 
     if ((Function & ACPI_IO_MASK) == ACPI_READ)
     {

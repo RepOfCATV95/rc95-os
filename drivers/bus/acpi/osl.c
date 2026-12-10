@@ -36,6 +36,39 @@ KeFindConfigurationNextEntry(
 
 static ACPI_TABLE_RSDP *AcpiLoaderRsdp = NULL;
 
+/* Track queued ACPICA callbacks so subsystem teardown can drain them. */
+typedef struct _ACPI_OS_EXEC_CONTEXT
+{
+    WORK_QUEUE_ITEM WorkItem;
+    ACPI_OSD_EXEC_CALLBACK Function;
+    void *Context;
+} ACPI_OS_EXEC_CONTEXT, *PACPI_OS_EXEC_CONTEXT;
+
+static KSPIN_LOCK AcpiOsExecuteLock;
+static KEVENT AcpiOsExecuteCompleteEvent;
+static ULONG AcpiOsExecuteCount;
+/* Protected by AcpiOsExecuteLock; closed before teardown drains callbacks. */
+static BOOLEAN AcpiOsExecuteAccepting;
+
+static
+VOID
+NTAPI
+AcpiOsExecuteWorker(
+    _In_ PVOID Parameter)
+{
+    PACPI_OS_EXEC_CONTEXT ExecContext = Parameter;
+    KIRQL OldIrql;
+
+    ExecContext->Function(ExecContext->Context);
+    ExFreePoolWithTag(ExecContext, 'ExcA');
+
+    KeAcquireSpinLock(&AcpiOsExecuteLock, &OldIrql);
+    ASSERT(AcpiOsExecuteCount != 0);
+    if (--AcpiOsExecuteCount == 0)
+        KeSetEvent(&AcpiOsExecuteCompleteEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&AcpiOsExecuteLock, OldIrql);
+}
+
 static
 UCHAR
 AcpiChecksumBuffer(
@@ -93,7 +126,9 @@ AcpiGetLoaderAcpiBiosNode(VOID)
          FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST, PartialDescriptors[1]) +
          FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry)) ||
         (ResourceList->Count < 1) ||
-        (ResourceList->PartialDescriptors[0].Type != CmResourceTypeDeviceSpecific))
+        (ResourceList->PartialDescriptors[0].Type != CmResourceTypeDeviceSpecific) ||
+        (ResourceList->PartialDescriptors[0].u.DeviceSpecificData.DataSize <
+         FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry)))
     {
         DPRINT1("Loader ACPI BIOS node is missing valid device-specific data\n");
         return NULL;
@@ -204,17 +239,69 @@ AcpiOsInitialize (void)
 
     (VOID)AcpiBuildLoaderRootPointer();
 
+    KeInitializeSpinLock(&AcpiOsExecuteLock);
+    KeInitializeEvent(&AcpiOsExecuteCompleteEvent, NotificationEvent, TRUE);
+    AcpiOsExecuteCount = 0;
+    AcpiOsExecuteAccepting = TRUE;
+
     return AE_OK;
 }
 
 ACPI_STATUS
 AcpiOsTerminate(void)
 {
+    KIRQL OldIrql;
+
     DPRINT("AcpiOsTerminate() called\n");
 
-    /* Release the synthetic RSDP built from the loader-provided ACPI tables.
-     * ACPICA has already torn down its table mappings (AcpiUtSubsystemShutdown)
-     * by the time it calls us, so nothing references this buffer anymore. */
+    /* This routine must be able to wait for the worker queue to drain. */
+    if (KeGetCurrentIrql() > APC_LEVEL)
+    {
+        DPRINT1("AcpiOsTerminate called above APC_LEVEL\n");
+        ASSERT(FALSE);
+        return AE_ERROR;
+    }
+
+    /*
+     * Close the queue while holding the same lock used by AcpiOsExecute.
+     * This makes rejecting new work and observing the outstanding count
+     * atomic with respect to callback submission. A submission which won
+     * the lock first is included in the drain; all later submissions fail.
+     */
+    KeAcquireSpinLock(&AcpiOsExecuteLock, &OldIrql);
+    AcpiOsExecuteAccepting = FALSE;
+    if (AcpiOsExecuteCount == 0)
+        KeSetEvent(&AcpiOsExecuteCompleteEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&AcpiOsExecuteLock, OldIrql);
+
+    KeWaitForSingleObject(&AcpiOsExecuteCompleteEvent,
+                          Executive,
+                          KernelMode,
+                          FALSE,
+                          NULL);
+
+    /*
+     * Disconnect the OSL interrupt before releasing the callback and table
+     * resources. IoDisconnectInterrupt synchronizes with an in-flight ISR,
+     * preventing it from using the ACPICA handler/context after teardown.
+     */
+    if (AcpiInterruptHandlerRegistered && AcpiInterrupt != NULL)
+    {
+        IoDisconnectInterrupt(AcpiInterrupt);
+        AcpiInterrupt = NULL;
+        AcpiInterruptHandlerRegistered = FALSE;
+    }
+
+    AcpiIrqNumber = 0;
+    AcpiIrqHandler = NULL;
+    AcpiIrqContext = NULL;
+
+    /*
+     * All queued/running OSL work has drained and the interrupt is detached.
+     * ACPICA owns and frees its mutexes, semaphores, spinlocks, mappings and
+     * table descriptors during its own subsystem shutdown. The synthetic
+     * RSDP is OSL-owned, so release it here.
+     */
     if (AcpiLoaderRsdp != NULL)
     {
         ExFreePoolWithTag(AcpiLoaderRsdp, TAG_ACPI_LOADER_RSDP_TABLE);
@@ -422,30 +509,46 @@ AcpiOsExecute (
     ACPI_OSD_EXEC_CALLBACK  Function,
     void                    *Context)
 {
-    HANDLE ThreadHandle;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    NTSTATUS Status;
+    PACPI_OS_EXEC_CONTEXT ExecContext;
+    KIRQL OldIrql;
 
-    DPRINT("AcpiOsExecute\n");
+    UNREFERENCED_PARAMETER(Type);
 
-    InitializeObjectAttributes(&ObjectAttributes,
-                               NULL,
-                               OBJ_KERNEL_HANDLE,
-                               NULL,
-                               NULL);
+    if (!Function)
+        return AE_BAD_PARAMETER;
 
-    Status = PsCreateSystemThread(&ThreadHandle,
-                                  THREAD_ALL_ACCESS,
-                                  &ObjectAttributes,
-                                  NULL,
-                                  NULL,
-                                  (PKSTART_ROUTINE)Function,
-                                  Context);
-    if (!NT_SUCCESS(Status))
+    ExecContext = ExAllocatePoolWithTag(NonPagedPool,
+                                        sizeof(*ExecContext),
+                                        'ExcA');
+    if (!ExecContext)
+        return AE_NO_MEMORY;
+
+    ExecContext->Function = Function;
+    ExecContext->Context = Context;
+    ExInitializeWorkItem(&ExecContext->WorkItem,
+                         AcpiOsExecuteWorker,
+                         ExecContext);
+
+    KeAcquireSpinLock(&AcpiOsExecuteLock, &OldIrql);
+    if (!AcpiOsExecuteAccepting)
+    {
+        KeReleaseSpinLock(&AcpiOsExecuteLock, OldIrql);
+        ExFreePoolWithTag(ExecContext, 'ExcA');
         return AE_ERROR;
+    }
 
-    ZwClose(ThreadHandle);
+    if (AcpiOsExecuteCount == MAXULONG)
+    {
+        KeReleaseSpinLock(&AcpiOsExecuteLock, OldIrql);
+        ExFreePoolWithTag(ExecContext, 'ExcA');
+        return AE_LIMIT;
+    }
 
+    ++AcpiOsExecuteCount;
+    KeClearEvent(&AcpiOsExecuteCompleteEvent);
+    KeReleaseSpinLock(&AcpiOsExecuteLock, OldIrql);
+
+    ExQueueWorkItem(&ExecContext->WorkItem, DelayedWorkQueue);
     return AE_OK;
 }
 
@@ -551,7 +654,10 @@ AcpiOsReleaseMutex(
 typedef struct _ACPI_SEM {
     UINT32 CurrentUnits;
     UINT32 MaxUnits;
+    ULONG WaiterCount;
+    BOOLEAN Deleting;
     KEVENT Event;
+    KEVENT WaitersDrainedEvent;
     KSPIN_LOCK Lock;
 } ACPI_SEM, *PACPI_SEM;
 
@@ -571,15 +677,18 @@ AcpiOsCreateSemaphore(
 
     *OutHandle = NULL;
     Sem = ExAllocatePoolWithTag(NonPagedPool, sizeof(ACPI_SEM), 'LpcA');
-    if (!Sem) return AE_NO_MEMORY;
+    if (!Sem)
+        return AE_NO_MEMORY;
 
     Sem->CurrentUnits = InitialUnits;
     Sem->MaxUnits = MaxUnits;
-    KeInitializeEvent(&Sem->Event, SynchronizationEvent, Sem->CurrentUnits != 0);
+    Sem->WaiterCount = 0;
+    Sem->Deleting = FALSE;
+    KeInitializeEvent(&Sem->Event, NotificationEvent, InitialUnits != 0);
+    KeInitializeEvent(&Sem->WaitersDrainedEvent, NotificationEvent, TRUE);
     KeInitializeSpinLock(&Sem->Lock);
 
     *OutHandle = (ACPI_SEMAPHORE)Sem;
-
     return AE_OK;
 }
 
@@ -587,14 +696,42 @@ ACPI_STATUS
 AcpiOsDeleteSemaphore(
     ACPI_SEMAPHORE Handle)
 {
+    PACPI_SEM Sem = Handle;
+    KIRQL OldIrql;
+    BOOLEAN WaitForWaiters;
+
     if (!Handle)
-    {
-        DPRINT1("Bad parameter\n");
         return AE_BAD_PARAMETER;
+    if (KeGetCurrentIrql() > APC_LEVEL)
+    {
+        DPRINT1("AcpiOsDeleteSemaphore requires APC_LEVEL or lower\n");
+        return AE_ERROR;
     }
 
-    ExFreePoolWithTag(Handle, 'LpcA');
+    KeAcquireSpinLock(&Sem->Lock, &OldIrql);
+    if (Sem->Deleting)
+    {
+        KeReleaseSpinLock(&Sem->Lock, OldIrql);
+        return AE_ERROR;
+    }
 
+    /* Stop new operations and wake every thread blocked on Event. */
+    Sem->Deleting = TRUE;
+    WaitForWaiters = (Sem->WaiterCount != 0);
+    if (WaitForWaiters)
+        KeSetEvent(&Sem->Event, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&Sem->Lock, OldIrql);
+
+    if (WaitForWaiters)
+    {
+        KeWaitForSingleObject(&Sem->WaitersDrainedEvent,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
+    }
+
+    ExFreePoolWithTag(Sem, 'LpcA');
     return AE_OK;
 }
 
@@ -609,8 +746,10 @@ AcpiOsWaitSemaphore(
     LARGE_INTEGER RemainingTime;
     ULONGLONG Deadline = 0;
     NTSTATUS WaitStatus;
+    BOOLEAN RegisteredWaiter = FALSE;
+    ACPI_STATUS Status = AE_ERROR;
 
-    if (!Handle || Units > Sem->MaxUnits)
+    if (!Handle)
         return AE_BAD_PARAMETER;
     if (Units == 0)
         return AE_OK;
@@ -619,22 +758,34 @@ AcpiOsWaitSemaphore(
         Deadline = KeQueryInterruptTime() + ((ULONGLONG)Timeout * 10000);
 
     KeAcquireSpinLock(&Sem->Lock, &OldIrql);
-
-    /* Make sure we can wait if we have fewer units than we need */
-    if ((Timeout == ACPI_DO_NOT_WAIT) && (Sem->CurrentUnits < Units))
+    if (Sem->Deleting || Units > Sem->MaxUnits)
     {
-        /* We can't so we must bail now */
         KeReleaseSpinLock(&Sem->Lock, OldIrql);
-        return AE_TIME;
+        return AE_BAD_PARAMETER;
     }
 
-    /* Time to block until we get enough units */
     while (Sem->CurrentUnits < Units)
     {
+        if (Timeout == ACPI_DO_NOT_WAIT)
+        {
+            KeReleaseSpinLock(&Sem->Lock, OldIrql);
+            return AE_TIME;
+        }
+
+        if (!RegisteredWaiter)
+        {
+            ++Sem->WaiterCount;
+            KeClearEvent(&Sem->WaitersDrainedEvent);
+            RegisteredWaiter = TRUE;
+        }
+
+        /*
+         * NotificationEvent wakes all waiters on deletion. Clear it while
+         * holding the semaphore lock so a concurrent signal cannot be lost.
+         */
+        KeClearEvent(&Sem->Event);
         KeReleaseSpinLock(&Sem->Lock, OldIrql);
 
-        if (Timeout == ACPI_DO_NOT_WAIT)
-            return AE_TIME;
         if (Timeout == ACPI_WAIT_FOREVER)
         {
             WaitStatus = KeWaitForSingleObject(&Sem->Event, Executive,
@@ -644,26 +795,60 @@ AcpiOsWaitSemaphore(
         {
             ULONGLONG Now = KeQueryInterruptTime();
             if (Now >= Deadline)
-                return AE_TIME;
-            RemainingTime.QuadPart = -(LONGLONG)(Deadline - Now);
-            WaitStatus = KeWaitForSingleObject(&Sem->Event, Executive,
-                                               KernelMode, FALSE, &RemainingTime);
-            if (WaitStatus == STATUS_TIMEOUT)
-                return AE_TIME;
+                WaitStatus = STATUS_TIMEOUT;
+            else
+            {
+                RemainingTime.QuadPart = -(LONGLONG)(Deadline - Now);
+                WaitStatus = KeWaitForSingleObject(&Sem->Event, Executive,
+                                                   KernelMode, FALSE,
+                                                   &RemainingTime);
+            }
         }
-        if (!NT_SUCCESS(WaitStatus))
-            return AE_ERROR;
 
         KeAcquireSpinLock(&Sem->Lock, &OldIrql);
+
+        if (Sem->Deleting)
+        {
+            Status = AE_ERROR;
+            break;
+        }
+
+        if (WaitStatus == STATUS_TIMEOUT)
+        {
+            Status = AE_TIME;
+            break;
+        }
+
+        if (!NT_SUCCESS(WaitStatus))
+        {
+            Status = AE_ERROR;
+            break;
+        }
     }
 
-    Sem->CurrentUnits -= Units;
+    if (Sem->Deleting)
+        Status = AE_ERROR;
+    else if (Sem->CurrentUnits >= Units)
+    {
+        Sem->CurrentUnits -= Units;
+        if (Sem->CurrentUnits != 0)
+            KeSetEvent(&Sem->Event, IO_NO_INCREMENT, FALSE);
+        else
+            KeClearEvent(&Sem->Event);
+        Status = AE_OK;
+    }
+    else if (!RegisteredWaiter)
+        Status = (Timeout == ACPI_DO_NOT_WAIT) ? AE_TIME : AE_ERROR;
 
-    if (Sem->CurrentUnits != 0) KeSetEvent(&Sem->Event, IO_NO_INCREMENT, FALSE);
+    if (RegisteredWaiter)
+    {
+        ASSERT(Sem->WaiterCount != 0);
+        if (--Sem->WaiterCount == 0)
+            KeSetEvent(&Sem->WaitersDrainedEvent, IO_NO_INCREMENT, FALSE);
+    }
 
     KeReleaseSpinLock(&Sem->Lock, OldIrql);
-
-    return AE_OK;
+    return Status;
 }
 
 ACPI_STATUS
@@ -675,14 +860,16 @@ AcpiOsSignalSemaphore(
     KIRQL OldIrql;
 
     if (!Handle)
-    {
-        DPRINT1("Bad parameter\n");
         return AE_BAD_PARAMETER;
-    }
     if (Units == 0)
         return AE_OK;
 
     KeAcquireSpinLock(&Sem->Lock, &OldIrql);
+    if (Sem->Deleting)
+    {
+        KeReleaseSpinLock(&Sem->Lock, OldIrql);
+        return AE_ERROR;
+    }
 
     if (Units > (Sem->MaxUnits - Sem->CurrentUnits))
     {
@@ -692,7 +879,6 @@ AcpiOsSignalSemaphore(
 
     Sem->CurrentUnits += Units;
     KeSetEvent(&Sem->Event, IO_NO_INCREMENT, FALSE);
-
     KeReleaseSpinLock(&Sem->Lock, OldIrql);
 
     return AE_OK;
@@ -1178,10 +1364,21 @@ void
 AcpiOsWaitEventsComplete(void)
 {
     /*
-     * Wait for all asynchronous events to complete.
-     * This implementation does nothing.
+     * ACPICA invokes this before teardown/reconfiguration. Drain callbacks
+     * before allowing the subsystem state they use to be released.
      */
-    return;
+    if (KeGetCurrentIrql() > APC_LEVEL)
+    {
+        DPRINT1("AcpiOsWaitEventsComplete called above APC_LEVEL\n");
+        ASSERT(FALSE);
+        return;
+    }
+
+    KeWaitForSingleObject(&AcpiOsExecuteCompleteEvent,
+                          Executive,
+                          KernelMode,
+                          FALSE,
+                          NULL);
 }
 
 ACPI_STATUS

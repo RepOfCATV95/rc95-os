@@ -1086,6 +1086,7 @@ AcpiInstallGpeBlock (
         if (!ObjDesc)
         {
             Status = AE_NO_MEMORY;
+            (void) AcpiEvDeleteGpeBlock (GpeBlock);
             goto UnlockAndExit;
         }
 
@@ -1096,6 +1097,7 @@ AcpiInstallGpeBlock (
         AcpiUtRemoveReference (ObjDesc);
         if (ACPI_FAILURE (Status))
         {
+            (void) AcpiEvDeleteGpeBlock (GpeBlock);
             goto UnlockAndExit;
         }
     }
@@ -1169,7 +1171,8 @@ AcpiRemoveGpeBlock (
     if (!ObjDesc ||
         !ObjDesc->Device.GpeBlock)
     {
-        return_ACPI_STATUS (AE_NULL_OBJECT);
+        Status = AE_NULL_OBJECT;
+        goto UnlockAndExit;
     }
 
     /* Delete the GPE block (but not the DeviceObject) */

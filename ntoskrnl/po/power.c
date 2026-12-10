@@ -176,17 +176,14 @@ PopQuerySystemPowerCapabilities(VOID)
         BooleanFlagOn(SupportedStates, ACPI_SYSTEM_POWER_S5_SUPPORTED);
 
     /*
-     * The ACPI capability IOCTL used by this NT 5.x implementation only
-     * reports S1, S2 and S5.  Do not infer S3 or S4 from ACPI presence:
-     * this kernel has no S3 capability bit.  S4 does not depend on ACPI:
-     * it is available once a hibernation file exists, or when hibernation
-     * is supported and enabled by policy (the file is then created on
-     * demand; HiberFilePresent is only set by that very first hibernation,
-     * so it can't be the only condition).
+     * S3 is not implemented by this kernel. S4 requires both an available
+     * hibernation image mechanism and a valid ACPI _S4_ sleep description
+     * when the ACPI power driver is present.
      */
     PopCapabilities.SystemS3 = FALSE;
-    PopCapabilities.SystemS4 = PopCapabilities.HiberFilePresent ||
-                               PopHiberIsSupported();
+    PopCapabilities.SystemS4 =
+        (PopCapabilities.HiberFilePresent || PopHiberIsSupported()) &&
+        BooleanFlagOn(SupportedStates, ACPI_SYSTEM_POWER_S4_SUPPORTED);
 
     return STATUS_SUCCESS;
 }

@@ -258,9 +258,33 @@ AcpiExReadDataFromField (
         ACPI_DEBUG_PRINT ((ACPI_DB_BFIELD,
             "PCC FieldRead bits %u\n", ObjDesc->Field.BitLength));
 
+        /*
+         * The PCC buffer is allocated with the region length. Validate the
+         * field range before accessing it, and ensure the buffer exists.
+         */
+        if (!ObjDesc->Field.RegionObj->Field.InternalPccBuffer)
+        {
+            Status = AE_AML_NO_OPERAND;
+            goto Exit;
+        }
+
+        BufferLength = (ACPI_SIZE) ACPI_ROUND_BITS_UP_TO_BYTES (
+            ObjDesc->Field.BitLength);
+        if (ObjDesc->Field.BaseByteOffset >
+                ObjDesc->Field.RegionObj->Region.Length ||
+            BufferLength > ObjDesc->Field.RegionObj->Region.Length -
+                ObjDesc->Field.BaseByteOffset)
+        {
+            ACPI_ERROR ((AE_INFO,
+                "PCC field at offset %u length %u exceeds region size %u",
+                ObjDesc->Field.BaseByteOffset, BufferLength,
+                ObjDesc->Field.RegionObj->Region.Length));
+            Status = AE_AML_BUFFER_LIMIT;
+            goto Exit;
+        }
+
         memcpy (Buffer, ObjDesc->Field.RegionObj->Field.InternalPccBuffer +
-        ObjDesc->Field.BaseByteOffset, (ACPI_SIZE) ACPI_ROUND_BITS_UP_TO_BYTES (
-            ObjDesc->Field.BitLength));
+            ObjDesc->Field.BaseByteOffset, BufferLength);
 
         *RetBufferDesc = BufferDesc;
         return AE_OK;
@@ -322,6 +346,7 @@ AcpiExWriteDataToField (
     ACPI_STATUS             Status;
     UINT32                  BufferLength;
     UINT32                  DataLength;
+    UINT32                  CopyLength;
     void                    *Buffer;
 
 
@@ -370,38 +395,6 @@ AcpiExWriteDataToField (
         Status = AcpiExWriteSerialBus (SourceDesc, ObjDesc, ResultDesc);
         return_ACPI_STATUS (Status);
     }
-    else if ((ObjDesc->Common.Type == ACPI_TYPE_LOCAL_REGION_FIELD) &&
-             (ObjDesc->Field.RegionObj->Region.SpaceId == ACPI_ADR_SPACE_PLATFORM_COMM))
-    {
-        /*
-         * According to the spec a write to the COMD field will invoke the
-         * region handler. Otherwise, write to the PccInternal buffer. This
-         * implementation will use the offsets specified rather than the name
-         * of the field. This is considered safer because some firmware tools
-         * are known to obfiscate named objects.
-         */
-        DataLength = (ACPI_SIZE) ACPI_ROUND_BITS_UP_TO_BYTES (
-            ObjDesc->Field.BitLength);
-        memcpy (ObjDesc->Field.RegionObj->Field.InternalPccBuffer +
-            ObjDesc->Field.BaseByteOffset,
-            SourceDesc->Buffer.Pointer, DataLength);
-
-        if (MASTER_SUBSPACE_COMMAND (ObjDesc->Field.BaseByteOffset))
-        {
-            /* Perform the write */
-
-            ACPI_DEBUG_PRINT ((ACPI_DB_BFIELD,
-                "PCC COMD field has been written. Invoking PCC handler now.\n"));
-
-            Status = AcpiExAccessRegion (
-                ObjDesc, 0, (UINT64 *) ObjDesc->Field.RegionObj->Field.InternalPccBuffer,
-                ACPI_WRITE);
-            return_ACPI_STATUS (Status);
-        }
-        return (AE_OK);
-    }
-
-
     /* Get a pointer to the data to be written */
 
     switch (SourceDesc->Common.Type)
@@ -426,6 +419,54 @@ AcpiExWriteDataToField (
 
     default:
         return_ACPI_STATUS (AE_AML_OPERAND_TYPE);
+    }
+
+    if ((ObjDesc->Common.Type == ACPI_TYPE_LOCAL_REGION_FIELD) &&
+        (ObjDesc->Field.RegionObj->Region.SpaceId == ACPI_ADR_SPACE_PLATFORM_COMM))
+    {
+        /*
+         * Validate the field range and normalize the source data before
+         * copying. Integer, Buffer, and String operands are all permitted.
+         */
+        DataLength = (ACPI_SIZE) ACPI_ROUND_BITS_UP_TO_BYTES (
+            ObjDesc->Field.BitLength);
+
+        if (!ObjDesc->Field.RegionObj->Field.InternalPccBuffer)
+        {
+            return_ACPI_STATUS (AE_AML_NO_OPERAND);
+        }
+
+        if (ObjDesc->Field.BaseByteOffset >
+                ObjDesc->Field.RegionObj->Region.Length ||
+            DataLength > ObjDesc->Field.RegionObj->Region.Length -
+                ObjDesc->Field.BaseByteOffset)
+        {
+            ACPI_ERROR ((AE_INFO,
+                "PCC field at offset %u length %u exceeds region size %u",
+                ObjDesc->Field.BaseByteOffset, DataLength,
+                ObjDesc->Field.RegionObj->Region.Length));
+            return_ACPI_STATUS (AE_AML_BUFFER_LIMIT);
+        }
+
+        CopyLength = ACPI_MIN (DataLength, BufferLength);
+        memset (ObjDesc->Field.RegionObj->Field.InternalPccBuffer +
+            ObjDesc->Field.BaseByteOffset, 0, DataLength);
+        memcpy (ObjDesc->Field.RegionObj->Field.InternalPccBuffer +
+            ObjDesc->Field.BaseByteOffset, Buffer, CopyLength);
+
+        if (MASTER_SUBSPACE_COMMAND (ObjDesc->Field.BaseByteOffset))
+        {
+            /* Perform the write */
+
+            ACPI_DEBUG_PRINT ((ACPI_DB_BFIELD,
+                "PCC COMD field has been written. Invoking PCC handler now.\n"));
+
+            Status = AcpiExAccessRegion (
+                ObjDesc, 0, (UINT64 *) ObjDesc->Field.RegionObj->Field.InternalPccBuffer,
+                ACPI_WRITE);
+            return_ACPI_STATUS (Status);
+        }
+        return (AE_OK);
     }
 
     ACPI_DEBUG_PRINT ((ACPI_DB_BFIELD,

@@ -429,6 +429,10 @@ AcpiGetSleepTypeData (
         return_ACPI_STATUS (AE_BAD_PARAMETER);
     }
 
+    /* Never leave caller-provided values looking valid on failure. */
+    *SleepTypeA = ACPI_SLEEP_TYPE_INVALID;
+    *SleepTypeB = ACPI_SLEEP_TYPE_INVALID;
+
     /* Allocate the evaluation information block */
 
     Info = ACPI_ALLOCATE_ZEROED (sizeof (ACPI_EVALUATE_INFO));
@@ -490,33 +494,64 @@ AcpiGetSleepTypeData (
 
     case 1:
 
-        if (Elements[0]->Common.Type != ACPI_TYPE_INTEGER)
+        if (!Elements || !Elements[0] ||
+            (Elements[0]->Common.Type != ACPI_TYPE_INTEGER))
         {
             Status = AE_AML_OPERAND_TYPE;
             break;
         }
 
-        /* A valid _Sx_ package with one integer */
+        /*
+         * The packed form is a DWORD: byte 0 is PM1A, byte 1 is PM1B,
+         * and the upper two bytes are reserved.
+         */
+        if (Elements[0]->Integer.Value > 0xFFFF)
+        {
+            Status = AE_AML_OPERAND_VALUE;
+            break;
+        }
 
         *SleepTypeA = (UINT8) Elements[0]->Integer.Value;
         *SleepTypeB = (UINT8) (Elements[0]->Integer.Value >> 8);
         break;
 
     case 2:
-    default:
 
-        if ((Elements[0]->Common.Type != ACPI_TYPE_INTEGER) ||
+        if (!Elements || !Elements[0] || !Elements[1] ||
+            (Elements[0]->Common.Type != ACPI_TYPE_INTEGER) ||
             (Elements[1]->Common.Type != ACPI_TYPE_INTEGER))
         {
             Status = AE_AML_OPERAND_TYPE;
             break;
         }
 
-        /* A valid _Sx_ package with two integers */
+        if ((Elements[0]->Integer.Value > ACPI_SLEEP_TYPE_MAX) ||
+            (Elements[1]->Integer.Value > ACPI_SLEEP_TYPE_MAX))
+        {
+            Status = AE_AML_OPERAND_VALUE;
+            break;
+        }
 
         *SleepTypeA = (UINT8) Elements[0]->Integer.Value;
         *SleepTypeB = (UINT8) Elements[1]->Integer.Value;
         break;
+
+    default:
+
+        /* _Sx_ permits the packed form or the two-register form only. */
+        Status = AE_AML_PACKAGE_LIMIT;
+        break;
+    }
+
+    /*
+     * Validate both packed and unpacked forms against the three-bit SLP_TYP
+     * field before reporting the namespace object as usable.
+     */
+    if (ACPI_SUCCESS (Status) &&
+        ((*SleepTypeA > ACPI_SLEEP_TYPE_MAX) ||
+         (*SleepTypeB > ACPI_SLEEP_TYPE_MAX)))
+    {
+        Status = AE_AML_OPERAND_VALUE;
     }
 
 ReturnValueCleanup:
