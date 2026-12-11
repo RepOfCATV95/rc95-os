@@ -114,5 +114,8 @@ endif()
 set(USE_DUMMY_PSEH FALSE CACHE BOOL
 "Whether to disable PSEH support.")
 
-set(DLL_EXPORT_VERSION "0x502" CACHE STRING
-"The NT version the user mode DLLs target.")
+set(REACTOS_TARGET_NT "0x502" CACHE STRING
+"Target NT version (e.g. 0x502, 0x600, 0x601)")
+
+set(DLL_EXPORT_VERSION "${REACTOS_TARGET_NT}" CACHE INTERNAL
+"The NT version the user mode DLLs target." FORCE)
