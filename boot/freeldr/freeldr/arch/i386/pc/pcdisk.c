@@ -224,10 +224,11 @@ DiskInt13ExtensionsSupported(IN UCHAR DriveNumber)
     /*
      * Some BIOSes report that extended disk access functions are not supported
      * when booting from a CD (e.g. Phoenix BIOS v6.00PG and Insyde BIOS shipping
-     * with Intel Macs). Therefore we just return TRUE if we're booting from a CD
-     * - we can assume that all El Torito capable BIOSes support INT 13 extensions.
-     * We simply detect whether we're booting from CD by checking whether the drive
-     * number is >= 0x8A. It's 0x90 on the Insyde BIOS, and 0x9F on most other BIOSes.
+     * with Intel Macs). Therefore we just return TRUE for the El Torito boot
+     * drive - we can assume that all El Torito capable BIOSes support INT 13
+     * extensions. Identify that drive from FrldrBootDrive/FrldrBootPartition;
+     * retain the >= 0x8A heuristic for BIOSes that expose additional CD boot
+     * drives using high BIOS drive numbers (0x90 on Insyde, 0x9F on many others).
      */
     if (DiskIsElToritoBootDrive(DriveNumber) || DriveNumber >= 0x8A)
         return TRUE;
