@@ -690,7 +690,7 @@ LocaleDlgProc(
                         static WCHAR szMsg[RC_STRING_MAX_SIZE];
                         INT ret;
                         LoadStringW(GetModuleHandle(NULL), IDS_CANCEL_CONFIRM, szMsg, ARRAYSIZE(szMsg));
-                        ret = MessageBoxW(hwndDlg, szMsg, L"ReactOS LiveCD", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+                        ret = MessageBoxW(hwndDlg, szMsg, L"CATV 95 LiveCD", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
                         if (ret == IDOK || ret == IDYES)
                         {
                             pState->NextPage = DONE;
@@ -786,7 +786,7 @@ StartDlgProc(
                             static WCHAR szMsg[RC_STRING_MAX_SIZE];
                             INT ret;
                             LoadStringW(GetModuleHandle(NULL), IDS_CANCEL_CONFIRM, szMsg, ARRAYSIZE(szMsg));
-                            ret = MessageBoxW(hwndDlg, szMsg, L"ReactOS LiveCD", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+                            ret = MessageBoxW(hwndDlg, szMsg, L"CATV 95 LiveCD", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
                             if (ret == IDOK || ret == IDYES)
                             {
                                 pState->NextPage = DONE;
@@ -860,7 +860,7 @@ ParseUnattend(
 
 /**
  * @brief
- * Expands the path for the ReactOS Installer "reactos.exe".
+ * Expands the path for the CATV 95 Installer "rc95sup.exe".
  * See also base/setup/welcome/welcome.c!ExpandInstallerPath()
  **/
 static BOOL
@@ -961,7 +961,7 @@ ExpandInstallerPath(
 
     /*
      * We failed. Try to find the installer from either the current
-     * ReactOS installation directory, or from our current directory.
+     * CATV 95 installation directory, or from our current directory.
      */
     *pInstallerPath = UNICODE_NULL;
     /* Alternatively one can use SharedUserData->NtSystemRoot */
@@ -991,14 +991,14 @@ RunLiveCD(
     WCHAR UnattendInf[MAX_PATH];
 
     /* Try to locate the ReactOS Installer */
-    if (!ExpandInstallerPath(L"reactos.exe", Installer, _countof(Installer)))
+    if (!ExpandInstallerPath(L"rc95sup.exe", Installer, _countof(Installer)))
         *Installer = UNICODE_NULL;
     if (*Installer)
-        TRACE("ReactOS Installer: '%S'\n", Installer);
+        TRACE("CATV 95 Installer: '%S'\n", Installer);
     else
-        WARN("Could not find the ReactOS Installer\n");
+        WARN("Could not find the CATV 95 Installer\n");
 
-    /* If the ReactOS Installer was located, use its path for the
+    /* If the CATV 95 Installer was located, use its path for the
      * unattended file; otherwise, use the current ReactOS directory. */
     StringCchCopyW(UnattendInf, _countof(UnattendInf), Installer);
     if (*UnattendInf)

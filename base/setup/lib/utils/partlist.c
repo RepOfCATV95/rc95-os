@@ -33,6 +33,25 @@ typedef struct _REG_DISK_MOUNT_INFO
 
 /* FUNCTIONS ****************************************************************/
 
+static const GUID GptZeroGuid = {0};
+
+/* GPT partition types for which Setup can create a filesystem volume. */
+static const GUID GptSystemPartitionGuid =
+{
+    0xC12A7328, 0xF81F, 0x11D2,
+    {0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B}
+};
+static const GUID GptBasicDataPartitionGuid =
+{
+    0xEBD0A0A2, 0xB9E5, 0x4433,
+    {0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7}
+};
+static const GUID GptRecoveryPartitionGuid =
+{
+    0xDE94BBA4, 0x06D1, 0x4D40,
+    {0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC}
+};
+
 #ifdef DUMP_PARTITION_TABLE
 static
 VOID
@@ -196,6 +215,30 @@ AssignDriveLetters(
             if (PartEntry->IsPartitioned &&
                 (IsRecognizedPartition(PartEntry->PartitionType) ||
                  PartEntry->SectorCount.QuadPart != 0LL))
+            {
+                if (Letter <= L'Z')
+                    PartEntry->Volume->Info.DriveLetter = Letter++;
+            }
+        }
+    }
+
+    /* Assign drive letters to mountable GPT partitions after MBR volumes. */
+    for (Entry1 = List->DiskListHead.Flink;
+         Entry1 != &List->DiskListHead;
+         Entry1 = Entry1->Flink)
+    {
+        DiskEntry = CONTAINING_RECORD(Entry1, DISKENTRY, ListEntry);
+
+        for (Entry2 = DiskEntry->GptPartListHead.Flink;
+             Entry2 != &DiskEntry->GptPartListHead;
+             Entry2 = Entry2->Flink)
+        {
+            PartEntry = CONTAINING_RECORD(Entry2, PARTENTRY, ListEntry);
+            if (!PartEntry->Volume)
+                continue;
+
+            PartEntry->Volume->Info.DriveLetter = UNICODE_NULL;
+            if (PartEntry->IsPartitioned && PartEntry->SectorCount.QuadPart != 0)
             {
                 if (Letter <= L'Z')
                     PartEntry->Volume->Info.DriveLetter = Letter++;
@@ -1035,6 +1078,102 @@ InitVolume(
     return Volume;
 }
 
+/*
+ * Associate a GPT data/EFI partition with the volume device exposed for that
+ * exact partition device. The partition number is used only to open the
+ * storage stack's partition device path; the resulting MOUNTDEV name is
+ * queried from that opened device and must be unique in Setup's volume list.
+ */
+static
+VOID
+AssociateGptPartitionVolume(
+    _In_ PDISKENTRY DiskEntry,
+    _Inout_ PPARTENTRY PartEntry)
+{
+    PPARTLIST List = DiskEntry->PartList;
+    PVOLENTRY Volume, ExistingVolume;
+    PLIST_ENTRY Entry;
+    UNICODE_STRING VolumeName, ExistingName;
+    NTSTATUS Status;
+
+    if (!PartEntry->IsGptPartition ||
+        (RtlCompareMemory(&PartEntry->GptPartitionType,
+                          &GptBasicDataPartitionGuid,
+                          sizeof(GUID)) != sizeof(GUID) &&
+         RtlCompareMemory(&PartEntry->GptPartitionType,
+                          &GptSystemPartitionGuid,
+                          sizeof(GUID)) != sizeof(GUID) &&
+         RtlCompareMemory(&PartEntry->GptPartitionType,
+                          &GptRecoveryPartitionGuid,
+                          sizeof(GUID)) != sizeof(GUID)))
+    {
+        /* MSR and other non-filesystem GPT partition types are not volumes. */
+        return;
+    }
+
+    Volume = InitVolume(List, PartEntry);
+    if (!Volume)
+    {
+        DPRINT1("Couldn't allocate a volume for GPT partition %lu on disk %lu\n",
+                PartEntry->PartitionNumber, DiskEntry->DiskNumber);
+        return;
+    }
+
+    /*
+     * Open the actual partition device and ask MOUNTDEV for its volume device
+     * name. Do not manufacture a volume name or associate by partition
+     * ordinal without this successful device query.
+     */
+    Status = InitVolumeDeviceName(Volume, NULL);
+    if (!NT_SUCCESS(Status) || !*Volume->Info.DeviceName)
+    {
+        DPRINT1("No mounted volume device for GPT partition %lu on disk %lu (Status 0x%08lx)\n",
+                PartEntry->PartitionNumber, DiskEntry->DiskNumber, Status);
+        RemoveEntryList(&Volume->ListEntry);
+        RtlFreeHeap(ProcessHeap, 0, Volume);
+        return;
+    }
+
+    RtlInitUnicodeString(&VolumeName, Volume->Info.DeviceName);
+    for (Entry = List->VolumesList.Flink;
+         Entry != &List->VolumesList;
+         Entry = Entry->Flink)
+    {
+        ExistingVolume = CONTAINING_RECORD(Entry, VOLENTRY, ListEntry);
+        if (ExistingVolume == Volume || !*ExistingVolume->Info.DeviceName)
+            continue;
+
+        RtlInitUnicodeString(&ExistingName, ExistingVolume->Info.DeviceName);
+        if (RtlEqualUnicodeString(&VolumeName, &ExistingName, TRUE))
+        {
+            DPRINT1("Ambiguous volume device %S returned for GPT partition %lu on disk %lu\n",
+                    Volume->Info.DeviceName, PartEntry->PartitionNumber,
+                    DiskEntry->DiskNumber);
+            RemoveEntryList(&Volume->ListEntry);
+            RtlFreeHeap(ProcessHeap, 0, Volume);
+            return;
+        }
+    }
+
+    PartEntry->Volume = Volume;
+    Volume->New = FALSE;
+
+    /* GPT has no MBR type byte; disable legacy MBR FAT-type heuristics. */
+    Status = MountVolume(&Volume->Info, PARTITION_ENTRY_UNUSED);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("Failed to mount GPT volume '%S', Status 0x%08lx\n",
+                Volume->Info.DeviceName, Status);
+    }
+
+    if (IsUnknown(&Volume->Info))
+        Volume->FormatState = UnknownFormat;
+    else if (IsUnformatted(&Volume->Info))
+        Volume->FormatState = Unformatted;
+    else
+        Volume->FormatState = Formatted;
+}
+
 static
 VOID
 AddPartitionToDisk(
@@ -1143,6 +1282,119 @@ SkipVolume:;
     }
 
     InsertDiskRegion(DiskEntry, PartEntry, LogicalPartition);
+}
+
+/*
+ * Build a separate, read-only inventory of GPT partitions. These entries are
+ * deliberately not inserted into the MBR primary/logical region lists: those
+ * lists participate in MBR layout rewriting, active-flag handling and
+ * partition creation/deletion.
+ */
+static
+ULONG
+AddGptPartitionsToDisk(
+    _In_ PDISKENTRY DiskEntry)
+{
+    PDRIVE_LAYOUT_INFORMATION_EX Layout = DiskEntry->LayoutBufferEx;
+    PPARTITION_INFORMATION_EX PartitionInfo;
+    PPARTITION_INFORMATION_EX OtherInfo;
+    PPARTENTRY PartEntry;
+    ULONGLONG StartSector, SectorCount;
+    ULONG i, j;
+    ULONG AddedCount = 0;
+
+    if (!Layout || Layout->PartitionStyle != PARTITION_STYLE_GPT ||
+        DiskEntry->BytesPerSector == 0)
+        return 0;
+
+    for (i = 0; i < Layout->PartitionCount; ++i)
+    {
+        PartitionInfo = &Layout->PartitionEntry[i];
+
+        if (PartitionInfo->PartitionStyle != PARTITION_STYLE_GPT ||
+            PartitionInfo->PartitionNumber == 0 ||
+            PartitionInfo->StartingOffset.QuadPart <= 0 ||
+            PartitionInfo->PartitionLength.QuadPart <= 0 ||
+            (PartitionInfo->StartingOffset.QuadPart % DiskEntry->BytesPerSector) != 0 ||
+            (PartitionInfo->PartitionLength.QuadPart % DiskEntry->BytesPerSector) != 0 ||
+            RtlCompareMemory(&PartitionInfo->Gpt.PartitionId,
+                             &GptZeroGuid,
+                             sizeof(GUID)) == sizeof(GUID) ||
+            RtlCompareMemory(&PartitionInfo->Gpt.PartitionType,
+                             &GptZeroGuid,
+                             sizeof(GUID)) == sizeof(GUID))
+        {
+            DPRINT1("Skipping invalid GPT partition entry %lu on disk %lu\n",
+                    i, DiskEntry->DiskNumber);
+            continue;
+        }
+
+        /* Do not expose either side of a duplicate unique partition GUID. */
+        for (j = 0; j < Layout->PartitionCount; ++j)
+        {
+            if (j == i)
+                continue;
+
+            OtherInfo = &Layout->PartitionEntry[j];
+            if (OtherInfo->PartitionStyle == PARTITION_STYLE_GPT &&
+                (OtherInfo->PartitionNumber == PartitionInfo->PartitionNumber ||
+                 RtlCompareMemory(&PartitionInfo->Gpt.PartitionId,
+                                  &OtherInfo->Gpt.PartitionId,
+                                  sizeof(GUID)) == sizeof(GUID)))
+                break;
+        }
+        if (j != Layout->PartitionCount)
+        {
+            DPRINT1("Skipping duplicate GPT partition GUID at entry %lu on disk %lu\n",
+                    i, DiskEntry->DiskNumber);
+            continue;
+        }
+
+        StartSector = (ULONGLONG)PartitionInfo->StartingOffset.QuadPart /
+                      DiskEntry->BytesPerSector;
+        SectorCount = (ULONGLONG)PartitionInfo->PartitionLength.QuadPart /
+                      DiskEntry->BytesPerSector;
+        if (SectorCount == 0 ||
+            StartSector > DiskEntry->SectorCount.QuadPart ||
+            SectorCount > DiskEntry->SectorCount.QuadPart - StartSector)
+        {
+            DPRINT1("Skipping out-of-range GPT partition entry %lu on disk %lu\n",
+                    i, DiskEntry->DiskNumber);
+            continue;
+        }
+
+        PartEntry = RtlAllocateHeap(ProcessHeap,
+                                    HEAP_ZERO_MEMORY,
+                                    sizeof(PARTENTRY));
+        if (!PartEntry)
+        {
+            DPRINT1("Failed to allocate GPT partition entry %lu on disk %lu\n",
+                    i, DiskEntry->DiskNumber);
+            return AddedCount;
+        }
+
+        PartEntry->DiskEntry = DiskEntry;
+        PartEntry->StartSector.QuadPart = StartSector;
+        PartEntry->SectorCount.QuadPart = SectorCount;
+        PartEntry->PartitionType = PARTITION_ENTRY_UNUSED;
+        PartEntry->OnDiskPartitionNumber = PartitionInfo->PartitionNumber;
+        PartEntry->PartitionNumber = PartitionInfo->PartitionNumber;
+        PartEntry->PartitionIndex = i;
+        PartEntry->IsPartitioned = TRUE;
+        PartEntry->IsGptPartition = TRUE;
+        PartEntry->LogicalPartition = FALSE;
+        PartEntry->BootIndicator = FALSE;
+        PartEntry->GptPartitionType = PartitionInfo->Gpt.PartitionType;
+        PartEntry->GptPartitionId = PartitionInfo->Gpt.PartitionId;
+        PartEntry->Volume = NULL;
+
+        InitPartitionDeviceName(PartEntry);
+        AssociateGptPartitionVolume(DiskEntry, PartEntry);
+        InsertTailList(&DiskEntry->GptPartListHead, &PartEntry->ListEntry);
+        ++AddedCount;
+    }
+
+    return AddedCount;
 }
 
 static
@@ -1395,6 +1647,7 @@ SetDiskSignature(
             }
 
             if (DiskEntry != DiskEntry2 &&
+                DiskEntry2->LayoutBuffer &&
                 DiskEntry->LayoutBuffer->Signature == DiskEntry2->LayoutBuffer->Signature)
                 break;
         }
@@ -1518,6 +1771,8 @@ AddDiskToList(
     PBIOSDISKENTRY BiosDiskEntry;
     ULONG LayoutBufferSize;
     PDRIVE_LAYOUT_INFORMATION NewLayoutBuffer;
+    ULONG LayoutBufferExSize;
+    PDRIVE_LAYOUT_INFORMATION_EX NewLayoutBufferEx;
 
     /* Retrieve the drive geometry */
     Status = NtDeviceIoControlFile(FileHandle,
@@ -1775,6 +2030,7 @@ AddDiskToList(
 
     InitializeListHead(&DiskEntry->PrimaryPartListHead);
     InitializeListHead(&DiskEntry->LogicalPartListHead);
+    InitializeListHead(&DiskEntry->GptPartListHead);
 
     InsertAscendingList(&List->DiskListHead, DiskEntry, DISKENTRY, ListEntry, DiskNumber);
 
@@ -1784,12 +2040,114 @@ AddDiskToList(
      */
 
     /*
-     * Stop there now if the disk is GPT-partitioned,
-     * since we currently do not support such disks.
+     * Retrieve and retain the extended layout for GPT disks. The existing
+     * MBR layout path below remains unchanged; GPT partition projection into
+     * PARTENTRY objects is a separate, read-only inventory step.
      */
     if (DiskEntry->DiskStyle == PARTITION_STYLE_GPT)
     {
-        DPRINT1("GPT-partitioned disk detected, not currently supported by SETUP!\n");
+        LayoutBufferExSize = sizeof(DRIVE_LAYOUT_INFORMATION_EX) +
+                             ((4 - ANYSIZE_ARRAY) * sizeof(PARTITION_INFORMATION_EX));
+        DiskEntry->LayoutBufferEx = RtlAllocateHeap(ProcessHeap,
+                                                    HEAP_ZERO_MEMORY,
+                                                    LayoutBufferExSize);
+        if (DiskEntry->LayoutBufferEx == NULL)
+        {
+            DPRINT1("Failed to allocate the extended GPT disk layout buffer!\n");
+            return;
+        }
+
+        /* Keep growing the buffer until the complete GPT layout is returned. */
+        for (;;)
+        {
+            Status = NtDeviceIoControlFile(FileHandle,
+                                           NULL,
+                                           NULL,
+                                           NULL,
+                                           &Iosb,
+                                           IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                                           NULL,
+                                           0,
+                                           DiskEntry->LayoutBufferEx,
+                                           LayoutBufferExSize);
+            if (NT_SUCCESS(Status))
+                break;
+
+            if (Status != STATUS_BUFFER_TOO_SMALL)
+            {
+                DPRINT1("IOCTL_DISK_GET_DRIVE_LAYOUT_EX failed (Status: 0x%08lx)\n",
+                        Status);
+                RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
+                DiskEntry->LayoutBufferEx = NULL;
+                return;
+            }
+
+            if (LayoutBufferExSize > MAXULONG -
+                (4 * sizeof(PARTITION_INFORMATION_EX)))
+            {
+                DPRINT1("GPT disk layout buffer size overflow!\n");
+                RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
+                DiskEntry->LayoutBufferEx = NULL;
+                return;
+            }
+
+            LayoutBufferExSize += 4 * sizeof(PARTITION_INFORMATION_EX);
+            NewLayoutBufferEx = RtlReAllocateHeap(ProcessHeap,
+                                                  HEAP_ZERO_MEMORY,
+                                                  DiskEntry->LayoutBufferEx,
+                                                  LayoutBufferExSize);
+            if (NewLayoutBufferEx == NULL)
+            {
+                DPRINT1("Failed to grow the extended GPT disk layout buffer!\n");
+                RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
+                DiskEntry->LayoutBufferEx = NULL;
+                return;
+            }
+
+            DiskEntry->LayoutBufferEx = NewLayoutBufferEx;
+        }
+
+        if (DiskEntry->LayoutBufferEx->PartitionStyle != PARTITION_STYLE_GPT)
+        {
+            DPRINT1("Extended layout did not confirm GPT partition style!\n");
+            RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
+            DiskEntry->LayoutBufferEx = NULL;
+            return;
+        }
+
+        /*
+         * Preserve the disk GUID separately from the variable-length layout.
+         * A zero GUID is not a usable BCD identity and must not be matched.
+         */
+        DiskEntry->GptDiskId = DiskEntry->LayoutBufferEx->Gpt.DiskId;
+        DiskEntry->GptDiskIdValid =
+            (RtlCompareMemory(&DiskEntry->GptDiskId,
+                              &GptZeroGuid,
+                              sizeof(DiskEntry->GptDiskId)) !=
+             sizeof(DiskEntry->GptDiskId));
+
+        DPRINT1("Retained GPT layout for disk %lu: %lu partitions, disk GUID %s\n",
+                DiskNumber,
+                DiskEntry->LayoutBufferEx->PartitionCount,
+                DiskEntry->GptDiskIdValid ? "valid" : "zero/invalid");
+
+        if (DiskEntry->LayoutBufferEx->PartitionCount >
+                (MAXULONG - FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)) /
+                sizeof(PARTITION_INFORMATION_EX) ||
+            Iosb.Information <
+                FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry) +
+                ((SIZE_T)DiskEntry->LayoutBufferEx->PartitionCount * sizeof(PARTITION_INFORMATION_EX)))
+        {
+            DPRINT1("GPT layout response is shorter than its partition count!\n");
+            RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
+            DiskEntry->LayoutBufferEx = NULL;
+            DiskEntry->GptDiskIdValid = FALSE;
+            return;
+        }
+
+        DPRINT1("Projected %lu read-only GPT partition entries for disk %lu\n",
+                AddGptPartitionsToDisk(DiskEntry),
+                DiskNumber);
         return;
     }
 
@@ -1955,14 +2313,17 @@ GetSystemDisk(
 
 /*
  * Retrieve the actual "active" partition of the given disk.
- * On MBR disks, partition with the Active/Boot flag set;
- * on GPT disks, partition with the correct GUID.
+ * On MBR disks, partition with the Active/Boot flag set.
+ * GPT entries are inventory-only and never use the MBR active flag.
  */
 BOOLEAN
 IsPartitionActive(
     IN PPARTENTRY PartEntry)
 {
-    // TODO: Support for GPT disks!
+    /* GPT has no MBR active flag; never treat it as an active partition. */
+    if (!PartEntry || !PartEntry->DiskEntry || PartEntry->IsGptPartition ||
+        PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_GPT)
+        return FALSE;
 
     if (IsContainerPartition(PartEntry->PartitionType))
         return FALSE;
@@ -2161,9 +2522,21 @@ DestroyPartitionList(
             DestroyRegion(PartEntry);
         }
 
-        /* Release layout buffer */
+        /* Release the separate, read-only GPT partition inventory */
+        while (!IsListEmpty(&DiskEntry->GptPartListHead))
+        {
+            Entry = RemoveHeadList(&DiskEntry->GptPartListHead);
+            PartEntry = CONTAINING_RECORD(Entry, PARTENTRY, ListEntry);
+            DestroyRegion(PartEntry);
+        }
+
+        /* Release the legacy MBR layout buffer */
         if (DiskEntry->LayoutBuffer != NULL)
             RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBuffer);
+
+        /* Release the retained extended GPT layout buffer */
+        if (DiskEntry->LayoutBufferEx != NULL)
+            RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
 
         /* Release disk entry */
         RtlFreeHeap(ProcessHeap, 0, DiskEntry);
@@ -2280,8 +2653,9 @@ GetDiskBySignature(
     {
         DiskEntry = CONTAINING_RECORD(Entry, DISKENTRY, ListEntry);
 
-        if (DiskEntry->LayoutBuffer->Signature == Signature)
-            return DiskEntry; /* Disk found, return it */
+        if (DiskEntry->LayoutBuffer &&
+            DiskEntry->LayoutBuffer->Signature == Signature)
+            return DiskEntry; /* MBR disk found, return it */
     }
 
     /* Disk not found, stop there */
@@ -2860,6 +3234,10 @@ GetAdjUnpartitionedEntry(
     PDISKENTRY DiskEntry = PartEntry->DiskEntry;
     PLIST_ENTRY ListHead, AdjEntry;
 
+    if (PartEntry->IsGptPartition ||
+        DiskEntry->DiskStyle == PARTITION_STYLE_GPT)
+        return NULL;
+
     /* In case of MBR disks only, check the logical partitions if necessary */
     if ((DiskEntry->DiskStyle == PARTITION_STYLE_MBR) &&
         PartEntry->LogicalPartition)
@@ -2948,7 +3326,16 @@ PartitionCreateChecks(
     _In_opt_ ULONGLONG SizeBytes,
     _In_opt_ ULONG_PTR PartitionInfo)
 {
-    // PDISKENTRY DiskEntry = PartEntry->DiskEntry;
+    PDISKENTRY DiskEntry;
+
+    if (!PartEntry || !PartEntry->DiskEntry)
+        return ERROR_WARN_PARTITION;
+    DiskEntry = PartEntry->DiskEntry;
+
+    /* GPT creation is not implemented by the MBR partition editor. */
+    if (PartEntry->IsGptPartition ||
+        DiskEntry->DiskStyle == PARTITION_STYLE_GPT)
+        return ERROR_WARN_PARTITION;
 
     /* Fail if the partition is already in use */
     if (PartEntry->IsPartitioned)
@@ -2991,7 +3378,9 @@ CreatePartition(
     DPRINT1("CreatePartition(%s, %I64u bytes)\n", mainType, SizeBytes);
 
     if (!List || !PartEntry ||
-        !PartEntry->DiskEntry || PartEntry->IsPartitioned)
+        !PartEntry->DiskEntry || PartEntry->IsPartitioned ||
+        PartEntry->IsGptPartition ||
+        PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_GPT)
     {
         return FALSE;
     }
@@ -3084,7 +3473,9 @@ DeletePartition(
     PLIST_ENTRY Entry;
 
     if (!List || !PartEntry ||
-        !PartEntry->DiskEntry || !PartEntry->IsPartitioned)
+        !PartEntry->DiskEntry || !PartEntry->IsPartitioned ||
+        PartEntry->IsGptPartition ||
+        PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_GPT)
     {
         return FALSE;
     }
@@ -3613,6 +4004,11 @@ SetActivePartition(
     if (!PartEntry)
         return FALSE;
 
+    /* Setting an MBR active flag is never valid for a GPT partition/disk. */
+    if (!PartEntry->DiskEntry || PartEntry->IsGptPartition ||
+        PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_GPT)
+        return FALSE;
+
     /*
      * If the partition entry is already the system partition, or if it is
      * the same as the old active partition hint the user provided (and if
@@ -3680,6 +4076,11 @@ WritePartitions(
     WCHAR DstPath[MAX_PATH];
 
     DPRINT("WritePartitions() Disk: %lu\n", DiskEntry->DiskNumber);
+
+    /* This routine serializes only legacy MBR DRIVE_LAYOUT_INFORMATION. */
+    if (DiskEntry->DiskStyle == PARTITION_STYLE_GPT ||
+        DiskEntry->LayoutBuffer == NULL)
+        return STATUS_NOT_SUPPORTED;
 
     /* If the disk is not dirty, there is nothing to do */
     if (!DiskEntry->Dirty)
@@ -3916,6 +4317,12 @@ SetMountedDeviceValue(
     if (!Letter)
         return TRUE;
 
+    /* GPT MountedDevices identity uses GUID data, not an MBR signature. */
+    if (!PartEntry || !PartEntry->DiskEntry || PartEntry->IsGptPartition ||
+        PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_GPT ||
+        !PartEntry->DiskEntry->LayoutBuffer)
+        return FALSE;
+
     RtlStringCchPrintfW(Buffer, _countof(Buffer),
                         L"\\DosDevices\\%c:", Letter);
     RtlInitUnicodeString(&ValueName, Buffer);
@@ -3992,7 +4399,17 @@ SetMBRPartitionType(
     IN PPARTENTRY PartEntry,
     IN UCHAR PartitionType)
 {
-    PDISKENTRY DiskEntry = PartEntry->DiskEntry;
+    PDISKENTRY DiskEntry;
+
+    if (!PartEntry || !PartEntry->DiskEntry)
+        return;
+    DiskEntry = PartEntry->DiskEntry;
+
+    /* This API changes an MBR type byte and must never touch GPT entries. */
+    if (PartEntry->IsGptPartition ||
+        DiskEntry->DiskStyle != PARTITION_STYLE_MBR ||
+        DiskEntry->LayoutBuffer == NULL)
+        return;
 
     ASSERT(DiskEntry->DiskStyle == PARTITION_STYLE_MBR);
 

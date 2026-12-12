@@ -6,7 +6,7 @@
  * COPYRIGHT:   Copyright 2017-2018 Hermes Belusca-Maito
  */
 
-// TODO: Add support for NT 6.x family! (detection + BCD manipulation).
+// NT 6.x Boot Manager stores use the binary BCD registry hive.
 
 #pragma once
 
@@ -14,7 +14,7 @@ typedef enum _BOOT_STORE_TYPE
 {
     FreeLdr,    // ReactOS' FreeLoader
     NtLdr,      // Windows <= 2k3 NT "FlexBoot" OS Loader NTLDR
-//  BootMgr,    // Vista+ BCD-oriented BOOTMGR
+    BootMgr,    // Windows Vista+ BCD-oriented Windows Boot Manager
     BldrTypeMax
 } BOOT_STORE_TYPE;
 
@@ -50,7 +50,7 @@ typedef struct _BOOT_STORE_OPTIONS
  * A key consists of either a boot ID number, comprised between 0 and
  * MAXUSHORT == 0xFFFF == 65535, or can be a pointer to a human-readable
  * string (section name), as in the case of FreeLDR, or to a GUID, as in the
- * case of BOOTMGR.
+ * case of BOOTMGR or RC95LDR.
  *
  * If IS_INTKEY(BootEntryKey) == TRUE, i.e. the key is <= 65535, this means
  * the key is a boot ID number, otherwise it is typically a pointer to a string.
@@ -71,7 +71,7 @@ typedef struct _BOOT_STORE_ENTRY
     PCWSTR FriendlyName;    //< Human-readable boot entry description        // LoadIdentifier
     PCWSTR BootFilePath;    //< Path to e.g. osloader.exe, or winload.efi    // EfiOsLoaderFilePath
     ULONG OsOptionsLength;  //< Loader-specific options blob (can be a string, or a binary structure...)
-    UCHAR OsOptions[ANYSIZE_ARRAY];
+    DECLSPEC_ALIGN(8) UCHAR OsOptions[ANYSIZE_ARRAY];
 /*
  * In packed form, this structure would contain offsets to 'FriendlyName'
  * and 'BootFilePath' strings and, after the OsOptions blob, there would
@@ -100,6 +100,24 @@ typedef struct _NTOS_OPTIONS
 } NTOS_OPTIONS, *PNTOS_OPTIONS;
 
 #define NTOS_OPTIONS_SIGNATURE "NTOS_5\0\0"
+
+/* BCD-native Windows loader description passed through BOOT_STORE_ENTRY.
+ * Device blobs are complete BCD device-element payloads (including the
+ * 8-byte device type/options header); strings are UTF-16 and NUL terminated. */
+typedef struct _BCD_NTOS_OPTIONS
+{
+    UCHAR Signature[8]; /* "BCD_NTOS" */
+    CHAR ObjectGuid[39]; /* ASCII "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" */
+    const UCHAR* ApplicationDevice;
+    ULONG ApplicationDeviceLength;
+    const UCHAR* OsDevice;
+    ULONG OsDeviceLength;
+    PCWSTR ApplicationPath;
+    PCWSTR SystemRoot;
+    PCWSTR OsLoadOptions OPTIONAL;
+} BCD_NTOS_OPTIONS, *PBCD_NTOS_OPTIONS;
+
+#define BCD_NTOS_OPTIONS_SIGNATURE "BCD_NTOS"
 
 /* Options for boot-sector boot entries */
 typedef struct _BOOTSECTOR_OPTIONS

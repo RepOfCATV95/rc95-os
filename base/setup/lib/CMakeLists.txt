@@ -13,6 +13,7 @@ list(APPEND SOURCE
     spapisup/fileqsup.c
     spapisup/infsupp.c
     utils/arcname.c
+    utils/bcdoperator.c
     utils/bldrsup.c
     utils/devutils.c
     utils/filesup.c
@@ -25,6 +26,7 @@ list(APPEND SOURCE
     utils/partlist.c
     utils/regutil.c
     utils/volutil.c
+    utils/wimoperator.c
     bootcode.c
     bootsup.c
     fsutil.c
@@ -39,6 +41,7 @@ list(APPEND SOURCE
 add_library(setuplib_static STATIC ${SOURCE})
 add_pch(setuplib_static precomp.h SOURCE)
 add_dependencies(setuplib_static xdk) # psdk
+target_link_libraries(setuplib_static PUBLIC rc95ldr_bcd chkstk)
 target_include_directories(setuplib_static INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_library(setuplib MODULE

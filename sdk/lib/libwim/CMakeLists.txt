@@ -8,6 +8,9 @@ list(APPEND SOURCE
     wim_image.c
     wim_xpress.c
     wim_xpress_huffman.c
+    xpress_huff.c
+    wimcore.c
+    wimboot.c
     wim_lzx.c
     wim_lzms.c
     lzms_bitstream.c

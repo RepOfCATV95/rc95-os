@@ -897,21 +897,82 @@ function(create_registry_hives)
         DESTINATION reactos/system32/config
         FOR livecd)
 
-    # BCD hive (for EFI-compatible platforms)
+    # BCD hives. boot/bootdata/hivebcd.inf is the single source: it is the UEFI
+    # store exactly as written, and the BIOS store is derived from it by
+    # swapping the one WINLOAD image name. Anything else that must differ
+    # between firmwares has to be made explicit here, not copied by hand.
+    #   BIOS : <bootdata>/bios/BCD  -> boot/BCD (winload.exe)
+    #   UEFI : <bootdata>/uefi/BCD  -> efi/microsoft/boot/BCD and efi/boot/BCD
+    #          (and EFI/Microsoft/Boot/BCD inside efisys.bin, see boot_images.cmake)
     if(NOT ARCH STREQUAL "i386" OR NOT (SARCH STREQUAL "pc98" OR SARCH STREQUAL "xbox"))
-        add_custom_command(
-            OUTPUT ${CMAKE_BINARY_DIR}/boot/bootdata/BCD
-            COMMAND native-mkhive -h:BCD -u -d:${CMAKE_BINARY_DIR}/boot/bootdata ${CMAKE_BINARY_DIR}/boot/bootdata/hivebcd_utf16.inf
-            DEPENDS native-mkhive ${CMAKE_BINARY_DIR}/boot/bootdata/hivebcd_utf16.inf)
+        set(_bcd_source ${CMAKE_SOURCE_DIR}/boot/bootdata/hivebcd.inf)
+        set(_bcd_uefi_image "\\WINNT\\system32\\winload.efi")
+        set(_bcd_bios_image "\\WINNT\\system32\\winload.exe")
+        file(READ ${_bcd_source} _bcd_text)
+        string(REPLACE "${_bcd_uefi_image}" "" _bcd_without_image "${_bcd_text}")
+        string(LENGTH "${_bcd_text}" _bcd_length)
+        string(LENGTH "${_bcd_without_image}" _bcd_stripped_length)
+        string(LENGTH "${_bcd_uefi_image}" _bcd_image_length)
+        math(EXPR _bcd_image_count
+            "(${_bcd_length} - ${_bcd_stripped_length}) / ${_bcd_image_length}")
+        if(NOT _bcd_image_count EQUAL 1)
+            message(FATAL_ERROR
+                "hivebcd.inf must name ${_bcd_uefi_image} exactly once so the BIOS "
+                "store can be derived from it (found ${_bcd_image_count})")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_bcd_source})
 
-        add_custom_target(bcd_hive
-            DEPENDS ${CMAKE_BINARY_DIR}/boot/bootdata/BCD)
+        set(_bcd_uefi_dir ${CMAKE_BINARY_DIR}/boot/bootdata/uefi)
+        set(_bcd_bios_dir ${CMAKE_BINARY_DIR}/boot/bootdata/bios)
+        file(MAKE_DIRECTORY ${_bcd_uefi_dir} ${_bcd_bios_dir})
+        # file(READ) drops carriage returns; put the source's line endings back
+        # so the UEFI copy stays byte-identical to hivebcd.inf.
+        file(READ ${_bcd_source} _bcd_hex HEX)
+        string(REPLACE "${_bcd_uefi_image}" "${_bcd_bios_image}" _bcd_bios_text "${_bcd_text}")
+        if(_bcd_hex MATCHES "0d0a")
+            string(REPLACE "\n" "\r\n" _bcd_text "${_bcd_text}")
+            string(REPLACE "\n" "\r\n" _bcd_bios_text "${_bcd_bios_text}")
+        endif()
+        file(WRITE ${_bcd_uefi_dir}/hivebcd.inf "${_bcd_text}")
+        file(WRITE ${_bcd_bios_dir}/hivebcd.inf "${_bcd_bios_text}")
+
+        foreach(_bcd_kind IN ITEMS uefi bios)
+            set(_bcd_dir ${CMAKE_BINARY_DIR}/boot/bootdata/${_bcd_kind})
+            utf16le_convert(${_bcd_dir}/hivebcd.inf ${_bcd_dir}/hivebcd_utf16.inf)
+            add_custom_command(
+                OUTPUT ${_bcd_dir}/BCD
+                COMMAND native-mkhive -h:BCD -u -d:${_bcd_dir} ${_bcd_dir}/hivebcd_utf16.inf
+                DEPENDS native-mkhive ${_bcd_dir}/hivebcd_utf16.inf)
+            add_custom_target(bcd_hive_${_bcd_kind} DEPENDS ${_bcd_dir}/BCD)
+        endforeach()
+        # Historical name for the UEFI store.
+        add_custom_target(bcd_hive)
+        add_dependencies(bcd_hive bcd_hive_uefi)
 
         add_cd_file(
-            FILE ${CMAKE_BINARY_DIR}/boot/bootdata/BCD
-            TARGET bcd_hive
+            FILE ${_bcd_uefi_dir}/BCD
+            TARGET bcd_hive_uefi
             DESTINATION efi/boot
             NO_CAB FOR bootcd regtest)
+        add_cd_file(
+            FILE ${_bcd_uefi_dir}/BCD
+            TARGET bcd_hive_uefi
+            DESTINATION efi/microsoft/boot
+            NO_CAB FOR bootcd regtest)
+        if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
+            add_cd_file(
+                FILE ${_bcd_bios_dir}/BCD
+                TARGET bcd_hive_bios
+                DESTINATION boot
+                NO_CAB FOR bootcd regtest)
+        endif()
+
+        # efisys.bin is declared in boot/boot_images.cmake, which may be
+        # processed before or after this function; whichever runs second
+        # records the dependency.
+        if(TARGET efisys)
+            add_dependencies(efisys bcd_hive_uefi)
+        endif()
     endif()
 
 endfunction()

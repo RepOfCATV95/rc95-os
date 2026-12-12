@@ -25,6 +25,14 @@ AI is here to help RC95-OS reach its goals. The AGENTS.md proves that otherwise.
 
 ---
 
+## Bootloader roadmap
+
+**FreeLoader remains in the current build and boot flow as a migration fallback**, not as proof that the RC95LDR replacement is complete. RC95LDR and WINLOAD are being developed as the replacement boot architecture. They must not become the exclusive/default path, and FreeLoader must not be removed, until memory mapping, kernel loading and handoff, boot-time driver loading, pre-OS video-mode support, filesystem/storage support, Setup/BCD migration, image packaging, recovery, and firmware qualification have all passed their gates.
+
+See [RC95LDR_FUTURE_PLANS.md](RC95LDR_FUTURE_PLANS.md) for the consolidated roadmap, component responsibilities, implementation stages, and standalone completion criteria.
+
+---
+
 ## License
 
 RC95-OS is licensed under the [GNU GPL 3.0](COPYING). Code inherited from other projects are licensed under GPL 2.0 (represented by [COPYING2](COPYING2), [COPYING.LIB](COPYING.LIB) and [COPYING.ARM](COPYING.ARM)), LGPL 2.1, BSD and MIT licenses.
