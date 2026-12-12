@@ -13,73 +13,107 @@ static VOID
 Hib_InitDialog(HWND hwndDlg)
 {
     SYSTEM_POWER_CAPABILITIES PowerCaps;
-    MEMORYSTATUSEX msex;
+    MEMORYSTATUSEX MemoryStatus;
     TCHAR szTemp[MAX_PATH];
-    LPTSTR lpRoot;
     ULARGE_INTEGER FreeBytesAvailable, TotalNumberOfBytes, TotalNumberOfFreeBytes;
-    BOOLEAN bHibernate;
+    BOOL bDiskSpaceKnown = FALSE;
 
-    if (GetPwrCapabilities(&PowerCaps))
+    if (!GetPwrCapabilities(&PowerCaps))
     {
-        CheckDlgButton(hwndDlg,
-                       IDC_HIBERNATEFILE,
-                       PowerCaps.HiberFilePresent ? BST_CHECKED : BST_UNCHECKED);
-
-        msex.dwLength = sizeof(msex);
-        if (!GlobalMemoryStatusEx(&msex))
-        {
-            return; // FIXME
-        }
-
-        if (GetWindowsDirectory(szTemp, _countof(szTemp)))
-            lpRoot = szTemp;
-        else
-            lpRoot = NULL;
-
-        // Get available space and size of selected volume.
-        if (!GetDiskFreeSpaceEx(lpRoot, &FreeBytesAvailable, &TotalNumberOfBytes, &TotalNumberOfFreeBytes))
-            TotalNumberOfFreeBytes.QuadPart = 0;
-
-        // Print the free available space into selected volume.
-        StrFormatByteSize(TotalNumberOfFreeBytes.QuadPart, szTemp, _countof(szTemp));
-        SetDlgItemText(hwndDlg, IDC_FREESPACE, szTemp);
-
-        // Print the amount of space required for hibernation.
-        StrFormatByteSize(msex.ullTotalPhys, szTemp, _countof(szTemp));
-        SetDlgItemText(hwndDlg, IDC_SPACEFORHIBERNATEFILE, szTemp);
-
-        if (TotalNumberOfFreeBytes.QuadPart < msex.ullTotalPhys && !PowerCaps.HiberFilePresent)
-        {
-            EnableWindow(GetDlgItem(hwndDlg, IDC_HIBERNATEFILE), FALSE);
-            ShowWindow(GetDlgItem(hwndDlg, IDC_TOLESSFREESPACE), SW_SHOW);
-        }
-        else
-        {
-            ShowWindow(GetDlgItem(hwndDlg, IDC_TOLESSFREESPACE), SW_HIDE);
-            EnableWindow(GetDlgItem(hwndDlg, IDC_HIBERNATEFILE), TRUE);
-        }
-
-        bHibernate = !!PowerCaps.HiberFilePresent;
-        if (CallNtPowerInformation(SystemReserveHiberFile, &bHibernate, sizeof(bHibernate), NULL, 0) != STATUS_SUCCESS)
-        {
-            EnableWindow(GetDlgItem(hwndDlg, IDC_HIBERNATEFILE), FALSE);
-        }
+        EnableWindow(GetDlgItem(hwndDlg, IDC_HIBERNATEFILE), FALSE);
+        return;
     }
+
+    CheckDlgButton(hwndDlg,
+                   IDC_HIBERNATEFILE,
+                   PowerCaps.HiberFilePresent ? BST_CHECKED : BST_UNCHECKED);
+
+    /* The hibernation file is only configurable when the system supports S4. */
+    if (!PowerCaps.SystemS4)
+    {
+        EnableWindow(GetDlgItem(hwndDlg, IDC_HIBERNATEFILE), FALSE);
+        ShowWindow(GetDlgItem(hwndDlg, IDC_TOLESSFREESPACE), SW_HIDE);
+        return;
+    }
+
+    MemoryStatus.dwLength = sizeof(MemoryStatus);
+    if (!GlobalMemoryStatusEx(&MemoryStatus))
+    {
+        EnableWindow(GetDlgItem(hwndDlg, IDC_HIBERNATEFILE), FALSE);
+        return;
+    }
+
+    /* Query free space on the volume that contains the Windows directory. */
+    if (GetWindowsDirectory(szTemp, _countof(szTemp)) &&
+        GetDiskFreeSpaceEx(szTemp,
+                           &FreeBytesAvailable,
+                           &TotalNumberOfBytes,
+                           &TotalNumberOfFreeBytes))
+    {
+        bDiskSpaceKnown = TRUE;
+        StrFormatByteSize(FreeBytesAvailable.QuadPart, szTemp, _countof(szTemp));
+        SetDlgItemText(hwndDlg, IDC_FREESPACE, szTemp);
+    }
+    else
+    {
+        SetDlgItemText(hwndDlg, IDC_FREESPACE, TEXT(""));
+    }
+
+    StrFormatByteSize(MemoryStatus.ullTotalPhys, szTemp, _countof(szTemp));
+    SetDlgItemText(hwndDlg, IDC_SPACEFORHIBERNATEFILE, szTemp);
+
+    /*
+     * Do not block disabling an existing hibernation file. Only prevent
+     * enabling one when the available disk space is known to be insufficient.
+     */
+    if (!PowerCaps.HiberFilePresent &&
+        bDiskSpaceKnown &&
+        FreeBytesAvailable.QuadPart < MemoryStatus.ullTotalPhys)
+    {
+        EnableWindow(GetDlgItem(hwndDlg, IDC_HIBERNATEFILE), FALSE);
+        ShowWindow(GetDlgItem(hwndDlg, IDC_TOLESSFREESPACE), SW_SHOW);
+    }
+    else
+    {
+        EnableWindow(GetDlgItem(hwndDlg, IDC_HIBERNATEFILE), TRUE);
+        ShowWindow(GetDlgItem(hwndDlg, IDC_TOLESSFREESPACE), SW_HIDE);
+    }
+
+    /*
+     * SystemReserveHiberFile changes system state; it must only be called
+     * when the user applies a changed setting, never while displaying the page.
+     */
 }
 
-INT_PTR
+static INT_PTR
 Hib_SaveData(HWND hwndDlg)
 {
+    SYSTEM_POWER_CAPABILITIES PowerCaps;
     BOOLEAN bHibernate;
 
+    if (!GetPwrCapabilities(&PowerCaps))
+        return FALSE;
+
     bHibernate = (IsDlgButtonChecked(hwndDlg, IDC_HIBERNATEFILE) == BST_CHECKED);
-    if (CallNtPowerInformation(SystemReserveHiberFile, &bHibernate, sizeof(bHibernate), NULL, 0) == STATUS_SUCCESS)
-    {
-        Hib_InitDialog(hwndDlg);
+
+    /* Avoid an unnecessary Power Manager operation when nothing changed. */
+    if (!!bHibernate == !!PowerCaps.HiberFilePresent)
         return TRUE;
+
+    if (CallNtPowerInformation(SystemReserveHiberFile,
+                               &bHibernate,
+                               sizeof(bHibernate),
+                               NULL,
+                               0) != STATUS_SUCCESS)
+    {
+        /* Keep the page open so the user can correct the setting. */
+        Hib_InitDialog(hwndDlg);
+        return FALSE;
     }
 
-    return FALSE;
+    /* Re-query capabilities after the Power Manager has handled the request. */
+    Hib_InitDialog(hwndDlg);
+    return TRUE;
 }
 
 /* Property page dialog callback */
