@@ -50,7 +50,7 @@ typedef struct _BOOT_STORE_OPTIONS
  * A key consists of either a boot ID number, comprised between 0 and
  * MAXUSHORT == 0xFFFF == 65535, or can be a pointer to a human-readable
  * string (section name), as in the case of FreeLDR, or to a GUID, as in the
- * case of BOOTMGR.
+ * case of BOOTMGR or RC95LDR.
  *
  * If IS_INTKEY(BootEntryKey) == TRUE, i.e. the key is <= 65535, this means
  * the key is a boot ID number, otherwise it is typically a pointer to a string.

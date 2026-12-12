@@ -13,6 +13,7 @@ list(APPEND SOURCE
     spapisup/fileqsup.c
     spapisup/infsupp.c
     utils/arcname.c
+    utils/bcdoperator.c
     utils/bldrsup.c
     utils/devutils.c
     utils/filesup.c
@@ -25,6 +26,7 @@ list(APPEND SOURCE
     utils/partlist.c
     utils/regutil.c
     utils/volutil.c
+    utils/wimoperator.c
     bootcode.c
     bootsup.c
     fsutil.c
