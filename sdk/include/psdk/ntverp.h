@@ -22,8 +22,12 @@
 //
 // Windows NT Version 5.2
 //
+#ifndef VER_PRODUCTMAJORVERSION
 #define VER_PRODUCTMAJORVERSION             5
+#endif
+#ifndef VER_PRODUCTMINORVERSION
 #define VER_PRODUCTMINORVERSION             2
+#endif
 #define VER_PRODUCTVERSION_W                (0x0502)
 #define VER_PRODUCTVERSION_DW               (0x05020000 | VER_PRODUCTBUILD)
 
