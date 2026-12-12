@@ -437,7 +437,7 @@ InitDriveGeometry(
      */
     if (DiskIsElToritoBootDrive(DriveNumber))
     {
-        TRACE("Skipping INT 13h AH=08h geometry query for El Torito boot CD-ROM (drive 0x%x)\\n",
+        TRACE("Skipping INT 13h AH=08h geometry query for El Torito boot CD-ROM (drive 0x%x)\n",
               DriveNumber);
         return TRUE;
     }
