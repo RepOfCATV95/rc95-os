@@ -211,6 +211,12 @@ DiskIsDriveRemovable(UCHAR DriveNumber)
 }
 
 static BOOLEAN
+DiskIsElToritoBootDrive(IN UCHAR DriveNumber)
+{
+    return (DriveNumber == FrldrBootDrive && FrldrBootPartition == 0xFF);
+}
+
+static BOOLEAN
 DiskInt13ExtensionsSupported(IN UCHAR DriveNumber)
 {
     REGS RegsIn, RegsOut;
@@ -223,7 +229,7 @@ DiskInt13ExtensionsSupported(IN UCHAR DriveNumber)
      * We simply detect whether we're booting from CD by checking whether the drive
      * number is >= 0x8A. It's 0x90 on the Insyde BIOS, and 0x9F on most other BIOSes.
      */
-    if (DriveNumber >= 0x8A)
+    if (DiskIsElToritoBootDrive(DriveNumber) || DriveNumber >= 0x8A)
         return TRUE;
 
     /*
@@ -381,7 +387,7 @@ CONFIGURATION_TYPE
 DiskGetConfigType(
     _In_ UCHAR DriveNumber)
 {
-    if ((DriveNumber == FrldrBootDrive)/* && DiskIsDriveRemovable(DriveNumber) */ && (FrldrBootPartition == 0xFF))
+    if (DiskIsElToritoBootDrive(DriveNumber))
         return CdromController; /* This is our El Torito boot CD-ROM */
     else if (DiskIsDriveRemovable(DriveNumber))
         return FloppyDiskPeripheral;
@@ -417,6 +423,22 @@ InitDriveGeometry(
               DiskDrive->ExtGeometry.SectorsPerTrack,
               DiskDrive->ExtGeometry.Sectors,
               DiskDrive->ExtGeometry.BytesPerSector);
+    }
+
+    /*
+     * El Torito boot media is accessed through the INT 13h extended/LBA
+     * services. Some BIOSes (including VirtualBox's CD-ROM handler) do not
+     * implement AH=08h for optical drives, so do not issue the legacy
+     * hard-disk geometry request for the boot CD-ROM.
+     *
+     * Geometry may remain zero when AH=48h is unavailable; callers identify
+     * this device as a CD-ROM and provide the 2048-byte sector fallback.
+     */
+    if (DiskIsElToritoBootDrive(DriveNumber))
+    {
+        TRACE("Skipping INT 13h AH=08h geometry query for El Torito boot CD-ROM (drive 0x%x)\\n",
+              DriveNumber);
+        return TRUE;
     }
 
     /* Now try the legacy geometry */
