@@ -2634,7 +2634,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                 if (!context.stripes[i].Irp) {
                     ERR("IoAllocateIrp failed\n");
                     Status = STATUS_INSUFFICIENT_RESOURCES;
-                    goto end3;
+                    goto end;
                 }
 
                 context.stripes[i].Irp->MdlAddress = NULL;
@@ -2648,7 +2648,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                     if (!context.stripes[i].Irp->AssociatedIrp.SystemBuffer) {
                         ERR("out of memory\n");
                         Status = STATUS_INSUFFICIENT_RESOURCES;
-                        goto end3;
+                        goto end;
                     }
 
                     context.stripes[i].Irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
@@ -2659,7 +2659,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                     if (!context.stripes[i].Irp->MdlAddress) {
                         ERR("IoAllocateMdl failed\n");
                         Status = STATUS_INSUFFICIENT_RESOURCES;
-                        goto end3;
+                        goto end;
                     }
 
                     Status = STATUS_SUCCESS;
@@ -2673,7 +2673,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                     if (!NT_SUCCESS(Status)) {
                         ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
                         IoFreeMdl(context.stripes[i].Irp->MdlAddress);
-                        goto end3;
+                        goto end;
                     }
                 } else
                     context.stripes[i].Irp->UserBuffer = context.stripes[i].buf;
@@ -2701,11 +2701,11 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
         if (c->chunk_item->type & BLOCK_FLAG_RAID5 && missing_devices > 1) {
             ERR("too many missing devices (%u, maximum 1)\n", missing_devices);
             Status = STATUS_UNEXPECTED_IO_ERROR;
-            goto end3;
+            goto end;
         } else if (c->chunk_item->type & BLOCK_FLAG_RAID6 && missing_devices > 2) {
             ERR("too many missing devices (%u, maximum 2)\n", missing_devices);
             Status = STATUS_UNEXPECTED_IO_ERROR;
-            goto end3;
+            goto end;
         }
 
         if (need_wait) {
@@ -2732,7 +2732,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             }
         }
         if (!NT_SUCCESS(Status))
-            goto end3;
+            goto end;
 
         if (c->chunk_item->type & BLOCK_FLAG_RAID6) {
             for (i = 0; i < read_stripes; i++) {
@@ -2745,7 +2745,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
         }
         stripe += read_stripes;
 
-end3:
+end:
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             if (context.stripes[i].Irp) {
                 if (c->devices[i]->devobj->Flags & DO_DIRECT_IO && context.stripes[i].Irp->MdlAddress) {
@@ -3192,7 +3192,6 @@ static void __stdcall scrub_thread(void* context) {
     KeQuerySystemTime(&time);
     Vcb->scrub.duration.QuadPart += time.QuadPart - Vcb->scrub.resume_time.QuadPart;
 
-end:
     ZwClose(Vcb->scrub.thread);
     Vcb->scrub.thread = NULL;
 
