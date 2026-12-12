@@ -1,0 +1,117 @@
+/*
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    lt-LT dialogs and strings
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+LANGUAGE LANG_LITHUANIAN, SUBLANG_DEFAULT
+
+IDD_DATE_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Data ir laikas"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    CONTROL "", IDC_CLOCK, "Static", SS_OWNERDRAW | WS_VISIBLE, 12, 10, 96, 96
+    LTEXT "Data:", IDC_STATIC, 120, 13, 150, 10
+    LTEXT "", IDC_DATE_TEXT, 120, 26, 150, 24
+    LTEXT "Laikas:", IDC_STATIC, 120, 53, 150, 10
+    LTEXT "", IDC_TIME_TEXT, 120, 66, 150, 14
+    PUSHBUTTON "Keisti datą ir laiką...", IDC_CHANGE_DATE, 132, 89, 140, 15
+    GROUPBOX "Laiko juosta", IDC_STATIC, 8, 112, 268, 83
+    LTEXT "", IDC_ZONE_TEXT, 16, 126, 250, 24
+    PUSHBUTTON "Keisti laiko juostą...", IDC_CHANGE_ZONE, 132, 151, 140, 15
+    LTEXT "", IDC_DST_TEXT, 16, 174, 250, 19
+END
+
+IDD_DATE_EDIT DIALOGEX 0, 0, 282, 155
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Keisti datą ir laiką"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Data:", IDC_STATIC, 8, 8, 132, 10
+    CONTROL "", IDC_CALENDAR, "SysMonthCal32", WS_TABSTOP | WS_BORDER, 8, 22, 146, 105
+    LTEXT "Laikas:", IDC_STATIC, 166, 8, 100, 10
+    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 22, 106, 14
+    DEFPUSHBUTTON "Gerai", IDOK, 164, 134, 50, 14
+    PUSHBUTTON "Atšaukti", IDCANCEL, 222, 134, 50, 14
+END
+
+IDD_ZONE_EDIT DIALOGEX 0, 0, 284, 94
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Keisti laiko juostą"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Pasirinkite laiko juostą:", IDC_STATIC, 8, 8, 268, 10
+    COMBOBOX IDC_ZONE_LIST, 8, 22, 268, 120, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX "Automatiškai koreguoti vasaros laiką", IDC_AUTO_DST, 8, 45, 268, 12
+    DEFPUSHBUTTON "Gerai", IDOK, 168, 72, 50, 14
+    PUSHBUTTON "Atšaukti", IDCANCEL, 226, 72, 50, 14
+END
+
+IDD_INET_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Interneto laikas"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "", IDC_INET_SUMMARY, 12, 16, 260, 55
+    LTEXT "", IDC_INET_SCHEDULE, 12, 82, 260, 40
+    PUSHBUTTON "Keisti parametrus...", IDC_CHANGE_INET, 132, 125, 140, 16
+END
+
+IDD_INET_EDIT DIALOGEX 0, 0, 306, 151
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Interneto laiko parametrai"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    AUTOCHECKBOX "Sinchronizuoti su interneto laiko serveriu", IDC_AUTO_SYNC, 10, 12, 286, 13
+    LTEXT "Serveris:", IDC_STATIC, 10, 38, 56, 12
+    COMBOBOX IDC_SERVER, 68, 35, 144, 100, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Naujinti dabar", IDC_UPDATE_NOW, 216, 35, 80, 15
+    LTEXT "", IDC_SYNC_STATUS, 10, 63, 286, 49
+    DEFPUSHBUTTON "Gerai", IDOK, 188, 128, 50, 14
+    PUSHBUTTON "Atšaukti", IDCANCEL, 246, 128, 50, 14
+END
+
+IDD_CLOCKS_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Papildomi laikrodžiai"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Laikrodis 1", IDC_STATIC, 8, 6, 268, 91
+    AUTOCHECKBOX "Rodyti šį laikrodį", IDC_CLOCK1_ENABLE, 16, 20, 250, 12
+    LTEXT "Laiko juosta:", IDC_STATIC, 16, 37, 74, 10
+    COMBOBOX IDC_CLOCK1_ZONE, 93, 34, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Pavadinimas:", IDC_STATIC, 16, 59, 74, 10
+    EDITTEXT IDC_CLOCK1_NAME, 93, 56, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK1_TIME, 93, 77, 175, 12
+    GROUPBOX "Laikrodis 2", IDC_STATIC, 8, 105, 268, 91
+    AUTOCHECKBOX "Rodyti šį laikrodį", IDC_CLOCK2_ENABLE, 16, 119, 250, 12
+    LTEXT "Laiko juosta:", IDC_STATIC, 16, 136, 74, 10
+    COMBOBOX IDC_CLOCK2_ZONE, 93, 133, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Pavadinimas:", IDC_STATIC, 16, 158, 74, 10
+    EDITTEXT IDC_CLOCK2_NAME, 93, 155, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK2_TIME, 93, 176, 175, 12
+END
+
+STRINGTABLE
+BEGIN
+    IDS_CPLNAME "Data ir laikas"
+    IDS_CPLDESCRIPTION "Keisti datą, laiką, laiko juostą ir interneto laiką."
+    IDS_DST_NONE "Šioje laiko juostoje vasaros laikas netaikomas."
+    IDS_DST_AUTO "Laikrodis automatiškai pritaikomas vasaros laikui."
+    IDS_DST_OFF "Automatinis vasaros laiko koregavimas išjungtas."
+    IDS_ZONE_UNKNOWN "Nepavyko perskaityti dabartinės laiko juostos."
+    IDS_INET_ENABLED "Kompiuteris sukonfigūruotas automatiškai sinchronizuoti su %s."
+    IDS_INET_DISABLED "Kompiuteris nesukonfigūruotas sinchronizuoti su interneto laiko serveriu."
+    IDS_INET_SCHEDULED "Windows laiko tarnyba naudoja šiuos parametrus suplanuotam sinchronizavimui."
+    IDS_INET_NOT_SCHEDULED "Suplanuotas sinchronizavimas išjungtas."
+    IDS_SYNC_READY "Pasirinkite arba įveskite laiko serverį."
+    IDS_SYNC_BUSY "Laikrodis sinchronizuojamas. Palaukite..."
+    IDS_SYNC_SUCCESS "Laikrodis sėkmingai sinchronizuotas."
+    IDS_SYNC_FAILED "Nepavyko sinchronizuoti laikrodžio."
+    IDS_INVALID_SERVER "Įveskite tinkamą serverio vardą arba IPv4 adresą."
+    IDS_SYNC_CONFIRM "Naujinant įrašomi parametrai ir bandoma iš karto pakeisti sistemos laiką. Tęsti?"
+    IDS_INVALID_DATE "Data arba laikas netinkami arba neegzistuoja pasirinktoje laiko juostoje."
+    IDS_ERROR "Operacija nepavyko (klaida %lu)."
+    IDS_CLOCK_NAME "Laikrodis"
+END

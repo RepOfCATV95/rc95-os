@@ -1,0 +1,62 @@
+/*
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    Resource identifiers
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+#pragma once
+#define IDC_CPLICON 1
+#ifndef IDC_STATIC
+#define IDC_STATIC (-1)
+#endif
+#define IDD_DATE_PAGE 100
+#define IDD_DATE_EDIT 101
+#define IDD_ZONE_EDIT 102
+#define IDD_INET_PAGE 103
+#define IDD_INET_EDIT 104
+#define IDD_CLOCKS_PAGE 105
+#define IDC_CLOCK 200
+#define IDC_DATE_TEXT 201
+#define IDC_TIME_TEXT 202
+#define IDC_CHANGE_DATE 203
+#define IDC_ZONE_TEXT 204
+#define IDC_DST_TEXT 205
+#define IDC_CHANGE_ZONE 206
+#define IDC_CALENDAR 207
+#define IDC_TIME_PICKER 208
+#define IDC_ZONE_LIST 209
+#define IDC_AUTO_DST 210
+#define IDC_INET_SUMMARY 211
+#define IDC_INET_SCHEDULE 212
+#define IDC_CHANGE_INET 213
+#define IDC_AUTO_SYNC 214
+#define IDC_SERVER 215
+#define IDC_UPDATE_NOW 216
+#define IDC_SYNC_STATUS 217
+#define IDC_CLOCK1_ENABLE 218
+#define IDC_CLOCK1_ZONE 219
+#define IDC_CLOCK1_NAME 220
+#define IDC_CLOCK2_ENABLE 221
+#define IDC_CLOCK2_ZONE 222
+#define IDC_CLOCK2_NAME 223
+#define IDC_CLOCK1_TIME 224
+#define IDC_CLOCK2_TIME 225
+#define IDS_CPLNAME 1000
+#define IDS_CPLDESCRIPTION 1001
+#define IDS_DST_NONE 1002
+#define IDS_DST_AUTO 1003
+#define IDS_DST_OFF 1004
+#define IDS_ZONE_UNKNOWN 1005
+#define IDS_INET_ENABLED 1006
+#define IDS_INET_DISABLED 1007
+#define IDS_INET_SCHEDULED 1008
+#define IDS_INET_NOT_SCHEDULED 1009
+#define IDS_SYNC_READY 1010
+#define IDS_SYNC_BUSY 1011
+#define IDS_SYNC_SUCCESS 1012
+#define IDS_SYNC_FAILED 1013
+#define IDS_INVALID_SERVER 1014
+#define IDS_SYNC_CONFIRM 1015
+#define IDS_INVALID_DATE 1016
+#define IDS_ERROR 1017
+#define IDS_CLOCK_NAME 1018

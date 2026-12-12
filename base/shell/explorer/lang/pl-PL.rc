@@ -220,3 +220,8 @@ BEGIN
     IDS_TRAYWND_UNDO_TILE "&Cofnij sąsiadujące ułożenie okien"
     IDS_TRAYDESKBTN_TOOLTIP "Pokaż pulpit/okna"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Zmień ustawienia daty i godziny..."
+END

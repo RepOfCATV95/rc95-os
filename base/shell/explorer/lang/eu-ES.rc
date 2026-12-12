@@ -217,3 +217,8 @@ BEGIN
     IDS_TRAYWND_UNDO_TILE "&Undo Tile"
     IDS_TRAYDESKBTN_TOOLTIP "Show Desktop/Windows"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Data eta ordua aldatu..."
+END

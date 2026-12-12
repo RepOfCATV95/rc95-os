@@ -217,3 +217,8 @@ BEGIN
     IDS_TRAYWND_UNDO_TILE "&Hoàn tác sắp xếp ô cờ"
     IDS_TRAYDESKBTN_TOOLTIP "Hiện Màn hình nền/Cửa sổ"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Thay đổi cài đặt ngày và giờ..."
+END

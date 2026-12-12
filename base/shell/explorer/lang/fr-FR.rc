@@ -218,3 +218,8 @@ BEGIN
     IDS_TRAYWND_UNDO_TILE "Ann&uler mosaïque"
     IDS_TRAYDESKBTN_TOOLTIP "Show Desktop/Windows"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Modifier la date et l'heure..."
+END

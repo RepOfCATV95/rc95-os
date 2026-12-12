@@ -1,0 +1,117 @@
+/*
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    ro-RO dialogs and strings
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+LANGUAGE LANG_ROMANIAN, SUBLANG_NEUTRAL
+
+IDD_DATE_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Dată și oră"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    CONTROL "", IDC_CLOCK, "Static", SS_OWNERDRAW | WS_VISIBLE, 12, 10, 96, 96
+    LTEXT "Dată:", IDC_STATIC, 120, 13, 150, 10
+    LTEXT "", IDC_DATE_TEXT, 120, 26, 150, 24
+    LTEXT "Oră:", IDC_STATIC, 120, 53, 150, 10
+    LTEXT "", IDC_TIME_TEXT, 120, 66, 150, 14
+    PUSHBUTTON "Modificare dată și oră...", IDC_CHANGE_DATE, 132, 89, 140, 15
+    GROUPBOX "Fus orar", IDC_STATIC, 8, 112, 268, 83
+    LTEXT "", IDC_ZONE_TEXT, 16, 126, 250, 24
+    PUSHBUTTON "Modificare fus orar...", IDC_CHANGE_ZONE, 132, 151, 140, 15
+    LTEXT "", IDC_DST_TEXT, 16, 174, 250, 19
+END
+
+IDD_DATE_EDIT DIALOGEX 0, 0, 282, 155
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Modificare dată și oră"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Dată:", IDC_STATIC, 8, 8, 132, 10
+    CONTROL "", IDC_CALENDAR, "SysMonthCal32", WS_TABSTOP | WS_BORDER, 8, 22, 146, 105
+    LTEXT "Oră:", IDC_STATIC, 166, 8, 100, 10
+    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 22, 106, 14
+    DEFPUSHBUTTON "OK", IDOK, 164, 134, 50, 14
+    PUSHBUTTON "Anulare", IDCANCEL, 222, 134, 50, 14
+END
+
+IDD_ZONE_EDIT DIALOGEX 0, 0, 284, 94
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Modificare fus orar"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Selectați fusul orar:", IDC_STATIC, 8, 8, 268, 10
+    COMBOBOX IDC_ZONE_LIST, 8, 22, 268, 120, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX "Ajustare automată la ora de vară", IDC_AUTO_DST, 8, 45, 268, 12
+    DEFPUSHBUTTON "OK", IDOK, 168, 72, 50, 14
+    PUSHBUTTON "Anulare", IDCANCEL, 226, 72, 50, 14
+END
+
+IDD_INET_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Oră Internet"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "", IDC_INET_SUMMARY, 12, 16, 260, 55
+    LTEXT "", IDC_INET_SCHEDULE, 12, 82, 260, 40
+    PUSHBUTTON "Modificare setări...", IDC_CHANGE_INET, 132, 125, 140, 16
+END
+
+IDD_INET_EDIT DIALOGEX 0, 0, 306, 151
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Setări oră Internet"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    AUTOCHECKBOX "Sincronizare cu un server de oră Internet", IDC_AUTO_SYNC, 10, 12, 286, 13
+    LTEXT "Server:", IDC_STATIC, 10, 38, 56, 12
+    COMBOBOX IDC_SERVER, 68, 35, 144, 100, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Actualizare acum", IDC_UPDATE_NOW, 216, 35, 80, 15
+    LTEXT "", IDC_SYNC_STATUS, 10, 63, 286, 49
+    DEFPUSHBUTTON "OK", IDOK, 188, 128, 50, 14
+    PUSHBUTTON "Anulare", IDCANCEL, 246, 128, 50, 14
+END
+
+IDD_CLOCKS_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Ceasuri suplimentare"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Ceas 1", IDC_STATIC, 8, 6, 268, 91
+    AUTOCHECKBOX "Afișează acest ceas", IDC_CLOCK1_ENABLE, 16, 20, 250, 12
+    LTEXT "Fus orar:", IDC_STATIC, 16, 37, 74, 10
+    COMBOBOX IDC_CLOCK1_ZONE, 93, 34, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Nume:", IDC_STATIC, 16, 59, 74, 10
+    EDITTEXT IDC_CLOCK1_NAME, 93, 56, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK1_TIME, 93, 77, 175, 12
+    GROUPBOX "Ceas 2", IDC_STATIC, 8, 105, 268, 91
+    AUTOCHECKBOX "Afișează acest ceas", IDC_CLOCK2_ENABLE, 16, 119, 250, 12
+    LTEXT "Fus orar:", IDC_STATIC, 16, 136, 74, 10
+    COMBOBOX IDC_CLOCK2_ZONE, 93, 133, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Nume:", IDC_STATIC, 16, 158, 74, 10
+    EDITTEXT IDC_CLOCK2_NAME, 93, 155, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK2_TIME, 93, 176, 175, 12
+END
+
+STRINGTABLE
+BEGIN
+    IDS_CPLNAME "Dată și oră"
+    IDS_CPLDESCRIPTION "Modificați data, ora, fusul orar și setările orei Internet."
+    IDS_DST_NONE "Acest fus orar nu aplică ora de vară."
+    IDS_DST_AUTO "Ceasul se ajustează automat la ora de vară."
+    IDS_DST_OFF "Ajustarea automată la ora de vară este dezactivată."
+    IDS_ZONE_UNKNOWN "Fusul orar curent nu a putut fi citit."
+    IDS_INET_ENABLED "Computerul este configurat să se sincronizeze automat cu %s."
+    IDS_INET_DISABLED "Computerul nu este configurat pentru sincronizare cu un server de oră Internet."
+    IDS_INET_SCHEDULED "Serviciul Windows Time utilizează aceste setări pentru sincronizarea planificată."
+    IDS_INET_NOT_SCHEDULED "Sincronizarea planificată este dezactivată."
+    IDS_SYNC_READY "Selectați sau introduceți un server de oră."
+    IDS_SYNC_BUSY "Se sincronizează ceasul. Așteptați..."
+    IDS_SYNC_SUCCESS "Ceasul a fost sincronizat cu succes."
+    IDS_SYNC_FAILED "Ceasul nu a putut fi sincronizat."
+    IDS_INVALID_SERVER "Introduceți un nume de server sau o adresă IPv4 validă."
+    IDS_SYNC_CONFIRM "Actualizarea salvează setările și încearcă să modifice imediat ora sistemului. Continuați?"
+    IDS_INVALID_DATE "Data sau ora nu este validă ori nu există în fusul orar selectat."
+    IDS_ERROR "Operațiunea a eșuat (eroare %lu)."
+    IDS_CLOCK_NAME "Ceas"
+END

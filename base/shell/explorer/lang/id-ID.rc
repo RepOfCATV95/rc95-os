@@ -218,3 +218,8 @@ BEGIN
     IDS_TRAYWND_UNDO_TILE "U&rungkan Ubin"
     IDS_TRAYDESKBTN_TOOLTIP "Show Desktop/Windows"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Ubah pengaturan tanggal dan waktu..."
+END

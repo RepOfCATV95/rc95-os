@@ -1,0 +1,117 @@
+/*
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    pl-PL dialogs and strings
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+LANGUAGE LANG_POLISH, SUBLANG_DEFAULT
+
+IDD_DATE_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Data i godzina"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    CONTROL "", IDC_CLOCK, "Static", SS_OWNERDRAW | WS_VISIBLE, 12, 10, 96, 96
+    LTEXT "Data:", IDC_STATIC, 120, 13, 150, 10
+    LTEXT "", IDC_DATE_TEXT, 120, 26, 150, 24
+    LTEXT "Godzina:", IDC_STATIC, 120, 53, 150, 10
+    LTEXT "", IDC_TIME_TEXT, 120, 66, 150, 14
+    PUSHBUTTON "Zmień datę i godzinę...", IDC_CHANGE_DATE, 132, 89, 140, 15
+    GROUPBOX "Strefa czasowa", IDC_STATIC, 8, 112, 268, 83
+    LTEXT "", IDC_ZONE_TEXT, 16, 126, 250, 24
+    PUSHBUTTON "Zmień strefę czasową...", IDC_CHANGE_ZONE, 132, 151, 140, 15
+    LTEXT "", IDC_DST_TEXT, 16, 174, 250, 19
+END
+
+IDD_DATE_EDIT DIALOGEX 0, 0, 282, 155
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Zmień datę i godzinę"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Data:", IDC_STATIC, 8, 8, 132, 10
+    CONTROL "", IDC_CALENDAR, "SysMonthCal32", WS_TABSTOP | WS_BORDER, 8, 22, 146, 105
+    LTEXT "Godzina:", IDC_STATIC, 166, 8, 100, 10
+    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 22, 106, 14
+    DEFPUSHBUTTON "OK", IDOK, 164, 134, 50, 14
+    PUSHBUTTON "Anuluj", IDCANCEL, 222, 134, 50, 14
+END
+
+IDD_ZONE_EDIT DIALOGEX 0, 0, 284, 94
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Zmień strefę czasową"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Wybierz strefę czasową:", IDC_STATIC, 8, 8, 268, 10
+    COMBOBOX IDC_ZONE_LIST, 8, 22, 268, 120, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX "Automatycznie dostosuj czas letni", IDC_AUTO_DST, 8, 45, 268, 12
+    DEFPUSHBUTTON "OK", IDOK, 168, 72, 50, 14
+    PUSHBUTTON "Anuluj", IDCANCEL, 226, 72, 50, 14
+END
+
+IDD_INET_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Czas internetowy"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "", IDC_INET_SUMMARY, 12, 16, 260, 55
+    LTEXT "", IDC_INET_SCHEDULE, 12, 82, 260, 40
+    PUSHBUTTON "Zmień ustawienia...", IDC_CHANGE_INET, 132, 125, 140, 16
+END
+
+IDD_INET_EDIT DIALOGEX 0, 0, 306, 151
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Ustawienia czasu internetowego"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    AUTOCHECKBOX "Synchronizuj z internetowym serwerem czasu", IDC_AUTO_SYNC, 10, 12, 286, 13
+    LTEXT "Serwer:", IDC_STATIC, 10, 38, 56, 12
+    COMBOBOX IDC_SERVER, 68, 35, 144, 100, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Aktualizuj teraz", IDC_UPDATE_NOW, 216, 35, 80, 15
+    LTEXT "", IDC_SYNC_STATUS, 10, 63, 286, 49
+    DEFPUSHBUTTON "OK", IDOK, 188, 128, 50, 14
+    PUSHBUTTON "Anuluj", IDCANCEL, 246, 128, 50, 14
+END
+
+IDD_CLOCKS_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Dodatkowe zegary"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Zegar 1", IDC_STATIC, 8, 6, 268, 91
+    AUTOCHECKBOX "Pokaż ten zegar", IDC_CLOCK1_ENABLE, 16, 20, 250, 12
+    LTEXT "Strefa czasowa:", IDC_STATIC, 16, 37, 74, 10
+    COMBOBOX IDC_CLOCK1_ZONE, 93, 34, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Nazwa:", IDC_STATIC, 16, 59, 74, 10
+    EDITTEXT IDC_CLOCK1_NAME, 93, 56, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK1_TIME, 93, 77, 175, 12
+    GROUPBOX "Zegar 2", IDC_STATIC, 8, 105, 268, 91
+    AUTOCHECKBOX "Pokaż ten zegar", IDC_CLOCK2_ENABLE, 16, 119, 250, 12
+    LTEXT "Strefa czasowa:", IDC_STATIC, 16, 136, 74, 10
+    COMBOBOX IDC_CLOCK2_ZONE, 93, 133, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Nazwa:", IDC_STATIC, 16, 158, 74, 10
+    EDITTEXT IDC_CLOCK2_NAME, 93, 155, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK2_TIME, 93, 176, 175, 12
+END
+
+STRINGTABLE
+BEGIN
+    IDS_CPLNAME "Data i godzina"
+    IDS_CPLDESCRIPTION "Zmień datę, godzinę, strefę czasową i czas internetowy."
+    IDS_DST_NONE "W tej strefie czasowej nie obowiązuje czas letni."
+    IDS_DST_AUTO "Zegar automatycznie dostosowuje się do czasu letniego."
+    IDS_DST_OFF "Automatyczne dostosowanie do czasu letniego jest wyłączone."
+    IDS_ZONE_UNKNOWN "Nie można odczytać bieżącej strefy czasowej."
+    IDS_INET_ENABLED "Komputer jest skonfigurowany do automatycznej synchronizacji z %s."
+    IDS_INET_DISABLED "Komputer nie jest skonfigurowany do synchronizacji z internetowym serwerem czasu."
+    IDS_INET_SCHEDULED "Usługa Czas systemu Windows używa tych ustawień do planowej synchronizacji."
+    IDS_INET_NOT_SCHEDULED "Planowa synchronizacja jest wyłączona."
+    IDS_SYNC_READY "Wybierz lub wpisz serwer czasu."
+    IDS_SYNC_BUSY "Synchronizacja zegara. Czekaj..."
+    IDS_SYNC_SUCCESS "Zegar został zsynchronizowany."
+    IDS_SYNC_FAILED "Nie można zsynchronizować zegara."
+    IDS_INVALID_SERVER "Wprowadź prawidłową nazwę serwera lub adres IPv4."
+    IDS_SYNC_CONFIRM "Aktualizacja zapisuje ustawienia i próbuje natychmiast zmienić czas systemowy. Kontynuować?"
+    IDS_INVALID_DATE "Data lub godzina jest nieprawidłowa lub nie istnieje w wybranej strefie."
+    IDS_ERROR "Operacja nie powiodła się (błąd %lu)."
+    IDS_CLOCK_NAME "Zegar"
+END

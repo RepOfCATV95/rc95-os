@@ -1,0 +1,117 @@
+/*
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    id-ID dialogs and strings
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+LANGUAGE LANG_INDONESIAN, SUBLANG_DEFAULT
+
+IDD_DATE_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Tanggal dan Waktu"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    CONTROL "", IDC_CLOCK, "Static", SS_OWNERDRAW | WS_VISIBLE, 12, 10, 96, 96
+    LTEXT "Tanggal:", IDC_STATIC, 120, 13, 150, 10
+    LTEXT "", IDC_DATE_TEXT, 120, 26, 150, 24
+    LTEXT "Waktu:", IDC_STATIC, 120, 53, 150, 10
+    LTEXT "", IDC_TIME_TEXT, 120, 66, 150, 14
+    PUSHBUTTON "Ubah tanggal dan waktu...", IDC_CHANGE_DATE, 132, 89, 140, 15
+    GROUPBOX "Zona waktu", IDC_STATIC, 8, 112, 268, 83
+    LTEXT "", IDC_ZONE_TEXT, 16, 126, 250, 24
+    PUSHBUTTON "Ubah zona waktu...", IDC_CHANGE_ZONE, 132, 151, 140, 15
+    LTEXT "", IDC_DST_TEXT, 16, 174, 250, 19
+END
+
+IDD_DATE_EDIT DIALOGEX 0, 0, 282, 155
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Ubah tanggal dan waktu"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Tanggal:", IDC_STATIC, 8, 8, 132, 10
+    CONTROL "", IDC_CALENDAR, "SysMonthCal32", WS_TABSTOP | WS_BORDER, 8, 22, 146, 105
+    LTEXT "Waktu:", IDC_STATIC, 166, 8, 100, 10
+    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 22, 106, 14
+    DEFPUSHBUTTON "OK", IDOK, 164, 134, 50, 14
+    PUSHBUTTON "Batal", IDCANCEL, 222, 134, 50, 14
+END
+
+IDD_ZONE_EDIT DIALOGEX 0, 0, 284, 94
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Ubah zona waktu"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Pilih zona waktu:", IDC_STATIC, 8, 8, 268, 10
+    COMBOBOX IDC_ZONE_LIST, 8, 22, 268, 120, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX "Sesuaikan otomatis untuk waktu musim panas", IDC_AUTO_DST, 8, 45, 268, 12
+    DEFPUSHBUTTON "OK", IDOK, 168, 72, 50, 14
+    PUSHBUTTON "Batal", IDCANCEL, 226, 72, 50, 14
+END
+
+IDD_INET_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Waktu Internet"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "", IDC_INET_SUMMARY, 12, 16, 260, 55
+    LTEXT "", IDC_INET_SCHEDULE, 12, 82, 260, 40
+    PUSHBUTTON "Ubah pengaturan...", IDC_CHANGE_INET, 132, 125, 140, 16
+END
+
+IDD_INET_EDIT DIALOGEX 0, 0, 306, 151
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Pengaturan Waktu Internet"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    AUTOCHECKBOX "Sinkronkan dengan server waktu Internet", IDC_AUTO_SYNC, 10, 12, 286, 13
+    LTEXT "Server:", IDC_STATIC, 10, 38, 56, 12
+    COMBOBOX IDC_SERVER, 68, 35, 144, 100, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Perbarui sekarang", IDC_UPDATE_NOW, 216, 35, 80, 15
+    LTEXT "", IDC_SYNC_STATUS, 10, 63, 286, 49
+    DEFPUSHBUTTON "OK", IDOK, 188, 128, 50, 14
+    PUSHBUTTON "Batal", IDCANCEL, 246, 128, 50, 14
+END
+
+IDD_CLOCKS_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Jam tambahan"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Jam 1", IDC_STATIC, 8, 6, 268, 91
+    AUTOCHECKBOX "Tampilkan jam ini", IDC_CLOCK1_ENABLE, 16, 20, 250, 12
+    LTEXT "Zona waktu:", IDC_STATIC, 16, 37, 74, 10
+    COMBOBOX IDC_CLOCK1_ZONE, 93, 34, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Nama:", IDC_STATIC, 16, 59, 74, 10
+    EDITTEXT IDC_CLOCK1_NAME, 93, 56, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK1_TIME, 93, 77, 175, 12
+    GROUPBOX "Jam 2", IDC_STATIC, 8, 105, 268, 91
+    AUTOCHECKBOX "Tampilkan jam ini", IDC_CLOCK2_ENABLE, 16, 119, 250, 12
+    LTEXT "Zona waktu:", IDC_STATIC, 16, 136, 74, 10
+    COMBOBOX IDC_CLOCK2_ZONE, 93, 133, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Nama:", IDC_STATIC, 16, 158, 74, 10
+    EDITTEXT IDC_CLOCK2_NAME, 93, 155, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK2_TIME, 93, 176, 175, 12
+END
+
+STRINGTABLE
+BEGIN
+    IDS_CPLNAME "Tanggal dan Waktu"
+    IDS_CPLDESCRIPTION "Ubah tanggal, waktu, zona waktu, dan pengaturan waktu Internet."
+    IDS_DST_NONE "Zona waktu ini tidak menerapkan waktu musim panas."
+    IDS_DST_AUTO "Jam menyesuaikan waktu musim panas secara otomatis."
+    IDS_DST_OFF "Penyesuaian otomatis waktu musim panas dinonaktifkan."
+    IDS_ZONE_UNKNOWN "Zona waktu saat ini tidak dapat dibaca."
+    IDS_INET_ENABLED "Komputer ini dikonfigurasi untuk menyinkronkan otomatis dengan %s."
+    IDS_INET_DISABLED "Komputer ini tidak dikonfigurasi untuk sinkronisasi dengan server waktu Internet."
+    IDS_INET_SCHEDULED "Layanan Windows Time memakai pengaturan ini untuk sinkronisasi terjadwal."
+    IDS_INET_NOT_SCHEDULED "Sinkronisasi terjadwal dinonaktifkan."
+    IDS_SYNC_READY "Pilih atau masukkan server waktu Internet."
+    IDS_SYNC_BUSY "Menyinkronkan jam. Harap tunggu..."
+    IDS_SYNC_SUCCESS "Jam berhasil disinkronkan."
+    IDS_SYNC_FAILED "Jam tidak dapat disinkronkan."
+    IDS_INVALID_SERVER "Masukkan nama host server atau alamat IPv4 yang valid."
+    IDS_SYNC_CONFIRM "Pembaruan menyimpan pengaturan ini dan mencoba mengubah waktu sistem segera. Lanjutkan?"
+    IDS_INVALID_DATE "Tanggal atau waktu tidak valid atau tidak ada di zona waktu yang dipilih."
+    IDS_ERROR "Operasi gagal (kesalahan %lu)."
+    IDS_CLOCK_NAME "Jam"
+END

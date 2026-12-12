@@ -219,3 +219,8 @@ BEGIN
     IDS_TRAYWND_UNDO_TILE "&Döşemeyi Geri Al"
     IDS_TRAYDESKBTN_TOOLTIP "Masaüstünü/Pencereleri Göster"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Tarih ve saat ayarlarını değiştir..."
+END

@@ -219,3 +219,8 @@ BEGIN
     IDS_TRAYWND_UNDO_TILE "Desfazer &lado a lado"
     IDS_TRAYDESKBTN_TOOLTIP "Show Desktop/Windows"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Alterar definições de data e hora..."
+END

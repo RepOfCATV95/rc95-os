@@ -216,4 +216,5 @@ BEGIN
     IDS_TRAYWND_UNDO_CASCADE "&Undo Cascade"
     IDS_TRAYWND_UNDO_TILE "&Undo Tile"
     IDS_TRAYDESKBTN_TOOLTIP "Show Desktop/Windows"
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Change date and time settings..."
 END
