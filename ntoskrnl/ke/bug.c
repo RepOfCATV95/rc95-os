@@ -584,10 +584,10 @@ KiDumpParameterImages(IN PCHAR Message,
         /* Format driver name */
         sprintf(Message,
                 "%s** Address %p base at %p, DateStamp %08lx - %12s\r\n",
+                FirstRun ? "\r\n*" : "*",
                 (PVOID)Parameters[i],
                 ImageBase,
                 TimeStamp,
-                FirstRun ? "\r\n*" : "*",
                 AnsiName);
 
         /* Check if we only had one parameter */
