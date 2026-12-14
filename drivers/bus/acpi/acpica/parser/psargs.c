@@ -94,7 +94,18 @@ AcpiPsGetNextPackageLength (
      * Byte 0 bits [6:7] contain the number of additional bytes
      * used to encode the package length, either 0,1,2, or 3
      */
+    if (Aml >= ParserState->AmlEnd)
+    {
+        return_UINT32 (0);
+    }
+
     ByteCount = (Aml[0] >> 6);
+    if ((ACPI_SIZE) (ParserState->AmlEnd - Aml) <= ByteCount)
+    {
+        ParserState->Aml = ParserState->AmlEnd;
+        return_UINT32 (0);
+    }
+
     ParserState->Aml += ((ACPI_SIZE) ByteCount + 1);
 
     /* Get bytes 3, 2, 1 as needed */
@@ -148,6 +159,16 @@ AcpiPsGetNextPackageEnd (
     /* Function below updates ParserState->Aml */
 
     PackageLength = AcpiPsGetNextPackageLength (ParserState);
+
+    /* Never construct a package pointer outside the AML stream. */
+
+    if ((Start >= ParserState->AmlEnd) ||
+        (PackageLength > (ACPI_SIZE) (ParserState->AmlEnd - Start)) ||
+        (PackageLength < (ACPI_SIZE) (ParserState->Aml - Start)))
+    {
+        ParserState->Aml = ParserState->AmlEnd;
+        return_PTR (ParserState->AmlEnd);
+    }
 
     return_PTR (Start + PackageLength); /* end of package */
 }

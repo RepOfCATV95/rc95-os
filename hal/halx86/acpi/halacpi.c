@@ -599,13 +599,39 @@ HalpAcpiFindRsdtPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
         return STATUS_NOT_FOUND;
     }
 
-    /* The configuration data is a resource list, and the BIOS node follows */
+    /* Validate the loader resource list before dereferencing the BIOS node. */
     ResourceList = ComponentEntry->ConfigurationData;
+    if (!ResourceList ||
+        (ComponentEntry->ComponentEntry.ConfigurationDataLength <
+         sizeof(CM_PARTIAL_RESOURCE_LIST) +
+         FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry)) ||
+        (ResourceList->Count < 1) ||
+        (ResourceList->PartialDescriptors[0].Type != CmResourceTypeDeviceSpecific) ||
+        (ResourceList->PartialDescriptors[0].u.DeviceSpecificData.DataSize <
+         FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry)) ||
+        (ResourceList->PartialDescriptors[0].u.DeviceSpecificData.DataSize >
+         ComponentEntry->ComponentEntry.ConfigurationDataLength -
+             sizeof(CM_PARTIAL_RESOURCE_LIST)))
+    {
+        DPRINT1("HAL: Invalid ACPI BIOS loader configuration data\n");
+        return STATUS_INVALID_PARAMETER;
+    }
+
     NodeData = (PACPI_BIOS_MULTI_NODE)(ResourceList + 1);
 
-    /* How many E820 memory entries are there? */
-    NodeLength = sizeof(ACPI_BIOS_MULTI_NODE) +
-                 (NodeData->Count - 1) * sizeof(ACPI_E820_ENTRY);
+    /* Count may be zero; validate the variable-length array and its bounds. */
+    if ((NodeData->Count == 0) ||
+        (NodeData->Count >
+         (ResourceList->PartialDescriptors[0].u.DeviceSpecificData.DataSize -
+          FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry)) /
+             sizeof(ACPI_E820_ENTRY)))
+    {
+        DPRINT1("HAL: Invalid ACPI BIOS E820 entry count\n");
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    NodeLength = FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry) +
+                 (SIZE_T)NodeData->Count * sizeof(ACPI_E820_ENTRY);
 
     /* Convert to pages */
     PageCount = (PFN_COUNT)BYTES_TO_PAGES(NodeLength);

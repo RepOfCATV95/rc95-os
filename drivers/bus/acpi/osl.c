@@ -391,7 +391,8 @@ AcpiOsMapMemory (
     PHYSICAL_ADDRESS Address;
     PVOID Ptr;
 
-    if (length == 0 || length > MAXULONG)
+    if (length == 0 || length > MAXULONG ||
+        (UINT64)phys > ACPI_UINT64_MAX - ((UINT64)length - 1))
         return NULL;
 
     DPRINT("AcpiOsMapMemory(phys 0x%p  size 0x%X)\n", phys, length);
@@ -1091,6 +1092,9 @@ AcpiOsReadMemory (
         return AE_BAD_PARAMETER;
 
     Length = Width >> 3;
+    if ((UINT64)Address > ACPI_UINT64_MAX - (Length - 1))
+        return AE_BAD_PARAMETER;
+
     PhysicalAddress.QuadPart = Address;
     Mapping = MmMapIoSpace(PhysicalAddress, Length, MmNonCached);
     if (!Mapping)
@@ -1125,6 +1129,9 @@ AcpiOsWriteMemory (
         return AE_BAD_PARAMETER;
 
     Length = Width >> 3;
+    if ((UINT64)Address > ACPI_UINT64_MAX - (Length - 1))
+        return AE_BAD_PARAMETER;
+
     PhysicalAddress.QuadPart = Address;
     Mapping = MmMapIoSpace(PhysicalAddress, Length, MmNonCached);
     if (!Mapping)
