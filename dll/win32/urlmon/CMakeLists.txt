@@ -5,6 +5,10 @@ add_definitions(
     -DPROXY_DELEGATION
     -DWINE_REGISTER_DLL)
 
+# PROXY_CLSID_IS contains braces and commas that get shell-expanded on macOS.
+# Define it via a force-included header instead of the command line.
+add_compile_options(-include${CMAKE_CURRENT_SOURCE_DIR}/proxy_clsid.h)
+
 spec2def(urlmon.dll urlmon.spec ADD_IMPORTLIB)
 add_rpcproxy_files(urlmon_urlmon.idl)
 
