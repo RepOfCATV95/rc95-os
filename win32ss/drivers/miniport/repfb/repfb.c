@@ -225,7 +225,9 @@ REPFbValidateConfiguration(
     FrameBufferData =
         (PCM_FRAMEBUF_DEVICE_DATA)(DeviceSpecificDescriptor + 1);
 
-    if (MemoryDescriptor->u.Memory.Length == 0 ||
+    if ((MemoryDescriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) ==
+            CM_RESOURCE_MEMORY_READ_ONLY ||
+        MemoryDescriptor->u.Memory.Length == 0 ||
         FrameBufferData->ScreenWidth == 0 ||
         FrameBufferData->ScreenHeight == 0 ||
         FrameBufferData->PixelsPerScanLine < FrameBufferData->ScreenWidth)
@@ -256,7 +258,8 @@ REPFbValidateConfiguration(
         return FALSE;
     }
 
-    if ((FrameBufferData->FrameBufferOffset >
+    if (FrameBufferLength == 0 ||
+        (FrameBufferData->FrameBufferOffset >
          MemoryDescriptor->u.Memory.Length) ||
         (FrameBufferLength >
          (MemoryDescriptor->u.Memory.Length -
@@ -336,7 +339,8 @@ REPFbQueryMode(
     PREPFb_DEVICE_EXTENSION DeviceExtension,
     PVIDEO_REQUEST_PACKET RequestPacket)
 {
-    if (RequestPacket->OutputBufferLength < sizeof(VIDEO_MODE_INFORMATION))
+    if (!RequestPacket->OutputBuffer ||
+        RequestPacket->OutputBufferLength < sizeof(VIDEO_MODE_INFORMATION))
     {
         RequestPacket->StatusBlock->Status = ERROR_INSUFFICIENT_BUFFER;
         return TRUE;
@@ -375,7 +379,8 @@ REPFbStartIO(
         {
             PVIDEO_NUM_MODES Modes;
 
-            if (RequestPacket->OutputBufferLength < sizeof(VIDEO_NUM_MODES))
+            if (!RequestPacket->OutputBuffer ||
+                RequestPacket->OutputBufferLength < sizeof(VIDEO_NUM_MODES))
             {
                 RequestPacket->StatusBlock->Status = ERROR_INSUFFICIENT_BUFFER;
                 return TRUE;
@@ -397,7 +402,8 @@ REPFbStartIO(
         {
             PVIDEO_MODE Mode;
 
-            if (RequestPacket->InputBufferLength < sizeof(VIDEO_MODE))
+            if (!RequestPacket->InputBuffer ||
+                RequestPacket->InputBufferLength < sizeof(VIDEO_MODE))
             {
                 RequestPacket->StatusBlock->Status = ERROR_INSUFFICIENT_BUFFER;
                 return TRUE;
@@ -418,7 +424,8 @@ REPFbStartIO(
 
         case IOCTL_VIDEO_MAP_VIDEO_MEMORY:
         {
-            if ((RequestPacket->InputBufferLength < sizeof(VIDEO_MEMORY)) ||
+            if (!RequestPacket->InputBuffer || !RequestPacket->OutputBuffer ||
+                (RequestPacket->InputBufferLength < sizeof(VIDEO_MEMORY)) ||
                 (RequestPacket->OutputBufferLength <
                     sizeof(VIDEO_MEMORY_INFORMATION)))
             {
@@ -430,6 +437,8 @@ REPFbStartIO(
             MemoryInformation =
                 (PVIDEO_MEMORY_INFORMATION)RequestPacket->OutputBuffer;
 
+            VideoPortZeroMemory(MemoryInformation, sizeof(*MemoryInformation));
+            MemoryInformation->VideoRamBase = VideoMemory->RequestedVirtualAddress;
             MappingLength = DeviceExtension->VideoRamLength;
             InIoSpace = VIDEO_MEMORY_SPACE_MEMORY;
 
@@ -464,8 +473,6 @@ REPFbStartIO(
             MemoryInformation->FrameBufferLength =
                 DeviceExtension->FrameBufferLength;
 
-            UNREFERENCED_PARAMETER(VideoMemory->RequestedVirtualAddress);
-
             RequestPacket->StatusBlock->Information =
                 sizeof(VIDEO_MEMORY_INFORMATION);
             RequestPacket->StatusBlock->Status = NO_ERROR;
@@ -474,7 +481,8 @@ REPFbStartIO(
 
         case IOCTL_VIDEO_UNMAP_VIDEO_MEMORY:
         {
-            if (RequestPacket->InputBufferLength < sizeof(VIDEO_MEMORY))
+            if (!RequestPacket->InputBuffer ||
+                RequestPacket->InputBufferLength < sizeof(VIDEO_MEMORY))
             {
                 RequestPacket->StatusBlock->Status = ERROR_INSUFFICIENT_BUFFER;
                 return TRUE;
@@ -496,6 +504,6 @@ REPFbStartIO(
 
         default:
             RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
-            return FALSE;
+            return TRUE;
     }
 }

@@ -5,6 +5,7 @@ list(APPEND SOURCE
 add_library(repfb MODULE ${SOURCE} repfb.rc)
 set_module_type(repfb kernelmodedriver)
 add_importlibs(repfb videoprt)
+add_driver_inf(repfb repfb.inf)
 add_pch(repfb repfb.h SOURCE)
 target_link_libraries(repfb libcntpr)
 

@@ -9,10 +9,12 @@
 #pragma once
 
 #include <ntddk.h>
-#include <ndk/cmtypes.h>
-#include <winioctl.h>
+/* Use WDK resource and IOCTL definitions, not the user-mode SDK. */
 #include <dderror.h>
+/* ntddk.h already declares the bus and resource types in miniport.h. */
+#define __BROKEN__
 #include <miniport.h>
+#undef __BROKEN__
 #include <video.h>
 #include <drivers/bootvid/framebuf.h>
 
