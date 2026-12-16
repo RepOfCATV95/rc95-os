@@ -7,11 +7,11 @@
 #error Header intended for use by NTOSKRNL/WIN32K only!
 #endif
 
-#ifndef ROS_PROBE_UNUSED
+#ifndef RC95_PROBE_UNUSED
 #if defined(__GNUC__)
-#define ROS_PROBE_UNUSED __attribute__((unused))
+#define RC95_PROBE_UNUSED __attribute__((unused))
 #else
-#define ROS_PROBE_UNUSED
+#define RC95_PROBE_UNUSED
 #endif
 #endif
 
@@ -145,7 +145,7 @@ ProbeArrayForWrite(IN OUT PVOID ArrayPtr,
 }
 #endif /* _WIN32K_ */
 
-ROS_PROBE_UNUSED
+RC95_PROBE_UNUSED
 static __inline
 NTSTATUS
 ProbeAndCaptureUnicodeString(OUT PUNICODE_STRING Dest,
