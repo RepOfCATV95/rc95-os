@@ -103,7 +103,9 @@ if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
 endif()
 
 set_module_type(mbedtls win32dll)
-target_link_libraries(mbedtls libgcc)
+if(NOT MSVC)
+   target_link_libraries(mbedtls libgcc)
+endif()
 add_importlibs(mbedtls advapi32 msvcrt kernel32 ntdll)
 
 add_cd_file(TARGET mbedtls DESTINATION reactos/system32 FOR all)

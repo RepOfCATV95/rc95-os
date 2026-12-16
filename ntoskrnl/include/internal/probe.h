@@ -64,6 +64,7 @@
  * STATUS_DATATYPE_MISALIGNMENT -- Indicates the address of the buffer in memory is
  * not aligned to the required alignment set.
  */
+ROS_PROBE_UNUSED
 static
 __inline
 NTSTATUS
