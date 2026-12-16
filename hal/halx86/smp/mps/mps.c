@@ -70,53 +70,108 @@ HalpMpsChecksum(_In_reads_bytes_(Length) const UCHAR *Data, _In_ ULONG Length)
     return Sum == 0;
 }
 
-static PHALP_MPS_FP
-HalpMpsScan(_In_ ULONG Base, _In_ ULONG Length)
+/*
+ * Firmware memory below 1 MiB (BIOS data area, EBDA, option ROM window) and the
+ * MP configuration table are not covered by the loader's page tables, so they
+ * must be mapped through the HAL heap before they can be read. Dereferencing
+ * the physical addresses directly faults on machines where the loader did not
+ * map them, and that fault happens too early in boot to be reported.
+ */
+static PVOID
+HalpMpsMap(
+    _In_ ULONG PhysicalAddress,
+    _In_ ULONG Length,
+    _Out_ PULONG PageCount)
 {
-    ULONG Offset;
-    PHALP_MPS_FP Fp;
-    for (Offset = 0; Offset + 16 <= Length; Offset += 16) {
-        Fp = (PHALP_MPS_FP)(ULONG_PTR)(Base + Offset);
+    PHYSICAL_ADDRESS Address;
+    PVOID Mapping;
+
+    *PageCount = 0;
+    if (Length == 0 || PhysicalAddress + Length < PhysicalAddress)
+        return NULL;
+
+    Address.QuadPart = PhysicalAddress;
+    *PageCount = (ULONG)ADDRESS_AND_SIZE_TO_SPAN_PAGES(PhysicalAddress, Length);
+    Mapping = HalpMapPhysicalMemory64(Address, *PageCount);
+    if (!Mapping)
+        *PageCount = 0;
+    return Mapping;
+}
+
+static BOOLEAN
+HalpMpsScan(
+    _In_ ULONG Base,
+    _In_ ULONG Length,
+    _Out_ PHALP_MPS_FP Found)
+{
+    ULONG Offset, PageCount;
+    PUCHAR Mapping;
+    BOOLEAN Result = FALSE;
+
+    Mapping = HalpMpsMap(Base, Length, &PageCount);
+    if (!Mapping)
+        return FALSE;
+
+    for (Offset = 0; Offset + 16 <= Length; Offset += 16)
+    {
+        PHALP_MPS_FP Fp = (PHALP_MPS_FP)(Mapping + Offset);
+
         if (RtlCompareMemory(Fp->Signature, "_MP_", 4) == 4 &&
             Fp->Length == 1 && (Fp->Revision == 1 || Fp->Revision == 4) &&
             HalpMpsChecksum((const UCHAR *)Fp, 16))
-            return Fp;
+        {
+            /* Keep a copy, the mapping goes away below */
+            RtlCopyMemory(Found, Fp, sizeof(*Found));
+            Result = TRUE;
+            break;
+        }
     }
-    return NULL;
+
+    HalpUnmapVirtualAddress(Mapping, PageCount);
+    return Result;
 }
 
-static PHALP_MPS_FP
-HalpMpsFindFloatingPointer(VOID)
+static BOOLEAN
+HalpMpsFindFloatingPointer(_Out_ PHALP_MPS_FP Found)
 {
-    PHALP_MPS_FP Fp;
+    volatile const UCHAR *Bda;
     USHORT ConventionalKb, EbdaSegment;
-    ULONG EbdaBase;
+    ULONG EbdaBase, PageCount;
+
+    /*
+     * The mapping starts at physical 0x400, the start of the BIOS data area.
+     * It holds the EBDA segment at 0x40E and the base memory size in KiB at 0x413.
+     */
+    Bda = HalpMpsMap(0x400, 0x20, &PageCount);
+    if (!Bda)
+        return FALSE;
+    EbdaSegment = (USHORT)(Bda[0x0E] | (Bda[0x0F] << 8));
+    ConventionalKb = (USHORT)(Bda[0x13] | (Bda[0x14] << 8));
+    HalpUnmapVirtualAddress((PVOID)Bda, PageCount);
 
     /*
      * MPS 1.4 discovery order is EBDA, the last KiB of conventional
      * memory, then the BIOS ROM window. Do not prefer arbitrary data in
      * the first 1 KiB of base memory over the firmware-defined locations.
      */
-    EbdaSegment = *(volatile PUSHORT)(ULONG_PTR)0x40E;
     EbdaBase = (ULONG)EbdaSegment << 4;
     if (EbdaSegment != 0 && EbdaBase >= 0x80000 && EbdaBase < 0xA0000)
     {
-        Fp = HalpMpsScan(EbdaBase, 0x400);
-        if (Fp) return Fp;
+        if (HalpMpsScan(EbdaBase, 0x400, Found))
+            return TRUE;
     }
 
-    ConventionalKb = *(volatile PUSHORT)(ULONG_PTR)0x413;
     if (ConventionalKb != 0 && ConventionalKb <= 640)
     {
         ULONG ConventionalBytes = (ULONG)ConventionalKb * 1024;
         if (ConventionalBytes >= 0x400)
         {
-            Fp = HalpMpsScan(ConventionalBytes - 0x400, 0x400);
-            if (Fp) return Fp;
+            if (HalpMpsScan(ConventionalBytes - 0x400, 0x400, Found))
+                return TRUE;
         }
     }
 
-    return HalpMpsScan(0xF0000, 0x10000);
+    return HalpMpsScan(0xF0000, 0x10000, Found);
 }
 
 static VOID
@@ -386,21 +441,51 @@ HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table)
                                      Table->ExtendedChecksum);
 }
 
+/* Maps the configuration table (base and extended part) and parses it */
+static BOOLEAN
+HalpMpsParseTablePhysical(_In_ ULONG TableAddress)
+{
+    PHALP_MPS_HEADER Header;
+    ULONG PageCount, TotalLength;
+    BOOLEAN Result;
+
+    /* Map just the header first, the sizes in it are not trusted yet */
+    Header = HalpMpsMap(TableAddress, sizeof(*Header), &PageCount);
+    if (!Header)
+        return FALSE;
+
+    if (RtlCompareMemory(Header->Signature, "PCMP", 4) != 4 ||
+        Header->Length < sizeof(*Header))
+    {
+        HalpUnmapVirtualAddress(Header, PageCount);
+        return FALSE;
+    }
+    TotalLength = (ULONG)Header->Length + Header->ExtendedLength;
+    HalpUnmapVirtualAddress(Header, PageCount);
+
+    /* Now map everything the table claims to occupy */
+    Header = HalpMpsMap(TableAddress, TotalLength, &PageCount);
+    if (!Header)
+        return FALSE;
+    Result = HalpMpsParseTable(Header);
+    HalpUnmapVirtualAddress(Header, PageCount);
+    return Result;
+}
+
 VOID
 HalpParseApicTables(_In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
-    PHALP_MPS_FP Fp;
+    HALP_MPS_FP Fp;
     UNREFERENCED_PARAMETER(LoaderBlock);
 
-    Fp = HalpMpsFindFloatingPointer();
-    if (!Fp || Fp->Feature[0] != 0 || Fp->TableAddress == 0 ||
-        (Fp->TableAddress & 0x0F) != 0 ||
-        !HalpMpsParseTable((PHALP_MPS_HEADER)(ULONG_PTR)Fp->TableAddress)) {
+    if (!HalpMpsFindFloatingPointer(&Fp) || Fp.Feature[0] != 0 ||
+        Fp.TableAddress == 0 || (Fp.TableAddress & 0x0F) != 0 ||
+        !HalpMpsParseTablePhysical(Fp.TableAddress)) {
         DPRINT1("HALMP: No usable Intel MPS configuration; continuing with BSP only\n");
         RtlZeroMemory(&HalpApicInfoTable, sizeof(HalpApicInfoTable));
         HalpMpsUseBspOnly();
     } else {
-        HalpApicInfoTable.MpsImcrPresent = ((Fp->Feature[1] & 0x80) != 0);
+        HalpApicInfoTable.MpsImcrPresent = ((Fp.Feature[1] & 0x80) != 0);
     }
 }
 

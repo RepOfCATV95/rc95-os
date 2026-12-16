@@ -21,8 +21,9 @@ PUBLIC _HalpAPEntry16End
 _HalpAPEntry16:
     cli
 
-    /* Calculate the flat base address */
-    mov ebp, cs
+    /* Calculate the flat base address, the upper half of ebp is not defined by a move from cs */
+    xor ebp, ebp
+    mov bp, cs
     shl ebp, 4
 
     /* Use flat addressing */
@@ -102,6 +103,11 @@ _HalpAPEntry32:
     mov eax, [esi + PsSpecialRegisters + SrCr4]
     mov cr4, eax
 
+    /* The AP starts with caches disabled (CD/NW), use the BSP's settings */
+    mov eax, [esi + PsSpecialRegisters + SrCr0]
+    or eax, HEX(80000001) /* CR0_PG | CR0_PE */
+    mov cr0, eax
+
     /* Load debug registers */
     mov eax, [esi + PsSpecialRegisters + SrKernelDr0]
     mov dr0, eax
@@ -122,13 +128,14 @@ _HalpAPEntry32:
     /* Load AP Stack */
     mov esp, [esi + PsContextFrame + CsEsp]
 
+    /* Load flags (the stack is valid now) */
+    mov eax, [esi + PsContextFrame + CsEflags]
+    push eax
+    popfd
+
     /* Load Eip and push it as a "return" address */
     mov eax, [esi + PsContextFrame + CsEip]
     push eax
-
-    /* Load flags */
-    mov eax, [esi + PsContextFrame + CsEflags]
-    sahf
 
     /* Set up all GP registers */
     xor edi, edi

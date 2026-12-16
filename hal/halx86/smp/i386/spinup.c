@@ -30,6 +30,14 @@ extern HALP_APIC_INFO_TABLE HalpApicInfoTable;
 
 ULONG HalpStartedProcessorCount = 1;
 
+/*
+ * An AP has to run through the kernel's startup code before it reports in,
+ * which is slow on emulated or heavily loaded CPUs. Giving up early is worse
+ * than waiting: the caller releases the AP's structures when we fail.
+ */
+#define HALP_AP_STARTUP_TIMEOUT_US  5000000
+#define HALP_AP_POLL_INTERVAL_US    100
+
 #ifndef Add2Ptr
 #define Add2Ptr(P,I) ((PVOID)((PUCHAR)(P) + (I)))
 #endif
@@ -99,6 +107,13 @@ HalStartNextProcessor(
         HalpStartedProcessorCount >= MAXIMUM_PROCESSORS)
         return FALSE;
 
+    /* The temporary page tables are not PAE page tables */
+    if (ProcessorState->SpecialRegisters.Cr4 & CR4_PAE)
+    {
+        DPRINT1("HAL: cannot start application processors with PAE enabled\n");
+        return FALSE;
+    }
+
     // Initalize the temporary page table
     // TODO: clean it up after an AP boots successfully
     ULONG initialCr3 = HalpSetupTemporaryMappings(ProcessorState);
@@ -133,18 +148,23 @@ HalStartNextProcessor(
     KeMemoryBarrier();
     ApicStartApplicationProcessor(HalpStartedProcessorCount, HalpLowStubPhysicalAddress);
 
-    for (ULONG Wait = 0; Wait < 1000; ++Wait)
+    for (ULONG Wait = 0;
+         Wait < HALP_AP_STARTUP_TIMEOUT_US / HALP_AP_POLL_INTERVAL_US;
+         ++Wait)
     {
         if (HalpProcessorIdentity[HalpStartedProcessorCount].ProcessorStarted)
         {
             ++HalpStartedProcessorCount;
             return TRUE;
         }
-        KeStallExecutionProcessor(100);
+        KeStallExecutionProcessor(HALP_AP_POLL_INTERVAL_US);
     }
 
-    DPRINT1("HAL: AP %lu (APIC ID %lu) did not complete startup handshake\\n",
+    DPRINT1("HAL: AP %lu (APIC ID %lu) did not complete startup handshake\n",
             HalpStartedProcessorCount,
             HalpProcessorIdentity[HalpStartedProcessorCount].LapicId);
+
+    /* Do not let it come up later on memory the caller is about to free */
+    ApicStopApplicationProcessor(HalpStartedProcessorCount);
     return FALSE;
 }

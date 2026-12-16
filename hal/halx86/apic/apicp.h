@@ -121,7 +121,11 @@ typedef enum _APIC_REGISTER
 #define MSR_APIC_BASE 0x0000001B
 #define IOAPIC_PHYS_BASE 0xFEC00000
 #define APIC_CLOCK_INDEX 8
-#define ApicLogicalId(Cpu) ((UCHAR)(1<< Cpu))
+/* Flat logical mode only has 8 bits, so processors above 7 have no logical ID */
+#define ApicLogicalId(Cpu) ((Cpu) < 8 ? (UCHAR)(1 << (Cpu)) : (UCHAR)0)
+
+/* Index into KPCR.HalReserved[]: bit mask of software interrupts requested by HalRequestSoftwareInterrupt */
+#define HAL_APIC_SOFT_PENDING 2
 
 /* The following definitions are based on AMD documentation.
    They differ slightly in Intel documentation. */

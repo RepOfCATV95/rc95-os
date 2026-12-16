@@ -180,6 +180,26 @@ ApicStartApplicationProcessor(
     }
 }
 
+/*
+ * Parks an application processor that did not finish its startup in time.
+ * INIT puts it back into the wait-for-SIPI state, so it cannot start running
+ * later on structures the caller already released.
+ */
+VOID
+ApicStopApplicationProcessor(
+    _In_ ULONG NTProcessorNumber)
+{
+    if (NTProcessorNumber == 0 ||
+        NTProcessorNumber >= HalpApicInfoTable.ProcessorCount ||
+        NTProcessorNumber >= MAXIMUM_PROCESSORS)
+        return;
+
+    ApicRequestGlobalInterrupt(HalpProcessorIdentity[NTProcessorNumber].LapicId, 0,
+        APIC_MT_INIT, APIC_TGM_Level, APIC_DSH_Destination, TRUE);
+    ApicRequestGlobalInterrupt(HalpProcessorIdentity[NTProcessorNumber].LapicId, 0,
+        APIC_MT_INIT, APIC_TGM_Level, APIC_DSH_Destination, FALSE);
+}
+
 /* HAL IPI FUNCTIONS **********************************************************/
 
 /*!

@@ -48,6 +48,9 @@ ULONG HalpIoApicCount;
 /* One past the highest input served by an I/O APIC */
 ULONG HalpMaxGsi;
 
+/* Input of the RTC periodic interrupt (ISA IRQ 8, or what the firmware routes it to) */
+ULONG HalpClockInput = APIC_CLOCK_INDEX;
+
 /*
  * Last value written to each redirection entry
  * This is done for a few reasons but the biggest benefit
@@ -384,9 +387,12 @@ ApicInitializeLocalApic(
 
     /* Enable the APIC if it wasn't yet */
     BaseRegister.LongLong = __readmsr(MSR_APIC_BASE);
-    BaseRegister.Enable = 1;
-    BaseRegister.BootStrapCPUCore = (Cpu == 0);
-    __writemsr(MSR_APIC_BASE, BaseRegister.LongLong);
+    if (!BaseRegister.Enable)
+    {
+        /* The BSP flag is read-only and must keep the value the hardware reports */
+        BaseRegister.Enable = 1;
+        __writemsr(MSR_APIC_BASE, BaseRegister.LongLong);
+    }
 
     /* Set spurious vector and SoftwareEnable to 1 */
     SpIntRegister.Long = ApicRead(APIC_SIVR);
@@ -644,10 +650,9 @@ ApicInitializeIOApic(VOID)
     if (HalpApicInfoTable.ApicMode == HALP_APIC_MODE_LEGACY &&
         HalpApicInfoTable.MpsImcrPresent)
     {
-        UCHAR Imcr;
-        WRITE_PORT_UCHAR((PUCHAR)0x22, 0x70);
-        Imcr = READ_PORT_UCHAR((PUCHAR)0x23);
-        WRITE_PORT_UCHAR((PUCHAR)0x23, (UCHAR)(Imcr | 0x01));
+        /* The IMCR may be write-only, so do not read-modify-write it */
+        WRITE_PORT_UCHAR(IMCR_ADDRESS_PORT, IMCR_SELECT);
+        WRITE_PORT_UCHAR(IMCR_DATA_PORT, IMCR_PIC_VIA_APIC);
     }
 
     /* Rebuild the runtime controller/GSI map from firmware topology. */
@@ -724,6 +729,30 @@ ApicInitializeIOApic(VOID)
         }
     }
 
+    /* MPS may route ISA IRQ 8 to another input, use the one the firmware names */
+    HalpClockInput = APIC_CLOCK_INDEX;
+    if (HalpApicInfoTable.ApicMode == HALP_APIC_MODE_LEGACY)
+    {
+        ULONG RouteIndex;
+        for (RouteIndex = 0;
+             RouteIndex < HalpApicInfoTable.MpsInterruptRouteCount;
+             ++RouteIndex)
+        {
+            PHALP_MPS_INTERRUPT_ROUTE Route =
+                &HalpApicInfoTable.MpsInterruptRoutes[RouteIndex];
+            if ((Route->SourceBusType == 1 || Route->SourceBusType == 2) &&
+                Route->InterruptType == 0 &&
+                Route->SourceBusIrq == APIC_CLOCK_INDEX &&
+                Route->GlobalSystemInterrupt != MAXULONG &&
+                Route->GlobalSystemInterrupt < HALP_MAX_INPUTS &&
+                HalpFindIoApicInput(Route->GlobalSystemInterrupt, &Unit))
+            {
+                HalpClockInput = Route->GlobalSystemInterrupt;
+                break;
+            }
+        }
+    }
+
     /* Setup a redirection entry */
     ReDirReg.LongLong = 0;
     ReDirReg.Vector = APIC_FREE_VECTOR;
@@ -766,7 +795,7 @@ ApicInitializeIOApic(VOID)
     ReDirReg.TriggerMode = APIC_TGM_Level;
     ReDirReg.Mask = 1;
     ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
-    ApicWriteIORedirectionEntry(APIC_CLOCK_INDEX, ReDirReg);
+    ApicWriteIORedirectionEntry(HalpClockInput, ReDirReg);
 }
 
 VOID
@@ -789,8 +818,8 @@ HalpInitializePICs(
     /* Manually reserve some vectors */
     HalpVectorToIndex[APC_VECTOR] = APIC_RESERVED_VECTOR;
     HalpVectorToIndex[DISPATCH_VECTOR] = APIC_RESERVED_VECTOR;
-    HalpVectorToIndex[APIC_CLOCK_VECTOR] = APIC_CLOCK_INDEX;
-    HalpGsivToVector[APIC_CLOCK_INDEX] = APIC_CLOCK_VECTOR;
+    HalpVectorToIndex[APIC_CLOCK_VECTOR] = (UCHAR)HalpClockInput;
+    HalpGsivToVector[HalpClockInput] = APIC_CLOCK_VECTOR;
     HalpVectorToIndex[CLOCK_IPI_VECTOR] = APIC_RESERVED_VECTOR;
     HalpVectorToIndex[APIC_SPURIOUS_VECTOR] = APIC_RESERVED_VECTOR;
 
@@ -821,6 +850,31 @@ HalpInitializePICs(
 /* SOFTWARE INTERRUPT TRAPS ***************************************************/
 
 #ifndef _M_AMD64
+/*
+ * A software interrupt is a self-IPI that waits in the IRR of the local APIC
+ * until the IRQL drops. An IRR bit cannot be cleared by software, so the HAL
+ * keeps a per-processor mask of the requests that are still wanted. The
+ * handlers drop a delivery whose request was cleared in the meantime.
+ */
+FORCEINLINE
+PLONG
+HalpSoftwareInterruptMask(VOID)
+{
+    return (PLONG)&KeGetPcr()->HalReserved[HAL_APIC_SOFT_PENDING];
+}
+
+/* Returns TRUE when the request was still pending, and retires it */
+FORCEINLINE
+BOOLEAN
+HalpConsumeSoftwareInterrupt(IN KIRQL Irql)
+{
+    LONG Bit = 1L << Irql;
+
+    return (InterlockedAnd(HalpSoftwareInterruptMask(), ~Bit) & Bit) != 0;
+}
+#endif
+
+#ifndef _M_AMD64
 VOID
 DECLSPEC_NORETURN
 FASTCALL
@@ -847,6 +901,15 @@ HalpApcInterruptHandler(IN PKTRAP_FRAME TrapFrame)
 
     /* Raise to APC_LEVEL */
     ApicRaiseIrql(APC_LEVEL);
+
+    /* Ignore an interrupt whose request was cleared by HalClearSoftwareInterrupt */
+    if (!HalpConsumeSoftwareInterrupt(APC_LEVEL))
+    {
+        ApicSendEOI();
+        _disable();
+        ApicLowerIrql(OldIrql);
+        KiEoiHelper(TrapFrame);
+    }
 
     /* End the interrupt */
     ApicSendEOI();
@@ -896,6 +959,15 @@ HalpDispatchInterruptHandler(IN PKTRAP_FRAME TrapFrame)
     /* Raise to DISPATCH_LEVEL */
     ApicRaiseIrql(DISPATCH_LEVEL);
 
+    /* Ignore an interrupt whose request was cleared by HalClearSoftwareInterrupt */
+    if (!HalpConsumeSoftwareInterrupt(DISPATCH_LEVEL))
+    {
+        ApicSendEOI();
+        _disable();
+        ApicLowerIrql(OldIrql);
+        KiEoiHelper(TrapFrame);
+    }
+
     /* End the interrupt */
     ApicSendEOI();
 
@@ -916,10 +988,16 @@ HalpDispatchInterruptHandler(IN PKTRAP_FRAME TrapFrame)
 /* SOFTWARE INTERRUPTS ********************************************************/
 
 
+
 VOID
 FASTCALL
 HalRequestSoftwareInterrupt(IN KIRQL Irql)
 {
+#ifndef _M_AMD64
+    /* Record the request before the interrupt can be delivered */
+    InterlockedOr(HalpSoftwareInterruptMask(), 1L << Irql);
+#endif
+
     /* Convert irql to vector and request an interrupt */
     ApicRequestSelfInterrupt(IrqlToSoftVector(Irql), APIC_TGM_Edge);
 }
@@ -929,7 +1007,10 @@ FASTCALL
 HalClearSoftwareInterrupt(
     IN KIRQL Irql)
 {
-    /* Nothing to do */
+#ifndef _M_AMD64
+    /* The interrupt may still be delivered, but it will be ignored */
+    InterlockedAnd(HalpSoftwareInterruptMask(), ~(1L << Irql));
+#endif
 }
 
 

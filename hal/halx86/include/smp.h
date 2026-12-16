@@ -123,6 +123,10 @@ HalpBroadcastClockIpi(
 /* APIC specific functions inside apic/apicsmp.c */
 
 VOID
+ApicStopApplicationProcessor(
+    _In_ ULONG NTProcessorNumber);
+
+VOID
 ApicStartApplicationProcessor(
     _In_ ULONG NTProcessorNumber,
     _In_ PHYSICAL_ADDRESS StartupLoc);
