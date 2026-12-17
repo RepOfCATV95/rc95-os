@@ -20,6 +20,7 @@ endif()
 add_host_tool(bin2c bin2c.c)
 add_host_tool(gendib gendib/gendib.c)
 add_host_tool(geninc geninc/geninc.c)
+add_host_tool(windmc windmc/windmc.c)
 
 add_host_tool(obj2bin obj2bin/obj2bin.c)
 target_link_libraries(obj2bin PRIVATE host_includes)
