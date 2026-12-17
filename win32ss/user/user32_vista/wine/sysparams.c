@@ -221,7 +221,9 @@ GetDisplayConfigBufferSizes(
         return ERROR_INVALID_PARAMETER;
     }
 
-    /* We don't support WDDM yet */
+    /* We don't support WDDM yet; never expose undefined counts. */
+    *numPathArrayElements = 0;
+    *numModeInfoArrayElements = 0;
     return ERROR_NOT_SUPPORTED;
 }
 
@@ -235,7 +237,11 @@ QueryDisplayConfig(
     DISPLAYCONFIG_MODE_INFO   *modeInfoArray,
     DISPLAYCONFIG_TOPOLOGY_ID *currentTopologyId)
 {
-  return ERROR_ACCESS_DENIED;
+    if (!numPathArrayElements || !numModeInfoArrayElements)
+        return ERROR_INVALID_PARAMETER;
+
+    /* The display configuration API requires WDDM. */
+    return ERROR_NOT_SUPPORTED;
 }
 
 typedef enum ORIENTATION_PREFERENCE {
@@ -270,6 +276,11 @@ LONG WINAPI DisplayConfigSetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEADER *packet
 BOOL WINAPI GetDisplayAutoRotationPreferences( ORIENTATION_PREFERENCE *orientation )
 {
     FIXME("(%p): stub\n", orientation);
+    if (!orientation)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     *orientation = ORIENTATION_PREFERENCE_NONE;
     return TRUE;
 }
@@ -283,7 +294,7 @@ LONG WINAPI SetDisplayConfig(UINT32 path_info_count, DISPLAYCONFIG_PATH_INFO *pa
     FIXME("path_info_count %u, path_info %p, mode_info_count %u, mode_info %p, flags %#x stub.\n",
             path_info_count, path_info, mode_info_count, mode_info, flags);
 
-    return ERROR_SUCCESS;
+    return ERROR_NOT_SUPPORTED;
 }
 
 /**********************************************************************
