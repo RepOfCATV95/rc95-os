@@ -28,9 +28,12 @@ GetDpiForSystem(VOID)
     HDC hDC;
     UINT Dpi;
     hDC = NtUserGetDC(NULL);
+    if (!hDC)
+        return 96;
+
     Dpi = GetDeviceCaps(hDC, LOGPIXELSY);
     ReleaseDC(NULL, hDC);
-    return Dpi;
+    return Dpi ? Dpi : 96;
 }
 
 /*
