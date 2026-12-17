@@ -55,17 +55,14 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
                  "Debug" "Release" "MinSizeRel" "RelWithDebInfo")
 endif()
 
-# Versioning
-include(sdk/include/reactos/version.cmake)
-
-# Compile options
+# Compile options (including the NT target and DLL export version)
 include(sdk/cmake/config.cmake)
 
-# Derive the target NTDDI level from REACTOS_TARGET_NT from *both* the
-# cross-compile (target) build and the host-tools build below - host tools like
-# mkhive need the same NTDDI level the kernel will use so cmlib's hive-format
-# feature gates stay in sync (NTDDI = _WIN32_WINNT << 16, e.g. 0x601 = 0x06010000.)
-math(EXPR REACTOS_TARGET_NTDDI "${REACTOS_TARGET_NT} * 65536" OUTPUT_FORMAT HEXADECIMAL)
+# Versioning depends on the selected target configuration.
+include(sdk/include/reactos/version.cmake)
+
+# Version selection and resource metadata are computed in sdk/cmake/config.cmake.
+# Keep this shared between native host tools and cross-compiled OS binaries.
 
 # Compiler flags handling
 include(sdk/cmake/compilerflags.cmake)
@@ -236,27 +233,28 @@ Enable this if the module uses typeid or dynamic_cast. You will probably need to
         option(PCH "Whether to use precompiled headers" ON)
     endif()
 
-    # Version Options (REACTOS_TARGET_NTDDI is computed unconditionally above
-    # so host-tools see the same value).
-    math(EXPR _NT_MAJOR "${REACTOS_TARGET_NT} / 256")
-    math(EXPR _NT_MINOR "${REACTOS_TARGET_NT} % 256")
+    # Version options are derived centrally from the selected NT target.
 
     add_definitions(-DWINVER=${REACTOS_TARGET_NT}
-                    -D_WIN32_IE=0x603
+                    -D_WIN32_IE=${REACTOS_TARGET_IE}
                     -D_WIN32_WINNT=${REACTOS_TARGET_NT}
                     -D_WIN32_WINDOWS=${REACTOS_TARGET_NT}
                     -D_SETUPAPI_VER=${REACTOS_TARGET_NT}
                     -DMINGW_HAS_SECURE_API=1
-                    -DD3D_UMD_INTERFACE_VERSION=0x000C # Vista
-                    -DDXGKDDI_INTERFACE_VERSION=0x1052 # Vista
+                    -DD3D_UMD_INTERFACE_VERSION=${REACTOS_TARGET_D3D_UMD}
+                    -DDXGKDDI_INTERFACE_VERSION=${REACTOS_TARGET_DXGKDDI}
                     -DDLL_EXPORT_VERSION=${DLL_EXPORT_VERSION}
-                    -DVER_PRODUCTMAJORVERSION=${_NT_MAJOR}
-                    -DVER_PRODUCTMINORVERSION=${_NT_MINOR})
+                    -DVER_PRODUCTMAJORVERSION=${REACTOS_NT_MAJOR}
+                    -DVER_PRODUCTMINORVERSION=${REACTOS_NT_MINOR}
+                    -DVER_PRODUCTBUILD=${REACTOS_PRODUCT_BUILD}
+                    -DVER_PRODUCTBUILD_QFE=${REACTOS_PRODUCT_QFE})
 
     if(DLL_EXPORT_VERSION GREATER_EQUAL 0x600)
         add_definitions(-DNEW_VISTA)
-        if(DLL_EXPORT_VERSION GREATER_EQUAL 0x601)
+        if(DLL_EXPORT_VERSION EQUAL 0x601)
             add_definitions(-DWIN7_BOOT)
+        elseif(DLL_EXPORT_VERSION GREATER_EQUAL 0xA00)
+            add_definitions(-DSTRONTIUM_BOOT)
         endif()
     endif()
 

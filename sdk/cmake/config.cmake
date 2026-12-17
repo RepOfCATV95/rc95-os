@@ -119,3 +119,53 @@ set(REACTOS_TARGET_NT "0x502" CACHE STRING
 
 set(DLL_EXPORT_VERSION "${REACTOS_TARGET_NT}" CACHE INTERNAL
 "The NT version the user mode DLLs target." FORCE)
+
+# Single source of truth for NT compatibility and executable resource versions.
+# These values must also apply to host tools, before the cross-compile branch.
+math(EXPR REACTOS_NT_MAJOR "${REACTOS_TARGET_NT} / 256")
+math(EXPR REACTOS_NT_MINOR "${REACTOS_TARGET_NT} % 256")
+math(EXPR _REACTOS_NT_VALUE "${REACTOS_TARGET_NT} + 0")
+if(REACTOS_TARGET_NT STREQUAL "0x502")
+    set(REACTOS_TARGET_NTDDI "0x05020100")
+elseif(REACTOS_TARGET_NT STREQUAL "0x600")
+    set(REACTOS_TARGET_NTDDI "0x06000200")
+elseif(REACTOS_TARGET_NT STREQUAL "0xA00")
+    set(REACTOS_TARGET_NTDDI "0x0A000010")
+else()
+    math(EXPR REACTOS_TARGET_NTDDI "${REACTOS_TARGET_NT} * 65536" OUTPUT_FORMAT HEXADECIMAL)
+endif()
+
+# Defaults are selected by NT generation; keep individual overrides available.
+if(_REACTOS_NT_VALUE GREATER_EQUAL 2560)
+    set(_REACTOS_DEFAULT_BUILD 26100)
+    set(_REACTOS_DEFAULT_QFE 1742)
+elseif(_REACTOS_NT_VALUE GREATER_EQUAL 1537)
+    set(_REACTOS_DEFAULT_BUILD 7601)
+    set(_REACTOS_DEFAULT_QFE 17514)
+elseif(_REACTOS_NT_VALUE GREATER_EQUAL 1536)
+    set(_REACTOS_DEFAULT_BUILD 6003)
+    set(_REACTOS_DEFAULT_QFE 20489)
+else()
+    set(_REACTOS_DEFAULT_BUILD 3790)
+    set(_REACTOS_DEFAULT_QFE 3959)
+endif()
+set(REACTOS_PRODUCT_BUILD "${_REACTOS_DEFAULT_BUILD}" CACHE STRING "NT-compatible product build number")
+set(REACTOS_PRODUCT_QFE "${_REACTOS_DEFAULT_QFE}" CACHE STRING "NT-compatible product revision")
+unset(_REACTOS_DEFAULT_BUILD)
+unset(_REACTOS_DEFAULT_QFE)
+
+if(_REACTOS_NT_VALUE GREATER_EQUAL 1537)
+    set(_REACTOS_DEFAULT_IE "0x800")
+elseif(_REACTOS_NT_VALUE GREATER_EQUAL 1536)
+    set(_REACTOS_DEFAULT_IE "0x700")
+else()
+    set(_REACTOS_DEFAULT_IE "0x603")
+endif()
+set(REACTOS_TARGET_IE "${_REACTOS_DEFAULT_IE}" CACHE STRING "Internet Explorer header compatibility level")
+unset(_REACTOS_DEFAULT_IE)
+
+# Graphics ABI defaults. Keep the Vista DDI baseline for newer targets unless
+# the graphics stack has been explicitly updated to support a newer DDI.
+set(REACTOS_TARGET_D3D_UMD "0x000C" CACHE STRING "D3D user-mode display interface version")
+set(REACTOS_TARGET_DXGKDDI "0x1052" CACHE STRING "Display miniport interface version")
+
