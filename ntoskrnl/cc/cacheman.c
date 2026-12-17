@@ -114,7 +114,23 @@ VOID
 NTAPI
 CcShutdownSystem(VOID)
 {
-    /* NOTHING TO DO */
+    NTSTATUS Status;
+    ULONG Count;
+
+    PAGED_CODE();
+    /* Drain work already submitted before forcing non-lazy writeback. */
+    Status = CcWaitForCurrentLazyWriterActivity();
+    if (!NT_SUCCESS(Status))
+        DPRINT1("CC: shutdown worker barrier failed: %lx\n", Status);
+    CcPostDeferredWrites();
+    Status = CcRosFlushDirtyPages(MAXULONG, &Count, TRUE, FALSE);
+    if (!NT_SUCCESS(Status))
+        DPRINT1("CC: shutdown writeback failed: %lx\n", Status);
+    Status = CcWaitForCurrentLazyWriterActivity();
+    if (!NT_SUCCESS(Status))
+        DPRINT1("CC: final shutdown worker barrier failed: %lx\n", Status);
+    KeCancelTimer(&LazyWriter.ScanTimer);
+    KeRemoveQueueDpc(&LazyWriter.ScanDpc);
 }
 
 /*
@@ -165,6 +181,10 @@ CcScheduleReadAhead (
     PROS_SHARED_CACHE_MAP SharedCacheMap;
     PPRIVATE_CACHE_MAP PrivateCacheMap;
 
+    ULONGLONG RoundedLength;
+    if (!FileObject || !FileObject->SectionObjectPointer || !FileOffset ||
+        FileOffset->QuadPart < 0 || !Length)
+        return;
     SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
     PrivateCacheMap = FileObject->PrivateCacheMap;
 
@@ -175,13 +195,17 @@ CcScheduleReadAhead (
         return;
     }
 
-    /* Round read length with read ahead mask */
-    Length = ROUND_UP(Length, PrivateCacheMap->ReadAheadMask + 1);
-    /* Compute the offset we'll reach */
-    NewOffset.QuadPart = FileOffset->QuadPart + Length;
-
-    /* Lock read ahead spin lock */
     KeAcquireSpinLock(&PrivateCacheMap->ReadAheadSpinLock, &OldIrql);
+    RoundedLength = ((ULONGLONG)Length + PrivateCacheMap->ReadAheadMask) &
+                    ~(ULONGLONG)PrivateCacheMap->ReadAheadMask;
+    if (!RoundedLength || RoundedLength > MAXULONG ||
+        FileOffset->QuadPart > MAXLONGLONG - (LONGLONG)RoundedLength)
+    {
+        KeReleaseSpinLock(&PrivateCacheMap->ReadAheadSpinLock, OldIrql);
+        return;
+    }
+    Length = (ULONG)RoundedLength;
+    NewOffset.QuadPart = FileOffset->QuadPart + Length;
     /* Easy case: the file is sequentially read */
     if (BooleanFlagOn(FileObject->Flags, FO_SEQUENTIAL_ONLY))
     {

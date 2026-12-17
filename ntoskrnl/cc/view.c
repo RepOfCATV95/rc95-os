@@ -351,7 +351,7 @@ CcRosFlushDirtyPages (
     BOOLEAN CalledFromLazy)
 {
     PLIST_ENTRY current_entry;
-    NTSTATUS Status;
+    NTSTATUS Status = STATUS_SUCCESS;
     KIRQL OldIrql;
     BOOLEAN FlushAll = (Target == MAXULONG);
 
@@ -433,6 +433,7 @@ CcRosFlushDirtyPages (
             if (--SharedCacheMap->OpenCount == 0)
                 CcRosDeleteFileCache(SharedCacheMap->FileObject, SharedCacheMap, &OldIrql);
 
+            if (FlushAll) { Status = STATUS_CANT_WAIT; break; }
             continue;
         }
 
@@ -457,6 +458,7 @@ CcRosFlushDirtyPages (
             (Status != STATUS_MEDIA_WRITE_PROTECTED))
         {
             DPRINT1("CC: Failed to flush VACB.\n");
+            if (FlushAll) break;
         }
         else
         {
@@ -488,7 +490,7 @@ CcRosFlushDirtyPages (
     KeLeaveCriticalRegion();
 
     DPRINT("CcRosFlushDirtyPages() finished\n");
-    return STATUS_SUCCESS;
+    return FlushAll ? Status : STATUS_SUCCESS;
 }
 
 VOID
@@ -1292,9 +1294,8 @@ CcFlushCache (
             if (IoStatus)
                 IoStatus->Information += MmIosb.Information;
 
-            /* Update VDL */
-            if (SharedCacheMap->ValidDataLength.QuadPart < FlushEnd)
-                SharedCacheMap->ValidDataLength.QuadPart = FlushEnd;
+            /* Flushing does not establish new initialized file data.
+             * VDL is maintained by the filesystem through CcSetFileSizes. */
         }
 
         if (!NT_SUCCESS(RtlLongLongAdd(FlushStart, VACB_MAPPING_GRANULARITY, &FlushStart)))

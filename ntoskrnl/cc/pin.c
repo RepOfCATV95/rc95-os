@@ -539,7 +539,14 @@ CcPreparePinWrite (
      * For now calling CcPinRead is better than returning error or
      * just having UNIMPLEMENTED here.
      */
-    return CcPinRead(FileObject, FileOffset, Length, Flags, Bcb, Buffer);
+    if (!CcPinRead(FileObject, FileOffset, Length, Flags, Bcb, Buffer))
+        return FALSE;
+    if (Zero)
+    {
+        RtlZeroMemory(*Buffer, Length);
+        CcSetDirtyPinnedData(*Bcb, NULL);
+    }
+    return TRUE;
 }
 
 /*

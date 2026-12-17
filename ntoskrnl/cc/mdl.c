@@ -31,6 +31,9 @@ CcMdlRead (
     CCTRACE(CC_API_DEBUG, "FileObject=%p FileOffset=%I64d Length=%lu\n",
         FileObject, FileOffset->QuadPart, Length);
 
+    *MdlChain = NULL;
+    IoStatus->Status = STATUS_NOT_IMPLEMENTED;
+    IoStatus->Information = 0;
     UNIMPLEMENTED;
 }
 
@@ -99,7 +102,9 @@ CcMdlReadComplete (
     FastDispatch = DeviceObject->DriverObject->FastIoDispatch;
 
     /* Check if we support Fast Calls, and check this one */
-    if (FastDispatch && FastDispatch->MdlReadComplete)
+    if (FastDispatch &&
+        FastDispatch->SizeOfFastIoDispatch >= FIELD_OFFSET(FAST_IO_DISPATCH, MdlReadComplete) + sizeof(FastDispatch->MdlReadComplete) &&
+        FastDispatch->MdlReadComplete)
     {
         /* Use the fast path */
         if (FastDispatch->MdlReadComplete(FileObject,
@@ -133,7 +138,9 @@ CcMdlWriteComplete (
     FastDispatch = DeviceObject->DriverObject->FastIoDispatch;
 
     /* Check if we support Fast Calls, and check this one */
-    if (FastDispatch && FastDispatch->MdlWriteComplete)
+    if (FastDispatch &&
+        FastDispatch->SizeOfFastIoDispatch >= FIELD_OFFSET(FAST_IO_DISPATCH, MdlWriteComplete) + sizeof(FastDispatch->MdlWriteComplete) &&
+        FastDispatch->MdlWriteComplete)
     {
         /* Use the fast path */
         if (FastDispatch->MdlWriteComplete(FileObject,
@@ -187,5 +194,8 @@ CcPrepareMdlWrite (
     CCTRACE(CC_API_DEBUG, "FileObject=%p FileOffset=%I64d Length=%lu\n",
         FileObject, FileOffset->QuadPart, Length);
 
+    *MdlChain = NULL;
+    IoStatus->Status = STATUS_NOT_IMPLEMENTED;
+    IoStatus->Information = 0;
     UNIMPLEMENTED;
 }

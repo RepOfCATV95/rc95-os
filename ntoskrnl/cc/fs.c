@@ -67,6 +67,7 @@ CcGetLsnForFileObject (
 
     UNIMPLEMENTED;
     i.QuadPart = 0;
+    if (OldestLsn) OldestLsn->QuadPart = 0;
     return i;
 }
 
@@ -411,7 +412,11 @@ CcGetFileSizes (
     if (!SharedCacheMap)
         return FALSE;
 
+    KIRQL OldIrql;
+    KeAcquireSpinLock(&SharedCacheMap->CacheMapLock, &OldIrql);
     FileSizes->AllocationSize = SharedCacheMap->SectionSize;
-    FileSizes->FileSize = FileSizes->ValidDataLength = SharedCacheMap->FileSize;
+    FileSizes->FileSize = SharedCacheMap->FileSize;
+    FileSizes->ValidDataLength = SharedCacheMap->ValidDataLength;
+    KeReleaseSpinLock(&SharedCacheMap->CacheMapLock, OldIrql);
     return TRUE;
 }
