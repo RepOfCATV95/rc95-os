@@ -1,173 +1,220 @@
 /*
- * COPYRIGHT:   See COPYING in the top level directory
- * PROJECT:     ReactOS Logon User Interface Host
- * FILE:        base/system/logonui/logonui.c
- * PROGRAMMERS: Ged Murphy (gedmurphy@reactos.org)
+ * PROJECT:     RC95-OS Logon User Interface Host
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     LogonUI application entry and window procedure
+ * COPYRIGHT:  Copyright 1997-2028 The Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #include "logonui.h"
+#include <shellapi.h>
 
-/* DATA **********************************************************************/
+LUI_CONTEXT g_LuiContext = {0};
 
-
-
-
-/* GLOBALS ******************************************************************/
-
-PINFO g_pInfo = NULL;
-
-
-/* FUNCTIONS ****************************************************************/
-
-
-static HDC
-DrawBaseBackground(HDC hdcDesktop)
-{
-    HDC hdcMem;
-
-    hdcMem = NT5_DrawBaseBackground(hdcDesktop);
-
-    return hdcMem;
-}
+static const WCHAR g_LuiWindowClass[] = L"RC95LogonUIWindow";
 
 static VOID
-DrawLogoffScreen(HDC hdcMem)
+LuiSetStatusText(LPCWSTR lpText)
 {
-    /* Draw the logoff icon */
-    NT5_CreateLogoffScreen(L"Saving your settings...", hdcMem);
-}
-
-#if 0
-static ULONG
-GetULONG(LPWSTR String)
-{
-    UINT i, Length;
-    ULONG Value;
-    LPWSTR StopString;
-
-    i = 0;
-    /* Get the string length */
-    Length = (UINT)wcslen(String);
-
-    /* Check the string only consists of numbers */
-    while ((i < Length) && ((String[i] < L'0') || (String[i] > L'9'))) i++;
-    if ((i >= Length) || ((String[i] < L'0') || (String[i] > L'9')))
+    if (lpText == NULL || lpText[0] == L'\0')
     {
-        return (ULONG)-1;
+        StringCchCopyW(g_LuiContext.StatusText,
+                       _countof(g_LuiContext.StatusText),
+                       L"Please wait...");
+        return;
     }
 
-    /* Convert it */
-    Value = wcstoul(&String[i], &StopString, 10);
-
-    return Value;
+    StringCchCopyW(g_LuiContext.StatusText,
+                   _countof(g_LuiContext.StatusText),
+                   lpText);
 }
 
-static ULONG
-GetULONG2(LPWSTR String1, LPWSTR String2, PINT i)
+static BOOL
+LuiParseCommandLine(VOID)
 {
-    ULONG Value;
+    INT argc = 0;
+    LPWSTR *argv;
+    INT i;
+    BOOL hasStatus = FALSE;
 
-    /* Check the first string value */
-    Value = GetULONG(String1);
-    if (Value == (ULONG)-1)
+    argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv == NULL)
+        return FALSE;
+
+    for (i = 1; i < argc; ++i)
     {
-        /* Check the second string value isn't a switch */
-        if (String2[0] != L'-')
+        if ((lstrcmpiW(argv[i], L"/status") == 0 ||
+             lstrcmpiW(argv[i], L"-status") == 0) &&
+            (i + 1) < argc)
         {
-            /* Check the value */
-            Value = GetULONG(String2);
-            *i += 1;
+            LuiSetStatusText(argv[i + 1]);
+            hasStatus = TRUE;
+            ++i;
+            continue;
+        }
+
+        if (lstrcmpiW(argv[i], L"/logoff") == 0 ||
+            lstrcmpiW(argv[i], L"-logoff") == 0)
+        {
+            LuiSetStatusText(L"Logging off...");
+            hasStatus = TRUE;
+            continue;
+        }
+
+        if (lstrcmpiW(argv[i], L"/shutdown") == 0 ||
+            lstrcmpiW(argv[i], L"-shutdown") == 0)
+        {
+            LuiSetStatusText(L"Shutting down...");
+            hasStatus = TRUE;
+            continue;
         }
     }
 
-    return Value;
+    LocalFree((HLOCAL)argv);
+
+    if (!hasStatus)
+        LuiSetStatusText(L"Please wait...");
+
+    return TRUE;
 }
-#endif
+
+static LRESULT CALLBACK
+LuiWndProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (Msg)
+    {
+        case WM_PAINT:
+        {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hWnd, &ps);
+            if (hdc != NULL)
+            {
+                LuiDrawScreen(hdc);
+                EndPaint(hWnd, &ps);
+            }
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(NULL, IDC_WAIT));
+            return TRUE;
+
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE)
+            {
+                DestroyWindow(hWnd);
+                return 0;
+            }
+            break;
+
+        case WM_DESTROY:
+            LuiDestroyBackdrop();
+            PostQuitMessage(0);
+            return 0;
+
+        default:
+            break;
+    }
+
+    return DefWindowProcW(hWnd, Msg, wParam, lParam);
+}
 
 static BOOL
-ParseCmdline(int argc, WCHAR* argv[])
+LuiCreateMainWindow(VOID)
 {
+    WNDCLASSW wc;
+    HWND hWnd;
+    DWORD Style;
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = LuiWndProc;
+    wc.hInstance = g_LuiContext.hInstance;
+    wc.hCursor = LoadCursorW(NULL, IDC_WAIT);
+    wc.lpszClassName = g_LuiWindowClass;
+
+    if (!RegisterClassW(&wc))
+    {
+        if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            return FALSE;
+    }
+
+    Style = WS_POPUP | WS_VISIBLE;
+    hWnd = CreateWindowExW(WS_EX_TOOLWINDOW,
+                           g_LuiWindowClass,
+                           L"RC95-OS LogonUI",
+                           Style,
+                           0,
+                           0,
+                           g_LuiContext.Width,
+                           g_LuiContext.Height,
+                           NULL,
+                           NULL,
+                           g_LuiContext.hInstance,
+                           NULL);
+    if (hWnd == NULL)
+        return FALSE;
+
+    g_LuiContext.hWindow = hWnd;
+    SetForegroundWindow(hWnd);
     return TRUE;
 }
 
 static VOID
-Run(VOID)
+LuiPumpMessages(VOID)
 {
-    HWND hDesktopWnd;
-    HDC hdcDesktop, hdcMem;
+    MSG msg;
 
-    /* Get the screen size */
-    g_pInfo->cx = GetSystemMetrics(SM_CXSCREEN);
-    g_pInfo->cy = GetSystemMetrics(SM_CYSCREEN);
-
-    hDesktopWnd = GetDesktopWindow();
-
-    /* Get the DC for the desktop */
-    hdcDesktop = GetDCEx(hDesktopWnd, NULL, DCX_CACHE);
-    if (hdcDesktop)
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
     {
-        /* Initialize the base background onto a DC */
-        hdcMem = DrawBaseBackground(hdcDesktop);
-        if (hdcMem)
-        {
-            /* TEST : Draw logoff screen */
-            DrawLogoffScreen(hdcMem);
-
-            /* Blit the off-screen DC to the desktop */
-            BitBlt(hdcDesktop,
-                   0,
-                   0,
-                   g_pInfo->cx,
-                   g_pInfo->cy,
-                   hdcMem,
-                   0,
-                   0,
-                   SRCCOPY);
-
-            /* Delete the memory DC */
-            DeleteDC(hdcMem);
-        }
-
-        /* Release the desktop DC */
-        ReleaseDC(hDesktopWnd, hdcDesktop);
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 }
 
 int WINAPI
-wWinMain(IN HINSTANCE hInst,
-         IN HINSTANCE hPrevInstance,
-         IN LPWSTR lpszCmdLine,
-         IN int nCmdShow)
+wWinMain(HINSTANCE hInstance,
+         HINSTANCE hPrevInstance,
+         LPWSTR lpCmdLine,
+         int nShowCmd)
 {
-    LPWSTR *lpArgs;
-    INT NumArgs;
+    HDC hdcScreen;
 
-    /* Allocate memory for the data */
-    g_pInfo = (PINFO)HeapAlloc(GetProcessHeap(),
-                               HEAP_ZERO_MEMORY,
-                               sizeof(INFO));
-    if (!g_pInfo) return -1;
+    UNREFERENCED_PARAMETER(hPrevInstance);
+    UNREFERENCED_PARAMETER(lpCmdLine);
+    UNREFERENCED_PARAMETER(nShowCmd);
 
-    g_pInfo->hInstance = hInst;
+    ZeroMemory(&g_LuiContext, sizeof(g_LuiContext));
+    g_LuiContext.hInstance = hInstance;
+    g_LuiContext.Width = GetSystemMetrics(SM_CXSCREEN);
+    g_LuiContext.Height = GetSystemMetrics(SM_CYSCREEN);
 
-    /* Get the command line args */
-    lpArgs = CommandLineToArgvW(lpszCmdLine, &NumArgs);
-    if (lpArgs)
+    if (g_LuiContext.Width <= 0 || g_LuiContext.Height <= 0)
+        return 1;
+
+    LuiParseCommandLine();
+
+    hdcScreen = GetDC(NULL);
+    if (hdcScreen == NULL)
+        return 1;
+
+    if (!LuiInitializeBackdrop(hdcScreen))
     {
-        /* Parse the command line */
-        if (ParseCmdline(NumArgs, lpArgs))
-        {
-            /* Start the main routine */
-            Run();
-        }
+        ReleaseDC(NULL, hdcScreen);
+        return 1;
     }
 
-    /* Free the data */
-    HeapFree(GetProcessHeap(),
-             0,
-             g_pInfo);
+    ReleaseDC(NULL, hdcScreen);
 
+    if (!LuiCreateMainWindow())
+    {
+        LuiDestroyBackdrop();
+        return 1;
+    }
+
+    LuiPumpMessages();
     return 0;
 }
 
-/* EOF */
+
