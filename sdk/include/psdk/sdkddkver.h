@@ -159,7 +159,7 @@ Abstract:
 
 /* Select Default _WIN32_WINNT Value */
 #if !defined(_WIN32_WINNT) && !defined(_CHICAGO_)
-#define _WIN32_WINNT    0x0600 /* 0x0502 */
+#define _WIN32_WINNT    0x0502 /* Default for standalone SDK consumers; builds override this. */
 #endif
 
 /* Choose NTDDI Version */
@@ -167,7 +167,7 @@ Abstract:
 #ifdef _WIN32_WINNT
 #define NTDDI_VERSION   NTDDI_VERSION_FROM_WIN32_WINNT(_WIN32_WINNT)
 #else
-#define NTDDI_VERSION   0x06000000 /* NTDDI_WS03SP4 */
+#define NTDDI_VERSION   NTDDI_WS03SP1
 #endif
 #endif
 
@@ -176,7 +176,7 @@ Abstract:
 #ifdef _WIN32_WINNT
 #define WINVER          _WIN32_WINNT
 #else
-#define WINVER          0x0600
+#define WINVER          _WIN32_WINNT
 #endif
 #endif
 
