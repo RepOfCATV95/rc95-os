@@ -311,3 +311,26 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Kontrollerer gjenopprettingsjournaler fra tidligere installasjoner..."
+    IDS_ERROR_RECOVERY_STARTUP "Gjenoppretting av forrige installasjon mislyktes (0x%08lx). Installasjonen kan ikke fortsette trygt. Ingen partisjoner er endret."
+    IDS_ERROR_RECOVERY_PARTITIONS "Oppstartsgjenoppretting mislyktes (0x%08lx). Endring og formatering av partisjoner er blokkert. Behold gjenopprettingsjournalen."
+    IDS_ERROR_RECOVERY_CLEANUP "Noen operasjoner for filgjenoppretting eller opprydding av sikkerhetskopier mislyktes. Sikkerhetskopier kan ligge igjen på disken."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Installasjonen ble ikke fullført. Partisjonsendringer, inkludert formatering, kan ikke angres. Installasjonsprogrammet kan ikke gjenopprette tidligere partisjonsoppsett eller slettede data."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Denne installasjonen kan ikke oppgraderes. En ren installasjon er nødvendig. Sikkerhetskopier personlige filer før du utfører en ren installasjon. Installasjonsprogrammet avbrytes nå."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Initialiser GPT-disk"
+    IDS_GPT_CONFIRM "Initialisere disk %lu og formatere nye FAT32 EFI- og NTFS-partisjoner? Endringene kan ikke angres."
+    IDS_GPT_PREPARE_FAILED "Automatisk GPT-klargjøring mislyktes (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - nytt GPT-oppsett"
+END

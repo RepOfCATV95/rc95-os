@@ -20,6 +20,7 @@ EXTERN KiGeneralProtectionFaultHandler:PROC
 EXTERN KiXmmExceptionHandler:PROC
 EXTERN KiDeliverApc:PROC
 EXTERN KiDpcInterruptHandler:PROC
+EXTERN KiIpiInterruptHandler:PROC
 EXTERN PsConvertToGuiThread:PROC
 EXTERN MmCreateKernelStack:PROC
 EXTERN MmDeleteKernelStack:PROC
@@ -511,7 +512,6 @@ FUNC KiFloatingErrorFault
     EnterTrap TF_SAVE_ALL
 
     UNIMPLEMENTED KiFloatingErrorFault
-    int 3
 
     /* Return */
     ExitTrap TF_SAVE_ALL
@@ -692,7 +692,8 @@ PUBLIC KiIpiInterrupt
     /* End the interrupt */
     mov dword ptr [APIC_EOI], 0
 
-    int 3
+    /* Service the generic IPI rendezvous after acknowledging the APIC. */
+    call KiIpiInterruptHandler
 
     /* Return */
     ExitTrap (TF_SAVE_ALL or TF_IRQL)

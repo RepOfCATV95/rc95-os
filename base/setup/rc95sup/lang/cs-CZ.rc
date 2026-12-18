@@ -317,3 +317,26 @@ the Setup program cannot install CATV 95.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Kontrola žurnálů obnovy předchozích instalací..."
+    IDS_ERROR_RECOVERY_STARTUP "Obnova předchozí instalace selhala (0x%08lx). Instalace nemůže bezpečně pokračovat. Oddíly nebyly změněny."
+    IDS_ERROR_RECOVERY_PARTITIONS "Obnova zavádění selhala (0x%08lx). Změny a formátování oddílů byly zablokovány. Uchovejte žurnál obnovy."
+    IDS_ERROR_RECOVERY_CLEANUP "Některé operace obnovy souborů nebo čištění záloh selhaly. Na disku mohou zůstat zálohy."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Instalace nebyla dokončena. Změny oddílů včetně formátování jsou nevratné. Instalační program nemůže obnovit původní rozložení oddílů ani vymazaná data."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Tuto instalaci nelze upgradovat. Je vyžadována čistá instalace. Před čistou instalací zálohujte osobní soubory. Instalační program bude nyní ukončen."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inicializace disku GPT"
+    IDS_GPT_CONFIRM "Inicializovat disk %lu a naformátovat nové oddíly EFI FAT32 a NTFS? Tyto změny nelze vrátit."
+    IDS_GPT_PREPARE_FAILED "Automatická příprava GPT selhala (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - nové rozložení GPT"
+END

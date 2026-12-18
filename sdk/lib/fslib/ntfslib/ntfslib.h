@@ -90,7 +90,7 @@
 
 /* MFT / RECORD DEFINES ******************************************************/
 
-#define MFT_RECORD_SIZE    1024
+#define MFT_RECORD_SIZE    ((BYTES_PER_SECTOR > 1024) ? BYTES_PER_SECTOR : 1024)
 #define INDEX_RECORD_SIZE  4096
 
 // Count of MFT records materialized during format (the 16 reserved system records).

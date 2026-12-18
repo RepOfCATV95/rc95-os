@@ -311,3 +311,26 @@ the Setup program cannot install CATV 95.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Tarkistetaan aiempien asennusten palautuslokeja..."
+    IDS_ERROR_RECOVERY_STARTUP "Aiemman asennuksen palautus epäonnistui (0x%08lx). Asennusta ei voida jatkaa turvallisesti. Osioita ei ole muutettu."
+    IDS_ERROR_RECOVERY_PARTITIONS "Käynnistyksen palautus epäonnistui (0x%08lx). Osioiden muuttaminen ja alustaminen on estetty. Säilytä palautusloki."
+    IDS_ERROR_RECOVERY_CLEANUP "Jotkin tiedostojen palautus- tai varmuuskopioiden siivoustoiminnot epäonnistuivat. Levylle voi jäädä varmuuskopioita."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Asennus ei valmistunut. Osioiden muutokset, mukaan lukien alustaminen, ovat peruuttamattomia. Asennusohjelma ei voi palauttaa aiempaa osiointia tai poistettuja tietoja."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Tätä asennusta ei voi päivittää. Puhdas asennus on tarpeen. Varmuuskopioi henkilökohtaiset tiedostosi ennen puhdasta asennusta. Asennusohjelma keskeytetään nyt."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Alusta GPT-levy"
+    IDS_GPT_CONFIRM "Alustetaanko levy %lu ja formatoidaanko uudet FAT32 EFI- ja NTFS-osiot? Muutoksia ei voi kumota."
+    IDS_GPT_PREPARE_FAILED "Automaattinen GPT-valmistelu epäonnistui (0x%08lx)."
+    IDS_GPT_SUMMARY "Levy %lu - uusi GPT-asettelu"
+END

@@ -1488,12 +1488,17 @@ NtfsLibChkdsk(IN HANDLE            Disk,
     Ctx.Verbose          = Verbose;
     Ctx.CheckOnlyIfDirty = CheckOnlyIfDirty;
     Ctx.ScanDrive        = ScanDrive;
-    Ctx.Bps              = 512;
 
     Status = NtDeviceIoControlFile(Disk, NULL, NULL, NULL, &Iosb, IOCTL_DISK_GET_DRIVE_GEOMETRY,
                                    NULL, 0, &Geometry, sizeof(Geometry));
-    if (NT_SUCCESS(Status) && NT_SUCCESS(Iosb.Status) && Geometry.BytesPerSector >= 512)
-        Ctx.Bps = Geometry.BytesPerSector;
+    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Iosb.Status)) return Iosb.Status;
+    if (Iosb.Information < sizeof(Geometry) ||
+        Geometry.BytesPerSector < 512 || Geometry.BytesPerSector > 4096 ||
+        (Geometry.BytesPerSector & (Geometry.BytesPerSector - 1)) ||
+        VolumeBytes % Geometry.BytesPerSector)
+        return STATUS_INVALID_PARAMETER;
+    Ctx.Bps = Geometry.BytesPerSector;
 
     if (Fix && Online)
         Say(&Ctx, FALSE, "The volume is in use: running a read-only online check. Repairs require exclusive access.");

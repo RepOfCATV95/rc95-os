@@ -150,6 +150,16 @@ WIM_READER_STATUS WimReaderLoadImageCatalogue(WIM_READER *r)
     if(st!=WIM_READER_OK||!d.OriginalSize||d.OriginalSize>WIM_MAX_XML_SIZE||d.OriginalSize>(uint64_t)(size_t)-1) return WIM_READER_BAD_RESOURCE;
     cap=(size_t)d.OriginalSize; xml=(uint8_t*)A(r,cap+1); if(!xml) return WIM_READER_OUT_OF_MEMORY;
     st=WimReaderReadResource(r,&d,xml,cap,&used); if(st!=WIM_READER_OK) { F(r,xml); return st; }
+    if (used >= 2 && xml[0] == 0xff && xml[1] == 0xfe) {
+        char *decoded = DecodeUtf16Name(r, xml + 2, used - 2);
+        F(r, xml);
+        if (!decoded) return WIM_READER_CORRUPT_DATA;
+        xml = (uint8_t *)decoded;
+        used = strlen(decoded);
+    } else if (used >= 3 && xml[0] == 0xef && xml[1] == 0xbb && xml[2] == 0xbf) {
+        memmove(xml, xml + 3, used - 3);
+        used -= 3;
+    }
     xml[used]=0; p=xml; end=xml+used;
     while((p=FindTag(p,end,"IMAGE"))!=NULL) { const uint8_t *gt=TagEnd(p,end); if(!gt) break; ++count; p=gt+1; }
     if(count!=r->Header.ImageCount || count==0) { F(r,xml); return WIM_READER_CORRUPT_DATA; }

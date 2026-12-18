@@ -322,3 +322,26 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Sprawdzanie dzienników odzyskiwania poprzednich instalacji..."
+    IDS_ERROR_RECOVERY_STARTUP "Odzyskiwanie poprzedniej instalacji nie powiodło się (0x%08lx). Nie można bezpiecznie kontynuować instalacji. Nie zmieniono partycji."
+    IDS_ERROR_RECOVERY_PARTITIONS "Odzyskiwanie rozruchu nie powiodło się (0x%08lx). Zmiany i formatowanie partycji zostały zablokowane. Zachowaj dziennik odzyskiwania."
+    IDS_ERROR_RECOVERY_CLEANUP "Niektóre operacje przywracania plików lub usuwania kopii zapasowych nie powiodły się. Kopie mogą pozostać na dysku."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Instalacja nie została ukończona. Zmiany partycji, w tym formatowanie, są nieodwracalne. Instalator nie może przywrócić poprzedniego układu partycji ani usuniętych danych."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Nie można uaktualnić tej instalacji. Wymagana jest czysta instalacja. Przed wykonaniem czystej instalacji utwórz kopię zapasową plików osobistych. Instalator zostanie teraz przerwany."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inicjalizacja dysku GPT"
+    IDS_GPT_CONFIRM "Zainicjować dysk %lu i sformatować nowe partycje EFI FAT32 i NTFS? Tych zmian nie można cofnąć."
+    IDS_GPT_PREPARE_FAILED "Automatyczne przygotowanie GPT nie powiodło się (0x%08lx)."
+    IDS_GPT_SUMMARY "Dysk %lu - nowy układ GPT"
+END

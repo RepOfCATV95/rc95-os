@@ -699,6 +699,41 @@ AddRun(PNTFS_VCB Vcb,
        ULONG RunLength);
 
 NTSTATUS
+NtfsWriteCompressionUnit(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                         PFILE_RECORD_HEADER Record, ULONG AttrOffset,
+                         ULONGLONG FirstVcn, const PUCHAR Data, ULONG DataLength);
+
+VOID
+NtfsTryClearFullyBackedSparse(PNTFS_FCB Fcb);
+
+NTSTATUS
+NtfsPublishSparseHeader(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                        PFILE_RECORD_HEADER Record, ULONG AttrOffset,
+                        BOOLEAN Sparse);
+
+NTSTATUS
+NtfsBuildSparseAttribute(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                         BOOLEAN Sparse, PUCHAR Buffer, ULONG Capacity,
+                         PULONG ResultLength);
+
+NTSTATUS
+NtfsReplacePhysicalRuns(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                        PFILE_RECORD_HEADER FileRecord, ULONG AttrOffset,
+                        ULONGLONG FirstVcn, ULONG Count, ULONG BackedCount,
+                        const PUCHAR Data);
+
+NTSTATUS
+NtfsReplacePhysicalRun(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                       PFILE_RECORD_HEADER FileRecord, ULONG AttrOffset,
+                       ULONGLONG FirstVcn, ULONG Count, const PUCHAR Data);
+
+NTSTATUS
+NtfsAddRunTracked(PNTFS_VCB Vcb, PNTFS_ATTR_CONTEXT AttrContext,
+                  ULONG AttrOffset, PFILE_RECORD_HEADER FileRecord,
+                  ULONGLONG NextAssignedCluster, ULONG RunLength,
+                  PBOOLEAN PublicationAttempted);
+
+NTSTATUS
 NtfsAddSparseRun(PNTFS_VCB Vcb,
                  PNTFS_ATTR_CONTEXT AttrContext,
                  ULONG AttrOffset,

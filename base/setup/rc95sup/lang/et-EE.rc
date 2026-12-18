@@ -311,3 +311,26 @@ the Setup program cannot install CATV 95.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Eelmiste installide taastepäevikute kontrollimine..."
+    IDS_ERROR_RECOVERY_STARTUP "Eelmise installi taastamine nurjus (0x%08lx). Installimist ei saa ohutult jätkata. Partitsioone pole muudetud."
+    IDS_ERROR_RECOVERY_PARTITIONS "Alglaadimise taastamine nurjus (0x%08lx). Partitsioonide muutmine ja vormindamine on blokeeritud. Säilitage taastepäevik."
+    IDS_ERROR_RECOVERY_CLEANUP "Mõned failide taastamise või varukoopiate puhastamise toimingud nurjusid. Kettale võib jääda varukoopiaid."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Installimine ei lõppenud. Partitsioonide muudatused, sealhulgas vormindamine, on pöördumatud. Installiprogramm ei saa taastada varasemat paigutust ega kustutatud andmeid."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Seda installi ei saa täiendada. Vajalik on puhas install. Enne puhast installi varundage oma isiklikud failid. Installiprogramm katkestab nüüd töö."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT-ketta lähtestamine"
+    IDS_GPT_CONFIRM "Kas lähtestada ketas %lu ning vormindada uued EFI FAT32 ja NTFS partitsioonid? Neid muudatusi ei saa tagasi võtta."
+    IDS_GPT_PREPARE_FAILED "GPT automaatne ettevalmistamine nurjus (0x%08lx)."
+    IDS_GPT_SUMMARY "Ketas %lu - uus GPT-paigutus"
+END

@@ -322,3 +322,26 @@ Kurulum programı ReactOS'u kuramaz.\
 \nYine de devam etmek için Tamam'a tıklayınız."
     IDS_ERROR_BOOTLDR_FAILED "Kurulum önyükleyiciyi kuramadı (Durum 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Önceki kurulumların kurtarma günlükleri denetleniyor..."
+    IDS_ERROR_RECOVERY_STARTUP "Önceki kurulumun kurtarılması başarısız oldu (0x%08lx). Kur güvenli biçimde devam edemiyor. Bölümlerde değişiklik yapılmadı."
+    IDS_ERROR_RECOVERY_PARTITIONS "Önyükleme kurtarması başarısız oldu (0x%08lx). Bölüm değişiklikleri ve biçimlendirme engellendi. Kurtarma günlüğünü saklayın."
+    IDS_ERROR_RECOVERY_CLEANUP "Bazı dosya geri yükleme veya yedek temizleme işlemleri başarısız oldu. Kurtarma yedekleri diskte kalmış olabilir."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Kurulum tamamlanmadı. Biçimlendirme dahil bölüm değişiklikleri geri alınamaz. Kur önceki bölüm düzenini veya silinen verileri geri yükleyemez."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Bu kurulum yükseltilemez. Temiz kurulum gereklidir. Temiz kurulum yapmadan önce kişisel dosyalarınızı yedekleyin. Kurulum şimdi iptal edilecek."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT diskini başlat"
+    IDS_GPT_CONFIRM "%lu numaralı disk başlatılsın ve yeni FAT32 EFI ile NTFS bölümleri biçimlendirilsin mi? Bu değişiklikler geri alınamaz."
+    IDS_GPT_PREPARE_FAILED "Otomatik GPT hazırlığı başarısız oldu (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - yeni GPT düzeni"
+END

@@ -318,3 +318,26 @@ o programa de instalação não poderá instalar o ReactOS.\
 \nClique em OK para continuar mesmo assim."
     IDS_ERROR_BOOTLDR_FAILED "A instalação não conseguiu instalar o programa de arranque (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "A verificar os registos de recuperação de instalações anteriores..."
+    IDS_ERROR_RECOVERY_STARTUP "Falha na recuperação da instalação anterior (0x%08lx). A instalação não pode continuar em segurança. Não foram aplicadas alterações às partições."
+    IDS_ERROR_RECOVERY_PARTITIONS "Falha na recuperação do arranque (0x%08lx). As alterações e a formatação das partições foram bloqueadas. Guarde o registo de recuperação."
+    IDS_ERROR_RECOVERY_CLEANUP "Falharam algumas operações de restauro de ficheiros ou limpeza de cópias de segurança. Podem permanecer cópias no disco."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "A instalação não foi concluída. As alterações às partições, incluindo a formatação, são irreversíveis. Não é possível restaurar a disposição anterior ou os dados apagados."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Não é possível atualizar esta instalação. É necessária uma instalação limpa. Faça uma cópia de segurança dos seus ficheiros pessoais antes de efetuar uma instalação limpa. O programa de instalação será agora interrompido."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inicializar disco GPT"
+    IDS_GPT_CONFIRM "Inicializar o disco %lu e formatar as novas partições EFI FAT32 e NTFS? Estas alterações são irreversíveis."
+    IDS_GPT_PREPARE_FAILED "Falha na preparação automática GPT (0x%08lx)."
+    IDS_GPT_SUMMARY "Disco %lu - novo esquema GPT"
+END

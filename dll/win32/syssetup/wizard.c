@@ -14,6 +14,7 @@
 /* INCLUDES *****************************************************************/
 
 #include "precomp.h"
+#include <reactos/rc95unattend_win32.h>
 
 #include <stdlib.h>
 #include <time.h>
@@ -27,6 +28,8 @@
 
 #define NDEBUG
 #include <debug.h>
+
+static BOOL IsUpgradeSecondStage(VOID);
 
 typedef struct _REGISTRATIONDATA
 {
@@ -373,6 +376,11 @@ AckPageDlgProc(HWND hwndDlg,
                 case PSN_SETACTIVE:
                     /* Enable the Back and Next buttons */
                     PropSheet_SetWizButtons(GetParent(hwndDlg), PSWIZB_BACK | PSWIZB_NEXT);
+                    if (IsUpgradeSecondStage())
+                    {
+                        SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, IDD_PROCESSPAGE);
+                        return TRUE;
+                    }
                     if (pSetupData->UnattendSetup)
                     {
                         SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, IDD_INSTALLATION);
@@ -930,7 +938,7 @@ OwnerPageDlgProc(HWND hwndDlg,
                 case PSN_SETACTIVE:
                     /* Enable the Back and Next buttons */
                     PropSheet_SetWizButtons(GetParent(hwndDlg), PSWIZB_BACK | PSWIZB_NEXT);
-                    if (pSetupData->UnattendSetup)
+                    if (pSetupData->UnattendSetup && pSetupData->OwnerName[0])
                     {
                         SendMessage(GetDlgItem(hwndDlg, IDC_OWNERNAME), WM_SETTEXT, 0, (LPARAM)pSetupData->OwnerName);
                         SendMessage(GetDlgItem(hwndDlg, IDC_OWNERORGANIZATION), WM_SETTEXT, 0, (LPARAM)pSetupData->OwnerOrganization);
@@ -1172,18 +1180,11 @@ ComputerPageDlgProc(HWND hwndDlg,
 
             /* Set focus to computer name */
             SetFocus(GetDlgItem(hwndDlg, IDC_COMPUTERNAME));
-            if (pSetupData->UnattendSetup)
-            {
-                /* "*" means use random name (we have already generated it above) */
-                if (pSetupData->ComputerName[0] == L'*' && !pSetupData->ComputerName[1])
-                    wcscpy(pSetupData->ComputerName, ComputerName);
-                else
-                    SetDlgItemTextW(hwndDlg, IDC_COMPUTERNAME, pSetupData->ComputerName);
-                SetDlgItemTextW(hwndDlg, IDC_ADMINPASSWORD1, pSetupData->AdminPassword);
-                SetDlgItemTextW(hwndDlg, IDC_ADMINPASSWORD2, pSetupData->AdminPassword);
-                WriteComputerSettings(pSetupData->ComputerName, NULL);
-                SetAdministratorPassword(pSetupData->AdminPassword);
-            }
+            if (pSetupData->UnattendSetup && pSetupData->ComputerName[0])
+                SetDlgItemTextW(hwndDlg, IDC_COMPUTERNAME, pSetupData->ComputerName);
+
+            /* XML intentionally carries no administrator credentials. Never
+             * set or bypass the credential page with an empty answer value. */
 
             /* Store the administrator account name as the default user name */
             WriteDefaultLogonData(pSetupData->ComputerName);
@@ -1199,11 +1200,6 @@ ComputerPageDlgProc(HWND hwndDlg,
                 case PSN_SETACTIVE:
                     /* Enable the Back and Next buttons */
                     PropSheet_SetWizButtons(GetParent(hwndDlg), PSWIZB_BACK | PSWIZB_NEXT);
-                    if (pSetupData->UnattendSetup && WriteComputerSettings(pSetupData->ComputerName, hwndDlg))
-                    {
-                        SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, IDD_DATETIMEPAGE);
-                        return TRUE;
-                    }
                     break;
 
                 case PSN_WIZNEXT:
@@ -1248,6 +1244,13 @@ ComputerPageDlgProc(HWND hwndDlg,
                     GetDlgItemTextW(hwndDlg, IDC_ADMINPASSWORD1, Password1, 128);
                     GetDlgItemTextW(hwndDlg, IDC_ADMINPASSWORD2, Password2, 128);
 #endif
+                    if (pSetupData->UnattendSetup && (!Password1[0] || !Password2[0]))
+                    {
+                        MessageBoxW(hwndDlg, L"Set an administrator password to continue.", Title, MB_ICONERROR | MB_OK);
+                        SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, -1);
+                        return TRUE;
+                    }
+
                     /* Check if passwords match */
                     if (wcscmp(Password1, Password2))
                     {
@@ -1279,8 +1282,9 @@ ComputerPageDlgProc(HWND hwndDlg,
                         Password++;
                     }
 
-                    /* Set admin password */
+                    /* Set admin password and persist the final computer name. */
                     SetAdministratorPassword(Password1);
+                    WriteDefaultLogonData(ComputerName);
                     break;
 
                 case PSN_WIZBACK:
@@ -1636,7 +1640,7 @@ LocalePageDlgProc(HWND hwndDlg,
                     {
                         // if (!*SetupData->SourcePath)
                         {
-                            RunControlPanelApplet(hwndDlg, L"intl.cpl,,/f:\"$winnt$.inf\""); // Should be in System32
+                            RunControlPanelApplet(hwndDlg, L"intl.cpl,,/f:\"unattend.xml\""); // Should be in System32
                         }
 
                         SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, IDD_OWNERPAGE);
@@ -2779,6 +2783,38 @@ ProcessPageDlgProc(HWND hwndDlg,
 }
 
 
+/* Only clear the upgrade marker on an actual finish path, not WM_DESTROY. */
+static BOOL
+CompleteUpgradeSecondStage(VOID)
+{
+    HKEY Key;
+    LONG Error;
+    DWORD Value, Type, Size = sizeof(Value);
+
+    Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0,
+                          KEY_QUERY_VALUE | KEY_SET_VALUE, &Key);
+    if (Error != ERROR_SUCCESS)
+        return FALSE;
+
+    Error = RegQueryValueExW(Key, L"UpgradeInProgress", NULL, &Type,
+                             (LPBYTE)&Value, &Size);
+    if (Error == ERROR_FILE_NOT_FOUND)
+        Error = ERROR_SUCCESS;
+    else if (Error == ERROR_SUCCESS && Type == REG_DWORD &&
+             Size == sizeof(Value) && Value == 1)
+    {
+        Error = RegDeleteValueW(Key, L"UpgradeInProgress");
+        if (Error == ERROR_FILE_NOT_FOUND)
+            Error = ERROR_SUCCESS;
+        if (Error == ERROR_SUCCESS)
+            Error = RegFlushKey(Key);
+    }
+    RegCloseKey(Key);
+    if (Error != ERROR_SUCCESS)
+        DPRINT1("Upgrade completion registry cleanup failed: %ld\n", Error);
+    return Error == ERROR_SUCCESS;
+}
+
 static VOID
 SetInstallationCompleted(IN BOOL Unattended)
 {
@@ -2794,23 +2830,12 @@ SetInstallationCompleted(IN BOOL Unattended)
         RegCloseKey(hKey);
     }
 
-    if (Unattended)
-    {
-        WCHAR szInf[MAX_PATH];
-        WCHAR szInfCmd[MAX_PATH * 4], szCmd[_countof(szInfCmd)];
-
-        GetSetupInfPath(szInf, _countof(szInf));
-        if (GetPrivateProfileStringW(L"SetupParams", L"UserExecute", L"", szInfCmd, _countof(szInfCmd), szInf) && *szInfCmd)
-        {
-            *szCmd = UNICODE_NULL;
-            ExpandEnvironmentStringsW(szInfCmd, szCmd, _countof(szInfCmd));
-            RunCommandAndWait(szCmd);
-        }
-    }
+    UNREFERENCED_PARAMETER(Unattended);
 
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0, KEY_WRITE, &hKey) == ERROR_SUCCESS)
     {
         RegSetValueExW(hKey, L"SystemSetupInProgress", 0, REG_DWORD, (LPBYTE)&InProgress, sizeof(InProgress));
+
         RegCloseKey(hKey);
     }
 }
@@ -2838,6 +2863,8 @@ FinishDlgProc(HWND hwndDlg,
             {
                 KillTimer(hwndDlg, 1);
                 SetInstallationCompleted(TRUE);
+                if (!CompleteUpgradeSecondStage())
+                    break;
                 PostQuitMessage(0);
             }
 
@@ -2898,6 +2925,11 @@ FinishDlgProc(HWND hwndDlg,
                 }
 
                 case PSN_WIZFINISH:
+                    if (!CompleteUpgradeSecondStage())
+                    {
+                        SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, TRUE);
+                        return TRUE;
+                    }
                     DestroyWindow(GetParent(hwndDlg));
                     break;
 
@@ -3133,290 +3165,45 @@ ApplyDisplaySettingsToInactiveAdapters(
 }
 
 VOID
-ProcessUnattendSection(
-    IN OUT PSETUPDATA pSetupData)
+ProcessUnattendSection(IN OUT PSETUPDATA Data)
 {
-    INFCONTEXT InfContext;
-    WCHAR szName[256];
-    WCHAR szValue[MAX_PATH];
-    DWORD LineLength;
-    HKEY hKey;
+    WCHAR Path[MAX_PATH];
+    RC95_ANSWER Answer;
+    UINT Length;
+    DEVMODEW Mode = {0};
 
-    if (!SetupFindFirstLineW(pSetupData->hSetupInf,
-                             L"Unattend",
-                             L"UnattendSetupEnabled",
-                             &InfContext))
-    {
-        DPRINT1("Error: Cannot find UnattendSetupEnabled Key! %d\n", GetLastError());
+    if (IsUpgradeSecondStage()) return;
+    Length = GetSystemDirectoryW(Path, ARRAYSIZE(Path));
+    if (!Length || Length >= ARRAYSIZE(Path) ||
+        FAILED(StringCchCatW(Path, ARRAYSIZE(Path), L"\\unattend.xml")) ||
+        !Rc95ReadAnswerW(Path, &Answer) || !Answer.Enabled)
         return;
-    }
 
-    if (!SetupGetStringFieldW(&InfContext,
-                              1,
-                              szValue,
-                              ARRAYSIZE(szValue),
-                              &LineLength))
+    Data->UnattendSetup = TRUE;
+    if (Answer.FullName[0])
+        Rc95AnswerWide(Data->OwnerName, ARRAYSIZE(Data->OwnerName), Answer.FullName);
+    if (Answer.OrgName[0])
+        Rc95AnswerWide(Data->OwnerOrganization, ARRAYSIZE(Data->OwnerOrganization), Answer.OrgName);
+    Rc95AnswerWide(Data->ComputerName, ARRAYSIZE(Data->ComputerName), Answer.ComputerName);
+    if (Answer.HasTimeZone) Data->TimeZoneIndex = Answer.TimeZoneIndex;
+    Data->DisableAutoDaylightTimeSet = Answer.DisableAutoDaylightTimeSet;
+    Data->RappsDownload = Answer.RappsDownload;
+    if (Answer.HasInstallationType)
+        Data->InstallationType = (INSTALLATION_TYPE)Answer.InstallationType;
+
+    Mode.dmSize = sizeof(Mode);
+    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &Mode))
     {
-        DPRINT1("Error: SetupGetStringField failed with %d\n", GetLastError());
-        return;
-    }
-
-    if (_wcsicmp(szValue, L"yes") != 0)
-    {
-        DPRINT("Unattend setup was disabled by UnattendSetupEnabled key.\n");
-        return;
-    }
-
-    pSetupData->UnattendSetup = TRUE;
-
-    if (!SetupFindFirstLineW(pSetupData->hSetupInf,
-                             L"Unattend",
-                             NULL,
-                             &InfContext))
-    {
-        DPRINT1("Error: SetupFindFirstLine failed %d\n", GetLastError());
-        return;
-    }
-
-    do
-    {
-        if (!SetupGetStringFieldW(&InfContext,
-                                  0,
-                                  szName,
-                                  ARRAYSIZE(szName),
-                                  &LineLength))
+        Mode.dmFields = 0;
+        if (Answer.BitsPerPel) { Mode.dmBitsPerPel = Answer.BitsPerPel; Mode.dmFields |= DM_BITSPERPEL; }
+        if (Answer.XResolution) { Mode.dmPelsWidth = Answer.XResolution; Mode.dmFields |= DM_PELSWIDTH; }
+        if (Answer.YResolution) { Mode.dmPelsHeight = Answer.YResolution; Mode.dmFields |= DM_PELSHEIGHT; }
+        if (Answer.VRefresh) { Mode.dmDisplayFrequency = Answer.VRefresh; Mode.dmFields |= DM_DISPLAYFREQUENCY; }
+        if (Mode.dmFields)
         {
-            DPRINT1("Error: SetupGetStringField failed with %d\n", GetLastError());
-            return;
+            ChangeDisplaySettingsW(&Mode, CDS_UPDATEREGISTRY);
+            ApplyDisplaySettingsToInactiveAdapters(&Mode);
         }
-
-        if (!SetupGetStringFieldW(&InfContext,
-                                  1,
-                                  szValue,
-                                  ARRAYSIZE(szValue),
-                                  &LineLength))
-        {
-            DPRINT1("Error: SetupGetStringField failed with %d\n", GetLastError());
-            return;
-        }
-        DPRINT1("Name %S Value %S\n", szName, szValue);
-        if (!_wcsicmp(szName, L"FullName"))
-        {
-            if (ARRAYSIZE(pSetupData->OwnerName) > LineLength)
-            {
-                wcscpy(pSetupData->OwnerName, szValue);
-            }
-        }
-        else if (!_wcsicmp(szName, L"OrgName"))
-        {
-            if (ARRAYSIZE(pSetupData->OwnerOrganization) > LineLength)
-            {
-                wcscpy(pSetupData->OwnerOrganization, szValue);
-            }
-        }
-        else if (!_wcsicmp(szName, L"ComputerName"))
-        {
-            if (ARRAYSIZE(pSetupData->ComputerName) > LineLength)
-            {
-                wcscpy(pSetupData->ComputerName, szValue);
-            }
-        }
-        else if (!_wcsicmp(szName, L"AdminPassword"))
-        {
-            if (ARRAYSIZE(pSetupData->AdminPassword) > LineLength)
-            {
-                wcscpy(pSetupData->AdminPassword, szValue);
-            }
-        }
-        else if (!_wcsicmp(szName, L"TimeZoneIndex"))
-        {
-            pSetupData->TimeZoneIndex = _wtoi(szValue);
-        }
-        else if (!_wcsicmp(szName, L"DisableAutoDaylightTimeSet"))
-        {
-            pSetupData->DisableAutoDaylightTimeSet = _wtoi(szValue);
-        }
-        else if (!_wcsicmp(szName, L"RappsDownload"))
-        {
-            if (!_wcsicmp(szValue, L"yes"))
-                pSetupData->RappsDownload = TRUE;
-            else
-                pSetupData->RappsDownload = FALSE;
-        }
-        else if (!_wcsicmp(szName, L"InstallationType"))
-        {
-            pSetupData->InstallationType = (INSTALLATION_TYPE)_wtoi(szValue);
-        }
-    } while (SetupFindNextLine(&InfContext, &InfContext));
-
-    if (SetupFindFirstLineW(pSetupData->hSetupInf,
-                            L"Display",
-                            NULL,
-                            &InfContext))
-    {
-        DEVMODEW dm = { { 0 } };
-        DEVMODEW dmUnattend = { { 0 } };
-        dm.dmSize = sizeof(dm);
-        dmUnattend.dmSize = sizeof(dmUnattend);
-        if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm))
-        {
-            do
-            {
-                int iValue;
-                if (!SetupGetStringFieldW(&InfContext,
-                                          0,
-                                          szName,
-                                          ARRAYSIZE(szName),
-                                          &LineLength))
-                {
-                    DPRINT1("Error: SetupGetStringField failed with %d\n", GetLastError());
-                    return;
-                }
-
-                if (!SetupGetStringFieldW(&InfContext,
-                                          1,
-                                          szValue,
-                                          ARRAYSIZE(szValue),
-                                          &LineLength))
-                {
-                    DPRINT1("Error: SetupGetStringField failed with %d\n", GetLastError());
-                    return;
-                }
-                iValue = _wtoi(szValue);
-                DPRINT1("Name %S Value %i\n", szName, iValue);
-
-                if (!iValue)
-                    continue;
-
-                if (!_wcsicmp(szName, L"BitsPerPel"))
-                {
-                    dmUnattend.dmFields |= DM_BITSPERPEL;
-                    dmUnattend.dmBitsPerPel = iValue;
-                }
-                else if (!_wcsicmp(szName, L"XResolution"))
-                {
-                    dmUnattend.dmFields |= DM_PELSWIDTH;
-                    dmUnattend.dmPelsWidth = iValue;
-                }
-                else if (!_wcsicmp(szName, L"YResolution"))
-                {
-                    dmUnattend.dmFields |= DM_PELSHEIGHT;
-                    dmUnattend.dmPelsHeight = iValue;
-                }
-                else if (!_wcsicmp(szName, L"VRefresh"))
-                {
-                    dmUnattend.dmFields |= DM_DISPLAYFREQUENCY;
-                    dmUnattend.dmDisplayFrequency = iValue;
-                }
-            } while (SetupFindNextLine(&InfContext, &InfContext));
-
-            dm.dmFields |= dmUnattend.dmFields;
-            if (dmUnattend.dmFields & DM_BITSPERPEL)
-                dm.dmBitsPerPel = dmUnattend.dmBitsPerPel;
-            if (dmUnattend.dmFields & DM_PELSWIDTH)
-                dm.dmPelsWidth = dmUnattend.dmPelsWidth;
-            if (dmUnattend.dmFields & DM_PELSHEIGHT)
-                dm.dmPelsHeight = dmUnattend.dmPelsHeight;
-            if (dmUnattend.dmFields & DM_DISPLAYFREQUENCY)
-                dm.dmDisplayFrequency = dmUnattend.dmDisplayFrequency;
-
-            ChangeDisplaySettingsW(&dm, CDS_UPDATEREGISTRY);
-            ApplyDisplaySettingsToInactiveAdapters(&dmUnattend);
-        }
-    }
-
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
-                      0,
-                      KEY_SET_VALUE,
-                      &hKey) != ERROR_SUCCESS)
-    {
-        DPRINT1("Error: failed to open HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce\n");
-        return;
-    }
-
-    if (SetupFindFirstLineW(pSetupData->hSetupInf,
-                            L"GuiRunOnce",
-                            NULL,
-                            &InfContext))
-    {
-        int i = 0;
-        do
-        {
-            if (SetupGetStringFieldW(&InfContext,
-                                     0,
-                                     szValue,
-                                     ARRAYSIZE(szValue),
-                                     NULL))
-            {
-                WCHAR szPath[MAX_PATH];
-                _swprintf(szName, L"%d", i);
-                DPRINT("szName %S szValue %S\n", szName, szValue);
-
-                if (ExpandEnvironmentStringsW(szValue, szPath, MAX_PATH))
-                {
-                    DPRINT("value %S\n", szPath);
-                    if (RegSetValueExW(hKey,
-                                       szName,
-                                       0,
-                                       REG_SZ,
-                                       (const BYTE*)szPath,
-                                       (wcslen(szPath) + 1) * sizeof(WCHAR)) == ERROR_SUCCESS)
-                    {
-                        i++;
-                    }
-                }
-            }
-        } while (SetupFindNextLine(&InfContext, &InfContext));
-    }
-
-    RegCloseKey(hKey);
-
-    if (SetupFindFirstLineW(pSetupData->hSetupInf,
-        L"Env",
-        NULL,
-        &InfContext))
-    {
-        if (RegCreateKeyExW(
-                HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", 0, NULL,
-                REG_OPTION_NON_VOLATILE, KEY_WRITE | KEY_READ, NULL, &hKey, NULL) != ERROR_SUCCESS)
-        {
-            DPRINT1("Error: failed to open HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\n");
-            return;
-        }
-        do
-        {
-            if (!SetupGetStringFieldW(&InfContext,
-                0,
-                szName,
-                ARRAYSIZE(szName),
-                &LineLength))
-            {
-                DPRINT1("Error: SetupGetStringField failed with %d\n", GetLastError());
-                return;
-            }
-
-            if (!SetupGetStringFieldW(&InfContext,
-                1,
-                szValue,
-                ARRAYSIZE(szValue),
-                &LineLength))
-            {
-                DPRINT1("Error: SetupGetStringField failed with %d\n", GetLastError());
-                return;
-            }
-            DPRINT1("[ENV] %S=%S\n", szName, szValue);
-
-            DWORD dwType = wcschr(szValue, '%') != NULL ? REG_EXPAND_SZ : REG_SZ;
-
-            if (RegSetValueExW(hKey, szName, 0, dwType, (const BYTE*)szValue, (DWORD)(wcslen(szValue) + 1) * sizeof(TCHAR)) != ERROR_SUCCESS)
-            {
-                DPRINT1(" - Error %d\n", GetLastError());
-            }
-
-        } while (SetupFindNextLine(&InfContext, &InfContext));
-
-        RegCloseKey(hKey);
     }
 }
 
@@ -3589,7 +3376,10 @@ ProcessSetupInf(
 
     /* Close the setup INF as we are going to modify it manually */
     if (pSetupData->hSetupInf != INVALID_HANDLE_VALUE)
+    {
         SetupCloseInfFile(pSetupData->hSetupInf);
+        pSetupData->hSetupInf = INVALID_HANDLE_VALUE;
+    }
 
 
     /* Find the installation source path in Win32 format */
@@ -3654,19 +3444,28 @@ ProcessSetupInf(
     }
 
 
-    /* Now, re-open the setup INF (this must succeed) */
-    pSetupData->hSetupInf = SetupOpenInfFileW(szPath,
-                                              NULL,
-                                              INF_STYLE_OLDNT,
-                                              NULL);
-    if (pSetupData->hSetupInf == INVALID_HANDLE_VALUE)
-    {
-        DPRINT1("Error: Cannot open the setup information file %S with error %d\n", szPath, GetLastError());
-        return;
-    }
-
-    /* Process the unattended section of the setup file */
+    /* The validated XML is separate from the internal source-path INF. */
     ProcessUnattendSection(pSetupData);
+}
+
+/* Read the mode left in the installed SYSTEM hive by first-stage Setup. */
+static BOOL
+IsUpgradeSecondStage(VOID)
+{
+    HKEY Key;
+    DWORD Value = 0, Type = 0, Size = sizeof(Value);
+    BOOL Upgrade = FALSE;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0,
+                      KEY_QUERY_VALUE, &Key) == ERROR_SUCCESS)
+    {
+        if (RegQueryValueExW(Key, L"UpgradeInProgress", NULL, &Type,
+                             (LPBYTE)&Value, &Size) == ERROR_SUCCESS &&
+            Type == REG_DWORD && Size == sizeof(Value) && Value == 1)
+            Upgrade = TRUE;
+        RegCloseKey(Key);
+    }
+    return Upgrade;
 }
 
 typedef DWORD(WINAPI *PFNREQUESTWIZARDPAGES)(PDWORD, HPROPSHEETPAGE *, PSETUPDATA);
@@ -3684,6 +3483,7 @@ InstallWizard(VOID)
     HMODULE hNetShell = NULL;
     PFNREQUESTWIZARDPAGES pfn = NULL;
     DWORD dwPageCount = 10, dwNetworkPageCount = 0;
+    BOOL UpgradeSecondStage;
 
     LogItem(L"BEGIN_SECTION", L"InstallWizard");
 
@@ -3733,6 +3533,7 @@ InstallWizard(VOID)
 
     /* Process the $winnt$.inf setup file */
     ProcessSetupInf(pSetupData);
+    UpgradeSecondStage = IsUpgradeSecondStage();
 
     /* Create the Welcome page */
     psp.dwSize = sizeof(PROPSHEETPAGE);
@@ -3751,58 +3552,63 @@ InstallWizard(VOID)
     psp.pfnDlgProc = AckPageDlgProc;
     phpage[nPages++] = CreatePropertySheetPage(&psp);
 
-    /* Create the Installation Type page */
-    psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
-    psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_INSTALLATIONTITLE);
-    psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_INSTALLATIONSUBTITLE);
-    psp.pszTemplate = MAKEINTRESOURCE(IDD_INSTALLATION);
-    psp.pfnDlgProc = InstallTypePageDlgProc;
-    phpage[nPages++] = CreatePropertySheetPage(&psp);
+    /* Keep fresh setup unchanged; upgrades retain existing configuration. */
+    if (!UpgradeSecondStage)
+    {
+        /* Create the Installation Type page */
+        psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
+        psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_INSTALLATIONTITLE);
+        psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_INSTALLATIONSUBTITLE);
+        psp.pszTemplate = MAKEINTRESOURCE(IDD_INSTALLATION);
+        psp.pfnDlgProc = InstallTypePageDlgProc;
+        phpage[nPages++] = CreatePropertySheetPage(&psp);
 
-    /* Create the Locale page */
-    psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
-    psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_LOCALETITLE);
-    psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_LOCALESUBTITLE);
-    psp.pfnDlgProc = LocalePageDlgProc;
-    psp.pszTemplate = MAKEINTRESOURCE(IDD_LOCALEPAGE);
-    phpage[nPages++] = CreatePropertySheetPage(&psp);
+        /* Create the Locale page */
+        psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
+        psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_LOCALETITLE);
+        psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_LOCALESUBTITLE);
+        psp.pfnDlgProc = LocalePageDlgProc;
+        psp.pszTemplate = MAKEINTRESOURCE(IDD_LOCALEPAGE);
+        phpage[nPages++] = CreatePropertySheetPage(&psp);
 
-    /* Create the Owner page */
-    psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
-    psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_OWNERTITLE);
-    psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_OWNERSUBTITLE);
-    psp.pszTemplate = MAKEINTRESOURCE(IDD_OWNERPAGE);
-    psp.pfnDlgProc = OwnerPageDlgProc;
-    phpage[nPages++] = CreatePropertySheetPage(&psp);
+        /* Create the Owner page */
+        psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
+        psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_OWNERTITLE);
+        psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_OWNERSUBTITLE);
+        psp.pszTemplate = MAKEINTRESOURCE(IDD_OWNERPAGE);
+        psp.pfnDlgProc = OwnerPageDlgProc;
+        phpage[nPages++] = CreatePropertySheetPage(&psp);
 
-    /* Create the Computer page */
-    psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
-    psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_COMPUTERTITLE);
-    psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_COMPUTERSUBTITLE);
-    psp.pfnDlgProc = ComputerPageDlgProc;
-    psp.pszTemplate = MAKEINTRESOURCE(IDD_COMPUTERPAGE);
-    phpage[nPages++] = CreatePropertySheetPage(&psp);
+        /* Create the Computer page */
+        psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
+        psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_COMPUTERTITLE);
+        psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_COMPUTERSUBTITLE);
+        psp.pfnDlgProc = ComputerPageDlgProc;
+        psp.pszTemplate = MAKEINTRESOURCE(IDD_COMPUTERPAGE);
+        phpage[nPages++] = CreatePropertySheetPage(&psp);
 
-    /* Create the DateTime page */
-    psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
-    psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_DATETIMETITLE);
-    psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_DATETIMESUBTITLE);
-    psp.pfnDlgProc = DateTimePageDlgProc;
-    psp.pszTemplate = MAKEINTRESOURCE(IDD_DATETIMEPAGE);
-    phpage[nPages++] = CreatePropertySheetPage(&psp);
+        /* Create the DateTime page */
+        psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
+        psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_DATETIMETITLE);
+        psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_DATETIMESUBTITLE);
+        psp.pfnDlgProc = DateTimePageDlgProc;
+        psp.pszTemplate = MAKEINTRESOURCE(IDD_DATETIMEPAGE);
+        phpage[nPages++] = CreatePropertySheetPage(&psp);
 
-    /* Create the theme selection page */
-    psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
-    psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_THEMESELECTIONTITLE);
-    psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_THEMESELECTIONSUBTITLE);
-    psp.pfnDlgProc = ThemePageDlgProc;
-    psp.pszTemplate = MAKEINTRESOURCE(IDD_THEMEPAGE);
-    phpage[nPages++] = CreatePropertySheetPage(&psp);
+        /* Create the theme selection page */
+        psp.dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
+        psp.pszHeaderTitle = MAKEINTRESOURCE(IDS_THEMESELECTIONTITLE);
+        psp.pszHeaderSubTitle = MAKEINTRESOURCE(IDS_THEMESELECTIONSUBTITLE);
+        psp.pfnDlgProc = ThemePageDlgProc;
+        psp.pszTemplate = MAKEINTRESOURCE(IDD_THEMEPAGE);
+        phpage[nPages++] = CreatePropertySheetPage(&psp);
+
+    }
 
     pSetupData->uFirstNetworkWizardPage = IDD_PROCESSPAGE;
     pSetupData->uPostNetworkWizardPage = IDD_PROCESSPAGE;
 
-    if (pfn)
+    if (pfn && !UpgradeSecondStage)
     {
         pfn(&dwNetworkPageCount, &phpage[nPages], pSetupData);
         nPages += dwNetworkPageCount;
@@ -3822,7 +3628,7 @@ InstallWizard(VOID)
     psp.pszTemplate = MAKEINTRESOURCE(IDD_FINISHPAGE);
     phpage[nPages++] = CreatePropertySheetPage(&psp);
 
-    ASSERT(nPages == dwPageCount);
+    ASSERT(nPages <= dwPageCount);
 
     /* Create the property sheet */
     psh.dwSize = sizeof(PROPSHEETHEADER);
@@ -3856,7 +3662,10 @@ InstallWizard(VOID)
     DeleteObject(pSetupData->hTitleFont);
 
     if (pSetupData->hSetupInf != INVALID_HANDLE_VALUE)
+    {
         SetupCloseInfFile(pSetupData->hSetupInf);
+        pSetupData->hSetupInf = INVALID_HANDLE_VALUE;
+    }
 
 done:
     if (phpage != NULL)

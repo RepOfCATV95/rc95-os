@@ -313,3 +313,26 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Menyemak jurnal pemulihan pemasangan terdahulu..."
+    IDS_ERROR_RECOVERY_STARTUP "Pemulihan pemasangan terdahulu gagal (0x%08lx). Persediaan tidak dapat diteruskan dengan selamat. Tiada perubahan petak telah dibuat."
+    IDS_ERROR_RECOVERY_PARTITIONS "Pemulihan but gagal (0x%08lx). Perubahan dan pemformatan petak disekat. Simpan jurnal pemulihan."
+    IDS_ERROR_RECOVERY_CLEANUP "Beberapa operasi pemulihan fail atau pembersihan sandaran gagal. Sandaran pemulihan mungkin masih berada pada cakera."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Pemasangan tidak selesai. Perubahan petak, termasuk pemformatan, tidak boleh dibuat asal. Persediaan tidak dapat memulihkan susun atur petak terdahulu atau data yang dipadam."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Pemasangan ini tidak boleh dinaik taraf. Pemasangan bersih diperlukan. Sandarkan fail peribadi anda sebelum melakukan pemasangan bersih. Atur cara persediaan akan dihentikan sekarang."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Mulakan cakera GPT"
+    IDS_GPT_CONFIRM "Mulakan cakera %lu dan format petak EFI FAT32 serta NTFS baharu? Perubahan ini tidak boleh dibuat asal."
+    IDS_GPT_PREPARE_FAILED "Penyediaan GPT automatik gagal (0x%08lx)."
+    IDS_GPT_SUMMARY "Cakera %lu - susun atur GPT baharu"
+END

@@ -318,3 +318,26 @@ a telepítő program nem tudja telepíteni a ReactOS-t.\
 \nKattintson az OK gombra a folytatáshoz."
     IDS_ERROR_BOOTLDR_FAILED "A telepítőnek nem sikerült telepítenie a rendszerbetöltőt (Állapot: 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Korábbi telepítések helyreállítási naplóinak ellenőrzése..."
+    IDS_ERROR_RECOVERY_STARTUP "Az előző telepítés helyreállítása sikertelen (0x%08lx). A telepítés nem folytatható biztonságosan. A partíciók nem módosultak."
+    IDS_ERROR_RECOVERY_PARTITIONS "A rendszerindítás helyreállítása sikertelen (0x%08lx). A partíciók módosítása és formázása letiltva. Őrizze meg a helyreállítási naplót."
+    IDS_ERROR_RECOVERY_CLEANUP "Néhány fájl-visszaállítási vagy biztonságimásolat-törlési művelet sikertelen. Biztonsági másolatok maradhattak a lemezen."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "A telepítés nem fejeződött be. A partíciók módosítása, beleértve a formázást, visszafordíthatatlan. A telepítő nem tudja visszaállítani a korábbi partícióelrendezést vagy a törölt adatokat."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Ez a telepítés nem frissíthető. Tiszta telepítés szükséges. A tiszta telepítés előtt készítsen biztonsági másolatot személyes fájljairól. A telepítő most megszakítja a műveletet."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT-lemez inicializálása"
+    IDS_GPT_CONFIRM "Inicializálja a(z) %lu. lemezt, és formázza az új FAT32 EFI- és NTFS-partíciókat? A módosítások nem vonhatók vissza."
+    IDS_GPT_PREPARE_FAILED "Az automatikus GPT-előkészítés sikertelen (0x%08lx)."
+    IDS_GPT_SUMMARY "%lu. lemez - új GPT-elrendezés"
+END

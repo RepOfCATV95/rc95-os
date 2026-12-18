@@ -112,6 +112,8 @@ NtfsCleanupFile(PDEVICE_EXTENSION DeviceExt,
         }
 
         CcUninitializeCacheMap(FileObject, &Fcb->RFCB.FileSize, NULL);
+        if (!DeletePending && Fcb->OpenHandleCount == 0)
+            NtfsTryClearFullyBackedSparse(Fcb);
 
         /* Only once the cache map is gone. Freeing the record while a section still refers to
          * it faults Mm on the next page-in. */

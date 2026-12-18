@@ -1,8 +1,8 @@
 /*
- * PROJECT:     ReactOS Setup Library
+ * PROJECT:     CATV 95 Setup Library
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Bootloader support functions
- * COPYRIGHT:   ...
+ * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  *              Copyright 2017-2024 Hermès Bélusca-Maïto <hermes.belusca-maito@reactos.org>
  */
 
@@ -18,11 +18,12 @@
 #include "partlist.h"
 #include "bootcode.h"
 #include "fsutil.h"
+#include "rc95bcddevice.h"
 
 #include "setuplib.h"
-extern BOOLEAN IsUnattendedSetup; // HACK
 
 #include "bootsup.h"
+#include "utils/wimoperator.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -34,9 +35,8 @@ extern BOOLEAN IsUnattendedSetup; // HACK
  * bootsup.c can deal with MBR code (actually it'll have at some point
  * to share or give it to partlist.c, because when we'll support GPT disks,
  * things will change a bit).
- * And, bootsup.c can manage initializing / adding boot entries into NTLDR
- * and FREELDR, and installing the latter, and saving the old MBR / boot
- * sectors in files.
+ * The BIOS install path now updates an existing BCD store and installs
+ * RC95LDR/WINLOAD payloads; legacy NTLDR discovery remains separate.
  */
 
 /* FUNCTIONS ****************************************************************/
@@ -52,785 +52,374 @@ TrimTrailingPathSeparators_UStr(
     }
 }
 
-
-static VOID
-CreateFreeLoaderReactOSEntries(
-    IN PVOID BootStoreHandle,
-    IN PCWSTR ArcPath)
-{
-    UCHAR xxBootEntry[FIELD_OFFSET(BOOT_STORE_ENTRY, OsOptions) + sizeof(NTOS_OPTIONS)];
-    PBOOT_STORE_ENTRY BootEntry = (PBOOT_STORE_ENTRY)&xxBootEntry;
-    PNTOS_OPTIONS Options = (PNTOS_OPTIONS)&BootEntry->OsOptions;
-    BOOT_STORE_OPTIONS BootOptions;
-
-    BootEntry->Version = FreeLdr;
-    BootEntry->BootFilePath = NULL;
-
-    BootEntry->OsOptionsLength = sizeof(NTOS_OPTIONS);
-    RtlCopyMemory(Options->Signature,
-                  NTOS_OPTIONS_SIGNATURE,
-                  RTL_FIELD_SIZE(NTOS_OPTIONS, Signature));
-
-    Options->OsLoadPath = ArcPath;
-
-    /* RC95 */
-    // BootEntry->BootEntryKey = MAKESTRKEY(L"RC95");
-    BootEntry->FriendlyName = L"\"Republic of CATV 95\"";
-    Options->OsLoadOptions  = L"/FASTDETECT";
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(L"RC95"));
-
-    /* RC95_DEBUG */
-    // BootEntry->BootEntryKey = MAKESTRKEY(L"RC95_DEBUG");
-    BootEntry->FriendlyName = L"\"Republic of CATV 95 (Debug)\"";
-    Options->OsLoadOptions  = L"/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS";
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(L"RC95_DEBUG"));
-
-#ifdef _WINKD_
-    /* RC95_VBOXDEBUG */
-    // BootEntry->BootEntryKey = MAKESTRKEY(L"RC95_VBOXDEBUG");
-    BootEntry->FriendlyName = L"\"Republic of CATV 95 (VirtualBox-styled Debug)\"";
-    Options->OsLoadOptions  = L"/DEBUG /DEBUGPORT=VBOX /SOS";
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(L"RC95_VBOXDEBUG"));
-#endif
-#if DBG
-#ifndef _WINKD_
-    /* RC95_ROSKDDBG */
-    // BootEntry->BootEntryKey = MAKESTRKEY(L"RC95_ROSKDDBG");
-    BootEntry->FriendlyName = L"\"Republic of CATV 95 (Debug, Windows XP-style)\"";
-    Options->OsLoadOptions  = L"/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS /KDSERIAL";
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(L"RC95_ROSKDDBG"));
-#endif
-
-    /* RC95_SCREENDBG */
-    // BootEntry->BootEntryKey = MAKESTRKEY(L"RC95_SCREENDBG");
-    BootEntry->FriendlyName = L"\"Republic of CATV 95 (Screen debug)\"";
-#ifndef BT2_BOOT
-    Options->OsLoadOptions  = L"/DEBUG /DEBUGPORT=SCREEN /NOGUIBOOT /SOS";
-#else
-    Options->OsLoadOptions  = L"/DEBUG /DEBUGPORT=SCREEN /SOS";
-#endif
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(L"RC95_SCREENDBG"));
-
-    /* RC95_LOGDBG */
-    // BootEntry->BootEntryKey = MAKESTRKEY(L"RC95_LOGDBG");
-    BootEntry->FriendlyName = L"\"Republic of CATV 95 (Log file)\"";
-    Options->OsLoadOptions  = L"/DEBUG /DEBUGPORT=FILE /SOS";
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(L"RC95_LOGDBG"));
-
-    /* RC95_RAMDISK */
-    // BootEntry->BootEntryKey = MAKESTRKEY(L"RC95_RAMDISK");
-    BootEntry->FriendlyName = L"\"Republic of CATV 95 (RAM Disk)\"";
-    Options->OsLoadPath     = L"ramdisk(0)\\ReactOS";
-    Options->OsLoadOptions  = L"/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS /RDPATH=reactos.img /RDIMAGEOFFSET=32256";
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(L"RC95_RAMDISK"));
-
-    /* RC95_EMSMODE */
-    // BootEntry->BootEntryKey = MAKESTRKEY(L"RC95_EMSMODE");
-    BootEntry->FriendlyName = L"\"Republic of CATV 95 (Emergency Management Services)\"";
-    Options->OsLoadPath     = ArcPath;
-    Options->OsLoadOptions  = L"/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS /redirect=com2 /redirectbaudrate=115200";
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(L"RC95_EMSMODE"));
-#endif
-
-
-    /* DefaultOS=RC95 */
-#if DBG && !defined(_WINKD_)
-    if (IsUnattendedSetup)
-    {
-        BootOptions.NextBootEntryKey = MAKESTRKEY(L"RC95_ROSKDDBG");
-    }
-    else
-#endif
-    {
-#if DBG
-        BootOptions.NextBootEntryKey = MAKESTRKEY(L"RC95_DEBUG");
-#else
-        BootOptions.NextBootEntryKey = MAKESTRKEY(L"RC95");
-#endif
-    }
-
-#if DBG
-    if (IsUnattendedSetup)
-#endif
-    {
-        /* Timeout=0 for unattended or non debug */
-        BootOptions.Timeout = 0;
-    }
-#if DBG
-    else
-    {
-        /* Timeout=10 */
-        BootOptions.Timeout = 10;
-    }
-#endif
-
-    SetBootStoreOptions(BootStoreHandle, &BootOptions,
-                        BOOT_OPTIONS_TIMEOUT | BOOT_OPTIONS_NEXT_BOOTENTRY_KEY);
-}
-
-static NTSTATUS
-CreateFreeLoaderIniForReactOS(
-    IN PCWSTR IniPath,
-    IN PCWSTR ArcPath)
-{
-    NTSTATUS Status;
-    PVOID BootStoreHandle;
-
-    /* Initialize the INI file and create the common FreeLdr sections */
-    Status = OpenBootStore(&BootStoreHandle, IniPath, FreeLdr,
-                           BS_CreateAlways /* BS_OpenAlways */, BS_ReadWriteAccess);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    /* Add the ReactOS entries */
-    CreateFreeLoaderReactOSEntries(BootStoreHandle, ArcPath);
-
-    /* Close the INI file */
-    CloseBootStore(BootStoreHandle);
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-CreateFreeLoaderIniForReactOSAndBootSector(
-    IN PCWSTR IniPath,
-    IN PCWSTR ArcPath,
-    IN PCWSTR Section,
-    IN PCWSTR Description,
-    IN PCWSTR BootPath,
-    IN PCWSTR BootSector)
-{
-    NTSTATUS Status;
-    PVOID BootStoreHandle;
-    UCHAR xxBootEntry[FIELD_OFFSET(BOOT_STORE_ENTRY, OsOptions) + sizeof(BOOTSECTOR_OPTIONS)];
-    PBOOT_STORE_ENTRY BootEntry = (PBOOT_STORE_ENTRY)&xxBootEntry;
-    PBOOTSECTOR_OPTIONS Options = (PBOOTSECTOR_OPTIONS)&BootEntry->OsOptions;
-    WCHAR BootPathBuffer[MAX_PATH] = L"";
-
-    /* Since the BootPath given here is in NT format
-     * (not ARC), we need to hack-generate a mapping */
-    ULONG DiskNumber = 0, PartitionNumber = 0;
-    PCWSTR PathComponent = NULL;
-
-    /* From the NT path, compute the disk, partition and path components */
-    // NOTE: this function doesn't support stuff like \Device\FloppyX ...
-    if (NtPathToDiskPartComponents(BootPath, &DiskNumber, &PartitionNumber, &PathComponent))
-    {
-        DPRINT1("BootPath = '%S' points to disk #%d, partition #%d, path '%S'\n",
-               BootPath, DiskNumber, PartitionNumber, PathComponent);
-
-        /* HACK-build a possible ARC path:
-         * Hard disk path: multi(0)disk(0)rdisk(x)partition(y)[\path] */
-        RtlStringCchPrintfW(BootPathBuffer, _countof(BootPathBuffer),
-                            L"multi(0)disk(0)rdisk(%lu)partition(%lu)",
-                            DiskNumber, PartitionNumber);
-        if (PathComponent && *PathComponent &&
-            (PathComponent[0] != L'\\' || PathComponent[1]))
-        {
-            RtlStringCchCatW(BootPathBuffer, _countof(BootPathBuffer),
-                             PathComponent);
-        }
-    }
-    else
-    {
-        PCWSTR Path = BootPath;
-
-        if ((_wcsnicmp(Path, L"\\Device\\Floppy", 14) == 0) &&
-            (Path += 14) && iswdigit(*Path))
-        {
-            DiskNumber = wcstoul(Path, (PWSTR*)&PathComponent, 10);
-            if (PathComponent && *PathComponent && *PathComponent != L'\\')
-                PathComponent = NULL;
-
-            /* HACK-build a possible ARC path:
-             * Floppy disk path: multi(0)disk(0)fdisk(x)[\path] */
-            RtlStringCchPrintfW(BootPathBuffer, _countof(BootPathBuffer),
-                                L"multi(0)disk(0)fdisk(%lu)", DiskNumber);
-            if (PathComponent && *PathComponent &&
-                (PathComponent[0] != L'\\' || PathComponent[1]))
-            {
-                RtlStringCchCatW(BootPathBuffer, _countof(BootPathBuffer),
-                                 PathComponent);
-            }
-        }
-        else
-        {
-            /* HACK: Just keep the unresolved NT path and hope for the best... */
-
-            /* Remove any trailing backslash if needed */
-            UNICODE_STRING RootPartition;
-            RtlInitUnicodeString(&RootPartition, BootPath);
-            TrimTrailingPathSeparators_UStr(&RootPartition);
-
-            /* RootPartition is BootPath without counting any trailing
-             * path separator. Because of this, we need to copy the string
-             * in the buffer, instead of just using a pointer to it. */
-            RtlStringCchPrintfW(BootPathBuffer, _countof(BootPathBuffer),
-                                L"%wZ", &RootPartition);
-
-            DPRINT1("Unhandled NT path '%S'\n", BootPath);
-        }
-    }
-
-    /* Initialize the INI file and create the common FreeLdr sections */
-    Status = OpenBootStore(&BootStoreHandle, IniPath, FreeLdr,
-                           BS_CreateAlways /* BS_OpenAlways */, BS_ReadWriteAccess);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    /* Add the ReactOS entries */
-    CreateFreeLoaderReactOSEntries(BootStoreHandle, ArcPath);
-
-    BootEntry->Version = FreeLdr;
-    BootEntry->BootFilePath = NULL;
-
-    BootEntry->OsOptionsLength = sizeof(BOOTSECTOR_OPTIONS);
-    RtlCopyMemory(Options->Signature,
-                  BOOTSECTOR_OPTIONS_SIGNATURE,
-                  RTL_FIELD_SIZE(BOOTSECTOR_OPTIONS, Signature));
-
-    Options->BootPath = BootPathBuffer;
-    Options->FileName = BootSector;
-
-    // BootEntry->BootEntryKey = MAKESTRKEY(Section);
-    BootEntry->FriendlyName = Description;
-    AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(Section));
-
-    /* Close the INI file */
-    CloseBootStore(BootStoreHandle);
-    return STATUS_SUCCESS;
-}
-
-//
-// I think this function can be generalizable as:
-// "find the corresponding 'ReactOS' boot entry in this loader config file
-// (here abstraction comes there), and if none, add a new one".
-//
-
-typedef struct _ENUM_REACTOS_ENTRIES_DATA
-{
-    ULONG i;
-    BOOLEAN UseExistingEntry;
-    PCWSTR ArcPath;
-    WCHAR SectionName[80];
-    WCHAR OsName[80];
-} ENUM_REACTOS_ENTRIES_DATA, *PENUM_REACTOS_ENTRIES_DATA;
-
-// PENUM_BOOT_ENTRIES_ROUTINE
-static NTSTATUS
-NTAPI
-EnumerateReactOSEntries(
-    IN BOOT_STORE_TYPE Type,
-    IN PBOOT_STORE_ENTRY BootEntry,
-    IN PVOID Parameter OPTIONAL)
-{
-    NTSTATUS Status;
-    PENUM_REACTOS_ENTRIES_DATA Data = (PENUM_REACTOS_ENTRIES_DATA)Parameter;
-    PNTOS_OPTIONS Options = (PNTOS_OPTIONS)&BootEntry->OsOptions;
-    WCHAR SystemPath[MAX_PATH];
-
-    /* We have a boot entry */
-
-    /* Check for supported boot type "Windows2003" */
-    if (BootEntry->OsOptionsLength < sizeof(NTOS_OPTIONS) ||
-        RtlCompareMemory(&BootEntry->OsOptions /* Signature */,
-                         NTOS_OPTIONS_SIGNATURE,
-                         RTL_FIELD_SIZE(NTOS_OPTIONS, Signature)) !=
-                         RTL_FIELD_SIZE(NTOS_OPTIONS, Signature))
-    {
-        /* This is not a ReactOS entry */
-        // DPRINT("    An installation '%S' of unsupported type '%S'\n",
-               // BootEntry->FriendlyName, BootEntry->Version ? BootEntry->Version : L"n/a");
-        DPRINT("    An installation '%S' of unsupported type %lu\n",
-               BootEntry->FriendlyName, BootEntry->OsOptionsLength);
-        /* Continue the enumeration */
-        goto SkipThisEntry;
-    }
-
-    /* BootType is Windows2003, now check OsLoadPath */
-    if (!Options->OsLoadPath || !*Options->OsLoadPath)
-    {
-        /* Certainly not a ReactOS installation */
-        DPRINT1("    A Win2k3 install '%S' without an ARC path?!\n", BootEntry->FriendlyName);
-        /* Continue the enumeration */
-        goto SkipThisEntry;
-    }
-
-    if (_wcsicmp(Options->OsLoadPath, Data->ArcPath) != 0)
-    {
-        /* Not found, retry with a quoted path */
-        Status = RtlStringCchPrintfW(SystemPath, ARRAYSIZE(SystemPath), L"\"%s\"", Data->ArcPath);
-        if (!NT_SUCCESS(Status) || _wcsicmp(Options->OsLoadPath, SystemPath) != 0)
-        {
-            /*
-             * This entry is a ReactOS entry, but the SystemRoot
-             * does not match the one we are looking for.
-             */
-            /* Continue the enumeration */
-            goto SkipThisEntry;
-        }
-    }
-
-    DPRINT("    Found a candidate Win2k3 install '%S' with ARC path '%S'\n",
-           BootEntry->FriendlyName, Options->OsLoadPath);
-    // DPRINT("    Found a Win2k3 install '%S' with ARC path '%S'\n",
-           // BootEntry->FriendlyName, Options->OsLoadPath);
-
-    DPRINT("EnumerateReactOSEntries: OsLoadPath: '%S'\n", Options->OsLoadPath);
-
-    Data->UseExistingEntry = TRUE;
-    RtlStringCchCopyW(Data->OsName, ARRAYSIZE(Data->OsName), BootEntry->FriendlyName);
-
-    /* We have found our entry, stop the enumeration now! */
-    return STATUS_NO_MORE_ENTRIES;
-
-SkipThisEntry:
-    Data->UseExistingEntry = FALSE;
-    if (Type == FreeLdr && wcscmp(Data->SectionName, (PWSTR)BootEntry->BootEntryKey)== 0)
-    {
-        RtlStringCchPrintfW(Data->SectionName, ARRAYSIZE(Data->SectionName),
-                            L"RC95_%lu", Data->i);
-        RtlStringCchPrintfW(Data->OsName, ARRAYSIZE(Data->OsName),
-                            L"\"Republic of CATV 95 %lu\"", Data->i);
-        Data->i++;
-    }
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-UpdateFreeLoaderIni(
-    IN PCWSTR IniPath,
-    IN PCWSTR ArcPath)
-{
-    NTSTATUS Status;
-    PVOID BootStoreHandle;
-    ENUM_REACTOS_ENTRIES_DATA Data;
-    UCHAR xxBootEntry[FIELD_OFFSET(BOOT_STORE_ENTRY, OsOptions) + sizeof(NTOS_OPTIONS)];
-    PBOOT_STORE_ENTRY BootEntry = (PBOOT_STORE_ENTRY)&xxBootEntry;
-    PNTOS_OPTIONS Options = (PNTOS_OPTIONS)&BootEntry->OsOptions;
-
-    /* Open the INI file */
-    Status = OpenBootStore(&BootStoreHandle, IniPath, FreeLdr,
-                           BS_OpenExisting /* BS_OpenAlways */, BS_ReadWriteAccess);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    /* Find an existing usable or an unused section name */
-    Data.UseExistingEntry = TRUE;
-    Data.i = 1;
-    Data.ArcPath = ArcPath;
-    RtlStringCchCopyW(Data.SectionName, ARRAYSIZE(Data.SectionName), L"RC95");
-    RtlStringCchCopyW(Data.OsName, ARRAYSIZE(Data.OsName), L"\"Republic of CATV 95\"");
-
-    //
-    // FIXME: We temporarily use EnumerateBootStoreEntries, until
-    // both QueryBootStoreEntry and ModifyBootStoreEntry get implemented.
-    //
-    Status = EnumerateBootStoreEntries(BootStoreHandle, EnumerateReactOSEntries, &Data);
-
-    /* Create a new "ReactOS" entry if there is none already existing that suits us */
-    if (!Data.UseExistingEntry)
-    {
-        // RtlStringCchPrintfW(Data.SectionName, ARRAYSIZE(Data.SectionName), L"RC95_%lu", Data.i);
-        // RtlStringCchPrintfW(Data.OsName, ARRAYSIZE(Data.OsName), L"\"Republic of CATV 95 %lu\"", Data.i);
-
-        BootEntry->Version = FreeLdr;
-        BootEntry->BootFilePath = NULL;
-
-        BootEntry->OsOptionsLength = sizeof(NTOS_OPTIONS);
-        RtlCopyMemory(Options->Signature,
-                      NTOS_OPTIONS_SIGNATURE,
-                      RTL_FIELD_SIZE(NTOS_OPTIONS, Signature));
-
-        Options->OsLoadPath = ArcPath;
-
-        // BootEntry->BootEntryKey = MAKESTRKEY(Data.SectionName);
-        BootEntry->FriendlyName = Data.OsName;
-        Options->OsLoadOptions  = NULL; // L"";
-        AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(Data.SectionName));
-    }
-
-    /* Close the INI file */
-    CloseBootStore(BootStoreHandle);
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-UpdateBootIni(
-    IN PCWSTR IniPath,
-    IN PCWSTR EntryName,    // ~= ArcPath
-    IN PCWSTR EntryValue)
-{
-    NTSTATUS Status;
-    PVOID BootStoreHandle;
-    ENUM_REACTOS_ENTRIES_DATA Data;
-
-    // NOTE: Technically it would be "BootSector"...
-    UCHAR xxBootEntry[FIELD_OFFSET(BOOT_STORE_ENTRY, OsOptions) + sizeof(NTOS_OPTIONS)];
-    PBOOT_STORE_ENTRY BootEntry = (PBOOT_STORE_ENTRY)&xxBootEntry;
-    PNTOS_OPTIONS Options = (PNTOS_OPTIONS)&BootEntry->OsOptions;
-
-    /* Open the INI file */
-    Status = OpenBootStore(&BootStoreHandle, IniPath, NtLdr,
-                           BS_OpenExisting /* BS_OpenAlways */, BS_ReadWriteAccess);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    /* Find an existing usable or an unused section name */
-    Data.UseExistingEntry = TRUE;
-    // Data.i = 1;
-    Data.ArcPath = EntryName;
-    // RtlStringCchCopyW(Data.SectionName, ARRAYSIZE(Data.SectionName), L"RC95");
-    RtlStringCchCopyW(Data.OsName, ARRAYSIZE(Data.OsName), L"\"Republic of CATV 95\"");
-
-    //
-    // FIXME: We temporarily use EnumerateBootStoreEntries, until
-    // both QueryBootStoreEntry and ModifyBootStoreEntry get implemented.
-    //
-    Status = EnumerateBootStoreEntries(BootStoreHandle, EnumerateReactOSEntries, &Data);
-
-    /* If either the key was not found, or contains something else, add a new one */
-    if (!Data.UseExistingEntry /* ||
-        ( (Status == STATUS_NO_MORE_ENTRIES) && wcscmp(Data.OsName, EntryValue) ) */)
-    {
-        BootEntry->Version = NtLdr;
-        BootEntry->BootFilePath = NULL;
-
-        BootEntry->OsOptionsLength = sizeof(NTOS_OPTIONS);
-        RtlCopyMemory(Options->Signature,
-                      NTOS_OPTIONS_SIGNATURE,
-                      RTL_FIELD_SIZE(NTOS_OPTIONS, Signature));
-
-        Options->OsLoadPath = EntryName;
-
-        // BootEntry->BootEntryKey = MAKESTRKEY(Data.SectionName);
-        // BootEntry->FriendlyName = Data.OsName;
-        BootEntry->FriendlyName = EntryValue;
-        Options->OsLoadOptions  = NULL; // L"";
-        AddBootStoreEntry(BootStoreHandle, BootEntry, MAKESTRKEY(0 /*Data.SectionName*/));
-    }
-
-    /* Close the INI file */
-    CloseBootStore(BootStoreHandle);
-    return STATUS_SUCCESS; // Status;
-}
-
-
-static
-BOOLEAN
+static BOOLEAN
 IsThereAValidBootSector(
-    IN PCWSTR RootPath)
+    _In_ PCWSTR DevicePath)
 {
-    /*
-     * We first demand that the bootsector has a valid signature at its end.
-     * We then check the first 3 bytes (as a ULONG) of the bootsector for a
-     * potential "valid" instruction (the BIOS starts execution of the bootsector
-     * at its beginning). Currently this criterium is that this ULONG must be
-     * non-zero. If both these tests pass, then the bootsector is valid; otherwise
-     * it is invalid and certainly needs to be overwritten.
-     */
-
-    BOOLEAN IsValid = FALSE;
     NTSTATUS Status;
-    UNICODE_STRING RootPartition;
-    BOOTCODE BootSector = {0};
+    IO_STATUS_BLOCK IoStatusBlock;
+    LARGE_INTEGER FileOffset;
+    HANDLE DeviceHandle;
+    UCHAR BootSector[SECTORSIZE];
+    UNICODE_STRING DeviceName;
 
-    /* Allocate and read the root partition bootsector.
-     * Remove any trailing backslash if needed. */
-    RtlInitUnicodeString(&RootPartition, RootPath);
-    TrimTrailingPathSeparators_UStr(&RootPartition);
-    Status = ReadBootCodeFromFile(&BootSector, &RootPartition, SECTORSIZE);
+    RtlInitUnicodeString(&DeviceName, DevicePath);
+    Status = pOpenDeviceEx_UStr(&DeviceName, &DeviceHandle,
+                                GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
     if (!NT_SUCCESS(Status))
         return FALSE;
 
-    /* Check for the existence of the bootsector signature */
-    IsValid = (*(PUSHORT)((PUCHAR)BootSector.BootCode + 0x1FE) == 0xAA55);
-    if (IsValid)
-    {
-        /* Check for the first instruction encoded on three bytes */
-        IsValid = (((*(PULONG)BootSector.BootCode) & 0x00FFFFFF) != 0x00000000);
-    }
-
-    /* Free the bootsector and return */
-    FreeBootCode(&BootSector);
-    return IsValid;
+    FileOffset.QuadPart = 0;
+    Status = NtReadFile(DeviceHandle, NULL, NULL, NULL, &IoStatusBlock,
+                        BootSector, sizeof(BootSector), &FileOffset, NULL);
+    NtClose(DeviceHandle);
+    return NT_SUCCESS(Status) &&
+           IoStatusBlock.Information == sizeof(BootSector) &&
+           BootSector[510] == 0x55 && BootSector[511] == 0xAA;
 }
 
-static
-NTSTATUS
+static NTSTATUS
 SaveBootSector(
-    IN PCWSTR RootPath,
-    IN PCWSTR DstPath,
-    IN ULONG Length)
+    _In_ PCWSTR DevicePath,
+    _In_ PCWSTR FilePath,
+    _In_ ULONG Length)
 {
     NTSTATUS Status;
-    UNICODE_STRING Name;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    IO_STATUS_BLOCK IoStatusBlock;
-    HANDLE FileHandle;
-    // LARGE_INTEGER FileOffset;
-    BOOTCODE BootSector = {0};
-
-    /* Allocate and read the root partition bootsector.
-     * Remove any trailing backslash if needed. */
-    RtlInitUnicodeString(&Name, RootPath);
-    TrimTrailingPathSeparators_UStr(&Name);
-    Status = ReadBootCodeFromFile(&BootSector, &Name, Length);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    /* Write the bootsector to DstPath */
-    RtlInitUnicodeString(&Name, DstPath);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &Name,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-
-    Status = NtCreateFile(&FileHandle,
-                          GENERIC_WRITE | SYNCHRONIZE,
-                          &ObjectAttributes,
-                          &IoStatusBlock,
-                          NULL,
-                          FILE_ATTRIBUTE_NORMAL,
-                          0,
-                          FILE_SUPERSEDE,
-                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_SEQUENTIAL_ONLY,
-                          NULL,
-                          0);
-    if (!NT_SUCCESS(Status))
-    {
-        FreeBootCode(&BootSector);
-        return Status;
-    }
-
-    Status = NtWriteFile(FileHandle,
-                         NULL,
-                         NULL,
-                         NULL,
-                         &IoStatusBlock,
-                         BootSector.BootCode,
-                         BootSector.Length,
-                         NULL,
-                         NULL);
-    NtClose(FileHandle);
-
-    /* Free the bootsector and return */
-    FreeBootCode(&BootSector);
-    return Status;
-}
-
-
-static
-NTSTATUS
-InstallBootCodeToDisk(
-    IN PCWSTR SrcPath,
-    IN PCWSTR RootPath,
-    IN PFS_INSTALL_BOOTCODE InstallBootCode)
-{
-    NTSTATUS Status, LockStatus;
-    UNICODE_STRING Name;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    IO_STATUS_BLOCK IoStatusBlock;
-    HANDLE PartitionHandle;
-
-    /*
-     * Open the root partition from which the bootcode (MBR, VBR) parameters
-     * will be obtained; this is also where we will write the updated bootcode.
-     * Remove any trailing backslash if needed.
-     */
-    RtlInitUnicodeString(&Name, RootPath);
-    TrimTrailingPathSeparators_UStr(&Name);
-
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &Name,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-
-    Status = NtOpenFile(&PartitionHandle,
-                        GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-                        &ObjectAttributes,
-                        &IoStatusBlock,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        FILE_SYNCHRONOUS_IO_NONALERT /* | FILE_SEQUENTIAL_ONLY */);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    /* Lock the volume */
-    LockStatus = NtFsControlFile(PartitionHandle, NULL, NULL, NULL, &IoStatusBlock, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
-    if (!NT_SUCCESS(LockStatus))
-    {
-        DPRINT1("Unable to lock the volume before installing boot code. Status 0x%08x. Expect problems.\n", LockStatus);
-    }
-
-    /* Install the bootcode (MBR, VBR) */
-    Status = InstallBootCode(SrcPath, PartitionHandle, PartitionHandle);
-
-    /* dismount & Unlock the volume */
-    if (NT_SUCCESS(LockStatus))
-    {
-        LockStatus = NtFsControlFile(PartitionHandle, NULL, NULL, NULL, &IoStatusBlock, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0);
-        if (!NT_SUCCESS(LockStatus))
-        {
-            DPRINT1("Unable to dismount the volume after installing boot code. Status 0x%08x. Expect problems.\n", LockStatus);
-        }
-
-        LockStatus = NtFsControlFile(PartitionHandle, NULL, NULL, NULL, &IoStatusBlock, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0);
-        if (!NT_SUCCESS(LockStatus))
-        {
-            DPRINT1("Unable to unlock the volume after installing boot code. Status 0x%08x. Expect problems.\n", LockStatus);
-        }
-    }
-
-    /* Close the partition */
-    NtClose(PartitionHandle);
-
-    return Status;
-}
-
-static
-NTSTATUS
-InstallBootCodeToFile(
-    IN PCWSTR SrcPath,
-    IN PCWSTR DstPath,
-    IN PCWSTR RootPath,
-    IN PFS_INSTALL_BOOTCODE InstallBootCode)
-{
-    NTSTATUS Status;
-    UNICODE_STRING Name;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    IO_STATUS_BLOCK IoStatusBlock;
-    HANDLE PartitionHandle, FileHandle;
-
-    /*
-     * Open the root partition from which the bootcode (MBR, VBR)
-     * parameters will be obtained.
-     *
-     * FIXME? It might be possible that we need to also open it for writing
-     * access in case we really need to still write the second portion of
-     * the boot sector ????
-     *
-     * Remove any trailing backslash if needed.
-     */
-    RtlInitUnicodeString(&Name, RootPath);
-    TrimTrailingPathSeparators_UStr(&Name);
-
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &Name,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-
-    Status = NtOpenFile(&PartitionHandle,
-                        GENERIC_READ | SYNCHRONIZE,
-                        &ObjectAttributes,
-                        &IoStatusBlock,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        FILE_SYNCHRONOUS_IO_NONALERT /* | FILE_SEQUENTIAL_ONLY */);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    /* Open or create the file where the new bootsector will be saved */
-    RtlInitUnicodeString(&Name, DstPath);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &Name,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-
-    Status = NtCreateFile(&FileHandle,
-                          GENERIC_WRITE | SYNCHRONIZE,
-                          &ObjectAttributes,
-                          &IoStatusBlock,
-                          NULL,
-                          FILE_ATTRIBUTE_NORMAL,
-                          0,
-                          FILE_SUPERSEDE, // FILE_OVERWRITE_IF
-                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_SEQUENTIAL_ONLY,
-                          NULL,
-                          0);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtCreateFile() failed (Status %lx)\n", Status);
-        NtClose(PartitionHandle);
-        return Status;
-    }
-
-    /* Install the bootcode (MBR, VBR) */
-    Status = InstallBootCode(SrcPath, FileHandle, PartitionHandle);
-
-    /* Close the file and the partition */
-    NtClose(FileHandle);
-    NtClose(PartitionHandle);
-
-    return Status;
-}
-
-
-static
-NTSTATUS
-InstallMbrBootCode(
-    IN PCWSTR SrcPath,      // MBR source file (on the installation medium)
-    IN HANDLE DstPath,      // Where to save the bootsector built from the source + disk information
-    IN HANDLE DiskHandle)   // Disk holding the (old) MBR information
-{
-    NTSTATUS Status;
-    UNICODE_STRING Name;
     IO_STATUS_BLOCK IoStatusBlock;
     LARGE_INTEGER FileOffset;
-    BOOTCODE OrigBootSector = {0};
-    BOOTCODE NewBootSector  = {0};
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    UNICODE_STRING DeviceName, FileName;
+    HANDLE DeviceHandle = NULL, FileHandle = NULL;
+    PVOID Buffer = NULL;
 
-C_ASSERT(sizeof(PARTITION_SECTOR) == SECTORSIZE);
+    if (Length == 0 || (Length % SECTORSIZE) != 0)
+        return STATUS_INVALID_PARAMETER;
 
-    /* Allocate and read the current original MBR bootsector */
-    Status = ReadBootCodeByHandle(&OrigBootSector,
-                                  DiskHandle,
-                                  sizeof(PARTITION_SECTOR));
+    Buffer = RtlAllocateHeap(ProcessHeap, 0, Length);
+    if (!Buffer)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlInitUnicodeString(&DeviceName, DevicePath);
+    Status = pOpenDeviceEx_UStr(&DeviceName, &DeviceHandle,
+                                GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    FileOffset.QuadPart = 0;
+    Status = NtReadFile(DeviceHandle, NULL, NULL, NULL, &IoStatusBlock,
+                        Buffer, Length, &FileOffset, NULL);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+    if (IoStatusBlock.Information != Length)
+    {
+        Status = STATUS_END_OF_FILE;
+        goto Cleanup;
+    }
+
+    RtlInitUnicodeString(&FileName, FilePath);
+    InitializeObjectAttributes(&ObjectAttributes, &FileName,
+                               OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtCreateFile(&FileHandle,
+                          GENERIC_WRITE | SYNCHRONIZE,
+                          &ObjectAttributes,
+                          &IoStatusBlock,
+                          NULL,
+                          FILE_ATTRIBUTE_NORMAL,
+                          0,
+                          FILE_OVERWRITE_IF,
+                          FILE_SYNCHRONOUS_IO_NONALERT,
+                          NULL,
+                          0);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    FileOffset.QuadPart = 0;
+    Status = NtWriteFile(FileHandle, NULL, NULL, NULL, &IoStatusBlock,
+                         Buffer, Length, &FileOffset, NULL);
+    if (NT_SUCCESS(Status) && IoStatusBlock.Information != Length)
+        Status = STATUS_DISK_FULL;
+
+Cleanup:
+    if (FileHandle)
+        NtClose(FileHandle);
+    if (DeviceHandle)
+        NtClose(DeviceHandle);
+    if (Buffer)
+        RtlFreeHeap(ProcessHeap, 0, Buffer);
+    return Status;
+}
+
+static NTSTATUS
+InstallBootCodeToDisk(
+    _In_ PCWSTR SourcePath,
+    _In_ PCWSTR DestinationDevicePath,
+    _In_ PFS_INSTALL_BOOTCODE InstallCallback)
+{
+    NTSTATUS Status;
+    HANDLE DeviceHandle;
+    UNICODE_STRING DeviceName;
+
+    RtlInitUnicodeString(&DeviceName, DestinationDevicePath);
+    Status = pOpenDeviceEx_UStr(&DeviceName, &DeviceHandle,
+                                GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE);
     if (!NT_SUCCESS(Status))
         return Status;
 
-    /* Allocate and read the new bootsector from SrcPath */
-    RtlInitUnicodeString(&Name, SrcPath);
-    Status = ReadBootCodeFromFile(&NewBootSector,
-                                  &Name,
-                                  sizeof(PARTITION_SECTOR));
+    Status = InstallCallback(SourcePath, DeviceHandle, DeviceHandle);
+    NtClose(DeviceHandle);
+    return Status;
+}
+
+static NTSTATUS
+InstallRegularMbrBootCode(
+    _In_ PCWSTR SourcePath,
+    _In_ HANDLE DiskHandle,
+    _In_ HANDLE RootPartition)
+{
+    NTSTATUS Status;
+    IO_STATUS_BLOCK IoStatusBlock;
+    LARGE_INTEGER FileOffset;
+    UNICODE_STRING SourceName;
+    BOOTCODE OriginalMbr = {0};
+    BOOTCODE NewMbr = {0};
+
+    UNREFERENCED_PARAMETER(RootPartition);
+
+    Status = ReadBootCodeByHandle(&OriginalMbr, DiskHandle, SECTORSIZE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    RtlInitUnicodeString(&SourceName, SourcePath);
+    Status = ReadBootCodeFromFile(&NewMbr, &SourceName, SECTORSIZE);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    RtlCopyMemory((PUCHAR)NewMbr.BootCode + 0x1B8,
+                  (PUCHAR)OriginalMbr.BootCode + 0x1B8,
+                  SECTORSIZE - 0x1B8);
+    FileOffset.QuadPart = 0;
+    Status = NtWriteFile(DiskHandle, NULL, NULL, NULL, &IoStatusBlock,
+                         NewMbr.BootCode, NewMbr.Length,
+                         &FileOffset, NULL);
+    if (NT_SUCCESS(Status) && IoStatusBlock.Information != NewMbr.Length)
+        Status = STATUS_DISK_FULL;
+
+Cleanup:
+    FreeBootCode(&NewMbr);
+    FreeBootCode(&OriginalMbr);
+    return Status;
+}
+
+
+static
+NTSTATUS
+InstallVeneerImageInMbrGap(
+    _In_ PCUNICODE_STRING SourceRootPath,
+    _In_ PCWSTR DestinationDevicePathBuffer)
+{
+    NTSTATUS Status;
+    IO_STATUS_BLOCK IoStatusBlock;
+    LARGE_INTEGER FileOffset;
+    WCHAR SourcePath[MAX_PATH];
+    UNICODE_STRING DeviceName;
+    HANDLE DiskHandle = NULL;
+    PDRIVE_LAYOUT_INFORMATION_EX DriveLayout = NULL;
+    ULONG LayoutSize = 64u * 1024u;
+    ULONG PartitionIndex;
+    ULONGLONG FirstPartitionOffset = ~(ULONGLONG)0;
+    UCHAR ExistingSector[SECTORSIZE];
+    BOOTCODE VeneerImage = {0};
+    static const UCHAR ZeroSector[SECTORSIZE] = {0};
+    USHORT EntryOffset;
+    UNICODE_STRING SourceName;
+    SIZE_T PartitionArrayBytes;
+
+    CombinePaths(SourcePath, ARRAYSIZE(SourcePath), 2,
+                 SourceRootPath->Buffer, L"\\loader\\veneer.exe");
+    RtlInitUnicodeString(&SourceName, SourcePath);
+    RtlInitUnicodeString(&DeviceName, DestinationDevicePathBuffer);
+
+    Status = ReadBootCodeFromFile(&VeneerImage, &SourceName, SECTORSIZE);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+    if (VeneerImage.Length != SECTORSIZE ||
+        *(PULONG)VeneerImage.BootCode != 0x31524E56)
+    {
+        Status = STATUS_INVALID_IMAGE_FORMAT;
+        goto Cleanup;
+    }
+
+    EntryOffset = *(PUSHORT)((PUCHAR)VeneerImage.BootCode + sizeof(ULONG));
+    if (EntryOffset < sizeof(ULONG) + sizeof(USHORT) ||
+        EntryOffset >= VeneerImage.Length)
+    {
+        Status = STATUS_INVALID_IMAGE_FORMAT;
+        goto Cleanup;
+    }
+
+    Status = pOpenDeviceEx_UStr(&DeviceName, &DiskHandle,
+                                GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    DriveLayout = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY, LayoutSize);
+    if (!DriveLayout)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Cleanup;
+    }
+
+    Status = NtDeviceIoControlFile(DiskHandle,
+                                  NULL, NULL, NULL,
+                                  &IoStatusBlock,
+                                  IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                                  NULL, 0,
+                                  DriveLayout, LayoutSize);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    if (DriveLayout->PartitionStyle != PARTITION_STYLE_MBR)
+    {
+        Status = STATUS_NOT_SUPPORTED;
+        goto Cleanup;
+    }
+
+    if (IoStatusBlock.Information <
+        FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry))
+    {
+        Status = STATUS_INFO_LENGTH_MISMATCH;
+        goto Cleanup;
+    }
+
+    PartitionArrayBytes = IoStatusBlock.Information -
+        FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    if (DriveLayout->PartitionCount >
+        PartitionArrayBytes / sizeof(PARTITION_INFORMATION_EX))
+    {
+        Status = STATUS_INFO_LENGTH_MISMATCH;
+        goto Cleanup;
+    }
+
+    for (PartitionIndex = 0;
+         PartitionIndex < DriveLayout->PartitionCount;
+         ++PartitionIndex)
+    {
+        const PARTITION_INFORMATION_EX *Partition =
+            &DriveLayout->PartitionEntry[PartitionIndex];
+
+        if (Partition->StartingOffset.QuadPart < 0)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Cleanup;
+        }
+        if (Partition->PartitionLength.QuadPart > 0 &&
+            (ULONGLONG)Partition->StartingOffset.QuadPart < FirstPartitionOffset)
+        {
+            FirstPartitionOffset = (ULONGLONG)Partition->StartingOffset.QuadPart;
+        }
+    }
+
+    /* Sector 1 is reserved for the one-sector VNR1 image. */
+    if (FirstPartitionOffset == ~(ULONGLONG)0)
+    {
+        Status = STATUS_NOT_FOUND;
+        goto Cleanup;
+    }
+    if (FirstPartitionOffset < 2ull * SECTORSIZE)
+    {
+        Status = STATUS_DISK_FULL;
+        goto Cleanup;
+    }
+
+    FileOffset.QuadPart = SECTORSIZE;
+    Status = NtReadFile(DiskHandle, NULL, NULL, NULL, &IoStatusBlock,
+                        ExistingSector, sizeof(ExistingSector),
+                        &FileOffset, NULL);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+    if (IoStatusBlock.Information != sizeof(ExistingSector))
+    {
+        Status = STATUS_END_OF_FILE;
+        goto Cleanup;
+    }
+
+    if (RtlCompareMemory(ExistingSector, VeneerImage.BootCode,
+                        sizeof(ExistingSector)) != sizeof(ExistingSector))
+    {
+        if (RtlCompareMemory(ExistingSector, ZeroSector,
+                             sizeof(ExistingSector)) != sizeof(ExistingSector))
+        {
+            DPRINT1("Refusing to overwrite occupied MBR gap sector 1\n");
+            Status = STATUS_ACCESS_DENIED;
+            goto Cleanup;
+        }
+
+        FileOffset.QuadPart = SECTORSIZE;
+        Status = NtWriteFile(DiskHandle, NULL, NULL, NULL, &IoStatusBlock,
+                             VeneerImage.BootCode, VeneerImage.Length,
+                             &FileOffset, NULL);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+        if (IoStatusBlock.Information != VeneerImage.Length)
+            Status = STATUS_DISK_FULL;
+    }
+
+Cleanup:
+    if (DriveLayout)
+        RtlFreeHeap(ProcessHeap, 0, DriveLayout);
+    if (DiskHandle)
+        NtClose(DiskHandle);
+    FreeBootCode(&VeneerImage);
+    return Status;
+}
+
+static
+NTSTATUS
+InstallVeneerMbrBootCode(
+    _In_ PCWSTR SrcPath,
+    _In_ HANDLE DstPath,
+    _In_ HANDLE RootPartition)
+{
+    NTSTATUS Status;
+    IO_STATUS_BLOCK IoStatusBlock;
+    LARGE_INTEGER FileOffset;
+    UNICODE_STRING SourceName;
+    BOOTCODE OriginalMbr = {0};
+    BOOTCODE NewMbr = {0};
+
+    UNREFERENCED_PARAMETER(RootPartition);
+
+    Status = ReadBootCodeByHandle(&OriginalMbr, DstPath, SECTORSIZE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    RtlInitUnicodeString(&SourceName, SrcPath);
+    Status = ReadBootCodeFromFile(&NewMbr, &SourceName, SECTORSIZE);
     if (!NT_SUCCESS(Status))
     {
-        FreeBootCode(&OrigBootSector);
+        FreeBootCode(&OriginalMbr);
         return Status;
     }
 
-    /*
-     * Copy the disk signature, the reserved fields and
-     * the partition table from the old MBR to the new one.
-     */
-    RtlCopyMemory(&((PPARTITION_SECTOR)NewBootSector.BootCode)->Signature,
-                  &((PPARTITION_SECTOR)OrigBootSector.BootCode)->Signature,
-                  sizeof(PARTITION_SECTOR) -
-                  FIELD_OFFSET(PARTITION_SECTOR, Signature)
-                  /* Length of partition table */);
+    /* Preserve the disk signature, reserved word, partition table and marker. */
+    RtlCopyMemory((PUCHAR)NewMbr.BootCode + 0x1B8,
+                  (PUCHAR)OriginalMbr.BootCode + 0x1B8,
+                  SECTORSIZE - 0x1B8);
+    *(PULONG)((PUCHAR)NewMbr.BootCode + 0x1B0) = 1;
+    *(PUSHORT)((PUCHAR)NewMbr.BootCode + 0x1B4) = 1;
+    *(PUSHORT)((PUCHAR)NewMbr.BootCode + 0x1B6) = 0;
 
-    /* Free the original bootsector */
-    FreeBootCode(&OrigBootSector);
+    FileOffset.QuadPart = 0;
+    Status = NtWriteFile(DstPath, NULL, NULL, NULL, &IoStatusBlock,
+                         NewMbr.BootCode, NewMbr.Length,
+                         &FileOffset, NULL);
+    if (NT_SUCCESS(Status) && IoStatusBlock.Information != NewMbr.Length)
+        Status = STATUS_DISK_FULL;
 
-    /* Write the new bootsector to DstPath */
-    FileOffset.QuadPart = 0ULL;
-    Status = NtWriteFile(DstPath,
-                         NULL,
-                         NULL,
-                         NULL,
-                         &IoStatusBlock,
-                         NewBootSector.BootCode,
-                         NewBootSector.Length,
-                         &FileOffset,
-                         NULL);
-
-    /* Free the new bootsector */
-    FreeBootCode(&NewBootSector);
-
+    FreeBootCode(&NewMbr);
+    FreeBootCode(&OriginalMbr);
     return Status;
 }
 
@@ -839,11 +428,14 @@ NTSTATUS
 InstallMbrBootCodeToDisk(
     _In_ PCUNICODE_STRING SystemRootPath,
     _In_ PCUNICODE_STRING SourceRootPath,
-    _In_ PCWSTR DestinationDevicePathBuffer)
+    _In_ PCWSTR DestinationDevicePathBuffer,
+    _In_ PCWSTR FileSystemName)
 {
     NTSTATUS Status;
     WCHAR SourceMbrPathBuffer[MAX_PATH];
     WCHAR DstPath[MAX_PATH];
+    PFS_INSTALL_BOOTCODE InstallMbrCallback = InstallRegularMbrBootCode;
+    BOOLEAN IsBtrfs = (_wcsicmp(FileSystemName, L"BTRFS") == 0);
 
 #if 0
     /*
@@ -858,8 +450,22 @@ InstallMbrBootCodeToDisk(
                         DiskNumber);
 #endif
 
-    CombinePaths(SourceMbrPathBuffer, ARRAYSIZE(SourceMbrPathBuffer), 2,
-                 SourceRootPath->Buffer, L"\\loader\\dosmbr.bin");
+    if (IsBtrfs)
+    {
+        Status = InstallVeneerImageInMbrGap(SourceRootPath,
+                                            DestinationDevicePathBuffer);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        CombinePaths(SourceMbrPathBuffer, ARRAYSIZE(SourceMbrPathBuffer), 2,
+                     SourceRootPath->Buffer, L"\\loader\\veneer_mbr.bin");
+        InstallMbrCallback = InstallVeneerMbrBootCode;
+    }
+    else
+    {
+        CombinePaths(SourceMbrPathBuffer, ARRAYSIZE(SourceMbrPathBuffer), 2,
+                     SourceRootPath->Buffer, L"\\loader\\regular_mbr.bin");
+    }
 
     if (IsThereAValidBootSector(DestinationDevicePathBuffer))
     {
@@ -882,16 +488,17 @@ InstallMbrBootCodeToDisk(
     /* Install the MBR */
     return InstallBootCodeToDisk(SourceMbrPathBuffer,
                                  DestinationDevicePathBuffer,
-                                 InstallMbrBootCode);
+                                 InstallMbrCallback);
 }
 
 static
 NTSTATUS
 InstallBootloaderFiles(
     _In_ PCUNICODE_STRING SystemRootPath,
-    _In_ PCUNICODE_STRING SourceRootPath)
+    _In_ PCUNICODE_STRING SourceRootPath,
+    _In_opt_ PCUNICODE_STRING OsPath)
 {
-    /* Set the SYSTEM, HIDDEN and READONLY attributes to the FreeLoader files */
+    /* Set the SYSTEM, HIDDEN and READONLY attributes on the boot loader files. */
     static const ULONG ProtectAttribs =
         (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY);
 
@@ -899,37 +506,508 @@ InstallBootloaderFiles(
     WCHAR SrcPath[MAX_PATH];
     WCHAR DstPath[MAX_PATH];
 
-    /* Copy FreeLoader to the system partition, always overwriting the older version */
-    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\freeldr.sys");
-    CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, L"freeldr.sys");
+    /* The extracted OS owns the reusable PCAT payload. WINLOAD itself is
+     * already deployed to the OS system32, not the system partition. */
+    if (OsPath && !DoesFileExist_2(OsPath->Buffer, L"system32\\winload.exe"))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    Status = CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
+                          OsPath ? OsPath->Buffer : SourceRootPath->Buffer,
+                          OsPath ? L"Boot\\PCAT\\rc95ldr.sys" : L"loader\\rc95ldr.sys");
+    if (!NT_SUCCESS(Status)) return Status;
+    CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, L"rc95ldr.sys");
 
     DPRINT("Copy: %S ==> %S\n", SrcPath, DstPath);
     Status = SetupCopyFile(SrcPath, DstPath, FALSE);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("SetupCopyFile() failed (Status 0x%08lx)\n", Status);
+        DPRINT1("SetupCopyFile(rc95ldr.sys) failed (Status 0x%08lx)\n", Status);
         return Status;
     }
-
-    /* Protect freeldr.sys (this is optional, so any potential errors are ignored) */
     SetupSetFileAttributes(DstPath, ProtectAttribs);
 
-    /* Copy rosload to the system partition, always overwriting the older version */
-    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\rosload.exe");
-    CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, L"rosload.exe");
+    if (OsPath) return STATUS_SUCCESS;
+
+    /* Legacy removable-media caller. */
+    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\winload.exe");
+    CombinePaths(DstPath, ARRAYSIZE(DstPath), 3, SystemRootPath->Buffer, L"system32", L"winload.exe");
 
     DPRINT("Copy: %S ==> %S\n", SrcPath, DstPath);
     Status = SetupCopyFile(SrcPath, DstPath, FALSE);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("SetupCopyFile() failed (Status 0x%08lx)\n", Status);
+        DPRINT1("SetupCopyFile(system32\\winload.exe) failed (Status 0x%08lx)\n", Status);
         return Status;
     }
-
-    /* Protect rosload.exe (this is optional, so any potential errors are ignored) */
     SetupSetFileAttributes(DstPath, ProtectAttribs);
 
     return STATUS_SUCCESS;
+}
+
+/* Copy an extracted boot asset (or legacy media file) to its firmware-visible
+ * destination and create its parent directory. */
+static NTSTATUS
+InstallSetupFile(
+    _In_ PCUNICODE_STRING SourceRootPath,
+    _In_ PCWSTR SourceRelativePath,
+    _In_ PCUNICODE_STRING DestinationRoot,
+    _In_ PCWSTR DestinationRelativePath)
+{
+    WCHAR Source[MAX_PATH];
+    WCHAR Destination[MAX_PATH];
+    WCHAR *Separator;
+    NTSTATUS Status;
+
+    Status = CombinePaths(Source, ARRAYSIZE(Source), 2,
+                          SourceRootPath->Buffer, SourceRelativePath);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!DoesFileExist_2(NULL, Source))
+    {
+        DPRINT1("Setup boot file is absent: %S\n", Source);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    Status = CombinePaths(Destination, ARRAYSIZE(Destination), 2,
+                          DestinationRoot->Buffer, DestinationRelativePath);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Separator = wcsrchr(Destination, OBJ_NAME_PATH_SEPARATOR);
+    if (!Separator)
+        return STATUS_INVALID_PARAMETER;
+    *Separator = UNICODE_NULL;
+    Status = SetupCreateDirectory(Destination);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("SetupCreateDirectory(%S) failed (Status 0x%08lx)\n",
+                Destination, Status);
+        return Status;
+    }
+    *Separator = OBJ_NAME_PATH_SEPARATOR;
+
+    DPRINT("Copy BCD template: %S ==> %S\n", Source, Destination);
+    return SetupCopyFile(Source, Destination, FALSE);
+}
+
+/* Seed only the authoritative store from the immutable installation template.
+ * Media boot BCD files may contain machine-specific or recovery settings. */
+static NTSTATUS
+InstallBcdTemplate(
+    _In_ PCUNICODE_STRING SourceRootPath,
+    _In_ PCUNICODE_STRING DestinationRoot,
+    _In_ BOOLEAN Efi,
+    _In_opt_ PCUNICODE_STRING OsPath)
+{
+    return InstallSetupFile(OsPath ? OsPath : SourceRootPath,
+                            OsPath ? (Efi ? L"Boot\\EFI\\BCD-Template" :
+                                            L"Boot\\PCAT\\BCD-Template") :
+                                     L"boot\\BCD-Template",
+                            DestinationRoot,
+                            Efi ? L"EFI\\catv95\\Boot\\BCD" : L"Boot\\BCD");
+}
+
+
+/*
+ * Create or update the firmware-specific BCD store for RC95LDR/WINLOAD.
+ * The device descriptor is derived from the selected volume and its
+ * physical disk; no synthetic MBR signature or GPT GUID is permitted.
+ */
+static NTSTATUS
+InstallBcdBootEntry(
+    _In_ PCUNICODE_STRING SystemRootPath,
+    _In_ PCUNICODE_STRING SourceRootPath,
+    _In_ HANDLE SystemVolumeHandle,
+    _In_ ULONG DiskNumber,
+    _In_ BOOLEAN Upgrade,
+    _In_ BOOLEAN Efi,
+    _In_opt_ PCWSTR OsRoot,
+    _In_opt_ PCUNICODE_STRING OsPath)
+{
+    NTSTATUS Status, CloseStatus;
+    BOOLEAN Seeded = FALSE;
+    BOOT_DEVICE_IDENTITY DiskIdentity;
+    ULONG LiveDiskNumber;
+    PVOID BootStoreHandle = NULL;
+    RC95LDR_PARTITION_IDENTITY Identity;
+    UCHAR DevicePayload[44];
+    WCHAR LoaderPath[MAX_PATH];
+    size_t DevicePayloadLength = 0;
+    RC95LDR_STATUS BcdStatus;
+    union
+    {
+        ULONGLONG Alignment;
+        UCHAR Buffer[FIELD_OFFSET(BOOT_STORE_ENTRY, OsOptions) + sizeof(BCD_NTOS_OPTIONS)];
+    } EntryStorage;
+    PBOOT_STORE_ENTRY BootEntry = (PBOOT_STORE_ENTRY)EntryStorage.Buffer;
+    PBCD_NTOS_OPTIONS BcdOptions =
+        (PBCD_NTOS_OPTIONS)BootEntry->OsOptions;
+
+    if (SystemRootPath == NULL || SourceRootPath == NULL ||
+        SystemVolumeHandle == NULL || DiskNumber == ULONG_MAX)
+        return STATUS_INVALID_PARAMETER;
+
+    Status = QueryBootDeviceIdentityRaw(SystemVolumeHandle, &DiskIdentity, &LiveDiskNumber);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (LiveDiskNumber != DiskNumber || !IsValidBootIdentity(&DiskIdentity) ||
+        DiskIdentity.WholeDisk || DiskIdentity.Start <= 0)
+        return STATUS_WRONG_VOLUME;
+
+    RtlZeroMemory(&Identity, sizeof(Identity));
+    if (DiskIdentity.Style == PARTITION_STYLE_MBR)
+    {
+        Identity.Kind = Rc95LdrPartitionIdMbr;
+        Identity.MbrDiskSignature = DiskIdentity.Signature;
+        Identity.MbrPartitionOffsetBytes = (ULONGLONG)DiskIdentity.Start;
+    }
+    else if (DiskIdentity.Style == PARTITION_STYLE_GPT)
+    {
+        Identity.Kind = Rc95LdrPartitionIdGpt;
+        RtlCopyMemory(Identity.GptDiskGuid, &DiskIdentity.DiskId, 16);
+        RtlCopyMemory(Identity.GptUniqueGuid, &DiskIdentity.PartitionId, 16);
+    }
+    else return STATUS_NOT_SUPPORTED;
+
+    BcdStatus = Rc95BcdEncodePartitionDevice(&Identity,
+                                             DevicePayload,
+                                             sizeof(DevicePayload),
+                                             &DevicePayloadLength);
+    if (BcdStatus != Rc95LdrSuccess)
+    {
+        Status = STATUS_INVALID_PARAMETER;
+        goto Cleanup;
+    }
+
+    /* Resolve the real destination identity before copying any seed.
+       Preserve an existing store, even during a new installation. */
+    if (Efi ?
+        !DoesFileExist_2(SystemRootPath->Buffer, L"EFI\\catv95\\Boot\\BCD") :
+        !DoesFileExist_2(SystemRootPath->Buffer, L"Boot\\BCD"))
+    {
+        Status = InstallBcdTemplate(SourceRootPath, SystemRootPath, Efi, OsPath);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+        Seeded = TRUE;
+    }
+
+    /* The seed or an existing firmware-specific store must be present before
+       the boot-store editor is opened. */
+    if (!Efi && !DoesFileExist_2(SystemRootPath->Buffer, L"Boot\\BCD") &&
+        DoesFileExist_2(SystemRootPath->Buffer, L"EFI\\catv95\\Boot\\BCD"))
+    {
+        Status = STATUS_NOT_SUPPORTED;
+        goto Cleanup;
+    }
+    Status = OpenBootStore(&BootStoreHandle, SystemRootPath->Buffer,
+                           BootMgr, Efi ? BS_OpenAlwaysEfi : BS_OpenAlways, BS_ReadWriteAccess);
+    if (!NT_SUCCESS(Status)) goto Cleanup;
+
+    RtlZeroMemory(&EntryStorage, sizeof(EntryStorage));
+    BootEntry->Version = BootMgr;
+    BootEntry->FriendlyName = L"Republic of CATV 95";
+    BootEntry->OsOptionsLength = sizeof(*BcdOptions);
+    RtlCopyMemory(BcdOptions->Signature, BCD_NTOS_OPTIONS_SIGNATURE,
+                  sizeof(BcdOptions->Signature));
+    RtlCopyMemory(BcdOptions->ObjectGuid,
+                  "{7619dcc9-fafe-11d9-b411-000476eba25f}",
+                  sizeof(BcdOptions->ObjectGuid));
+    BcdOptions->ApplicationDevice = DevicePayload;
+    BcdOptions->ApplicationDeviceLength = (ULONG)DevicePayloadLength;
+    BcdOptions->OsDevice = DevicePayload;
+    BcdOptions->OsDeviceLength = (ULONG)DevicePayloadLength;
+    if (!OsRoot) OsRoot = L"\\WINNT";
+    Status = RtlStringCchPrintfW(LoaderPath, ARRAYSIZE(LoaderPath),
+                                 L"%s\\system32\\%s", OsRoot,
+                                 Efi ? L"winload.efi" : L"winload.exe");
+    if (!NT_SUCCESS(Status)) goto Cleanup;
+    BcdOptions->ApplicationPath = LoaderPath;
+    BcdOptions->SystemRoot = OsRoot;
+    BcdOptions->OsLoadOptions = L"/FASTDETECT";
+    BcdOptions->PreserveExistingSettings = Upgrade && !Seeded;
+
+    Status = AddBootStoreEntry(BootStoreHandle, BootEntry, 0);
+    CloseStatus = CloseBootStore(BootStoreHandle);
+    BootStoreHandle = NULL;
+    if (NT_SUCCESS(Status))
+        Status = CloseStatus;
+
+    /* Publish only personalized copies. Never copy the raw seed into a
+       firmware fallback location, and never replace an existing fallback. */
+    if (NT_SUCCESS(Status) && Seeded && Efi)
+    {
+        static const PCWSTR Mirrors[] = {L"EFI\\Microsoft\\Boot\\BCD", L"EFI\\Boot\\BCD"};
+        ULONG Index;
+        for (Index = 0; Index < RTL_NUMBER_OF(Mirrors); ++Index)
+        {
+            if (DoesFileExist_2(SystemRootPath->Buffer, Mirrors[Index]))
+                continue;
+            Status = InstallSetupFile(SystemRootPath, L"EFI\\catv95\\Boot\\BCD",
+                                      SystemRootPath, Mirrors[Index]);
+            if (!NT_SUCCESS(Status)) break;
+        }
+    }
+
+Cleanup:
+    if (BootStoreHandle)
+        CloseBootStore(BootStoreHandle);
+    return Status;
+}
+
+/* The caller supplies an existing ESP and the selected OS partition.
+ * Never run BIOS sector installation on this path. */
+NTSTATUS
+InstallEfiBootEntries(
+    _In_ PCUNICODE_STRING EspRoot,
+    _In_ PCUNICODE_STRING OsVolume,
+    _In_ PCUNICODE_STRING OsPath,
+    _In_ PCUNICODE_STRING SourceRoot,
+    _In_ ULONG OsDiskNumber,
+    _In_ BOOLEAN Upgrade)
+{
+    static const GUID EspType = {0xc12a7328,0xf81f,0x11d2,{0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b}};
+    UNICODE_STRING Volume = *EspRoot;
+    HANDLE Esp = NULL, Os = NULL;
+    PARTITION_INFORMATION_EX Part;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+    WCHAR Fs[MAX_PATH];
+    PCWSTR Root;
+#if defined(_M_AMD64) || defined(__x86_64__) || defined(__amd64__)
+    static const PCWSTR EfiBootImage = L"EFI\\Boot\\bootx64.efi";
+#elif defined(_M_IX86) || defined(__i386__)
+    static const PCWSTR EfiBootImage = L"EFI\\Boot\\bootia32.efi";
+#else
+    static const PCWSTR EfiBootImage = NULL;
+#endif
+    SIZE_T Prefix = OsVolume->Length / sizeof(WCHAR);
+    if (!Prefix || OsPath->Length <= OsVolume->Length ||
+        RtlCompareMemory(OsVolume->Buffer, OsPath->Buffer, OsVolume->Length) != OsVolume->Length)
+        return STATUS_INVALID_PARAMETER;
+    Root = OsPath->Buffer + Prefix;
+    if (*Root != L'\\') --Root;
+    if (*Root != L'\\' || !Root[1]) return STATUS_INVALID_PARAMETER;
+    TrimTrailingPathSeparators_UStr(&Volume);
+    Status = pOpenDeviceEx_UStr(&Volume, &Esp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = NtDeviceIoControlFile(Esp, NULL, NULL, NULL, &Io,
+        IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0, &Part, sizeof(Part));
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (Part.PartitionStyle != PARTITION_STYLE_GPT ||
+        RtlCompareMemory(&Part.Gpt.PartitionType, &EspType, sizeof(GUID)) != sizeof(GUID))
+    { Status = STATUS_NOT_SUPPORTED; goto Done; }
+    Status = GetFileSystemName_UStr(NULL, Esp, Fs, sizeof(Fs));
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (_wcsicmp(Fs, L"FAT32") && _wcsicmp(Fs, L"FAT"))
+    { Status = STATUS_NOT_SUPPORTED; goto Done; }
+    Volume = *OsVolume;
+    TrimTrailingPathSeparators_UStr(&Volume);
+    Status = pOpenDeviceEx_UStr(&Volume, &Os, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\winload.efi",
+                              OsPath, L"system32\\winload.efi");
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = InstallBcdBootEntry(EspRoot, SourceRoot, Os, OsDiskNumber,
+                                 Upgrade, TRUE, Root, OsPath);
+    if (!NT_SUCCESS(Status)) goto Done;
+
+    /* Publish the same layout the build stages on the ISO: the RC95LDR
+       directory, the CATV 95 firmware path, and the architecture-standard
+       removable-media fallback. */
+    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\bootmgfw.efi",
+                              EspRoot, L"EFI\\catv95\\Boot\\bootmgfw.efi");
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\rc95ldr.efi",
+                              EspRoot, L"EFI\\catv95\\Boot\\rc95ldr.efi");
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\rc95ldr.efi",
+                              EspRoot, L"EFI\\rc95ldr\\rc95ldr.efi");
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\winload.efi",
+                              EspRoot, L"EFI\\rc95ldr\\winload.efi");
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (EfiBootImage)
+    {
+        Status = InstallSetupFile(OsPath, L"Boot\\EFI\\rc95ldr.efi",
+                                  EspRoot, EfiBootImage);
+        if (!NT_SUCCESS(Status)) goto Done;
+    }
+
+    /* Optional RC95LDR applications; missing files are not a boot failure. */
+    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\veneer.efi",
+                              EspRoot, L"EFI\\rc95ldr\\veneer.efi");
+    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND) goto Done;
+    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\mkbtrfs.efi",
+                              EspRoot, L"EFI\\rc95ldr\\mkbtrfs.efi");
+    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND) goto Done;
+    Status = STATUS_SUCCESS;
+
+Done:
+    if (Os) NtClose(Os);
+    if (Esp) NtClose(Esp);
+    return Status;
+}
+
+static
+NTSTATUS
+InstallRc95Fat16BootCode(
+    _In_ PCWSTR SrcPath,
+    _In_ HANDLE DstPath,
+    _In_ HANDLE RootPartition)
+{
+    NTSTATUS Status;
+    ULONG BytesPerSector, SectorsPerCluster, ReservedSectors, FatCount;
+    ULONG RootDirectorySectors, TotalSectors, SectorsPerFat, DataSectors;
+    ULONGLONG FatSectors, RootDirectoryBytes, ClusterCount;
+    BOOTCODE OriginalVbr = {0};
+
+    Status = ReadBootCodeByHandle(&OriginalVbr, RootPartition, SECTORSIZE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    BytesPerSector = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x0B);
+    SectorsPerCluster = *((PUCHAR)OriginalVbr.BootCode + 0x0D);
+    ReservedSectors = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x0E);
+    FatCount = *((PUCHAR)OriginalVbr.BootCode + 0x10);
+    RootDirectoryBytes =
+        (ULONGLONG)*(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x11) * 32;
+    TotalSectors = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x13);
+    if (!TotalSectors)
+        TotalSectors = *(PULONG)((PUCHAR)OriginalVbr.BootCode + 0x20);
+    SectorsPerFat = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x16);
+
+    if (BytesPerSector != SECTORSIZE ||
+        !SectorsPerCluster || !ReservedSectors || !FatCount ||
+        !TotalSectors || !SectorsPerFat)
+    {
+        Status = STATUS_NOT_SUPPORTED;
+        goto Cleanup;
+    }
+
+    RootDirectorySectors =
+        (ULONG)((RootDirectoryBytes + BytesPerSector - 1) / BytesPerSector);
+    FatSectors = (ULONGLONG)FatCount * SectorsPerFat;
+    if (FatSectors + ReservedSectors + RootDirectorySectors >= TotalSectors)
+    {
+        Status = STATUS_NOT_SUPPORTED;
+        goto Cleanup;
+    }
+
+    DataSectors = TotalSectors - (ULONG)FatSectors -
+                  ReservedSectors - RootDirectorySectors;
+    ClusterCount = DataSectors / SectorsPerCluster;
+    if (ClusterCount < 4085 || ClusterCount >= 65525)
+    {
+        Status = STATUS_NOT_SUPPORTED;
+        goto Cleanup;
+    }
+
+    Status = InstallFat16BootCode(SrcPath, DstPath, RootPartition);
+
+Cleanup:
+    FreeBootCode(&OriginalVbr);
+    return Status;
+}
+
+static
+NTSTATUS
+InstallRc95Fat32BootCode(
+    _In_ PCWSTR SrcPath,
+    _In_ HANDLE DstPath,
+    _In_ HANDLE RootPartition)
+{
+    NTSTATUS Status;
+    IO_STATUS_BLOCK IoStatusBlock;
+    LARGE_INTEGER FileOffset;
+    USHORT BackupBootSector;
+    USHORT ReservedSectors;
+    USHORT BytesPerSector;
+    UNICODE_STRING SourceName;
+    BOOTCODE OriginalVbr = {0};
+    BOOTCODE NewVbr = {0};
+    UCHAR OriginalBackup[SECTORSIZE];
+    BOOLEAN PrimaryAttempted = FALSE, BackupAttempted = FALSE;
+    NTSTATUS RestoreStatus;
+
+    Status = ReadBootCodeByHandle(&OriginalVbr, RootPartition, SECTORSIZE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    BytesPerSector = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x0B);
+    BackupBootSector = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x32);
+    ReservedSectors = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x0E);
+    if (BytesPerSector != SECTORSIZE || ReservedSectors == 0 ||
+        (BackupBootSector != 0 && BackupBootSector != 0xFFFF &&
+         BackupBootSector >= ReservedSectors))
+    {
+        Status = STATUS_INVALID_PARAMETER;
+        goto Cleanup;
+    }
+
+    RtlInitUnicodeString(&SourceName, SrcPath);
+    Status = ReadBootCodeFromFile(&NewVbr, &SourceName, SECTORSIZE);
+    if (!NT_SUCCESS(Status))
+    {
+        FreeBootCode(&OriginalVbr);
+        return Status;
+    }
+
+    /* Capture the secondary sector before modifying either sector. */
+    if (BackupBootSector != 0 && BackupBootSector != 0xFFFF)
+    {
+        FileOffset.QuadPart = (LONGLONG)BackupBootSector * SECTORSIZE;
+        Status = NtReadFile(RootPartition, NULL, NULL, NULL, &IoStatusBlock,
+                            OriginalBackup, sizeof(OriginalBackup), &FileOffset, NULL);
+        if (NT_SUCCESS(Status) && IoStatusBlock.Information != sizeof(OriginalBackup))
+            Status = STATUS_END_OF_FILE;
+        if (!NT_SUCCESS(Status)) goto Cleanup;
+    }
+
+    /* Preserve the formatter-owned FAT32 BPB (bytes 0x03 through 0x59). */
+    RtlCopyMemory((PUCHAR)NewVbr.BootCode + 3,
+                  (PUCHAR)OriginalVbr.BootCode + 3,
+                  0x5A - 3);
+
+    FileOffset.QuadPart = 0;
+    PrimaryAttempted = TRUE;
+    Status = NtWriteFile(DstPath, NULL, NULL, NULL, &IoStatusBlock,
+                         NewVbr.BootCode, NewVbr.Length,
+                         &FileOffset, NULL);
+    if (NT_SUCCESS(Status) && IoStatusBlock.Information != NewVbr.Length)
+        Status = STATUS_DISK_FULL;
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    if (BackupBootSector != 0 && BackupBootSector != 0xFFFF)
+    {
+        FileOffset.QuadPart = (LONGLONG)BackupBootSector * SECTORSIZE;
+        BackupAttempted = TRUE;
+        Status = NtWriteFile(DstPath, NULL, NULL, NULL, &IoStatusBlock,
+                             NewVbr.BootCode, NewVbr.Length,
+                             &FileOffset, NULL);
+        if (NT_SUCCESS(Status) && IoStatusBlock.Information != NewVbr.Length)
+            Status = STATUS_DISK_FULL;
+    }
+
+Cleanup:
+    if (!NT_SUCCESS(Status))
+    {
+        if (BackupAttempted)
+        {
+            FileOffset.QuadPart = (LONGLONG)BackupBootSector * SECTORSIZE;
+            RestoreStatus = NtWriteFile(DstPath, NULL, NULL, NULL, &IoStatusBlock,
+                                        OriginalBackup, sizeof(OriginalBackup), &FileOffset, NULL);
+            if (!NT_SUCCESS(RestoreStatus) || IoStatusBlock.Information != sizeof(OriginalBackup))
+                DPRINT1("FAT32 backup VBR restoration failed: 0x%08lx\n", RestoreStatus);
+        }
+        if (PrimaryAttempted)
+        {
+            FileOffset.QuadPart = 0;
+            RestoreStatus = NtWriteFile(DstPath, NULL, NULL, NULL, &IoStatusBlock,
+                                        OriginalVbr.BootCode, OriginalVbr.Length, &FileOffset, NULL);
+            if (!NT_SUCCESS(RestoreStatus) || IoStatusBlock.Information != OriginalVbr.Length)
+                DPRINT1("FAT32 primary VBR restoration failed: 0x%08lx\n", RestoreStatus);
+        }
+    }
+    FreeBootCode(&NewVbr);
+    FreeBootCode(&OriginalVbr);
+    return Status;
 }
 
 static
@@ -940,286 +1018,27 @@ InstallFatBootcodeToPartition(
     _In_ PCUNICODE_STRING DestinationArcPath,
     _In_ PCWSTR FileSystemName)
 {
-    NTSTATUS Status;
-    BOOLEAN DoesFreeLdrExist;
     WCHAR SrcPath[MAX_PATH];
-    WCHAR DstPath[MAX_PATH];
 
-    /* FAT or FAT32 partition */
-    DPRINT("System path: '%wZ'\n", SystemRootPath);
+    UNREFERENCED_PARAMETER(DestinationArcPath);
 
-    /* Install the bootloader */
-    Status = InstallBootloaderFiles(SystemRootPath, SourceRootPath);
-    if (!NT_SUCCESS(Status))
+    if (_wcsicmp(FileSystemName, L"FAT32") == 0)
     {
-        DPRINT1("InstallBootloaderFiles() failed (Status %lx)\n", Status);
-        return Status;
+        CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
+                     SourceRootPath->Buffer, L"\\loader\\fat_mbr.bin");
+        return InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer,
+                                     InstallRc95Fat32BootCode);
     }
 
-    /* Prepare for possibly updating 'freeldr.ini' */
-    DoesFreeLdrExist = DoesFileExist_2(SystemRootPath->Buffer, L"freeldr.ini");
-    if (DoesFreeLdrExist)
+    if (_wcsicmp(FileSystemName, L"FAT") == 0)
     {
-        /* Update existing 'freeldr.ini' */
-        DPRINT1("Update existing 'freeldr.ini'\n");
-        Status = UpdateFreeLoaderIni(SystemRootPath->Buffer, DestinationArcPath->Buffer);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("UpdateFreeLoaderIni() failed (Status %lx)\n", Status);
-            return Status;
-        }
+        CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
+                     SourceRootPath->Buffer, L"\\loader\\fat16_mbr.bin");
+        return InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer,
+                                     InstallRc95Fat16BootCode);
     }
 
-    /* Check for NT and other bootloaders */
-
-    // FIXME: Check for Vista+ bootloader!
-    /*** Status = FindBootStore(PartitionHandle, NtLdr, &Version); ***/
-    /*** Status = FindBootStore(PartitionHandle, BootMgr, &Version); ***/
-    if (DoesFileExist_2(SystemRootPath->Buffer, L"NTLDR") == TRUE ||
-        DoesFileExist_2(SystemRootPath->Buffer, L"BOOT.INI") == TRUE)
-    {
-        /* Search root directory for 'NTLDR' and 'BOOT.INI' */
-        DPRINT1("Found Microsoft Windows NT/2000/XP boot loader\n");
-
-        /* Create or update 'freeldr.ini' */
-        if (DoesFreeLdrExist == FALSE)
-        {
-            /* Create new 'freeldr.ini' */
-            DPRINT1("Create new 'freeldr.ini'\n");
-            Status = CreateFreeLoaderIniForReactOS(SystemRootPath->Buffer, DestinationArcPath->Buffer);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("CreateFreeLoaderIniForReactOS() failed (Status %lx)\n", Status);
-                return Status;
-            }
-
-            /* Install new bootcode into a file */
-            CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, L"bootsect.ros");
-
-            if (_wcsicmp(FileSystemName, L"FAT32") == 0)
-            {
-                /* Install FAT32 bootcode */
-                CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\fat32.bin");
-
-                DPRINT1("Install FAT32 bootcode: %S ==> %S\n", SrcPath, DstPath);
-                Status = InstallBootCodeToFile(SrcPath, DstPath,
-                                               SystemRootPath->Buffer,
-                                               InstallFat32BootCode);
-                if (!NT_SUCCESS(Status))
-                {
-                    DPRINT1("InstallBootCodeToFile(FAT32) failed (Status %lx)\n", Status);
-                    return Status;
-                }
-            }
-            else // if (wcsicmp(FileSystemName, L"FAT") == 0)
-            {
-                /* Install FAT16 bootcode */
-                CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\fat.bin");
-
-                DPRINT1("Install FAT16 bootcode: %S ==> %S\n", SrcPath, DstPath);
-                Status = InstallBootCodeToFile(SrcPath, DstPath,
-                                               SystemRootPath->Buffer,
-                                               InstallFat16BootCode);
-                if (!NT_SUCCESS(Status))
-                {
-                    DPRINT1("InstallBootCodeToFile(FAT16) failed (Status %lx)\n", Status);
-                    return Status;
-                }
-            }
-        }
-
-        /* Update 'boot.ini' */
-        /* Windows' NTLDR loads an external bootsector file when the specified drive
-           letter is C:, otherwise it will interpret it as a boot DOS path specifier. */
-        DPRINT1("Update 'boot.ini'\n");
-        Status = UpdateBootIni(SystemRootPath->Buffer,
-                               L"C:\\bootsect.ros",
-                               L"\"ReactOS\"");
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("UpdateBootIni() failed (Status %lx)\n", Status);
-            return Status;
-        }
-    }
-    else
-    {
-        /* Non-NT bootloaders: install our own bootloader */
-
-        PCWSTR Section;
-        PCWSTR Description;
-        PCWSTR BootSector;
-
-        /* Search for COMPAQ MS-DOS 1.x (1.11, 1.12, based on MS-DOS 1.25) boot loader */
-        if (DoesFileExist_2(SystemRootPath->Buffer, L"IOSYS.COM") == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"MSDOS.COM") == TRUE)
-        {
-            DPRINT1("Found COMPAQ MS-DOS 1.x (1.11, 1.12) / MS-DOS 1.25 boot loader\n");
-
-            Section     = L"CPQDOS";
-            Description = L"\"COMPAQ MS-DOS 1.x / MS-DOS 1.25\"";
-            BootSector  = L"BOOTSECT.DOS";
-        }
-        else
-        /* Search for Microsoft DOS or Windows 9x boot loader */
-        if (DoesFileExist_2(SystemRootPath->Buffer, L"IO.SYS") == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"MSDOS.SYS") == TRUE)
-            // WINBOOT.SYS
-        {
-            DPRINT1("Found Microsoft DOS or Windows 9x boot loader\n");
-
-            Section     = L"MSDOS";
-            Description = L"\"MS-DOS/Windows\"";
-            BootSector  = L"BOOTSECT.DOS";
-        }
-        else
-        /* Search for IBM PC-DOS or DR-DOS 5.x boot loader */
-        if (DoesFileExist_2(SystemRootPath->Buffer, L"IBMIO.COM" ) == TRUE || // Some people refer to this file instead of IBMBIO.COM...
-            DoesFileExist_2(SystemRootPath->Buffer, L"IBMBIO.COM") == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"IBMDOS.COM") == TRUE)
-        {
-            DPRINT1("Found IBM PC-DOS or DR-DOS 5.x or IBM OS/2 1.0\n");
-
-            Section     = L"IBMDOS";
-            Description = L"\"IBM PC-DOS or DR-DOS 5.x or IBM OS/2 1.0\"";
-            BootSector  = L"BOOTSECT.DOS";
-        }
-        else
-        /* Search for DR-DOS 3.x boot loader */
-        if (DoesFileExist_2(SystemRootPath->Buffer, L"DRBIOS.SYS") == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"DRBDOS.SYS") == TRUE)
-        {
-            DPRINT1("Found DR-DOS 3.x\n");
-
-            Section     = L"DRDOS";
-            Description = L"\"DR-DOS 3.x\"";
-            BootSector  = L"BOOTSECT.DOS";
-        }
-        else
-        /* Search for Dell Real-Mode Kernel (DRMK) OS */
-        if (DoesFileExist_2(SystemRootPath->Buffer, L"DELLBIO.BIN") == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"DELLRMK.BIN") == TRUE)
-        {
-            DPRINT1("Found Dell Real-Mode Kernel OS\n");
-
-            Section     = L"DRMK";
-            Description = L"\"Dell Real-Mode Kernel OS\"";
-            BootSector  = L"BOOTSECT.DOS";
-        }
-        else
-        /* Search for MS OS/2 1.x */
-        if (DoesFileExist_2(SystemRootPath->Buffer, L"OS2BOOT.COM") == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"OS2BIO.COM" ) == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"OS2DOS.COM" ) == TRUE)
-        {
-            DPRINT1("Found MS OS/2 1.x\n");
-
-            Section     = L"MSOS2";
-            Description = L"\"MS OS/2 1.x\"";
-            BootSector  = L"BOOTSECT.OS2";
-        }
-        else
-        /* Search for MS or IBM OS/2 */
-        if (DoesFileExist_2(SystemRootPath->Buffer, L"OS2BOOT") == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"OS2LDR" ) == TRUE ||
-            DoesFileExist_2(SystemRootPath->Buffer, L"OS2KRNL") == TRUE)
-        {
-            DPRINT1("Found MS/IBM OS/2\n");
-
-            Section     = L"IBMOS2";
-            Description = L"\"MS/IBM OS/2\"";
-            BootSector  = L"BOOTSECT.OS2";
-        }
-        else
-        /* Search for FreeDOS boot loader */
-        if (DoesFileExist_2(SystemRootPath->Buffer, L"kernel.sys") == TRUE)
-        {
-            DPRINT1("Found FreeDOS boot loader\n");
-
-            Section     = L"FDOS";
-            Description = L"\"FreeDOS\"";
-            BootSector  = L"BOOTSECT.DOS";
-        }
-        else
-        {
-            /* No or unknown boot loader */
-            DPRINT1("No or unknown boot loader found\n");
-
-            Section     = L"Unknown";
-            Description = L"\"Unknown Operating System\"";
-            BootSector  = L"BOOTSECT.OLD";
-        }
-
-        /* Create or update 'freeldr.ini' */
-        if (DoesFreeLdrExist == FALSE)
-        {
-            /* Create new 'freeldr.ini' */
-            DPRINT1("Create new 'freeldr.ini'\n");
-
-            if (IsThereAValidBootSector(SystemRootPath->Buffer))
-            {
-                Status = CreateFreeLoaderIniForReactOSAndBootSector(
-                             SystemRootPath->Buffer, DestinationArcPath->Buffer,
-                             Section, Description,
-                             SystemRootPath->Buffer, BootSector);
-                if (!NT_SUCCESS(Status))
-                {
-                    DPRINT1("CreateFreeLoaderIniForReactOSAndBootSector() failed (Status %lx)\n", Status);
-                    return Status;
-                }
-
-                /* Save current bootsector */
-                CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, BootSector);
-
-                DPRINT1("Save bootsector: %S ==> %S\n", SystemRootPath->Buffer, DstPath);
-                Status = SaveBootSector(SystemRootPath->Buffer, DstPath, SECTORSIZE);
-                if (!NT_SUCCESS(Status))
-                {
-                    DPRINT1("SaveBootSector() failed (Status %lx)\n", Status);
-                    return Status;
-                }
-            }
-            else
-            {
-                Status = CreateFreeLoaderIniForReactOS(SystemRootPath->Buffer, DestinationArcPath->Buffer);
-                if (!NT_SUCCESS(Status))
-                {
-                    DPRINT1("CreateFreeLoaderIniForReactOS() failed (Status %lx)\n", Status);
-                    return Status;
-                }
-            }
-
-            /* Install new bootsector on the disk */
-            if (_wcsicmp(FileSystemName, L"FAT32") == 0)
-            {
-                /* Install FAT32 bootcode */
-                CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\fat32.bin");
-
-                DPRINT1("Install FAT32 bootcode: %S ==> %S\n", SrcPath, SystemRootPath->Buffer);
-                Status = InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer, InstallFat32BootCode);
-                DPRINT1("Status: 0x%08X\n", Status);
-                if (!NT_SUCCESS(Status))
-                {
-                    DPRINT1("InstallBootCodeToDisk(FAT32) failed (Status %lx)\n", Status);
-                    return Status;
-                }
-            }
-            else // if (wcsicmp(FileSystemName, L"FAT") == 0)
-            {
-                /* Install FAT16 bootcode */
-                CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\fat.bin");
-
-                DPRINT1("Install FAT16 bootcode: %S ==> %S\n", SrcPath, SystemRootPath->Buffer);
-                Status = InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer, InstallFat16BootCode);
-                if (!NT_SUCCESS(Status))
-                {
-                    DPRINT1("InstallBootCodeToDisk(FAT16) failed (Status %lx)\n", Status);
-                    return Status;
-                }
-            }
-        }
-    }
-
-    return STATUS_SUCCESS;
+    return STATUS_NOT_SUPPORTED;
 }
 
 static
@@ -1230,95 +1049,30 @@ InstallBtrfsBootcodeToPartition(
     _In_ PCUNICODE_STRING DestinationArcPath)
 {
     NTSTATUS Status;
-    BOOLEAN DoesFreeLdrExist;
     WCHAR SrcPath[MAX_PATH];
     WCHAR DstPath[MAX_PATH];
 
-    /* BTRFS partition */
-    DPRINT("System path: '%wZ'\n", SystemRootPath);
+    UNREFERENCED_PARAMETER(DestinationArcPath);
 
-    /* Install the bootloader */
-    Status = InstallBootloaderFiles(SystemRootPath, SourceRootPath);
+    /* Btrfs boot sectors use the filesystem veneer at the partition root. */
+    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
+                 SourceRootPath->Buffer, L"\\loader\\veneer.exe");
+    CombinePaths(DstPath, ARRAYSIZE(DstPath), 2,
+                 SystemRootPath->Buffer, L"veneer.exe");
+    if (!DoesFileExist_2(SourceRootPath->Buffer, L"loader\\veneer.exe"))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    Status = SetupCopyFile(SrcPath, DstPath, FALSE);
     if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("InstallBootloaderFiles() failed (Status %lx)\n", Status);
         return Status;
-    }
+    if (!DoesFileExist_2(SystemRootPath->Buffer, L"veneer.exe"))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    SetupSetFileAttributes(DstPath,
+        FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY);
 
-    /* Prepare for possibly updating 'freeldr.ini' */
-    DoesFreeLdrExist = DoesFileExist_2(SystemRootPath->Buffer, L"freeldr.ini");
-    if (DoesFreeLdrExist)
-    {
-        /* Update existing 'freeldr.ini' */
-        DPRINT1("Update existing 'freeldr.ini'\n");
-        Status = UpdateFreeLoaderIni(SystemRootPath->Buffer, DestinationArcPath->Buffer);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("UpdateFreeLoaderIni() failed (Status %lx)\n", Status);
-            return Status;
-        }
-    }
-
-    /* Check for *nix bootloaders */
-
-    /* Create or update 'freeldr.ini' */
-    if (DoesFreeLdrExist == FALSE)
-    {
-        /* Create new 'freeldr.ini' */
-        DPRINT1("Create new 'freeldr.ini'\n");
-
-        /* Certainly SysLinux, GRUB, LILO... or an unknown boot loader */
-        DPRINT1("*nix or unknown boot loader found\n");
-
-        if (IsThereAValidBootSector(SystemRootPath->Buffer))
-        {
-            PCWSTR BootSector = L"BOOTSECT.OLD";
-
-            Status = CreateFreeLoaderIniForReactOSAndBootSector(
-                         SystemRootPath->Buffer, DestinationArcPath->Buffer,
-                         L"Linux", L"\"Linux\"",
-                         SystemRootPath->Buffer, BootSector);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("CreateFreeLoaderIniForReactOSAndBootSector() failed (Status %lx)\n", Status);
-                return Status;
-            }
-
-            /* Save current bootsector */
-            CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, BootSector);
-
-            DPRINT1("Save bootsector: %S ==> %S\n", SystemRootPath->Buffer, DstPath);
-            Status = SaveBootSector(SystemRootPath->Buffer, DstPath, BTRFS_BOOTSECTOR_SIZE);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("SaveBootSector() failed (Status %lx)\n", Status);
-                return Status;
-            }
-        }
-        else
-        {
-            Status = CreateFreeLoaderIniForReactOS(SystemRootPath->Buffer, DestinationArcPath->Buffer);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("CreateFreeLoaderIniForReactOS() failed (Status %lx)\n", Status);
-                return Status;
-            }
-        }
-
-        /* Install new bootsector on the disk */
-        /* Install BTRFS bootcode */
-        CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\btrfs.bin");
-
-        DPRINT1("Install BTRFS bootcode: %S ==> %S\n", SrcPath, SystemRootPath->Buffer);
-        Status = InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer, InstallBtrfsBootCode);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("InstallBootCodeToDisk(BTRFS) failed (Status %lx)\n", Status);
-            return Status;
-        }
-    }
-
-    return STATUS_SUCCESS;
+    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
+                 SourceRootPath->Buffer, L"\\loader\\btrfs_mbr.bin");
+    return InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer,
+                                 InstallBtrfsBootCode);
 }
 
 static
@@ -1328,94 +1082,14 @@ InstallNtfsBootcodeToPartition(
     _In_ PCUNICODE_STRING SourceRootPath,
     _In_ PCUNICODE_STRING DestinationArcPath)
 {
-    NTSTATUS Status;
-    BOOLEAN DoesFreeLdrExist;
     WCHAR SrcPath[MAX_PATH];
-    WCHAR DstPath[MAX_PATH];
 
-    /* NTFS partition */
-    DPRINT("System path: '%wZ'\n", SystemRootPath);
+    UNREFERENCED_PARAMETER(DestinationArcPath);
 
-    /* Install the bootloader */
-    Status = InstallBootloaderFiles(SystemRootPath, SourceRootPath);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("InstallBootloaderFiles() failed (Status %lx)\n", Status);
-        return Status;
-    }
-
-    /* Prepare for possibly updating 'freeldr.ini' */
-    DoesFreeLdrExist = DoesFileExist_2(SystemRootPath->Buffer, L"freeldr.ini");
-    if (DoesFreeLdrExist)
-    {
-        /* Update existing 'freeldr.ini' */
-        DPRINT1("Update existing 'freeldr.ini'\n");
-        Status = UpdateFreeLoaderIni(SystemRootPath->Buffer, DestinationArcPath->Buffer);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("UpdateFreeLoaderIni() failed (Status %lx)\n", Status);
-            return Status;
-        }
-
-        return STATUS_SUCCESS;
-    }
-
-    /* Check for *nix bootloaders */
-
-    DPRINT1("Create new 'freeldr.ini'\n");
-
-    /* Certainly SysLinux, GRUB, LILO... or an unknown boot loader */
-    DPRINT1("*nix or unknown boot loader found\n");
-
-    if (IsThereAValidBootSector(SystemRootPath->Buffer))
-    {
-        PCWSTR BootSector = L"BOOTSECT.OLD";
-
-        Status = CreateFreeLoaderIniForReactOSAndBootSector(
-                     SystemRootPath->Buffer, DestinationArcPath->Buffer,
-                     L"Linux", L"\"Linux\"",
-                     SystemRootPath->Buffer, BootSector);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("CreateFreeLoaderIniForReactOSAndBootSector() failed (Status %lx)\n", Status);
-            return Status;
-        }
-
-        /* Save current bootsector */
-        CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, BootSector);
-
-        DPRINT1("Save bootsector: %S ==> %S\n", SystemRootPath->Buffer, DstPath);
-        Status = SaveBootSector(SystemRootPath->Buffer, DstPath, NTFS_BOOTSECTOR_SIZE);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("SaveBootSector() failed (Status %lx)\n", Status);
-            return Status;
-        }
-    }
-    else
-    {
-        Status = CreateFreeLoaderIniForReactOS(SystemRootPath->Buffer, DestinationArcPath->Buffer);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("CreateFreeLoaderIniForReactOS() failed (Status %lx)\n", Status);
-            return Status;
-        }
-    }
-
-    /* Install new bootsector on the disk */
-
-    /* Install NTFS bootcode */
-    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\ntfs.bin");
-
-    DPRINT1("Install NTFS bootcode: %S ==> %S\n", SrcPath, SystemRootPath->Buffer);
-    Status = InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer, InstallNtfsBootCode);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("InstallBootCodeToDisk(NTFS) failed (Status %lx)\n", Status);
-        return Status;
-    }
-
-    return STATUS_SUCCESS;
+    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
+                 SourceRootPath->Buffer, L"\\loader\\ntfs_mbr.bin");
+    return InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer,
+                                 InstallNtfsBootCode);
 }
 
 static
@@ -1493,20 +1167,833 @@ InstallVBRToPartition(
  *
  * @return  An NTSTATUS code indicating success or failure.
  **/
+/* In-memory recovery records, scoped to one BIOS installation. */
+
+static BOOLEAN
+BootIdentityLegacyIoctl(NTSTATUS Status)
+{
+    return Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_NOT_SUPPORTED ||
+           Status == STATUS_NOT_IMPLEMENTED || Status == STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS
+QueryBootDeviceIdentityRaw(HANDLE Device, BOOT_DEVICE_IDENTITY *Identity, PULONG DiskNumber)
+{
+    STORAGE_DEVICE_NUMBER Number;
+    PARTITION_INFORMATION_EX Part;
+    DISK_GEOMETRY Geometry;
+    GET_LENGTH_INFORMATION Length;
+    PDRIVE_LAYOUT_INFORMATION_EX Layout = NULL;
+    HANDLE Disk = NULL;
+    IO_STATUS_BLOCK Io;
+    UNICODE_STRING Name;
+    WCHAR Path[MAX_PATH];
+    NTSTATUS Status;
+    GUID ZeroGuid = {0};
+    RtlZeroMemory(Identity, sizeof(*Identity));
+    Status = NtDeviceIoControlFile(Device, NULL, NULL, NULL, &Io,
+        IOCTL_STORAGE_GET_DEVICE_NUMBER, NULL, 0, &Number, sizeof(Number));
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Io.Information < sizeof(Number) || Number.DeviceType != FILE_DEVICE_DISK ||
+        Number.DeviceNumber == ULONG_MAX || Number.PartitionNumber == ULONG_MAX)
+        return STATUS_NOT_SUPPORTED;
+    Status = RtlStringCchPrintfW(Path, ARRAYSIZE(Path),
+                                L"\\Device\\Harddisk%lu\\Partition0", Number.DeviceNumber);
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlInitUnicodeString(&Name, Path);
+    Status = pOpenDeviceEx_UStr(&Name, &Disk, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    if (!NT_SUCCESS(Status)) return Status;
+    Layout = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY, 65536);
+    if (!Layout) { Status = STATUS_NO_MEMORY; goto Done; }
+    Status = NtDeviceIoControlFile(Disk, NULL, NULL, NULL, &Io,
+        IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, Layout, 65536);
+    if (BootIdentityLegacyIoctl(Status))
+    {
+        PDRIVE_LAYOUT_INFORMATION Legacy = (PDRIVE_LAYOUT_INFORMATION)Layout;
+        ULONG i;
+        Status = NtDeviceIoControlFile(Disk, NULL, NULL, NULL, &Io,
+            IOCTL_DISK_GET_DRIVE_LAYOUT, NULL, 0, Legacy, 65536);
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (Io.Information < FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION, PartitionEntry) ||
+            !Legacy->Signature ||
+            Legacy->PartitionCount > (Io.Information -
+                FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION, PartitionEntry)) /
+                sizeof(PARTITION_INFORMATION))
+            { Status = STATUS_NOT_SUPPORTED; goto Done; }
+        /* Do not mistake a protective MBR for an ordinary MBR layout. */
+        for (i = 0; i < Legacy->PartitionCount; ++i)
+            if (Legacy->PartitionEntry[i].PartitionType == 0xEE)
+                { Status = STATUS_NOT_SUPPORTED; goto Done; }
+        Identity->Style = PARTITION_STYLE_MBR;
+        Identity->Signature = Legacy->Signature;
+    }
+    else
+    {
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (Io.Information < FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry))
+            { Status = STATUS_DATA_ERROR; goto Done; }
+        Identity->Style = Layout->PartitionStyle;
+        if (Layout->PartitionStyle == PARTITION_STYLE_MBR && Layout->Mbr.Signature)
+            Identity->Signature = Layout->Mbr.Signature;
+        else if (Layout->PartitionStyle == PARTITION_STYLE_GPT &&
+                 RtlCompareMemory(&Layout->Gpt.DiskId, &ZeroGuid, sizeof(GUID)) != sizeof(GUID))
+            Identity->DiskId = Layout->Gpt.DiskId;
+        else { Status = STATUS_NOT_SUPPORTED; goto Done; }
+    }
+    Status = NtDeviceIoControlFile(Disk, NULL, NULL, NULL, &Io,
+        IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &Geometry, sizeof(Geometry));
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (Io.Information < sizeof(Geometry) || Geometry.BytesPerSector < 512 || Geometry.BytesPerSector > 65536 ||
+        (Geometry.BytesPerSector & (Geometry.BytesPerSector - 1)))
+        { Status = STATUS_NOT_SUPPORTED; goto Done; }
+    Identity->SectorSize = Geometry.BytesPerSector;
+    Status = NtDeviceIoControlFile(Disk, NULL, NULL, NULL, &Io,
+        IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &Length, sizeof(Length));
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (Io.Information < sizeof(Length) || Length.Length.QuadPart <= 0)
+        { Status = STATUS_DATA_ERROR; goto Done; }
+    Identity->DiskLength = Length.Length.QuadPart;
+    Identity->WholeDisk = Number.PartitionNumber == 0;
+    if (Identity->WholeDisk)
+        Identity->Length = Identity->DiskLength;
+    else
+    {
+        Status = NtDeviceIoControlFile(Device, NULL, NULL, NULL, &Io,
+            IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0, &Part, sizeof(Part));
+        if (Identity->Style == PARTITION_STYLE_MBR && BootIdentityLegacyIoctl(Status))
+        {
+            PARTITION_INFORMATION Legacy;
+            Status = NtDeviceIoControlFile(Device, NULL, NULL, NULL, &Io,
+                IOCTL_DISK_GET_PARTITION_INFO, NULL, 0, &Legacy, sizeof(Legacy));
+            if (!NT_SUCCESS(Status)) goto Done;
+            if (Io.Information < sizeof(Legacy) || Legacy.PartitionNumber != Number.PartitionNumber)
+                { Status = STATUS_DATA_ERROR; goto Done; }
+            RtlZeroMemory(&Part, sizeof(Part));
+            Part.PartitionStyle = PARTITION_STYLE_MBR;
+            Part.StartingOffset = Legacy.StartingOffset;
+            Part.PartitionLength = Legacy.PartitionLength;
+            Part.PartitionNumber = Legacy.PartitionNumber;
+            Part.Mbr.PartitionType = Legacy.PartitionType;
+            Io.Information = sizeof(Part);
+        }
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (Io.Information < sizeof(Part) || Part.PartitionNumber != Number.PartitionNumber ||
+            Part.PartitionStyle != Identity->Style ||
+            Part.StartingOffset.QuadPart < 0 || Part.PartitionLength.QuadPart <= 0 ||
+            Part.StartingOffset.QuadPart > Identity->DiskLength ||
+            Part.PartitionLength.QuadPart > Identity->DiskLength - Part.StartingOffset.QuadPart)
+            { Status = STATUS_DATA_ERROR; goto Done; }
+        Identity->Start = Part.StartingOffset.QuadPart;
+        Identity->Length = Part.PartitionLength.QuadPart;
+        if (Part.PartitionStyle == PARTITION_STYLE_GPT)
+        {
+            Identity->PartitionId = Part.Gpt.PartitionId;
+            if (RtlCompareMemory(&Identity->PartitionId, &ZeroGuid, sizeof(GUID)) == sizeof(GUID))
+                { Status = STATUS_NOT_SUPPORTED; goto Done; }
+        }
+        else Identity->PartitionType = Part.Mbr.PartitionType;
+    }
+    if (DiskNumber) *DiskNumber = Number.DeviceNumber;
+    Status = STATUS_SUCCESS;
+Done:
+    if (Layout) RtlFreeHeap(ProcessHeap, 0, Layout);
+    NtClose(Disk);
+    return Status;
+}
+
+/* Extract only a physical volume's native name from a resolved file name.
+ * A virtual WIM or RAM disk must never be interpreted as a physical disk
+ * merely because it reports a storage device number. */
+static SIZE_T
+BootPhysicalVolumePrefix(PCUNICODE_STRING Name)
+{
+    static const WCHAR Volume[] = L"\\Device\\HarddiskVolume";
+    static const WCHAR Disk[] = L"\\Device\\Harddisk";
+    static const WCHAR Partition[] = L"\\Partition";
+    static const WCHAR RawDisk[] = L"\\DR";
+    SIZE_T Count = Name->Length / sizeof(WCHAR), Index, First;
+    BOOLEAN DiskPath = FALSE;
+
+    if (!Name->Buffer || Name->Length % sizeof(WCHAR))
+        return 0;
+    if (Count > ARRAYSIZE(Volume) - 1 &&
+        !_wcsnicmp(Name->Buffer, Volume, ARRAYSIZE(Volume) - 1))
+        Index = ARRAYSIZE(Volume) - 1;
+    else if (Count > ARRAYSIZE(Disk) - 1 &&
+             !_wcsnicmp(Name->Buffer, Disk, ARRAYSIZE(Disk) - 1))
+    {
+        Index = ARRAYSIZE(Disk) - 1;
+        DiskPath = TRUE;
+    }
+    else return 0;
+
+    First = Index;
+    while (Index < Count && Name->Buffer[Index] >= L'0' && Name->Buffer[Index] <= L'9')
+        ++Index;
+    if (Index == First) return 0;
+    if (DiskPath)
+    {
+        if (Count - Index > ARRAYSIZE(Partition) - 1 &&
+            !_wcsnicmp(Name->Buffer + Index, Partition, ARRAYSIZE(Partition) - 1))
+            Index += ARRAYSIZE(Partition) - 1;
+        else if (Count - Index > ARRAYSIZE(RawDisk) - 1 &&
+                 !_wcsnicmp(Name->Buffer + Index, RawDisk, ARRAYSIZE(RawDisk) - 1))
+        {
+            /* The class disk FDO may be named HarddiskN\DRN. Only accept
+             * a raw device handle, never a file beneath this name. */
+            Index += ARRAYSIZE(RawDisk) - 1;
+            First = Index;
+            while (Index < Count && Name->Buffer[Index] >= L'0' && Name->Buffer[Index] <= L'9')
+                ++Index;
+            return Index > First && Index == Count ? Index : 0;
+        }
+        else return 0;
+        First = Index;
+        while (Index < Count && Name->Buffer[Index] >= L'0' && Name->Buffer[Index] <= L'9')
+            ++Index;
+        if (Index == First) return 0;
+    }
+    return (Index == Count || Name->Buffer[Index] == L'\\') ? Index : 0;
+}
+
+NTSTATUS
+QueryBootDeviceIdentityEx(HANDLE Device, BOOT_DEVICE_IDENTITY *Identity, PULONG DiskNumber)
+{
+    struct { OBJECT_NAME_INFORMATION Info; WCHAR Buffer[1024]; } Object;
+    ULONG Returned;
+    SIZE_T Prefix;
+    UNICODE_STRING Volume;
+    HANDLE VolumeHandle;
+    NTSTATUS Status;
+
+    RtlZeroMemory(Identity, sizeof(*Identity));
+    if (DiskNumber) *DiskNumber = MAXULONG;
+    Status = NtQueryObject(Device, ObjectNameInformation, &Object, sizeof(Object), &Returned);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Prefix = BootPhysicalVolumePrefix(&Object.Info.Name);
+    if (!Prefix)
+        return STATUS_NOT_SUPPORTED;
+
+    /* For files and directories, query the backing volume rather than
+     * sending disk IOCTLs to a filesystem file object. Even the root
+     * directory may have a name equal to the volume's device name.
+     * The original handle remains open during identification. */
+    Volume = Object.Info.Name;
+    Volume.Length = Volume.MaximumLength = (USHORT)(Prefix * sizeof(WCHAR));
+    Status = pOpenDeviceEx_UStr(&Volume, &VolumeHandle, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = QueryBootDeviceIdentityRaw(VolumeHandle, Identity, DiskNumber);
+    NtClose(VolumeHandle);
+    if (NT_SUCCESS(Status) && Identity->WholeDisk)
+        return STATUS_WRONG_VOLUME;
+    return Status;
+}
+
+NTSTATUS
+QueryBootDeviceIdentity(HANDLE Device, BOOT_DEVICE_IDENTITY *Identity)
+{
+    return QueryBootDeviceIdentityEx(Device, Identity, NULL);
+}
+
+/* Reject malformed serialized identities before opening any target. */
+BOOLEAN
+IsValidBootIdentity(const BOOT_DEVICE_IDENTITY *Id)
+{
+    GUID Zero = {0};
+    if (Id->SectorSize < 512 || Id->SectorSize > 65536 ||
+        (Id->SectorSize & (Id->SectorSize - 1)) || Id->WholeDisk > 1 ||
+        Id->DiskLength <= 0 || Id->Length <= 0 || Id->Start < 0 ||
+        Id->Start > Id->DiskLength || Id->Length > Id->DiskLength - Id->Start ||
+        Id->Start % Id->SectorSize || Id->Length % Id->SectorSize ||
+        Id->DiskLength % Id->SectorSize)
+        return FALSE;
+    if (Id->WholeDisk && (Id->Start || Id->Length != Id->DiskLength))
+        return FALSE;
+    if (Id->Style == PARTITION_STYLE_MBR)
+        return Id->Signature != 0 &&
+               (Id->WholeDisk || Id->PartitionType != 0);
+    if (Id->Style == PARTITION_STYLE_GPT)
+        return RtlCompareMemory(&Id->DiskId, &Zero, sizeof(GUID)) != sizeof(GUID) &&
+               (Id->WholeDisk ||
+                RtlCompareMemory(&Id->PartitionId, &Zero, sizeof(GUID)) != sizeof(GUID));
+    return FALSE;
+}
+
+static NTSTATUS
+ValidateBootDeviceIdentity(HANDLE Device, const BOOT_DEVICE_IDENTITY *Expected)
+{
+    BOOT_DEVICE_IDENTITY Actual;
+    NTSTATUS Status = QueryBootDeviceIdentityRaw(Device, &Actual, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (RtlCompareMemory(&Actual, Expected, sizeof(Actual)) != sizeof(Actual))
+        return STATUS_WRONG_VOLUME;
+    return STATUS_SUCCESS;
+}
+
+/* Enumerate disk devices rather than trusting the saved disk number.
+ * Reject ambiguous disk signatures/GUIDs even if partition geometry differs. */
+NTSTATUS
+ResolveBootDevice(const BOOT_DEVICE_IDENTITY *Expected, PWSTR Path, SIZE_T Capacity)
+{
+    ULONG DiskNumber, PartitionNumber, Matches = 0, Selected = 0;
+    WCHAR Candidate[MAX_PATH];
+    UNICODE_STRING Name;
+    HANDLE Device;
+    BOOT_DEVICE_IDENTITY Actual;
+    NTSTATUS Status;
+    if (!IsValidBootIdentity(Expected)) return STATUS_DATA_ERROR;
+    /* Explicit finite scan; sparse numbering is permitted. */
+    for (DiskNumber = 0; DiskNumber < 1024; ++DiskNumber)
+    {
+        RtlStringCchPrintfW(Candidate, ARRAYSIZE(Candidate),
+                            L"\\Device\\Harddisk%lu\\Partition0", DiskNumber);
+        RtlInitUnicodeString(&Name, Candidate);
+        Status = pOpenDeviceEx_UStr(&Name, &Device, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        if (!NT_SUCCESS(Status))
+        {
+            if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND ||
+                Status == STATUS_NO_SUCH_DEVICE) continue;
+            return Status;
+        }
+        Status = QueryBootDeviceIdentityRaw(Device, &Actual, NULL);
+        NtClose(Device);
+        if (Status == STATUS_NOT_SUPPORTED) continue;
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Actual.Style != Expected->Style) continue;
+        if ((Actual.Style == PARTITION_STYLE_MBR && Actual.Signature == Expected->Signature) ||
+            (Actual.Style == PARTITION_STYLE_GPT &&
+             RtlCompareMemory(&Actual.DiskId, &Expected->DiskId, sizeof(GUID)) == sizeof(GUID)))
+        {
+            if (++Matches > 1) return STATUS_OBJECT_NAME_COLLISION;
+            Selected = DiskNumber;
+        }
+    }
+    if (!Matches) return STATUS_WRONG_VOLUME;
+    Matches = 0;
+    for (PartitionNumber = Expected->WholeDisk ? 0 : 1;
+         PartitionNumber < (Expected->WholeDisk ? 1 : 1024); ++PartitionNumber)
+    {
+        RtlStringCchPrintfW(Candidate, ARRAYSIZE(Candidate),
+                            L"\\Device\\Harddisk%lu\\Partition%lu", Selected, PartitionNumber);
+        RtlInitUnicodeString(&Name, Candidate);
+        Status = pOpenDeviceEx_UStr(&Name, &Device, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        if (!NT_SUCCESS(Status))
+        {
+            if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND ||
+                Status == STATUS_NO_SUCH_DEVICE) continue;
+            return Status;
+        }
+        Status = ValidateBootDeviceIdentity(Device, Expected);
+        NtClose(Device);
+        if (Status == STATUS_WRONG_VOLUME) continue;
+        if (!NT_SUCCESS(Status)) return Status;
+        if (++Matches > 1) return STATUS_OBJECT_NAME_COLLISION;
+        Status = RtlStringCchCopyW(Path, Capacity, Candidate);
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    return Matches == 1 ? STATUS_SUCCESS : STATUS_WRONG_VOLUME;
+}
+
+typedef struct _BOOT_RECOVERY_RECORD
+{
+    struct _BOOT_RECOVERY_RECORD *Next;
+    WCHAR Path[MAX_PATH];
+    BOOLEAN LockVolume;
+    LARGE_INTEGER Offset;
+    ULONG Length;
+    BOOT_DEVICE_IDENTITY Identity;
+    UCHAR Data[1];
+} BOOT_RECOVERY_RECORD;
+
+/* On-disk format: fixed header followed by Length original bytes.
+ * No pointers or handles are serialized. Existing journals are never overwritten.
+ * Recovery must validate physical disk identity before replaying these records. */
+typedef struct _BOOT_JOURNAL_HEADER
+{
+    ULONG Magic;
+    ULONG Version;
+    ULONG Length;
+    ULONG LockVolume;
+    LONGLONG Offset;
+    WCHAR Path[MAX_PATH];
+    BOOT_DEVICE_IDENTITY Identity;
+    ULONG Checksum;
+} BOOT_JOURNAL_HEADER;
+
+static NTSTATUS
+OpenBootJournal(PCWSTR Path, ULONG Disposition, HANDLE *File)
+{
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    return NtCreateFile(File, GENERIC_WRITE | DELETE | SYNCHRONIZE,
+                        &Attributes, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
+                        Disposition, FILE_NON_DIRECTORY_FILE |
+                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH |
+                        FILE_OPEN_REPARSE_POINT, NULL, 0);
+}
+
+typedef enum _BOOT_TRANSACTION_STATE
+{
+    BootTransactionActive = 1,
+    BootTransactionCommitting,
+    BootTransactionCommitted,
+    BootTransactionRollingBack,
+    BootTransactionRolledBack
+} BOOT_TRANSACTION_STATE;
+
+/* State frames use a distinct magic and the same fixed header size.
+ * A reader must reject incomplete frames and invalid transitions. */
+static NTSTATUS
+AppendBootTransactionState(PCWSTR Path, BOOT_TRANSACTION_STATE State)
+{
+    BOOT_JOURNAL_HEADER Header;
+    IO_STATUS_BLOCK Io;
+    LARGE_INTEGER End;
+    HANDLE File;
+    NTSTATUS Status;
+    ULONG Index;
+    RtlZeroMemory(&Header, sizeof(Header));
+    Header.Magic = 0x31534252; /* RBS1 */
+    Header.Version = 2;
+    Header.LockVolume = (ULONG)State;
+    Header.Checksum = 2166136261u;
+    for (Index = 0; Index < FIELD_OFFSET(BOOT_JOURNAL_HEADER, Checksum); ++Index)
+        Header.Checksum = (Header.Checksum ^ ((PUCHAR)&Header)[Index]) * 16777619u;
+    Status = OpenBootJournal(Path, FILE_OPEN, &File);
+    if (!NT_SUCCESS(Status)) return Status;
+    End.HighPart = -1;
+    End.LowPart = (ULONG)-1; /* NT append sentinel: ByteOffset == -1 */
+    Status = NtWriteFile(File, NULL, NULL, NULL, &Io, &Header, sizeof(Header), &End, NULL);
+    if (NT_SUCCESS(Status) && Io.Information != sizeof(Header)) Status = STATUS_DISK_FULL;
+    if (NT_SUCCESS(Status)) Status = NtFlushBuffersFile(File, &Io);
+    NtClose(File);
+    return Status;
+}
+
+static NTSTATUS
+FlushBootRecoveryTargets(BOOT_RECOVERY_RECORD *Record)
+{
+    while (Record)
+    {
+        UNICODE_STRING Name;
+        HANDLE Device;
+        IO_STATUS_BLOCK Io;
+        NTSTATUS Status;
+        RtlInitUnicodeString(&Name, Record->Path);
+        Status = pOpenDeviceEx_UStr(&Name, &Device, GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE);
+        if (!NT_SUCCESS(Status)) return Status;
+        Status = NtFlushBuffersFile(Device, &Io);
+        NtClose(Device);
+        if (!NT_SUCCESS(Status)) return Status;
+        Record = Record->Next;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AppendBootJournal(PCWSTR Path, BOOT_RECOVERY_RECORD *Record)
+{
+    BOOT_JOURNAL_HEADER Header;
+    HANDLE File;
+    IO_STATUS_BLOCK Io;
+    LARGE_INTEGER End;
+    ULONG Index;
+    NTSTATUS Status;
+    RtlZeroMemory(&Header, sizeof(Header));
+    Header.Magic = 0x314A4252; /* RBJ1 */
+    Header.Version = 2;
+    Header.Length = Record->Length;
+    Header.LockVolume = Record->LockVolume;
+    Header.Offset = Record->Offset.QuadPart;
+    RtlCopyMemory(Header.Path, Record->Path, sizeof(Header.Path));
+    Header.Identity = Record->Identity;
+    Header.Checksum = 2166136261u;
+    for (Index = 0; Index < FIELD_OFFSET(BOOT_JOURNAL_HEADER, Checksum); ++Index)
+        Header.Checksum = (Header.Checksum ^ ((PUCHAR)&Header)[Index]) * 16777619u;
+    for (Index = 0; Index < Record->Length; ++Index)
+        Header.Checksum = (Header.Checksum ^ Record->Data[Index]) * 16777619u;
+    Status = OpenBootJournal(Path, FILE_OPEN, &File);
+    if (!NT_SUCCESS(Status)) return Status;
+    End.HighPart = -1;
+    End.LowPart = (ULONG)-1; /* NT append sentinel: ByteOffset == -1 */
+    Status = NtWriteFile(File, NULL, NULL, NULL, &Io, &Header, sizeof(Header), &End, NULL);
+    if (NT_SUCCESS(Status) && Io.Information != sizeof(Header)) Status = STATUS_DISK_FULL;
+    if (NT_SUCCESS(Status))
+    {
+        Status = NtWriteFile(File, NULL, NULL, NULL, &Io, Record->Data, Record->Length, &End, NULL);
+        if (NT_SUCCESS(Status) && Io.Information != Record->Length) Status = STATUS_DISK_FULL;
+    }
+    if (NT_SUCCESS(Status)) Status = NtFlushBuffersFile(File, &Io);
+    NtClose(File);
+    return Status;
+}
+
+static NTSTATUS
+CaptureBootRange(BOOT_RECOVERY_RECORD **Head, PCWSTR Path, LONGLONG Offset, ULONG Length, BOOLEAN LockVolume, PCWSTR JournalPath)
+{
+    BOOT_RECOVERY_RECORD *Record;
+    UNICODE_STRING Name;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+    HANDLE Device = NULL;
+    Record = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY,
+                             FIELD_OFFSET(BOOT_RECOVERY_RECORD, Data) + Length);
+    if (!Record) return STATUS_NO_MEMORY;
+    Status = RtlStringCchCopyW(Record->Path, _countof(Record->Path), Path);
+    if (!NT_SUCCESS(Status)) { RtlFreeHeap(ProcessHeap, 0, Record); return Status; }
+    Record->LockVolume = LockVolume;
+    RtlInitUnicodeString(&Name, Path);
+    Status = pOpenDeviceEx_UStr(&Name, &Device, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE);
+    if (NT_SUCCESS(Status))
+    {
+        Status = QueryBootDeviceIdentityRaw(Device, &Record->Identity, NULL);
+        if (NT_SUCCESS(Status) && Record->Identity.SectorSize != SECTORSIZE)
+            Status = STATUS_NOT_SUPPORTED;
+        if (NT_SUCCESS(Status) && (Offset < 0 || Offset > Record->Identity.Length || Length > Record->Identity.Length - Offset))
+            Status = STATUS_INVALID_PARAMETER;
+        Record->Offset.QuadPart = Offset;
+        Record->Length = Length;
+        if (NT_SUCCESS(Status)) Status = NtReadFile(Device, NULL, NULL, NULL, &Io, Record->Data,
+                            Length, &Record->Offset, NULL);
+        if (NT_SUCCESS(Status) && Io.Information != Length) Status = STATUS_END_OF_FILE;
+    }
+    if (Device) NtClose(Device);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(ProcessHeap, 0, Record);
+        return Status;
+    }
+    Status = AppendBootJournal(JournalPath, Record);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(ProcessHeap, 0, Record);
+        return Status;
+    }
+    Record->Next = *Head;
+    *Head = Record;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+FinishBootRecovery(BOOT_RECOVERY_RECORD *Record, BOOLEAN Restore)
+{
+    NTSTATUS Result = STATUS_SUCCESS;
+    while (Record)
+    {
+        BOOT_RECOVERY_RECORD *Next = Record->Next;
+        if (Restore)
+        {
+            IO_STATUS_BLOCK Io;
+            HANDLE Device = NULL;
+            UNICODE_STRING Name;
+            BOOLEAN Locked = FALSE;
+            NTSTATUS Status;
+            Status = Record->Identity.SectorSize == SECTORSIZE ?
+                ResolveBootDevice(&Record->Identity, Record->Path, ARRAYSIZE(Record->Path)) : STATUS_NOT_SUPPORTED;
+            RtlInitUnicodeString(&Name, Record->Path);
+            if (NT_SUCCESS(Status)) Status = pOpenDeviceEx_UStr(&Name, &Device, GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE);
+            if (NT_SUCCESS(Status)) Status = ValidateBootDeviceIdentity(Device, &Record->Identity);
+            if (NT_SUCCESS(Status) && Record->LockVolume)
+            {
+                Status = NtFsControlFile(Device, NULL, NULL, NULL, &Io, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
+                Locked = NT_SUCCESS(Status);
+            }
+            if (NT_SUCCESS(Status)) Status = NtWriteFile(Device, NULL, NULL, NULL, &Io,
+                                          Record->Data, Record->Length, &Record->Offset, NULL);
+            if (NT_SUCCESS(Status) && Io.Information != Record->Length) Status = STATUS_DISK_FULL;
+            if (NT_SUCCESS(Status)) Status = NtFlushBuffersFile(Device, &Io);
+            if (Locked) NtFsControlFile(Device, NULL, NULL, NULL, &Io, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0);
+            if (Device) NtClose(Device);
+            if (!NT_SUCCESS(Status))
+            {
+                Result = Status;
+                DPRINT1("Boot recovery failed at offset %I64d: %08lx\n", Record->Offset.QuadPart, Status);
+            }
+        }
+        RtlFreeHeap(ProcessHeap, 0, Record);
+        Record = Next;
+    }
+    return Result;
+}
+
+/* Validate the complete journal before deciding whether recovery is needed.
+ * Version 1 contains device paths but no stable disk identity: never replay
+ * its raw writes automatically after a reboot. */
+static NTSTATUS
+InspectBootJournalEx(PCWSTR Path, BOOT_TRANSACTION_STATE *LastState, BOOLEAN ValidateOnly)
+{
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+    FILE_STANDARD_INFORMATION Info;
+    HANDLE File;
+    BOOT_RECOVERY_RECORD *Recovery = NULL;
+    BOOT_RECOVERY_RECORD *Record;
+    LARGE_INTEGER Offset, FrameStart;
+    FILE_END_OF_FILE_INFORMATION Truncate;
+    FILE_BASIC_INFORMATION Basic;
+    BOOT_JOURNAL_HEADER Header;
+    UCHAR Data[12 * SECTORSIZE];
+    ULONG Hash, Index, Count = 0;
+    NTSTATUS Status;
+    *LastState = 0;
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&File, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, &Attributes,
+                        &Io, 0, FILE_NON_DIRECTORY_FILE |
+                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = NtQueryInformationFile(File, &Io, &Info, sizeof(Info), FileStandardInformation);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = NtQueryInformationFile(File, &Io, &Basic, sizeof(Basic), FileBasicInformation);
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (Basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) goto Invalid;
+    Offset.QuadPart = 0;
+    if (Info.EndOfFile.QuadPart < 0 || Info.EndOfFile.QuadPart > 1024 * 1024)
+        goto Invalid;
+    while (Offset.QuadPart < Info.EndOfFile.QuadPart)
+    {
+        FrameStart = Offset;
+        if (++Count > 64) goto Invalid;
+        if (Info.EndOfFile.QuadPart - Offset.QuadPart < sizeof(Header)) goto TornTail;
+        Status = NtReadFile(File, NULL, NULL, NULL, &Io, &Header, sizeof(Header), &Offset, NULL);
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (Io.Information != sizeof(Header) || Header.Version != 2) goto Invalid;
+        Offset.QuadPart += sizeof(Header);
+        Hash = 2166136261u;
+        if (Header.Magic == 0x31534252)
+        {
+            ULONG State = Header.LockVolume;
+            if (Header.Length != 0 || Header.Offset != 0) goto Invalid;
+            for (Index = 0; Index < FIELD_OFFSET(BOOT_JOURNAL_HEADER, Checksum); ++Index)
+                Hash = (Hash ^ ((PUCHAR)&Header)[Index]) * 16777619u;
+            if (Hash != Header.Checksum) goto Invalid;
+            if (!((*LastState == 0 && State == BootTransactionActive) ||
+                  (*LastState == BootTransactionActive &&
+                   (State == BootTransactionCommitting || State == BootTransactionRollingBack)) ||
+                  (*LastState == BootTransactionCommitting &&
+                   (State == BootTransactionCommitted || State == BootTransactionRollingBack)) ||
+                  (*LastState == BootTransactionRollingBack && State == BootTransactionRolledBack)))
+                goto Invalid;
+            *LastState = (BOOT_TRANSACTION_STATE)State;
+        }
+        else if (Header.Magic == 0x314A4252)
+        {
+            if (*LastState != BootTransactionActive || !Header.Length ||
+                Header.Length > sizeof(Data) || Header.Length % SECTORSIZE ||
+                Header.Offset < 0 || Header.Offset % SECTORSIZE ||
+                Header.LockVolume > 1 || Header.Path[MAX_PATH - 1] != 0 ||
+                !Header.Path[0])
+                goto Invalid;
+            if (Info.EndOfFile.QuadPart - Offset.QuadPart < Header.Length) goto TornTail;
+            Status = NtReadFile(File, NULL, NULL, NULL, &Io, Data, Header.Length, &Offset, NULL);
+            if (!NT_SUCCESS(Status)) goto Done;
+            if (Io.Information != Header.Length) goto Invalid;
+            for (Index = 0; Index < FIELD_OFFSET(BOOT_JOURNAL_HEADER, Checksum); ++Index)
+                Hash = (Hash ^ ((PUCHAR)&Header)[Index]) * 16777619u;
+            for (Index = 0; Index < Header.Length; ++Index)
+                Hash = (Hash ^ Data[Index]) * 16777619u;
+            if (Hash != Header.Checksum) goto Invalid;
+            {
+                HANDLE Target;
+                UNICODE_STRING TargetName;
+                if (!IsValidBootIdentity(&Header.Identity) || Header.Identity.SectorSize != SECTORSIZE) goto Invalid;
+                if (Header.Offset > Header.Identity.Length || Header.Length > Header.Identity.Length - Header.Offset)
+                    goto Invalid;
+                Status = ResolveBootDevice(&Header.Identity, Header.Path, ARRAYSIZE(Header.Path));
+                if (!NT_SUCCESS(Status)) goto Done;
+                RtlInitUnicodeString(&TargetName, Header.Path);
+                Status = pOpenDeviceEx_UStr(&TargetName, &Target, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+                if (!NT_SUCCESS(Status)) goto Done;
+                Status = ValidateBootDeviceIdentity(Target, &Header.Identity);
+                NtClose(Target);
+                if (!NT_SUCCESS(Status)) goto Done;
+            }
+            Record = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY,
+                                     FIELD_OFFSET(BOOT_RECOVERY_RECORD, Data) + Header.Length);
+            if (!Record) { Status = STATUS_NO_MEMORY; goto Done; }
+            Record->Identity = Header.Identity;
+            Record->Length = Header.Length;
+            Record->Offset.QuadPart = Header.Offset;
+            Record->LockVolume = (BOOLEAN)Header.LockVolume;
+            RtlCopyMemory(Record->Path, Header.Path, sizeof(Record->Path));
+            RtlCopyMemory(Record->Data, Data, Header.Length);
+            Record->Next = Recovery;
+            Recovery = Record;
+            Offset.QuadPart += Header.Length;
+        }
+        else goto Invalid;
+    }
+Replay:
+    if (ValidateOnly) { Status = STATUS_SUCCESS; goto Done; }
+    if (*LastState == 0 || *LastState == BootTransactionCommitted || *LastState == BootTransactionRolledBack)
+    {
+        FILE_DISPOSITION_INFORMATION Disposition;
+        Disposition.DeleteFile = TRUE;
+        Status = NtSetInformationFile(File, &Io, &Disposition, sizeof(Disposition),
+                                      FileDispositionInformation);
+    }
+    else
+    {
+        /* Close the journal before taking any exclusive volume lock. */
+        NtClose(File);
+        File = NULL;
+        if (*LastState != BootTransactionRollingBack)
+        {
+            Status = AppendBootTransactionState(Path, BootTransactionRollingBack);
+            if (!NT_SUCCESS(Status)) goto Done;
+        }
+        Status = FinishBootRecovery(Recovery, TRUE);
+        Recovery = NULL;
+        if (!NT_SUCCESS(Status)) goto Done;
+        Status = AppendBootTransactionState(Path, BootTransactionRolledBack);
+        if (!NT_SUCCESS(Status)) goto Done;
+        *LastState = BootTransactionRolledBack;
+        Status = OpenBootJournal(Path, FILE_OPEN, &File);
+        if (NT_SUCCESS(Status))
+        {
+            FILE_DISPOSITION_INFORMATION Disposition;
+            Disposition.DeleteFile = TRUE;
+            Status = NtSetInformationFile(File, &Io, &Disposition, sizeof(Disposition),
+                                          FileDispositionInformation);
+        }
+    }
+    goto Done;
+TornTail:
+    /* Only an incomplete final frame is repairable. A complete frame with
+     * a bad checksum is corruption, not evidence of an interrupted append.
+     * Writers flush each undo frame before modifying its target. */
+    if (*LastState == BootTransactionCommitted || *LastState == BootTransactionRolledBack)
+        goto Invalid;
+    if (ValidateOnly) { Status = STATUS_SUCCESS; goto Done; }
+    Truncate.EndOfFile = FrameStart;
+    Status = NtSetInformationFile(File, &Io, &Truncate, sizeof(Truncate),
+                                  FileEndOfFileInformation);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = NtFlushBuffersFile(File, &Io);
+    if (!NT_SUCCESS(Status)) goto Done;
+    goto Replay;
+Invalid:
+    DPRINT1("Invalid or incomplete boot recovery journal; preserving original file\n");
+    Status = STATUS_DATA_ERROR;
+Done:
+    if (File) NtClose(File);
+    FinishBootRecovery(Recovery, FALSE);
+    return Status;
+}
+
+static NTSTATUS
+InspectBootJournal(PCWSTR Path, BOOT_TRANSACTION_STATE *LastState)
+{
+    return InspectBootJournalEx(Path, LastState, FALSE);
+}
+
+/* Until the WIM journal reader is implemented, preserve any journal and
+ * block destructive operations rather than treating it as recovered. */
+static NTSTATUS
+CheckPendingWimRecovery(PCWSTR PartitionPath)
+{
+    WCHAR Path[MAX_PATH];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    FILE_BASIC_INFORMATION Basic;
+    NTSTATUS Status;
+    ULONG Orphans;
+
+    Status = RtlStringCchPrintfW(Path, ARRAYSIZE(Path),
+                                L"%ws\\rc95wim.recovery", PartitionPath);
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtQueryAttributesFile(&Attributes, &Basic);
+    if (NT_SUCCESS(Status))
+    {
+        Status = RecoverWimReplacementJournal(Path);
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    else if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
+        return Status;
+
+    Status = DiscoverWimOrphans(PartitionPath, &Orphans);
+    if (!NT_SUCCESS(Status)) return Status;
+    return Orphans ? STATUS_OBJECT_NAME_COLLISION : STATUS_SUCCESS;
+}
+
+/* Use a fresh on-disk inventory, not the UI's pending partition edits. */
+NTSTATUS NTAPI
+RecoverSetupBootJournals(VOID)
+{
+    PPARTLIST List = CreatePartitionList();
+    PLIST_ENTRY DiskLink, PartLink;
+    ULONG Pass;
+    NTSTATUS Status = STATUS_SUCCESS;
+    if (!List) return STATUS_INSUFFICIENT_RESOURCES;
+    /* Validate every discovered journal before modifying any target. */
+    for (Pass = 0; Pass < 2; ++Pass)
+    for (DiskLink = List->DiskListHead.Flink;
+         DiskLink != &List->DiskListHead; DiskLink = DiskLink->Flink)
+    {
+        PDISKENTRY Disk = CONTAINING_RECORD(DiskLink, DISKENTRY, ListEntry);
+        PLIST_ENTRY Heads[] = {&Disk->PrimaryPartListHead,
+                              &Disk->LogicalPartListHead, &Disk->GptPartListHead};
+        ULONG Index;
+        for (Index = 0; Index < ARRAYSIZE(Heads); ++Index)
+        {
+            for (PartLink = Heads[Index]->Flink; PartLink != Heads[Index]; PartLink = PartLink->Flink)
+            {
+                PPARTENTRY Part = CONTAINING_RECORD(PartLink, PARTENTRY, ListEntry);
+                WCHAR JournalPath[MAX_PATH];
+                BOOT_TRANSACTION_STATE State;
+                if (!Part->IsPartitioned || Part->New || !Part->DeviceName[0])
+                    continue;
+                Status = CheckPendingWimRecovery(Part->DeviceName);
+                if (!NT_SUCCESS(Status)) goto Done;
+                Status = RtlStringCchPrintfW(JournalPath, ARRAYSIZE(JournalPath),
+                                            L"%ws\\rc95boot.recovery", Part->DeviceName);
+                if (!NT_SUCCESS(Status)) goto Done;
+                Status = InspectBootJournalEx(JournalPath, &State, Pass == 0);
+                if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND)
+                    Status = STATUS_SUCCESS;
+                if (!NT_SUCCESS(Status)) goto Done;
+            }
+        }
+    }
+Done:
+    DestroyPartitionList(List);
+    return Status;
+}
+
 static
 NTSTATUS
 InstallBootManagerAndBootEntriesWorker(
     _In_ ARCHITECTURE_TYPE ArchType,
     _In_ PCUNICODE_STRING SystemRootPath,
+    _Inout_ PHANDLE SystemVolumeHandle,
     _In_ ULONG DiskNumber, // const STORAGE_DEVICE_NUMBER* DeviceNumber,
     _In_ PARTITION_STYLE DiskStyle,
     _In_ BOOLEAN IsSuperFloppy,
     _In_ PCWSTR FileSystem,
     _In_ PCUNICODE_STRING SourceRootPath,
     _In_ PCUNICODE_STRING DestinationArcPath,
-    _In_ ULONG_PTR Options)
+    _In_ ULONG_PTR Options,
+    _In_opt_ PCUNICODE_STRING OsVolume,
+    _In_opt_ PCUNICODE_STRING OsPath,
+    _In_ ULONG OsDiskNumber)
 {
-    NTSTATUS Status;
+    NTSTATUS Status, StateStatus, RestoreStatus;
+    BOOT_RECOVERY_RECORD *Recovery = NULL;
+    WCHAR JournalPath[MAX_PATH];
+    HANDLE JournalFile;
+    BOOT_TRANSACTION_STATE PreviousState;
     BOOLEAN IsBIOS = ((ArchType == ARCH_PcAT) || (ArchType == ARCH_NEC98x86));
     UCHAR InstallType = (Options & 0x03);
 
@@ -1515,8 +2002,101 @@ InstallBootManagerAndBootEntriesWorker(
     if (!IsBIOS)
         return STATUS_NOT_SUPPORTED;
 
+    if (InstallType > 2 ||
+        (InstallType == 2 && _wcsicmp(FileSystem, L"FAT") != 0) ||
+        (InstallType <= 1 &&
+         _wcsicmp(FileSystem, L"FAT") != 0 &&
+         _wcsicmp(FileSystem, L"FAT32") != 0 &&
+         _wcsicmp(FileSystem, L"NTFS") != 0 &&
+         _wcsicmp(FileSystem, L"BTRFS") != 0))
+        return STATUS_NOT_SUPPORTED;
+
+    /* Refuse to overwrite an interrupted installation's recovery data. */
+    CombinePaths(JournalPath, ARRAYSIZE(JournalPath), 2,
+                 SystemRootPath->Buffer, L"rc95boot.recovery");
+    NtClose(*SystemVolumeHandle);
+    *SystemVolumeHandle = NULL;
+    Status = InspectBootJournal(JournalPath, &PreviousState);
+    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND &&
+        Status != STATUS_OBJECT_PATH_NOT_FOUND)
+        return Status;
+    Status = OpenBootJournal(JournalPath, FILE_CREATE, &JournalFile);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("Cannot create boot recovery journal; inspect any existing journal: %08lx\n", Status);
+        return Status;
+    }
+    NtClose(JournalFile);
+    Status = AppendBootTransactionState(JournalPath, BootTransactionActive);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    /* Install the payload first, then update the existing BCD store. Do not
+       write BIOS boot code if the BCD store cannot be opened or updated. */
+    Status = InstallBootloaderFiles(SystemRootPath, SourceRootPath, OsPath);
+    if (!NT_SUCCESS(Status))
+        goto RecoveryDone;
+    {
+        UNICODE_STRING VolumeName = *SystemRootPath;
+        TrimTrailingPathSeparators_UStr(&VolumeName);
+        Status = pOpenDeviceEx_UStr(&VolumeName, SystemVolumeHandle, GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE);
+        if (!NT_SUCCESS(Status)) goto RecoveryDone;
+    }
+    if (OsPath && OsVolume)
+    {
+        HANDLE OsHandle;
+        UNICODE_STRING Name = *OsVolume;
+        PCWSTR Root;
+        TrimTrailingPathSeparators_UStr(&Name);
+        if (!RtlPrefixUnicodeString(&Name, OsPath, TRUE) ||
+            OsPath->Length <= Name.Length ||
+            OsPath->Buffer[Name.Length / sizeof(WCHAR)] != L'\\' ||
+            OsPath->Length <= Name.Length + sizeof(WCHAR))
+            Status = STATUS_INVALID_PARAMETER;
+        else
+        {
+            Root = OsPath->Buffer + Name.Length / sizeof(WCHAR);
+            Status = pOpenDeviceEx_UStr(&Name, &OsHandle, GENERIC_READ,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE);
+            if (NT_SUCCESS(Status))
+            {
+                Status = InstallBcdBootEntry(SystemRootPath, SourceRootPath, OsHandle,
+                    OsDiskNumber, !!(Options & BOOT_INSTALL_UPGRADE), FALSE, Root, OsPath);
+                NtClose(OsHandle);
+            }
+        }
+    }
+    else
+        Status = InstallBcdBootEntry(SystemRootPath, SourceRootPath, *SystemVolumeHandle,
+            DiskNumber, !!(Options & BOOT_INSTALL_UPGRADE), FALSE, NULL, NULL);
+    /* Release the discovery handle before any exclusive volume lock. */
+    NtClose(*SystemVolumeHandle);
+    *SystemVolumeHandle = NULL;
+    if (!NT_SUCCESS(Status))
+        goto RecoveryDone;
+
     if (InstallType <= 1)
     {
+        ULONG Length = SECTORSIZE;
+        if (_wcsicmp(FileSystem, L"NTFS") == 0) Length = 8 * SECTORSIZE;
+        if (_wcsicmp(FileSystem, L"BTRFS") == 0) Length = 12 * SECTORSIZE;
+        /* Recovery records retain bytes, not volume handles. */
+        {
+            Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer, 0, Length, _wcsicmp(FileSystem, L"BTRFS") == 0, JournalPath);
+            if (!NT_SUCCESS(Status)) goto RecoveryDone;
+            if (_wcsicmp(FileSystem, L"FAT32") == 0)
+            {
+                USHORT Backup = *(PUSHORT)(Recovery->Data + 0x32);
+                USHORT Reserved = *(PUSHORT)(Recovery->Data + 0x0E);
+                if (Backup && Backup != 0xFFFF)
+                {
+                    if (Backup >= Reserved) { Status = STATUS_INVALID_PARAMETER; goto RecoveryDone; }
+                    Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer,
+                                              (LONGLONG)Backup * SECTORSIZE, SECTORSIZE, FALSE, JournalPath);
+                    if (!NT_SUCCESS(Status)) goto RecoveryDone;
+                }
+            }
+        }
         /* Step 1: Write the VBR */
         Status = InstallVBRToPartition(SystemRootPath,
                                        SourceRootPath,
@@ -1525,7 +2105,7 @@ InstallBootManagerAndBootEntriesWorker(
         if (!NT_SUCCESS(Status))
         {
             DPRINT1("InstallVBRToPartition() failed (Status 0x%08lx)\n", Status);
-            return ERROR_WRITE_BOOT; // Status; STATUS_BAD_MASTER_BOOT_RECORD;
+            goto RecoveryDone;
         }
 
         /* Step 2: Write the MBR if the disk containing the
@@ -1536,13 +2116,22 @@ InstallBootManagerAndBootEntriesWorker(
             RtlStringCchPrintfW(SystemDiskPath, _countof(SystemDiskPath),
                                 L"\\Device\\Harddisk%d\\Partition0",
                                 DiskNumber);
+            /* Capture gap first, then MBR, so rollback restores MBR first. */
+            if (_wcsicmp(FileSystem, L"BTRFS") == 0)
+            {
+                Status = CaptureBootRange(&Recovery, SystemDiskPath, SECTORSIZE, SECTORSIZE, FALSE, JournalPath);
+                if (!NT_SUCCESS(Status)) goto RecoveryDone;
+            }
+            Status = CaptureBootRange(&Recovery, SystemDiskPath, 0, SECTORSIZE, FALSE, JournalPath);
+            if (!NT_SUCCESS(Status)) goto RecoveryDone;
             Status = InstallMbrBootCodeToDisk(SystemRootPath,
                                               SourceRootPath,
-                                              SystemDiskPath);
+                                              SystemDiskPath,
+                                              FileSystem);
             if (!NT_SUCCESS(Status))
             {
                 DPRINT1("InstallMbrBootCodeToDisk() failed (Status 0x%08lx)\n", Status);
-                return ERROR_INSTALL_BOOTCODE; // Status; STATUS_BAD_MASTER_BOOT_RECORD;
+                goto RecoveryDone;
             }
         }
     }
@@ -1557,36 +2146,45 @@ InstallBootManagerAndBootEntriesWorker(
         // TODO: In the future, we'll be able to use InstallVBRToPartition()
         // directly, instead of re-doing manually the copy steps below.
 
-        /* Install the bootloader to the boot partition */
-        Status = InstallBootloaderFiles(SystemRootPath, SourceRootPath);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("InstallBootloaderFiles() failed (Status 0x%08lx)\n", Status);
-            return Status;
-        }
-
-        /* Create new 'freeldr.ini' */
-        DPRINT("Create new 'freeldr.ini'\n");
-        Status = CreateFreeLoaderIniForReactOS(SystemRootPath->Buffer, DestinationArcPath->Buffer);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("CreateFreeLoaderIniForReactOS() failed (Status 0x%08lx)\n", Status);
-            return Status;
-        }
-
         /* Install FAT12 bootsector */
         CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\fat.bin");
 
         DPRINT1("Install FAT12 bootcode: %S ==> %S\n", SrcPath, SystemRootPath->Buffer);
+        Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer, 0, SECTORSIZE, FALSE, JournalPath);
+        if (!NT_SUCCESS(Status)) goto RecoveryDone;
         Status = InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer, InstallFat12BootCode);
         if (!NT_SUCCESS(Status))
         {
             DPRINT1("InstallBootCodeToDisk(FAT12) failed (Status 0x%08lx)\n", Status);
-            return Status;
+            goto RecoveryDone;
         }
     }
 
+RecoveryDone:
+    if (NT_SUCCESS(Status))
+    {
+        Status = AppendBootTransactionState(JournalPath, BootTransactionCommitting);
+        if (NT_SUCCESS(Status))
+            Status = FlushBootRecoveryTargets(Recovery);
+        if (NT_SUCCESS(Status))
+        {
+            /* A failed terminal append may already have reached storage.
+             * Do not roll back an ambiguously committed transaction. */
+            StateStatus = AppendBootTransactionState(JournalPath, BootTransactionCommitted);
+            FinishBootRecovery(Recovery, FALSE);
+            return StateStatus;
+        }
+    }
+
+    /* An unsuccessful append may have left a torn frame. Never append
+     * another state behind it; use the same validated restart reader. */
+    FinishBootRecovery(Recovery, FALSE);
+    Recovery = NULL;
+    RestoreStatus = InspectBootJournal(JournalPath, &PreviousState);
+    if (!NT_SUCCESS(RestoreStatus))
+        return RestoreStatus;
     return Status;
+
 }
 
 
@@ -1655,7 +2253,10 @@ GetDeviceInfo(
 
 /**
  * @brief
- * Installs FreeLoader on the system and configure the boot entries.
+ * Installs the RC95LDR payloads on the system and configures boot entries.
+ *
+ * BIOS installation creates or updates a BCD store and never creates
+ * or updates a FreeLoader INI file.
  *
  * @todo
  * Split this function into just the InstallBootManager, and a separate one
@@ -1665,11 +2266,11 @@ GetDeviceInfo(
  * The target architecture.
  *
  * @param[in]   SystemRootPath
- * The system partition path, where the FreeLdr boot manager and its
- * settings are saved to.
+ * The system partition path, where the RC95LDR payload and boot settings
+ * are installed.
  *
  * @param[in]   SourceRootPath
- * The installation source, where to copy the FreeLdr boot manager from.
+ * The installation source, where the RC95LDR and WINLOAD payloads are copied from.
  *
  * @param[in]   DestinationArcPath
  * The ReactOS installation path in ARC format.
@@ -1685,12 +2286,15 @@ GetDeviceInfo(
  **/
 NTSTATUS
 NTAPI
-InstallBootManagerAndBootEntries(
+InstallBootManagerAndBootEntriesEx(
     _In_ ARCHITECTURE_TYPE ArchType,
     _In_ PCUNICODE_STRING SystemRootPath,
     _In_ PCUNICODE_STRING SourceRootPath,
     _In_ PCUNICODE_STRING DestinationArcPath,
-    _In_ ULONG_PTR Options)
+    _In_ ULONG_PTR Options,
+    _In_opt_ PCUNICODE_STRING OsVolume,
+    _In_opt_ PCUNICODE_STRING OsPath,
+    _In_ ULONG OsDiskNumber)
 {
     NTSTATUS Status;
     HANDLE DeviceHandle;
@@ -1703,6 +2307,9 @@ InstallBootManagerAndBootEntries(
     /* Remove any trailing backslash if needed */
     UNICODE_STRING RootPartition = *SystemRootPath;
     TrimTrailingPathSeparators_UStr(&RootPartition);
+
+    if ((OsVolume == NULL) != (OsPath == NULL))
+        return STATUS_INVALID_PARAMETER;
 
     /* Open the volume */
     Status = pOpenDeviceEx_UStr(&RootPartition, &DeviceHandle,
@@ -1767,6 +2374,7 @@ InstallBootManagerAndBootEntries(
 
         DISK_GEOMETRY_EX_INTERNAL DiskGeoEx;
         PARTITION_INFORMATION PartitionInfo;
+        ULONGLONG DiskSize;
 
         /* Retrieve the disk number. NOTE: Fails for floppy disks. */
         Status = NtDeviceIoControlFile(DeviceHandle,
@@ -1824,19 +2432,34 @@ InstallBootManagerAndBootEntries(
 
         DiskNumber = DeviceNumber.DeviceNumber;
         PartitionStyle = DiskGeoEx.Partition.PartitionStyle;
+        DiskSize = (ULONGLONG)DiskGeoEx.DiskSize.QuadPart;
         IsSuperFloppy = IsDiskSuperFloppy2(&DiskGeoEx.Partition,
-                                           (PULONGLONG)&DiskGeoEx.DiskSize.QuadPart,
+                                           &DiskSize,
                                            &PartitionInfo);
     }
 
     Status = InstallBootManagerAndBootEntriesWorker(
-                ArchType, SystemRootPath,
+                ArchType, SystemRootPath, &DeviceHandle,
                 DiskNumber, PartitionStyle, IsSuperFloppy, FileSystem,
-                SourceRootPath, DestinationArcPath, Options);
+                SourceRootPath, DestinationArcPath, Options,
+                OsVolume, OsPath, OsDiskNumber);
 
 Quit:
-    NtClose(DeviceHandle);
+    if (DeviceHandle) NtClose(DeviceHandle);
     return Status;
+}
+
+NTSTATUS
+NTAPI
+InstallBootManagerAndBootEntries(
+    ARCHITECTURE_TYPE ArchType,
+    PCUNICODE_STRING SystemRootPath,
+    PCUNICODE_STRING SourceRootPath,
+    PCUNICODE_STRING DestinationArcPath,
+    ULONG_PTR Options)
+{
+    return InstallBootManagerAndBootEntriesEx(ArchType, SystemRootPath,
+        SourceRootPath, DestinationArcPath, Options, NULL, NULL, MAXULONG);
 }
 
 NTSTATUS
@@ -1915,7 +2538,7 @@ InstallBootcodeToRemovable(
         return Status;
     }
 
-    /* Copy FreeLoader to the removable disk and save the boot entries */
+    /* Install RC95LDR payloads and preserve the legacy FreeLoader boot-store entries. */
     Status = InstallBootManagerAndBootEntries(ArchType,
                                               RemovableRootPath,
                                               SourceRootPath,

@@ -316,3 +316,26 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Kontrola denníkov obnovy predchádzajúcich inštalácií..."
+    IDS_ERROR_RECOVERY_STARTUP "Obnova predchádzajúcej inštalácie zlyhala (0x%08lx). Inštalácia nemôže bezpečne pokračovať. Oddiely neboli zmenené."
+    IDS_ERROR_RECOVERY_PARTITIONS "Obnova zavádzania zlyhala (0x%08lx). Zmeny a formátovanie oddielov boli zablokované. Uchovajte denník obnovy."
+    IDS_ERROR_RECOVERY_CLEANUP "Niektoré operácie obnovy súborov alebo čistenia záloh zlyhali. Na disku môžu zostať zálohy."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Inštalácia nebola dokončená. Zmeny oddielov vrátane formátovania sú nezvratné. Inštalátor nemôže obnoviť pôvodné rozloženie oddielov ani vymazané údaje."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Túto inštaláciu nie je možné inovovať. Vyžaduje sa čistá inštalácia. Pred vykonaním čistej inštalácie zálohujte svoje osobné súbory. Inštalačný program sa teraz ukončí."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inicializácia disku GPT"
+    IDS_GPT_CONFIRM "Inicializovať disk %lu a naformátovať nové oddiely EFI FAT32 a NTFS? Tieto zmeny nemožno vrátiť."
+    IDS_GPT_PREPARE_FAILED "Automatická príprava GPT zlyhala (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - nové rozloženie GPT"
+END

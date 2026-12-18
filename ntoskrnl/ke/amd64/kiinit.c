@@ -10,6 +10,7 @@
 /* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/rc95ldr/loaderblock.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -28,6 +29,29 @@ KSPIN_LOCK KiFreezeExecutionLock;
 
 KIPCR KiInitialPcr;
 
+/* RC95LDR enters long mode with a firmware transition GDT, not an NT GDT
+ * or TSS. Keep the replacement in kernel-owned resident storage so later
+ * reclamation of loader data cannot invalidate the active descriptors.
+ * Selector offsets are the AMD64 KGDT64_* ABI defined in ndk/amd64/ketypes.h.
+ */
+static DECLSPEC_ALIGN(16) ULONG64 KiRc95BootGdt[14] =
+{
+    0, 0,
+    0x00AF9B000000FFFFULL, /* 0x10: ring 0 64-bit code */
+    0x00CF93000000FFFFULL, /* 0x18: ring 0 data */
+    0x00CFFB000000FFFFULL, /* 0x20: ring 3 compatibility code */
+    0x00CFF3000000FFFFULL, /* 0x28: ring 3 data */
+    0x00AFFB000000FFFFULL, /* 0x30: ring 3 64-bit code */
+    0,                    /* 0x38: reserved */
+    0, 0,                 /* 0x40: 16-byte TSS descriptor */
+    0x00CFF3000000FFFFULL, /* 0x50: compatibility TEB */
+    0,
+    0, 0                  /* 0x60: unused LDT */
+};
+static DECLSPEC_ALIGN(16) KTSS64 KiRc95BootTss;
+
+VOID NTAPI KiRc95LoadBootSegments(VOID);
+
 /* Boot and double-fault/NMI/DPC stack */
 UCHAR DECLSPEC_ALIGN(16) KiP0BootStackData[KERNEL_STACK_SIZE] = {0};
 UCHAR DECLSPEC_ALIGN(16) KiP0DoubleFaultStackData[KERNEL_STACK_SIZE] = {0};
@@ -36,9 +60,9 @@ PVOID KiP0DoubleFaultStack = &KiP0DoubleFaultStackData[KERNEL_STACK_SIZE];
 
 ULONGLONG BootCycles, BootCyclesEnd;
 
-void KiInitializeSegments();
-void KiSystemCallEntry64();
-void KiSystemCallEntry32();
+VOID NTAPI KiInitializeSegments(VOID);
+VOID NTAPI KiSystemCallEntry64(VOID);
+VOID NTAPI KiSystemCallEntry32(VOID);
 
 /* FUNCTIONS *****************************************************************/
 
@@ -71,8 +95,10 @@ KiInitMachineDependent(VOID)
     /* Check for PAT and/or MTRR support */
     if (KeFeatureBits & KF_PAT)
     {
-        /* FIXME: Support this */
-        DPRINT("PAT support detected but not yet taken advantage of!\n");
+        /* The PAT layout is programmed per CPU by KiInitializeCpu. */
+        ASSERT(__readmsr(MSR_PAT) ==
+               ((PAT_WB << 0)  | (PAT_WC << 8) | (PAT_UCM << 16) | (PAT_UC << 24) |
+                (PAT_WB << 32) | (PAT_WC << 40) | (PAT_UCM << 48) | (PAT_UC << 56)));
     }
 
 //        /* Allocate the IOPM save area */
@@ -182,7 +208,8 @@ KiInitializeCpu(PKIPCR Pcr)
     if ((FeatureBits & REQUIRED_FEATURE_BITS) != REQUIRED_FEATURE_BITS)
     {
         /* If not, bugcheck system */
-        FrLdrDbgPrint("CPU doesn't have needed features! Has: 0x%I64x, required: 0x%I64x\n",
+        if (FrLdrDbgPrint)
+            FrLdrDbgPrint("CPU doesn't have needed features! Has: 0x%I64x, required: 0x%I64x\n",
                 FeatureBits, (ULONG64)REQUIRED_FEATURE_BITS);
         KeBugCheck(0);
     }
@@ -265,7 +292,7 @@ KiInitializeTss(
     RtlZeroMemory(Tss, sizeof(KTSS64));
 
     /* FIXME: I/O Map? */
-    Tss->IoMapBase = 0x68;
+    Tss->IoMapBase = sizeof(KTSS64);
 
     /* Setup ring 0 stack pointer */
     Tss->Rsp0 = (ULONG64)InitialStack;
@@ -310,13 +337,15 @@ KiInitializeProcessorBootStructures(
                     KernelStack,
                     DoubleFaultStack,
                     NmiStack);
+    Pcr->Prcb.RspBase = TssBase->Rsp0;
 }
 
 CODE_SEG("INIT")
 static
 VOID
 KiInitializeP0BootStructures(
-    _Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
+    _Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock,
+    _In_ BOOLEAN Rc95Boot)
 {
     KDESCRIPTOR GdtDescriptor = {{0},0,0}, IdtDescriptor = {{0},0,0};
     PKGDTENTRY64 TssEntry;
@@ -328,13 +357,23 @@ KiInitializeP0BootStructures(
     LoaderBlock->Process = (ULONG_PTR)&KiInitialProcess.Pcb;
     LoaderBlock->Prcb = (ULONG_PTR)&KiInitialPcr.Prcb;
 
-    /* Get GDT and IDT descriptors */
-    __sgdt(&GdtDescriptor.Limit);
-    __sidt(&IdtDescriptor.Limit);
-
-    /* Get the boot TSS from the GDT */
-    TssEntry = KiGetGdtEntry(GdtDescriptor.Base, KGDT64_SYS_TSS);
-    TssBase = KiGetGdtDescriptorBase(TssEntry);
+    if (Rc95Boot)
+    {
+        /* The transition GDT has only four entries and no TSS. Never read
+         * selector 0x40 from it. KeInitExceptions installs the kernel IDT
+         * after GS/PCR initialization. */
+        GdtDescriptor.Base = KiRc95BootGdt;
+        GdtDescriptor.Limit = sizeof(KiRc95BootGdt) - 1;
+        TssBase = &KiRc95BootTss;
+        TssBase->Rsp0 = (ULONG64)KiP0BootStack;
+    }
+    else
+    {
+        __sgdt(&GdtDescriptor.Limit);
+        __sidt(&IdtDescriptor.Limit);
+        TssEntry = KiGetGdtEntry(GdtDescriptor.Base, KGDT64_SYS_TSS);
+        TssBase = KiGetGdtDescriptorBase(TssEntry);
+    }
 
     /* Initialize PCR and TSS */
     KiInitializeProcessorBootStructures(0,
@@ -347,6 +386,18 @@ KiInitializeP0BootStructures(
                                         KiP0DoubleFaultStack,
                                         KiP0DoubleFaultStack,
                                         KiP0DoubleFaultStack);
+
+    if (Rc95Boot)
+    {
+        __lgdt(&GdtDescriptor.Limit);
+        KiRc95LoadBootSegments();
+        /* KeInitExceptions uses KeGetPcr(). The processor is still running
+         * with interrupts disabled; install the kernel IDT before the CPU
+         * feature probes or first SharedUserData access can fault. */
+        __writemsr(MSR_GS_BASE, (ULONG64)&KiInitialPcr);
+        __writemsr(MSR_GS_SWAP, (ULONG64)&KiInitialPcr);
+        KeInitExceptions();
+    }
 }
 
 CODE_SEG("INIT")
@@ -491,9 +542,22 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PKTHREAD InitialThread;
     ULONG64 InitialStack;
     PKIPCR Pcr;
+    BOOLEAN Rc95Boot = FALSE;
 
     /* Boot cycles timestamp */
     BootCycles = __rdtsc();
+
+    if (*(PULONG)LoaderBlock == RC95LDR_RC95_LOADER_BLOCK_SIGNATURE)
+    {
+        Rc95Boot = TRUE;
+        LoaderBlock = KiRc95ConsumeLoaderBlock(LoaderBlock);
+        if (!LoaderBlock)
+        {
+            /* Throw a bugcheck at user if signature of RC95LDR is incorrect */
+            KeBugCheckEx(RC95LDR_INVALID_SIGNATURE, RC95LDR_RC95_LOADER_BLOCK_SIGNATURE,
+                         0, 0, 0);
+        }
+    }
 
     /* HACK */
     FrLdrDbgPrint = LoaderBlock->u.I386.CommonDataArea;
@@ -509,7 +573,7 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         KeLoaderBlock = LoaderBlock;
 
         /* Prepare LoaderBlock, PCR, TSS with the P0 boot data */
-        KiInitializeP0BootStructures(LoaderBlock);
+        KiInitializeP0BootStructures(LoaderBlock, Rc95Boot);
     }
 
     /* Get Pcr from loader block */
@@ -537,8 +601,9 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         /* Initialize the module list (ntos, hal, kdcom) */
         KiInitModuleList(LoaderBlock);
 
-        /* Setup the IDT */
-        KeInitExceptions();
+        /* RC95 initialized its kernel-owned IDT before the CPU probes. */
+        if (!Rc95Boot)
+            KeInitExceptions();
     }
 
     /* Acquire lock */
@@ -584,4 +649,5 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Switch to new kernel stack and start kernel bootstrapping */
     KiSwitchToBootStack(InitialStack);
 }
+
 

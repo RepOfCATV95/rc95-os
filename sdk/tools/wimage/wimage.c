@@ -551,12 +551,13 @@ static int VerifyImage(const char *Path)
     return Failed ? 1 : (Skipped ? 3 : 0);
 }
 
-static int CaptureImage(const char *source,const char *output,const char *name)
+static int CaptureImage(const char *source,const char *output,const char *name,int boot)
 {
     WIM_CAPTURE_OPTIONS options;
     WIM_CAPTURE_STATUS status;
     memset(&options,0,sizeof(options));
     options.StructureSize=sizeof(options);
+    options.BootIndex=boot?1:0;
     options.ImageName=name&&name[0]?name:"Captured Image";
     status=WimCaptureDirectory(source,output,&options);
     if(status!=WIM_CAPTURE_OK) {
@@ -578,7 +579,7 @@ static void PrintUsage(const char *Program)
     printf("  %s list-images <image.wim>\n", Program);
     printf("  %s list-tree <image.wim> <image-index>\n", Program);
     printf("  %s extract <image.wim> <image-index> <existing-directory>\n", Program);
-    printf("  %s capture <source-directory> <output.wim> [image-name]\n", Program);
+    printf("  %s capture <source-directory> <output.wim> [image-name] [--boot]\n", Program);
 }
 
 int main(int argc, char **argv)
@@ -605,9 +606,11 @@ int main(int argc, char **argv)
     if (argc == 5 && strcmp(argv[1], "extract") == 0)
         return ExtractImage(argv[2], argv[3], argv[4]);
     if (argc == 4 && strcmp(argv[1], "capture") == 0)
-        return CaptureImage(argv[2], argv[3], NULL);
+        return CaptureImage(argv[2], argv[3], NULL, 0);
     if (argc == 5 && strcmp(argv[1], "capture") == 0)
-        return CaptureImage(argv[2], argv[3], argv[4]);
+        return CaptureImage(argv[2], argv[3], argv[4], 0);
+    if (argc == 6 && strcmp(argv[1], "capture") == 0 && strcmp(argv[5], "--boot") == 0)
+        return CaptureImage(argv[2], argv[3], argv[4], 1);
     PrintUsage(argv[0]);
     return 2;
 }

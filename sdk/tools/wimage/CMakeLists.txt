@@ -10,6 +10,9 @@ add_library(wimage_lib STATIC
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_image.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_xpress.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_xpress_huffman.c
+    ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/xpress_huff.c
+    ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wimcore.c
+    ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wimboot.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_lzx.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_lzms.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/lzms_bitstream.c

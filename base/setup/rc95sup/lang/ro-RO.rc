@@ -320,3 +320,26 @@ programul de instalare nu poate instala ReactOS.\
 \nApăsați pe OK pentru a continua oricum."
     IDS_ERROR_BOOTLDR_FAILED "Instalatorul nu a putut instala bootloader-ul (Statutul 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Se verifică jurnalele de recuperare ale instalărilor anterioare..."
+    IDS_ERROR_RECOVERY_STARTUP "Recuperarea instalării anterioare a eșuat (0x%08lx). Instalarea nu poate continua în siguranță. Nu au fost aplicate modificări partițiilor."
+    IDS_ERROR_RECOVERY_PARTITIONS "Recuperarea pornirii a eșuat (0x%08lx). Modificarea și formatarea partițiilor au fost blocate. Păstrați jurnalul de recuperare."
+    IDS_ERROR_RECOVERY_CLEANUP "Unele operații de restaurare a fișierelor sau de curățare a copiilor de rezervă au eșuat. Pe disc pot rămâne copii de rezervă."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Instalarea nu s-a finalizat. Modificările partițiilor, inclusiv formatarea, sunt ireversibile. Programul de instalare nu poate restaura structura anterioară sau datele șterse."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Această instalare nu poate fi actualizată. Este necesară o instalare curată. Faceți o copie de rezervă a fișierelor personale înainte de a efectua o instalare curată. Programul de instalare va fi oprit acum."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inițializare disc GPT"
+    IDS_GPT_CONFIRM "Inițializați discul %lu și formatați noile partiții EFI FAT32 și NTFS? Modificările sunt ireversibile."
+    IDS_GPT_PREPARE_FAILED "Pregătirea automată GPT a eșuat (0x%08lx)."
+    IDS_GPT_SUMMARY "Disc %lu - structură GPT nouă"
+END

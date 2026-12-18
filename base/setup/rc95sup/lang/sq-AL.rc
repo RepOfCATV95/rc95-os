@@ -313,3 +313,26 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Po kontrollohen regjistrat e rikuperimit të instalimeve të mëparshme..."
+    IDS_ERROR_RECOVERY_STARTUP "Rikuperimi i instalimit të mëparshëm dështoi (0x%08lx). Instalimi nuk mund të vazhdojë në mënyrë të sigurt. Nuk janë zbatuar ndryshime në ndarje."
+    IDS_ERROR_RECOVERY_PARTITIONS "Rikuperimi i nisjes dështoi (0x%08lx). Ndryshimet dhe formatimi i ndarjeve janë bllokuar. Ruani regjistrin e rikuperimit."
+    IDS_ERROR_RECOVERY_CLEANUP "Disa veprime të rikthimit të skedarëve ose pastrimit të kopjeve rezervë dështuan. Kopje rezervë mund të mbeten në disk."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Instalimi nuk përfundoi. Ndryshimet e ndarjeve, përfshirë formatimin, janë të pakthyeshme. Instaluesi nuk mund të rikthejë ndarjet e mëparshme ose të dhënat e fshira."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Ky instalim nuk mund të përmirësohet. Kërkohet një instalim i pastër. Krijoni kopje rezervë të skedarëve tuaj personalë përpara se të kryeni një instalim të pastër. Programi i instalimit do të ndërpritet tani."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inicializo diskun GPT"
+    IDS_GPT_CONFIRM "Të inicializohet disku %lu dhe të formatohen ndarjet e reja EFI FAT32 dhe NTFS? Këto ndryshime nuk mund të zhbëhen."
+    IDS_GPT_PREPARE_FAILED "Përgatitja automatike GPT dështoi (0x%08lx)."
+    IDS_GPT_SUMMARY "Disku %lu - skemë e re GPT"
+END

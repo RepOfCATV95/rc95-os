@@ -236,6 +236,13 @@ NtDisplayString(
 NTSYSCALLAPI
 NTSTATUS
 NTAPI
+NtDrawText(
+    _In_ PUNICODE_STRING DisplayString
+);
+
+NTSYSCALLAPI
+NTSTATUS
+NTAPI
 NtEnumerateSystemEnvironmentValuesEx(
     _In_ ULONG InformationClass,
     _In_ PVOID Buffer,
@@ -729,6 +736,13 @@ NTSYSAPI
 NTSTATUS
 NTAPI
 ZwDisplayString(
+    _In_ PUNICODE_STRING DisplayString
+);
+
+NTSYSAPI
+NTSTATUS
+NTAPI
+ZwDrawText(
     _In_ PUNICODE_STRING DisplayString
 );
 
