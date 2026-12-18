@@ -294,9 +294,9 @@ _Check_return_ long lrintl(_In_ long double x);
 #if (_MSC_VER >= 1952) && !defined(__clang__)
 /* MSVC 14.52+ (VS 2026 18.12+) treats these as intrinsics,
  * which cannot be defined (C2169) */
-_Check_return_ float copysignf(_In_ float x, _In_ float y);
 #pragma warning(push)
 #pragma warning(disable:4163)
+_Check_return_ float copysignf(_In_ float x, _In_ float y);
 #pragma function(copysignf)
 #if defined(_M_IX86) || defined(_M_AMD64)
 _Check_return_ double fmax(_In_ double x, _In_ double y);
