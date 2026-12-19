@@ -19,6 +19,12 @@
 #define RC95LDR_RC95_AMD64_BOOT_BASE UINT64_C(0xfffff80000000000)
 #define RC95LDR_RC95_AMD64_BOOT_LIMIT UINT64_C(0x100000000)
 #define RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF 1u
+/* Native AMD64 BIOS text-mode handoff only. A matching kernel may write
+ * boot progress to the temporary supervisor-only VGA alias. */
+#define RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE 2u
+#define RC95LDR_RC95_AMD64_BOOT_VGA_PHYSICAL UINT64_C(0xb8000)
+#define RC95LDR_RC95_AMD64_BOOT_VGA_VIRTUAL \
+    (RC95LDR_RC95_AMD64_BOOT_BASE + RC95LDR_RC95_AMD64_BOOT_VGA_PHYSICAL)
 #define RC95LDR_RC95_LOADER_BLOCK_ALLOCATION_SIZE (256u * 1024u)
 #define RC95LDR_RC95_LOADER_BLOCK_MAX_SIZE \
     RC95LDR_RC95_LOADER_BLOCK_ALLOCATION_SIZE
@@ -288,5 +294,6 @@ int Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
                                         uint64_t *KernelAlias);
 
 #endif
+
 
 

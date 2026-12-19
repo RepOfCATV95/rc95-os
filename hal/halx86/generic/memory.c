@@ -40,7 +40,8 @@ HalpAllocPhysicalMemory(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     PLIST_ENTRY NextEntry;
     PMEMORY_ALLOCATION_DESCRIPTOR MdBlock, NewBlock, FreeBlock;
 
-    /* Highest page we'll go */
+    /* Exclusive upper bound, rounded down to whole pages. */
+    if (!PageCount || PageCount > MAXULONG) return 0;
     MaxPage = MaxAddress >> PAGE_SHIFT;
 
     /* We need at least two blocks */
@@ -62,7 +63,7 @@ HalpAllocPhysicalMemory(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
         Alignment = 0;
 
         /* Unless requested, in which case we use a 64KB block alignment */
-        if (Aligned) Alignment = ((MdBlock->BasePage + 0x0F) & ~0x0F) - MdBlock->BasePage;
+        if (Aligned) Alignment = (0x10 - (MdBlock->BasePage & 0x0F)) & 0x0F;
 
         /* Search for free memory */
         if ((MdBlock->MemoryType == LoaderFree) ||
@@ -70,9 +71,11 @@ HalpAllocPhysicalMemory(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
         {
             /* Make sure the page is within bounds, including alignment */
             BasePage = MdBlock->BasePage;
-            if ((BasePage) &&
-                (MdBlock->PageCount >= PageCount + Alignment) &&
-                (BasePage + PageCount + Alignment < MaxPage))
+            if (BasePage && BasePage < MaxPage &&
+                Alignment <= MdBlock->PageCount &&
+                Alignment <= MaxPage - BasePage &&
+                PageCount <= MdBlock->PageCount - Alignment &&
+                PageCount <= MaxPage - BasePage - Alignment)
             {
                 /* We found an address */
                 PhysicalAddress = ((ULONG64)BasePage + Alignment) << PAGE_SHIFT;
@@ -280,5 +283,6 @@ HalpUnmapVirtualAddressVista(IN PVOID VirtualAddress,
     /* Put the heap back */
     if (HalpHeapStart > VirtualAddress) HalpHeapStart = VirtualAddress;
 }
+
 
 

@@ -213,6 +213,11 @@ static void TestBuildsAmd64Baseline(void)
         memset(pml4,0,256u*sizeof(*pml4));
         pdpt = TableAt(&storage,pml4[(bias>>39)&511] & 0x000ffffffffff000ULL);
         pd = TableAt(&storage,pdpt[0] & 0x000ffffffffff000ULL);
+        /* Native BIOS VGA diagnostic is a single supervisor-only uncached
+           NX leaf, not an identity mapping of the entire ROM/MMIO hole. */
+        pt = TableAt(&storage,pd[0] & 0x000ffffffffff000ULL);
+        assert(pt[0xb8] == UINT64_C(0x80000000000b801b));
+        assert(pt[0xb7] == 0 && pt[0xb9] == 0);
         pt = TableAt(&storage,pd[1] & 0x000ffffffffff000ULL);
         assert((pt[257] & 0x000ffffffffff000ULL)==0x00301000u);
         assert((pt[257] & 3u)==1u && !(pt[257] & (1ULL<<63)));
@@ -394,5 +399,6 @@ int main(void)
     TestRejectsEmptyAndWrongMode();
     return 0;
 }
+
 
 

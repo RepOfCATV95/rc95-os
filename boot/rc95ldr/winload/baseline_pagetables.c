@@ -211,6 +211,26 @@ static RC95LDR_STATUS PtMap4K(PT_BUILD *b, uint64_t va, uint64_t pa, int writabl
     return Rc95LdrSuccess;
 }
 
+/* Only the native higher-half boot path needs this VGA page. It is not
+   part of available RAM and must not be mapped through a large RAM leaf.
+   PAT index 3 (PCD | PWT) selects UC on both the reset and kernel PAT. */
+static RC95LDR_STATUS PtMapAmd64BootVga(PT_BUILD *b, uint64_t *root)
+{
+    const uint64_t va = RC95LDR_RC95_AMD64_BOOT_VGA_VIRTUAL;
+    uint64_t *pdpt, *pd, *pt;
+    RC95LDR_STATUS st;
+    st = PtMap4K(b, va, RC95LDR_RC95_AMD64_BOOT_VGA_PHYSICAL, 1, 0);
+    if (st != Rc95LdrSuccess) return st;
+    st = PtChild(b, &root[(va >> 39) & 511u], &pdpt);
+    if (st != Rc95LdrSuccess) return st;
+    st = PtChild(b, &pdpt[(va >> 30) & 511u], &pd);
+    if (st != Rc95LdrSuccess) return st;
+    st = PtChild(b, &pd[(va >> 21) & 511u], &pt);
+    if (st != Rc95LdrSuccess) return st;
+    pt[(va >> 12) & 511u] |= UINT64_C(0x18);
+    return Rc95LdrSuccess;
+}
+
 static RC95LDR_STATUS PtMap2M(PT_BUILD *b, uint64_t va, uint64_t pa)
 {
     uint64_t *root, *pdpt, *pd;
@@ -705,6 +725,8 @@ Rc95LdrBuildBaselinePageTables(
         st = PtMap4K(&b, PT_AMD64_SHARED_DATA, sharedPa, 1, 0);
         if (st != Rc95LdrSuccess) goto Rollback;
         if (b.HigherHalf) {
+            st = PtMapAmd64BootVga(&b, root);
+            if (st != Rc95LdrSuccess) goto Rollback;
             st = PtPrepareAmd64HalWindow(&b, root);
             if (st != Rc95LdrSuccess) goto Rollback;
         }
@@ -725,5 +747,6 @@ Rollback:
     *RootPhysicalAddress = 0;
     return st;
 }
+
 
 

@@ -35,8 +35,118 @@ typedef char RC95LDR_AMD64_FRAME_SIZE_CHECK[
 /* Implemented by transfer.S; it changes CR3 and abandons the caller forever. */
 extern void Rc95LdrAmd64TransferValidated(
     const RC95LDR_AMD64_REGISTER_FRAME *Frame,
-    uint64_t PageTableRoot, uint32_t EnableNx);
+    uint64_t PageTableRoot, uint32_t EnableNx, uint32_t TextTrace);
 extern void Rc95LdrAmd64HaltForever(void);
+
+/* The BIOS baseline builder keeps all paging structures in one contiguous
+ * LoaderMemoryData allocation. Check the actual inactive root before
+ * abandoning the current address space, not merely address canonicality. */
+#define AMD64_PT_ADDRESS UINT64_C(0x000ffffffffff000)
+#define AMD64_PT_NX      (UINT64_C(1) << 63)
+
+static int
+Rc95Amd64RangeMapped(uint64_t Root, uint64_t ArenaBase, uint64_t ArenaEnd,
+    uint64_t Va, uint64_t Pa, uint64_t Size, int Writable, int Executable)
+{
+    uint64_t End;
+    if (!Size || Va > UINT64_MAX - (Size - 1u) ||
+        Pa > UINT64_MAX - (Size - 1u) || (Va & 0xfffu) != (Pa & 0xfffu))
+        return 0;
+    End = Va + Size - 1u;
+    Va &= ~UINT64_C(0xfff);
+    Pa &= ~UINT64_C(0xfff);
+    for (;;) {
+        uint64_t Table = Root, Entry, Mapped = 0;
+        unsigned Shift;
+        for (Shift = 39; ; Shift -= 9) {
+            if (Table < ArenaBase || Table >= ArenaEnd ||
+                (Table & 0xfffu) || ArenaEnd - Table < 4096u)
+                return 0;
+            Entry = ((const uint64_t *)(uintptr_t)Table)[(Va >> Shift) & 511u];
+            if (!(Entry & 1u) || (Entry & 4u) ||
+                (Writable && !(Entry & 2u)) ||
+                (Executable && (Entry & AMD64_PT_NX)))
+                return 0;
+            if (Shift == 12) {
+                Mapped = Entry & AMD64_PT_ADDRESS;
+                break;
+            }
+            if (Entry & 0x80u) {
+                if (Shift != 21) return 0;
+                Mapped = (Entry & UINT64_C(0x000fffffffe00000)) |
+                    (Va & UINT64_C(0x1ff000));
+                break;
+            }
+            Table = Entry & AMD64_PT_ADDRESS;
+        }
+        if (Mapped != Pa) return 0;
+        if (End - Va < 4096u) return 1;
+        Va += 4096u;
+        Pa += 4096u;
+    }
+}
+
+static int
+Rc95Amd64ValidateBiosMappings(const RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff,
+    const RC95LDR_AMD64_REGISTER_FRAME *Frame, uint64_t StackEnd)
+{
+    const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block =
+        (const RC95LDR_RC95_NATIVE_LOADER_BLOCK *)(uintptr_t)Handoff->LoaderBlockAddress;
+    const void *KernelBlock;
+    uintptr_t Link;
+    uint64_t Root = Handoff->PageTableRoot, Base = 0, End = 0;
+    uint64_t Bias = RC95LDR_RC95_AMD64_BOOT_BASE;
+    uint32_t i;
+
+    if (!Rc95LdrValidateRc95NativeLoaderBlock(Block, Handoff->LoaderBlockSize,
+                                             &KernelBlock))
+        return 0;
+    Link = Block->MemoryDescriptorListHead.Flink;
+    for (i = 0; i < Block->MemoryRangeCount; ++i) {
+        const RC95LDR_RC95_MEMORY_DESCRIPTOR *Range =
+            (const RC95LDR_RC95_MEMORY_DESCRIPTOR *)(Link -
+                offsetof(RC95LDR_RC95_MEMORY_DESCRIPTOR, ListEntry));
+        if (Range->MemoryType == RC95LDR_RC95_MEMORY_DATA &&
+            Range->BasePage <= Root / 4096u &&
+            Root / 4096u - Range->BasePage < Range->PageCount &&
+            Range->BasePage < RC95LDR_RC95_AMD64_BOOT_LIMIT / 4096u &&
+            Range->PageCount <= RC95LDR_RC95_AMD64_BOOT_LIMIT / 4096u - Range->BasePage) {
+            Base = (uint64_t)Range->BasePage * 4096u;
+            End = Base + (uint64_t)Range->PageCount * 4096u;
+            break;
+        }
+        Link = Range->ListEntry.Flink;
+    }
+    if (!End || (((const uint64_t *)(uintptr_t)Root)[0x1ed] &
+                 (AMD64_PT_ADDRESS | 0x87u)) != (Root | 3u) ||
+        Frame->Rip < Bias || Frame->Rip - Bias >= RC95LDR_RC95_AMD64_BOOT_LIMIT ||
+        StackEnd > RC95LDR_RC95_AMD64_BOOT_LIMIT ||
+        Handoff->LoaderBlockAddress >= RC95LDR_RC95_AMD64_BOOT_LIMIT ||
+        Handoff->LoaderBlockSize > RC95LDR_RC95_AMD64_BOOT_LIMIT - Handoff->LoaderBlockAddress)
+        return 0;
+#define CHECK(Va, Pa, Size, Write, Exec) \
+    Rc95Amd64RangeMapped(Root, Base, End, (Va), (Pa), (Size), (Write), (Exec))
+    return CHECK((uintptr_t)Rc95LdrAmd64TransferValidated,
+                 (uintptr_t)Rc95LdrAmd64TransferValidated, 1, 0, 1) &&
+           CHECK((uintptr_t)Rc95LdrAmd64HaltForever,
+                 (uintptr_t)Rc95LdrAmd64HaltForever, 4, 0, 1) &&
+           CHECK((uintptr_t)Frame, (uintptr_t)Frame, sizeof(*Frame), 0, 0) &&
+           CHECK(Bias + Handoff->StackBase, Handoff->StackBase,
+                 Handoff->StackSize, 1, 0) &&
+           CHECK(Bias + Handoff->LoaderBlockAddress, Handoff->LoaderBlockAddress,
+                 Handoff->LoaderBlockSize, 1, 0) &&
+           CHECK(Bias + Block->SystemHive, Block->SystemHive,
+                 Block->SystemHiveAllocationSize, 1, 0) &&
+           CHECK(Bias + Block->ConfigurationRootBase, Block->ConfigurationRootBase,
+                 Block->ConfigurationRootSize, 1, 0) &&
+           CHECK(Bias + Block->NlsData, Block->NlsData, Block->NlsDataSize, 1, 0) &&
+           CHECK(Bias + Block->ArcDiskInformation, Block->ArcDiskInformation,
+                 Block->ArcDiskInformationSize, 1, 0) &&
+           CHECK(Frame->Rip, Frame->Rip - Bias, 1, 0, 1) &&
+           CHECK(RC95LDR_RC95_AMD64_BOOT_VGA_VIRTUAL,
+                 RC95LDR_RC95_AMD64_BOOT_VGA_PHYSICAL, 4096u, 1, 0);
+#undef CHECK
+}
 
 RC95LDR_STATUS
 Rc95LdrAmd64TransferKernel(
@@ -47,7 +157,7 @@ Rc95LdrAmd64TransferKernel(
     uint64_t StackEnd;
     uint64_t ProcessorStateBase, ProcessorStateSize;
     uint64_t SchedulerStateBase, SchedulerStateSize;
-    uint32_t EnableNx = 0;
+    uint32_t EnableNx = 0, TextTrace = 0;
 
     if (!Handoff ||
         Handoff->Architecture != Rc95LdrNtArchAmd64 ||
@@ -142,8 +252,8 @@ Rc95LdrAmd64TransferKernel(
 
     /*
      * The frame and all target objects must remain mapped after CR3 changes.
-     * This is a platform preparation invariant, not something firmware can
-     * prove from virtual addresses alone.
+     * Native BIOS also checks the actual inactive page tables below before
+     * translating any loader pointers or switching CR3.
      */
     if (Handoff->OsFamily == Rc95LdrOsRc95 &&
         Handoff->Firmware == Rc95LdrFirmwareBios &&
@@ -151,21 +261,26 @@ Rc95LdrAmd64TransferKernel(
         Handoff->KernelBase - RC95LDR_RC95_AMD64_BOOT_BASE <
             RC95LDR_RC95_AMD64_BOOT_LIMIT) {
         uint64_t Alias;
-        if (StackEnd > RC95LDR_RC95_AMD64_BOOT_LIMIT ||
-            !Rc95LdrTranslateRc95Amd64LoaderBlock(
+        HighFrame = *Frame;
+        if (!Rc95Amd64ValidateBiosMappings(Handoff, &HighFrame, StackEnd))
+            return Rc95LdrOutOfBounds;
+        if (!Rc95LdrTranslateRc95Amd64LoaderBlock(
                 (void *)(uintptr_t)Handoff->LoaderBlockAddress,
                 Handoff->LoaderBlockSize, &Alias))
             return Rc95LdrInvalidImage;
-        HighFrame = *Frame;
+        TextTrace = (((const RC95LDR_RC95_NATIVE_LOADER_BLOCK *)(uintptr_t)
+            Handoff->LoaderBlockAddress)->Flags &
+            RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE) != 0;
         HighFrame.Rcx = Alias;
         HighFrame.Rsp += RC95LDR_RC95_AMD64_BOOT_BASE;
         Frame = &HighFrame;
     }
-    Rc95LdrAmd64TransferValidated(Frame, Handoff->PageTableRoot, EnableNx);
+    Rc95LdrAmd64TransferValidated(Frame, Handoff->PageTableRoot, EnableNx, TextTrace);
 
     /* Returning from the target kernel entry violates the native handoff
      * contract. Do not let callers release memory or resume firmware work. */
     Rc95LdrAmd64HaltForever();
     return Rc95LdrUnsupported;
 }
+
 

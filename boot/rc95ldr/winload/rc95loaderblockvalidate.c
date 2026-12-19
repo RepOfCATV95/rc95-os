@@ -505,7 +505,10 @@ Rc95LdrValidateRc95NativeLoaderBlockDetail(const void *Buffer,
         return RC95LDR_RC95_VALIDATION_INPUT;
     if (Block->Signature != RC95LDR_RC95_LOADER_BLOCK_SIGNATURE ||
         Block->AbiVersion != RC95LDR_RC95_LOADER_BLOCK_VERSION ||
-        (Block->Flags & ~RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF) ||
+        (Block->Flags & ~(RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF |
+                          RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE)) ||
+        ((Block->Flags & RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE) &&
+         (Block->Architecture != 2u || Block->FirmwareIsUefi)) ||
         Block->Reserved || Block->Reserved2 ||
         Block->Reserved3 ||
         Block->Size < sizeof(*Block) ||
@@ -761,7 +764,8 @@ Rc95TranslateBiosLoaderBlock(void *Buffer, size_t AvailableSize,
     if ((sizeof(void *) == 4u ? Architecture != 1u : Architecture != 2u) ||
         !Rc95LowExtent((uintptr_t)Buffer, AvailableSize) ||
         !Rc95LdrValidateRc95NativeLoaderBlock(Buffer, AvailableSize, &ValidatedKernel) ||
-        Block->Flags || Block->Architecture != Architecture || Block->FirmwareIsUefi ||
+        (Block->Flags & ~RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE) ||
+        Block->Architecture != Architecture || Block->FirmwareIsUefi ||
         !Rc95LowExtent(Block->SystemHive, Block->SystemHiveAllocationSize) ||
         !Rc95LowExtent(Block->ConfigurationRootBase, Block->ConfigurationRootSize) ||
         !Rc95LowExtent(Block->NlsData, Block->NlsDataSize) ||
@@ -852,7 +856,7 @@ Rc95TranslateBiosLoaderBlock(void *Buffer, size_t AvailableSize,
     HIGH(Block->BootDevice); HIGH(Block->HalDevice); HIGH(Block->SystemRoot);
     HIGH(Block->LoadOptions); HIGH(Block->NtHalPath); HIGH(Block->KernelLoaderBlock);
 #undef HIGH
-    Block->Flags = RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF;
+    Block->Flags |= RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF;
     *KernelAlias = Rc95HighPointer((uintptr_t)Block);
     return 1;
 }
@@ -871,3 +875,4 @@ Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
 {
     return Rc95TranslateBiosLoaderBlock(Buffer, AvailableSize, 2u, KernelAlias);
 }
+

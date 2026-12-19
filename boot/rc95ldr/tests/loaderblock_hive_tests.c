@@ -1121,8 +1121,22 @@ static void TestHigherHalfLoaderBlock(void)
     assert(!Rc95LdrTranslateRc95Amd64LoaderBlock(b,used,&alias));
     assert(!alias && k->LoadOrderListHead.Flink==savedLink);
     module->ImageBase++;
+    /* Text breadcrumbs are an AMD64 BIOS-only opt-in. Preserve the flag
+       across pointer translation, reject it on EFI and reject unknown bits. */
+    b->Flags = RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE;
+    assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==0);
+    b->FirmwareIsUefi = 1;
+    assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==
+        RC95LDR_RC95_VALIDATION_HEADER);
+    b->FirmwareIsUefi = 0;
+    b->Flags |= 4u;
+    assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==
+        RC95LDR_RC95_VALIDATION_HEADER);
+    b->Flags = RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE;
     assert(Rc95LdrTranslateRc95Amd64LoaderBlock(b,used,&alias));
-    assert(alias==bias+(uintptr_t)b && b->Flags==RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF);
+    assert(alias==bias+(uintptr_t)b && b->Flags==
+        (RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF |
+         RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE));
     assert(b->KernelLoaderBlock==bias+(uintptr_t)k);
     assert(k->LoadOrderListHead.Flink==bias+savedLink);
     assert(k->ConfigurationRoot==bias+savedRoot);
@@ -1140,4 +1154,5 @@ static void TestHigherHalfLoaderBlock(void)
 }
 
 int main(void){TestConfigurationNodeLayout();TestHigherHalfLoaderBlock();TestSystemHiveDependencyIntegration();TestExpandDriverPathsAndNonBootDependencies();TestDependencyMultiSzValidation();TestMetadataBuilder();TestAutomaticPlatformInventory();TestNativeLayouts();TestRc95FirmwareValidation();TestHiveRootBounds();TestReactOsDelegatesToRosLoad();TestHandoffPreflightIsFailClosed();puts("RC95LDR native loader ABI and hive tests passed");return 0;}
+
 

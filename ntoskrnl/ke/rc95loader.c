@@ -11,6 +11,7 @@
 #include <reactos/rc95ldr/loaderblock.h>
 
 static LOADER_PARAMETER_EXTENSION KiRc95LoaderExtension;
+ULONG KiRc95LoaderValidationDetail;
 
 PLOADER_PARAMETER_BLOCK
 NTAPI
@@ -53,9 +54,9 @@ KiRc95ConsumeLoaderBlock(PVOID BootBlock)
     C_ASSERT(FIELD_OFFSET(CONFIGURATION_COMPONENT_DATA, ConfigurationData) ==
              offsetof(RC95LDR_RC95_CONFIG_NODE, ConfigurationData));
 
-    if (!Rc95LdrValidateRc95NativeLoaderBlock(
-            BootBlock, RC95LDR_RC95_LOADER_BLOCK_ALLOCATION_SIZE,
-            &KernelBlock))
+    KiRc95LoaderValidationDetail = Rc95LdrValidateRc95NativeLoaderBlockDetail(
+        BootBlock, RC95LDR_RC95_LOADER_BLOCK_ALLOCATION_SIZE, &KernelBlock);
+    if (KiRc95LoaderValidationDetail)
         return NULL;
 
     LoaderBlock = (PLOADER_PARAMETER_BLOCK)(uintptr_t)KernelBlock;
@@ -75,7 +76,10 @@ KiRc95ConsumeLoaderBlock(PVOID BootBlock)
     }
     if (!KernelImageSize ||
         KernelImageSize > MAXULONG_PTR - (PAGE_SIZE - 1u))
+    {
+        KiRc95LoaderValidationDetail = RC95LDR_RC95_VALIDATION_KERNEL_BLOCK;
         return NULL;
+    }
 
     RtlZeroMemory(&KiRc95LoaderExtension, sizeof(KiRc95LoaderExtension));
     KiRc95LoaderExtension.Size = sizeof(KiRc95LoaderExtension);
@@ -86,4 +90,5 @@ KiRc95ConsumeLoaderBlock(PVOID BootBlock)
     LoaderBlock->Extension = &KiRc95LoaderExtension;
     return LoaderBlock;
 }
+
 

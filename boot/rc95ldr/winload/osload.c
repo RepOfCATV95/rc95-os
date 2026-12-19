@@ -1443,6 +1443,10 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
                 (prepareResult->Handoff.Architecture == Rc95LdrNtArchAmd64 ||
                  prepareResult->Handoff.Architecture == Rc95LdrNtArchI386)) {
                 const void *KernelBlock;
+                if (prepareResult->Handoff.Architecture == Rc95LdrNtArchAmd64 &&
+                    TextUi && !Animation.F.Base)
+                    ((RC95LDR_RC95_NATIVE_LOADER_BLOCK *)prepareResult->LoaderBlock)->Flags |=
+                        RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE;
                 NativeDetail = Rc95LdrValidateRc95NativeLoaderBlockDetail(
                     prepareResult->LoaderBlock,
                     prepareResult->LoaderBlockSize, &KernelBlock);
@@ -1562,6 +1566,7 @@ NativePrepareFailed:
         return Status;
     }
 }
+
 
 
 

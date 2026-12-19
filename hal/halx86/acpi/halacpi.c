@@ -12,6 +12,15 @@
 #define NDEBUG
 #include <debug.h>
 
+/* ACPI copies are CPU-accessed HAL heap pages, not ISA DMA buffers.
+ * The native WIM loader may already occupy the first 16 MiB. Preserve
+ * the legacy x86 limit, but allow AMD64 phase-zero allocations below 4 GiB. */
+#ifdef _M_AMD64
+#define HALP_ACPI_CACHE_MAX_ADDRESS 0x100000000ULL
+#else
+#define HALP_ACPI_CACHE_MAX_ADDRESS 0x1000000ULL
+#endif
+
 #undef HalSetWakeEnable
 #undef HalSetWakeAlarm
 
@@ -113,7 +122,7 @@ HalpAcpiCopyBiosTable(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
         /* Phase 0: Convert to pages and use the HAL heap */
         PageCount = BYTES_TO_PAGES(Size);
         PhysAddress.QuadPart = HalpAllocPhysicalMemory(LoaderBlock,
-                                                       0x1000000,
+                                                       HALP_ACPI_CACHE_MAX_ADDRESS,
                                                        PageCount,
                                                        FALSE);
         if (PhysAddress.QuadPart)
@@ -649,7 +658,7 @@ HalpAcpiFindRsdtPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
 
     /* Allocate the memory */
     PhysicalAddress.QuadPart = HalpAllocPhysicalMemory(LoaderBlock,
-                                                       0x1000000,
+                                                       HALP_ACPI_CACHE_MAX_ADDRESS,
                                                        PageCount,
                                                        FALSE);
     if (PhysicalAddress.QuadPart)
@@ -1197,4 +1206,5 @@ HalReportResourceUsage(VOID)
 }
 
 /* EOF */
+
 

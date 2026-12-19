@@ -49,6 +49,46 @@ static DECLSPEC_ALIGN(16) ULONG64 KiRc95BootGdt[14] =
     0, 0                  /* 0x60: unused LDT */
 };
 static DECLSPEC_ALIGN(16) KTSS64 KiRc95BootTss;
+static BOOLEAN KiRc95BootTraceEnabled;
+static BOOLEAN KiRc95BootVgaMapped;
+extern ULONG KiRc95LoaderValidationDetail;
+
+VOID NTAPI KiRc95BootTrace(const CHAR *Message);
+VOID NTAPI KiRc95FinishBootTrace(VOID);
+
+/* No HAL, debugger, pool, or boot video calls are safe at the first C
+ * instruction. Leave the progress line intact and write a separate row. */
+CODE_SEG("INIT")
+VOID NTAPI
+KiRc95BootTrace(const CHAR *Message)
+{
+    volatile USHORT *Screen;
+    ULONG i;
+    if (!KiRc95BootTraceEnabled) return;
+    Screen = (volatile USHORT *)(ULONG_PTR)RC95LDR_RC95_AMD64_BOOT_VGA_VIRTUAL + 8 * 80;
+    for (i = 0; i < 80 && *Message; ++i)
+        Screen[i] = (USHORT)(0x0F00 | (UCHAR)*Message++);
+    for (; i < 80; ++i)
+        Screen[i] = 0x0F20;
+}
+
+/* Leave no debug MMIO mapping in the memory manager's permanent direct map.
+ * The native bootstrap installs the recursive four-level PTE mapping. */
+CODE_SEG("INIT")
+VOID NTAPI
+KiRc95FinishBootTrace(VOID)
+{
+    if (KiRc95BootVgaMapped)
+    {
+        const ULONG64 Va = RC95LDR_RC95_AMD64_BOOT_VGA_VIRTUAL;
+        volatile ULONG64 *Pte = (volatile ULONG64 *)(ULONG_PTR)
+            (0xfffff68000000000ULL + ((Va & 0x0000ffffffffffffULL) >> 9));
+        *Pte = 0;
+        __invlpg((PVOID)(ULONG_PTR)Va);
+        KiRc95BootVgaMapped = FALSE;
+    }
+    KiRc95BootTraceEnabled = FALSE;
+}
 
 VOID NTAPI KiRc95LoadBootSegments(VOID);
 
@@ -344,7 +384,7 @@ CODE_SEG("INIT")
 static
 VOID
 KiInitializeP0BootStructures(
-    _Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock,
+    _Inout_opt_ PLOADER_PARAMETER_BLOCK LoaderBlock,
     _In_ BOOLEAN Rc95Boot)
 {
     KDESCRIPTOR GdtDescriptor = {{0},0,0}, IdtDescriptor = {{0},0,0};
@@ -352,10 +392,19 @@ KiInitializeP0BootStructures(
     PKTSS64 TssBase;
 
     /* Set the initial stack, idle thread and process for processor 0 */
-    LoaderBlock->KernelStack = (ULONG_PTR)KiP0BootStack;
-    LoaderBlock->Thread = (ULONG_PTR)&KiInitialThread;
-    LoaderBlock->Process = (ULONG_PTR)&KiInitialProcess.Pcb;
-    LoaderBlock->Prcb = (ULONG_PTR)&KiInitialPcr.Prcb;
+    if (LoaderBlock)
+    {
+        LoaderBlock->KernelStack = (ULONG_PTR)KiP0BootStack;
+        LoaderBlock->Thread = (ULONG_PTR)&KiInitialThread;
+        LoaderBlock->Process = (ULONG_PTR)&KiInitialProcess.Pcb;
+        LoaderBlock->Prcb = (ULONG_PTR)&KiInitialPcr.Prcb;
+    }
+    else
+    {
+        /* The native BSP installs the resident descriptors before validating
+         * the loader graph. Boot data fields are assigned after consumption. */
+        ASSERT(Rc95Boot);
+    }
 
     if (Rc95Boot)
     {
@@ -549,13 +598,33 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     if (*(PULONG)LoaderBlock == RC95LDR_RC95_LOADER_BLOCK_SIGNATURE)
     {
+        const RC95LDR_RC95_NATIVE_LOADER_BLOCK *NativeBlock =
+            (const RC95LDR_RC95_NATIVE_LOADER_BLOCK *)LoaderBlock;
         Rc95Boot = TRUE;
+        KiRc95BootVgaMapped = (NativeBlock->Architecture == 2u &&
+            !NativeBlock->FirmwareIsUefi &&
+            (NativeBlock->Flags & RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF)) != 0;
+        KiRc95BootTraceEnabled = KiRc95BootVgaMapped &&
+            (NativeBlock->Flags & RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE);
+        KiRc95BootTrace("RC95: kernel entry reached; installing GDT, TSS and IDT");
+        /* The firmware IDTR and GDT may refer to unmapped low memory now.
+         * Do not traverse the native graph or bugcheck before installing
+         * resident processor descriptors and GS. */
+        KiInitialThread.Tcb.ApcState.Process = &KiInitialProcess.Pcb;
+        KiInitializeP0BootStructures(NULL, TRUE);
+        KiRc95BootTrace("RC95: kernel descriptors installed; validating loader block");
         LoaderBlock = KiRc95ConsumeLoaderBlock(LoaderBlock);
         if (!LoaderBlock)
         {
-            /* Throw a bugcheck at user if signature of RC95LDR is incorrect */
+            CHAR Message[] = "RC95: kernel rejected translated loader block: 00000000";
+            ULONG i, Detail = KiRc95LoaderValidationDetail;
+            for (i = 0; i < 8; ++i)
+                Message[sizeof(Message) - 9 + i] =
+                    "0123456789ABCDEF"[(Detail >> (28 - i * 4)) & 15];
+            KiRc95BootTrace(Message);
+            /* Report a native block error with resident descriptors installed. */
             KeBugCheckEx(RC95LDR_INVALID_SIGNATURE, RC95LDR_RC95_LOADER_BLOCK_SIGNATURE,
-                         0, 0, 0);
+                         Detail, 0, 0);
         }
     }
 
@@ -572,8 +641,18 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         /* Save the loader block */
         KeLoaderBlock = LoaderBlock;
 
-        /* Prepare LoaderBlock, PCR, TSS with the P0 boot data */
-        KiInitializeP0BootStructures(LoaderBlock, Rc95Boot);
+        /* Native BSP descriptors are already active. Never reinitialize the
+         * live PCR/TSS merely to publish them to the consumed NT block. */
+        if (Rc95Boot)
+        {
+            LoaderBlock->KernelStack = (ULONG_PTR)KiP0BootStack;
+            LoaderBlock->Thread = (ULONG_PTR)&KiInitialThread;
+            LoaderBlock->Process = (ULONG_PTR)&KiInitialProcess.Pcb;
+            LoaderBlock->Prcb = (ULONG_PTR)&KiInitialPcr.Prcb;
+            KiRc95BootTrace("RC95: loader block accepted; initializing CPU");
+        }
+        else
+            KiInitializeP0BootStructures(LoaderBlock, FALSE);
     }
 
     /* Get Pcr from loader block */
@@ -614,6 +693,7 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     }
 
     /* Initialize the Processor with HAL */
+    if (Cpu == 0) KiRc95BootTrace("RC95: CPU initialized; entering HAL processor setup");
     HalInitializeProcessor(Cpu, KeLoaderBlock);
 
     /* Set processor as active */
@@ -624,6 +704,7 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     if (Cpu == 0)
     {
+        KiRc95BootTrace("RC95: HAL processor setup complete; initializing debugger");
         /* Initialize debugging system */
         KdInitSystem(0, KeLoaderBlock);
 
@@ -647,7 +728,9 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     InitialStack = ALIGN_DOWN_BY(LoaderBlock->KernelStack - KeXStateLength, 64);
 
     /* Switch to new kernel stack and start kernel bootstrapping */
+    if (Cpu == 0) KiRc95BootTrace("RC95: CPU state ready; switching to resident kernel stack");
     KiSwitchToBootStack(InitialStack);
 }
+
 
 

@@ -147,6 +147,10 @@ KiSystemStartupBootStack(VOID)
     PKPROCESS Process = Thread->ApcState.Process;
     PVOID KernelStack = (PVOID)KeLoaderBlock->KernelStack;
 
+    extern VOID NTAPI KiRc95BootTrace(const CHAR *Message);
+
+    if (Prcb->Number == 0) KiRc95BootTrace("RC95: resident kernel stack entered; initializing PRCB");
+
     /* Set Node Data */
     Prcb->ParentNode = KeNodeBlock[0];
     Prcb->ParentNode->ProcessorMask |= Prcb->SetMember;
@@ -296,7 +300,14 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     /* Initialize the startup thread */
     KiInitializeHandBuiltThread(InitThread, InitProcess, IdleStack);
 
-    /* Initialize the Kernel Executive */
+    /* Initialize the Kernel Executive. It owns subsequent video and memory
+     * management, so release the temporary bootstrap VGA mapping first. */
+    {
+        extern VOID NTAPI KiRc95BootTrace(const CHAR *Message);
+        extern VOID NTAPI KiRc95FinishBootTrace(VOID);
+        KiRc95BootTrace("RC95: kernel startup complete; entering executive initialization");
+        KiRc95FinishBootTrace();
+    }
     ExpInitializeExecutive(0, LoaderBlock);
 
     /* Calculate the time reciprocal */
@@ -314,4 +325,5 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     if (!DpcStack) KeBugCheckEx(NO_PAGES_AVAILABLE, 1, 0, 0, 0);
     Prcb->DpcStack = DpcStack;
 }
+
 

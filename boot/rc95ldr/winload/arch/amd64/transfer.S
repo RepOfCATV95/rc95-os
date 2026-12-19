@@ -4,6 +4,7 @@
  * RCX = validated RC95LDR_AMD64_REGISTER_FRAME
  * RDX = validated physical CR3 root
  * R8D = nonzero when EFER.NXE must be enabled before loading CR3
+ * R9D = native BIOS text mode permits VGA transition breadcrumbs
  *
  * Preconditions are enforced by Rc95LdrAmd64TransferKernel and the platform:
  * long mode is active; usable segment state is installed (RC95 replaces
@@ -42,9 +43,19 @@
 PUBLIC Rc95LdrAmd64TransferValidated
 Rc95LdrAmd64TransferValidated:
     cli
+    /* Firmware may leave TS, EM, global TLB entries or a nonzero CR8.
+       The C kernel uses SSE even before its normal CPU initialization. */
+    push 2
+    popfq
     cld
+    mov r11d, r9d
     mov r9, rcx
     mov r10, rdx
+    test r11d, r11d
+    jz Amd64BeginCpuState
+    mov edx, HEX(B8460)
+    mov word ptr [rdx], HEX(0F54) /* T: transfer started, old CR3 */
+Amd64BeginCpuState:
     test r8d, r8d
     jz Amd64NxReady
     mov ecx, IA32_EFER_MSR
@@ -52,14 +63,33 @@ Rc95LdrAmd64TransferValidated:
     or eax, EFER_NXE
     wrmsr
 Amd64NxReady:
+    mov rax, cr0
+    and eax, HEX(FFFFFFF3) /* clear EM and TS */
+    or eax, HEX(22)       /* MP and NE */
+    mov cr0, rax
+    mov rax, cr4
+    and eax, HEX(FFFFFF7F) /* clear PGE, including stale global translations */
+    or eax, HEX(600)       /* OSFXSR and OSXMMEXCPT */
+    mov cr4, rax
+    xor eax, eax
+    mov cr8, rax
+    fninit
+    sub rsp, 8
+    mov dword ptr [rsp], HEX(1F80)
+    ldmxcsr dword ptr [rsp]
+    add rsp, 8
     mov rax, r9
     mov cr3, r10
+    test r11d, r11d
+    jz Amd64AfterCr3
+    mov rdx, HEX(FFFFF800000B8460)
+    mov word ptr [rdx + 2], HEX(0F50) /* P: new page tables running */
+Amd64AfterCr3:
 
     /* Frame.Rsp is a 16-byte-aligned stack top, not a C entry RSP.
        Reserve the Microsoft x64 home area, install a fatal return address,
        and stage RIP for RET. Kernel entry observes RSP = top - 40, exactly
        as after a CALL, with all 32 home bytes inside the allocation. */
-    mov r11, qword ptr [rax + AMD64_FRAME_RIP]
     mov r10, qword ptr [rax + AMD64_FRAME_RSP]
     mov rsp, r10
     sub rsp, 32
@@ -69,7 +99,12 @@ Amd64NxReady:
     lea r10, [rip + Rc95LdrAmd64HaltForever]
 #endif
     push r10
-    push r11
+    push qword ptr [rax + AMD64_FRAME_RIP]
+    test r11d, r11d
+    jz Amd64RestoreRegisters
+    mov rdx, HEX(FFFFF800000B8460)
+    mov word ptr [rdx + 4], HEX(0F4A) /* J: kernel stack and target staged */
+Amd64RestoreRegisters:
 
     mov rbx, qword ptr [rax + AMD64_FRAME_RBX]
     mov rbp, qword ptr [rax + AMD64_FRAME_RBP]
@@ -95,4 +130,5 @@ Amd64HaltLoop:
     hlt
     jmp Amd64HaltLoop
 END
+
 
