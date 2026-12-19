@@ -13,6 +13,7 @@
 #include <strsafe.h>
 
 #include <winioctl.h>
+#include <ntddstor.h> /* STORAGE_DEVICE_NUMBER */
 #include <ntddvol.h>
 
 #include "bcdboot.h"
