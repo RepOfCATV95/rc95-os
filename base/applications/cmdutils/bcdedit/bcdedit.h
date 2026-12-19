@@ -2,7 +2,7 @@
  * PROJECT:     Republic of CATV 95 Boot Configuration Data Editor
  * LICENSE:     GPL-3.0-or-later
  * FILE:        base/applications/cmdutils/bcdedit/bcdedit.h
- * PURPOSE:     Inspect and validate an offline BCD registry-hive store.
+ * PURPOSE:     Inspect and validate live and offline BCD registry-hive stores.
  * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
@@ -49,3 +49,6 @@ EnumerateObjectKey(const RC95BCD_KEY_INFO *Key, void *Opaque);
 
 BOOL
 EnumerateAllObjects(const RC95BCD_HIVE *Hive);
+
+BOOL
+ValidateWindowsBoot(const RC95BCD_HIVE *Hive);

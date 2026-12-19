@@ -2,7 +2,7 @@
  * PROJECT:     Republic of CATV 95 Boot Configuration Data Editor
  * LICENSE:     GPL-3.0-or-later
  * FILE:        base/applications/cmdutils/bcdedit/bcdedit.c
- * PURPOSE:     Inspect, validate and update an offline BCD registry-hive store.
+ * PURPOSE:     Inspect, validate and update live and offline BCD registry hives.
  * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "bcdedit.h"
+#include "bcdlive.h"
 #include "rc95bcddevice.h"
 #include <string.h>
 
@@ -20,17 +21,17 @@ VOID
 Usage(VOID)
 {
     wprintf(L"BCDEDIT - Boot Configuration Data store editor\n\n"
-            L"Usage: bcdedit /store <BCD-file> /enum [all|{object-guid}]\n"
-            L"       bcdedit /store <BCD-file> /validate\n"
-            L"       bcdedit /store <BCD-file> /set {guid|default} quietboot|sos yes|no\n"
-            L"       bcdedit /store <BCD-file> /set {guid|default} loadoptions|description <text>\n"
+            L"Usage: bcdedit [/system | /store <BCD-file>] /enum [all|{object-guid}]\n"
+            L"       bcdedit [/system | /store <BCD-file>] /validate\n"
+            L"       bcdedit [/system | /store <BCD-file>] /set {guid|default} quietboot|sos yes|no\n"
+            L"       bcdedit [/system | /store <BCD-file>] /set {guid|default} loadoptions|description <text>\n"
             L"       bcdedit /?\n\n"
-            L"  /store <file>       Select the specified offline BCD hive\n"
-            L"  /enum [all|{guid}]  Enumerate all objects or one object\n"
-            L"  /?                  Display this help\n\n"
-            L"BIOS store: S:\\Boot\\BCD; UEFI store: S:\\EFI\\catv95\\Boot\\BCD.\n"
-            L"All operations require an explicit offline store; /set updates it atomically.\n"
-            L"BCD-Template files are not editable.\n");
+            L"Without /store, BCDEDIT uses the mounted HKLM\\BCD00000000 system hive.\n"
+            L"Without an operation, BCDEDIT enumerates the chosen store.\n"
+            L"Run elevated for system-store access and edits.\n"
+            L"Offline BIOS store: S:\\Boot\\BCD; UEFI store: S:\\EFI\\catv95\\Boot\\BCD.\n"
+            L"BCD-Template files are not editable. Never use /store on a mounted hive.\n"
+            L"{bootmgr} and {default} are supported; use the explicit GUID for other objects.\n");
 }
 
 BOOL
@@ -408,11 +409,40 @@ EnumerateAllObjects(const RC95BCD_HIVE *Hive)
     return TRUE;
 }
 
+/* Parse the same bounded settings for live and detached stores. */
+static BOOL
+ParseSetting(PCWSTR Setting, PCWSTR Argument, uint32_t *Id,
+             uint32_t *Boolean, const BYTE **Data, uint32_t *Length)
+{
+    if (!_wcsicmp(Setting, L"quietboot") || !_wcsicmp(Setting, L"sos"))
+    {
+        *Id = !_wcsicmp(Setting, L"quietboot") ?
+             RC95BCD_OSLOADER_GRAPHICS_MODE_DISABLED : RC95BCD_OSLOADER_SOS_BOOT;
+        if (!_wcsicmp(Argument, L"yes")) *Boolean = 1;
+        else if (!_wcsicmp(Argument, L"no")) *Boolean = 0;
+        else return FALSE;
+        *Data = (const BYTE *)Boolean;
+        *Length = sizeof(*Boolean);
+    }
+    else if (!_wcsicmp(Setting, L"description") || !_wcsicmp(Setting, L"loadoptions"))
+    {
+        *Id = !_wcsicmp(Setting, L"description") ? 0x12000004u : RC95BCD_LIBRARY_LOAD_OPTIONS_STRING;
+        if (wcslen(Argument) > 1023u)
+            return FALSE;
+        *Data = (const BYTE *)Argument;
+        *Length = (uint32_t)((wcslen(Argument) + 1u) * sizeof(WCHAR));
+    }
+    else
+        return FALSE;
+
+    return TRUE;
+}
+
 /* Only edit explicitly selected, detached stores. Work on a private copy,
  * verify the loader's hive contract, then replace the original file. */
 static BOOL
 SetOfflineElement(PCWSTR Path, const BYTE *Original, SIZE_T Size,
-                  const char *ObjectName, PCWSTR Setting, PCWSTR Argument)
+                  const char *ObjectName, uint32_t Id, const BYTE *Data, uint32_t Length)
 {
     WCHAR Full[MAX_PATH], Temp[MAX_PATH], *FilePart;
     BYTE *Image = NULL, *Scratch = NULL, *Current = NULL;
@@ -421,32 +451,10 @@ SetOfflineElement(PCWSTR Path, const BYTE *Original, SIZE_T Size,
     RC95BCD_HIVE Hive;
     RC95BCD_VALUE Value;
     RC95BCD_ELEMENT_VIEW View;
-    uint32_t Object, Id, Boolean, Length;
-    const void *Data;
+    uint32_t Object;
     DWORD Count, Written;
     HANDLE File = INVALID_HANDLE_VALUE;
     BOOL Success = FALSE, TempCreated = FALSE;
-
-    if (!_wcsicmp(Setting, L"quietboot") || !_wcsicmp(Setting, L"sos"))
-    {
-        Id = !_wcsicmp(Setting, L"quietboot") ?
-             RC95BCD_OSLOADER_GRAPHICS_MODE_DISABLED : RC95BCD_OSLOADER_SOS_BOOT;
-        if (!_wcsicmp(Argument, L"yes")) Boolean = 1;
-        else if (!_wcsicmp(Argument, L"no")) Boolean = 0;
-        else return FALSE;
-        Data = &Boolean;
-        Length = sizeof(Boolean);
-    }
-    else if (!_wcsicmp(Setting, L"description") || !_wcsicmp(Setting, L"loadoptions"))
-    {
-        Id = !_wcsicmp(Setting, L"description") ? 0x12000004u : RC95BCD_LIBRARY_LOAD_OPTIONS_STRING;
-        if (wcslen(Argument) > 1023u)
-            return FALSE;
-        Data = Argument;
-        Length = (uint32_t)((wcslen(Argument) + 1u) * sizeof(WCHAR));
-    }
-    else
-        return FALSE;
 
     Count = GetFullPathNameW(Path, ARRAYSIZE(Full), Full, &FilePart);
     if (!Count || Count >= ARRAYSIZE(Full) || !FilePart ||
@@ -494,6 +502,8 @@ SetOfflineElement(PCWSTR Path, const BYTE *Original, SIZE_T Size,
     if (!ReadStore(Path, &Current, &CurrentSize) || CurrentSize != Size ||
         memcmp(Current, Original, Size))
         goto Done;
+    if (VerifyDetachedStore(Path) != ERROR_SUCCESS)
+        goto Done;
     Success = MoveFileExW(Temp, Path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 
 Done:
@@ -505,7 +515,7 @@ Done:
     return Success;
 }
 
-static BOOL
+BOOL
 ValidateWindowsBoot(const RC95BCD_HIVE *Hive)
 {
     size_t Count = 0;
@@ -526,25 +536,32 @@ int
 wmain(int argc, WCHAR **argv)
 {
     PCWSTR StorePath = NULL, ObjectArg = NULL, Setting = NULL, Argument = NULL;
+    WCHAR MountedPath[MAX_PATH * 2];
     char ObjectName[39];
     BYTE *Image = NULL;
     SIZE_T ImageSize = 0;
     RC95BCD_HIVE Hive;
     RC95LDR_STATUS Status;
-    BOOL Success = FALSE;
+    BOOL Success = FALSE, SystemSpecified = FALSE, Locked = FALSE;
+    HKEY LiveRoot = NULL;
+    HANDLE Mutex = NULL;
     int i, Operation = 0;
+    uint32_t Id = 0, Boolean = 0, Length = 0;
+    const BYTE *Data = NULL;
 
-    if (argc == 1 || (argc == 2 &&
-        (wcscmp(argv[1], L"/?") == 0 || wcscmp(argv[1], L"-?") == 0)))
+    if (argc == 2 &&
+        (wcscmp(argv[1], L"/?") == 0 || wcscmp(argv[1], L"-?") == 0))
     {
         Usage();
-        return argc == 1 ? 1 : 0;
+        return 0;
     }
 
     for (i = 1; i < argc; ++i)
     {
-        if (!_wcsicmp(argv[i], L"/store") && i + 1 < argc && !StorePath)
+        if (!_wcsicmp(argv[i], L"/store") && i + 1 < argc && !StorePath && !SystemSpecified)
             StorePath = argv[++i];
+        else if (!_wcsicmp(argv[i], L"/system") && !StorePath && !SystemSpecified)
+            SystemSpecified = TRUE;
         else if (!_wcsicmp(argv[i], L"/enum") && !Operation)
         {
             Operation = 1;
@@ -570,15 +587,67 @@ wmain(int argc, WCHAR **argv)
             return 1;
         }
     }
-    if (!StorePath || !Operation)
+    if (!Operation)
+        Operation = 1;
+    if (Operation == 3 && !ParseSetting(Setting, Argument, &Id, &Boolean, &Data, &Length))
     {
-        Usage();
+        fwprintf(stderr, L"BCDEDIT: unsupported setting or value.\n");
         return 1;
     }
-    if (!ReadStore(StorePath, &Image, &ImageSize))
+
+    if (!StorePath)
     {
-        fwprintf(stderr, L"BCDEDIT: cannot read %s (error %lu).\n", StorePath, GetLastError());
-        return 1;
+        LONG Error;
+        DWORD Wait;
+        /* Serialize this utility's live-store snapshots and edits across
+           sessions. Other registry clients still must not edit concurrently. */
+        Mutex = CreateMutexW(NULL, FALSE, L"Global\\RC95BcdEditSystemStore");
+        if (!Mutex)
+        {
+            fwprintf(stderr, L"BCDEDIT: cannot open system-store mutex (error %lu).\n", GetLastError());
+            goto Done;
+        }
+        Wait = WaitForSingleObject(Mutex, 30000);
+        if (Wait != WAIT_OBJECT_0 && Wait != WAIT_ABANDONED)
+        {
+            fwprintf(stderr, L"BCDEDIT: system store is busy or inaccessible.\n");
+            goto Done;
+        }
+        Locked = TRUE;
+        Error = OpenLiveStore(&LiveRoot, MountedPath, ARRAYSIZE(MountedPath));
+        if (Error != ERROR_SUCCESS)
+        {
+            fwprintf(stderr, L"BCDEDIT: no verified mounted RC95LDR system store (error %ld).\n"
+                     L"Use an elevated prompt or /store for a detached BCD file.\n", Error);
+            goto Done;
+        }
+        Error = SnapshotLiveStore(LiveRoot, &Image, &ImageSize);
+        if (Error != ERROR_SUCCESS)
+        {
+            fwprintf(stderr, L"BCDEDIT: cannot read mounted system hive (error %ld). "
+                     L"An elevated prompt with backup privilege is required.\n", Error);
+            goto Done;
+        }
+        wprintf(L"System BCD: %s\nRegistry: HKLM\\BCD00000000\n", MountedPath);
+    }
+    else
+    {
+        if (Operation == 3)
+        {
+            LONG Error = VerifyDetachedStore(StorePath);
+            if (Error != ERROR_SUCCESS)
+            {
+                fwprintf(stderr, L"BCDEDIT: cannot establish that /store is detached (error %ld). "
+                         L"Use /system for the mounted BCD or edit from recovery.\n", Error);
+                goto Done;
+            }
+        }
+        if (!ReadStore(StorePath, &Image, &ImageSize))
+        {
+            fwprintf(stderr, L"BCDEDIT: cannot read %s (error %lu).\n", StorePath, GetLastError());
+            goto Done;
+        }
+        wprintf(L"Offline BCD store: %s\n", StorePath);
     }
 
     Status = Rc95BcdOpenHive(Image, ImageSize, &Hive);
@@ -588,22 +657,35 @@ wmain(int argc, WCHAR **argv)
         fwprintf(stderr, L"BCDEDIT: invalid or unsupported BCD hive (status %u).\n", (unsigned)Status);
     else if (ObjectArg && !ResolveObjectName(&Hive, ObjectArg, ObjectName))
         fwprintf(stderr, L"BCDEDIT: invalid or unresolved object: %s\n", ObjectArg);
+    else if (Operation == 1)
+        Success = ObjectArg ? EnumerateObject(&Hive, ObjectName, ObjectArg) : EnumerateAllObjects(&Hive);
+    else if (Operation == 2)
+        Success = ValidateWindowsBoot(&Hive);
     else
     {
-        wprintf(L"BCD store: %s\n", StorePath);
-        if (Operation == 1)
-            Success = ObjectArg ? EnumerateObject(&Hive, ObjectName, ObjectArg) : EnumerateAllObjects(&Hive);
-        else if (Operation == 2)
-            Success = ValidateWindowsBoot(&Hive);
-        else
+        if (LiveRoot)
         {
-            Success = SetOfflineElement(StorePath, Image, ImageSize, ObjectName, Setting, Argument);
-            if (Success)
-                wprintf(L"BCD element updated successfully.\n");
-            else
-                fwprintf(stderr, L"BCDEDIT: unsupported setting/value, or store update failed.\n");
+            /* Refuse edits to a system store that cannot already be consumed
+               by RC95LDR. The live updater validates the flushed result too. */
+            if (ValidateWindowsBoot(&Hive))
+                Success = SetLiveElement(LiveRoot, &Hive, ObjectName, Id, Data, Length);
         }
+        else
+            Success = SetOfflineElement(StorePath, Image, ImageSize, ObjectName, Id, Data, Length);
+        if (Success)
+        {
+            wprintf(L"BCD element updated successfully.\n");
+            if (LiveRoot)
+                wprintf(L"The change applies to subsequent boots.\n");
+        }
+        else
+            fwprintf(stderr, L"BCDEDIT: store update failed.\n");
     }
+
+Done:
     free(Image);
+    if (LiveRoot) RegCloseKey(LiveRoot);
+    if (Locked) ReleaseMutex(Mutex);
+    if (Mutex) CloseHandle(Mutex);
     return Success ? 0 : 1;
 }

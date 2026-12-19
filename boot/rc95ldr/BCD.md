@@ -284,10 +284,42 @@ DisplayOrder, sets it as Default, then reopens the hive and verifies that the
 Windows-loader candidate walker can project at least one usable candidate.
 The destination BCD file is replaced from a fully validated temporary image.
 
-BCDEDIT uses the same parser for offline `/store ... /enum` operations. It
-validates the complete hive, enumerates every object under `Objects` through
-`Rc95BcdEnumerateSubKeys`, and decodes element payloads for display. It does
-not load the hive into the live registry and does not mutate the store.
+BCDEDIT uses the same parser for live and offline enumeration, candidate
+validation and bounded edits. The default store (also selectable with
+`/system`) is the mounted `HKLM\BCD00000000` hive. At startup SMSS checks
+the current firmware ARC system device against the kernel's SystemPartition
+value, verifies its partition style, and mounts the canonical BIOS `Boot/BCD`
+or GPT ESP `EFI/catv95/Boot/BCD` using the NT device path. No ESP drive letter
+is required. Foreign EFI stores, non-ESP GPT partitions, RAM disks and
+unresolved system devices are not mounted by this path.
+
+BCDEDIT verifies the backing file in the kernel hive list, saves a consistent
+private snapshot with the backup privilege, and uses the shared RC95LDR
+parser to enumerate its objects or validate the boot candidate order.
+`/set` writes the selected REG_BINARY element through the registry manager,
+flushes the mounted hive, verifies a second snapshot and attempts to restore
+the original value if validation fails. BCDEDIT serializes its own live
+operations; other registry clients must not mutate the same store concurrently.
+It never replaces a mounted backing file. `/store` remains available for
+detached hive files, including in recovery environments. Supported edits
+are quietboot, sos, loadoptions and description; the explicit loader GUID
+or `{default}` is required for OS-loader options. `{current}` is not inferred
+from the default, as the default entry may differ from the running OS.
+
+On an installed system from an elevated prompt:
+
+```cmd
+bcdedit
+bcdedit /system /validate
+bcdedit /set {default} quietboot yes
+bcdedit /enum {default}
+bcdedit /set {default} quietboot no
+```
+
+The change takes effect during the next boot. Test on both a BIOS MBR
+installation and a UEFI GPT installation with an unlettered ESP; verify the
+value after reboot and confirm that an unrelated Microsoft EFI store and
+staged BCD-Template files remain unchanged.
 
 
 ## Installed boot assets and Setup
