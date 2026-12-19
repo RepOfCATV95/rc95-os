@@ -19,6 +19,7 @@ typedef struct _TIMEZONE_ENTRY
     WCHAR Description[128]; /* 'Display' */
     WCHAR StandardName[33]; /* 'Std' */
     WCHAR DaylightName[33]; /* 'Dlt' */
+    WCHAR TimeZoneKeyName[128];
     REG_TZI_FORMAT TimezoneInfo; /* 'TZI' */
 } TIMEZONE_ENTRY, *PTIMEZONE_ENTRY;
 
@@ -113,6 +114,7 @@ GetLargerTimeZoneEntry(
 static LONG
 RetrieveTimeZone(
     IN HKEY hZoneKey,
+    IN LPCWSTR TimeZoneKeyName,
     IN PVOID Context)
 {
     LONG lError;
@@ -308,26 +310,6 @@ SetLocalTimeZone(HWND hwnd, BOOL AutoDaylight)
 
     /* Set time zone information */
     SetDynamicTimeZoneInformation(&TimeZoneInformation);
-}
-
-static VOID
-ApplyTimeZoneToLocalTime(DYNAMIC_TIME_ZONE_INFORMATION* NewTZI)
-{
-    SYSTEMTIME st = {0};
-    SYSTEMTIME Time = {0};
-
-    GetSystemTime(&st);
-    if (!NewTZI)
-        return;
-    SystemTimeToTzSpecificLocalTimeEx(NewTZI,&st,&Time);
-    if (!NewTZI)
-    {
-        GetLocalTime(&Time);
-        SystemSetLocalTime(&Time);
-        return;
-    }
-
-    SystemSetLocalTime(&Time);
 }
 
 /* Property page dialog callback */

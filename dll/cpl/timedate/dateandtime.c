@@ -84,21 +84,21 @@ SystemSetLocalTime(LPSYSTEMTIME lpSystemTime)
 VOID
 ValidateForCorrectTime(SYSTEMTIME* stTime)
 {
-    DYNAMIC_TIME_ZONE_INFORMATION tzi = {0};
+    TIME_ZONE_INFORMATION tzi = {0};
     DWORD dwTZI = 0;
     SYSTEMTIME st1 = {0};
     SYSTEMTIME st2 = {0};
     SYSTEMTIME Time = {0};
     FILETIME mainFT = {0};
 
-    dwTZI = GetDynamicTimeZoneInformation(&tzi);
+    dwTZI = GetTimeZoneInformation(&tzi);
     if (dwTZI == TIME_ZONE_ID_INVALID)
     {
         SystemSetLocalTime(stTime);
         return;
     }
 
-    TzSpecificLocalTimeToSystemTimeEx(&tzi,stTime,&st1);
+    TzSpecificLocalTimeToSystemTime(&tzi,stTime,&st1);
     if (!SystemTimeToFileTime(&st1,&mainFT))
     {
         SystemSetLocalTime(stTime);
@@ -111,7 +111,7 @@ ValidateForCorrectTime(SYSTEMTIME* stTime)
         return;
     }
 
-    SystemTimeToTzSpecificLocalTimeEx(&tzi,&st2,&Time);
+    SystemTimeToTzSpecificLocalTime(&tzi,&st2,&Time);
     SystemSetLocalTime(&Time);
 }
 
