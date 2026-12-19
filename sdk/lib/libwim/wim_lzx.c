@@ -130,10 +130,13 @@ LzxAlignToWord(WIM_LZX_BITS *Bits)
 static int
 LzxReadRaw(WIM_LZX_BITS *Bits, uint8_t *Output, size_t Size)
 {
-    if (Bits->Count != 0 || (Bits->Position & 1) != 0 ||
+    if (Bits->Count != 0 ||
         Bits->Position > Bits->InputSize ||
         Size > Bits->InputSize - Bits->Position)
         return 0;
+    /* Raw uncompressed payloads are byte-oriented.  An odd-sized block
+     * consumes its pad byte before the next 16-bit bitstream word, so the
+     * current raw position need not itself be even. */
     memcpy(Output, Bits->Input + Bits->Position, Size);
     Bits->Position += Size;
     return 1;
@@ -143,7 +146,7 @@ static int
 LzxReadRaw32(WIM_LZX_BITS *Bits, uint32_t *Value)
 {
     const uint8_t *P;
-    if (Bits->Count != 0 || (Bits->Position & 1) != 0 ||
+    if (Bits->Count != 0 ||
         Bits->Position > Bits->InputSize ||
         Bits->InputSize - Bits->Position < 4)
         return 0;

@@ -311,3 +311,22 @@ the Setup program cannot install CATV 95.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Checking previous installation recovery journals..."
+    IDS_ERROR_RECOVERY_STARTUP "Previous installation recovery failed (0x%08lx). Setup cannot safely continue. No partition changes have been applied."
+    IDS_ERROR_RECOVERY_PARTITIONS "Boot recovery failed (0x%08lx). Partition changes and formatting have been blocked. Preserve the recovery journal."
+    IDS_ERROR_RECOVERY_CLEANUP "Some file rollback or backup cleanup operations failed. Recovery backups may remain on disk."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Installation did not complete. Changes to partitions, including formatting, are irreversible. Setup cannot restore the previous partition layout or erased data."
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "This installation cannot be upgraded. A clean installation is required. Back up your personal files before performing a clean installation. Setup will now abort."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Initialize GPT disk"
+    IDS_GPT_CONFIRM "Initialize disk %lu and format new FAT32 EFI and NTFS installation partitions? These changes cannot be undone."
+    IDS_GPT_PREPARE_FAILED "Automatic GPT preparation failed (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - new GPT layout"
+END

@@ -318,3 +318,26 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "पिछले इंस्टॉलेशन के पुनर्प्राप्ति जर्नल की जाँच हो रही है..."
+    IDS_ERROR_RECOVERY_STARTUP "पिछले इंस्टॉलेशन की पुनर्प्राप्ति विफल रही (0x%08lx)। सेटअप सुरक्षित रूप से जारी नहीं रह सकता। विभाजनों में कोई बदलाव नहीं किया गया है।"
+    IDS_ERROR_RECOVERY_PARTITIONS "बूट पुनर्प्राप्ति विफल रही (0x%08lx)। विभाजन में बदलाव और फ़ॉर्मेटिंग रोक दी गई है। पुनर्प्राप्ति जर्नल सुरक्षित रखें।"
+    IDS_ERROR_RECOVERY_CLEANUP "कुछ फ़ाइल पुनर्स्थापन या बैकअप सफ़ाई कार्य विफल रहे। डिस्क पर पुनर्प्राप्ति बैकअप रह सकते हैं।"
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "इंस्टॉलेशन पूरा नहीं हुआ। फ़ॉर्मेटिंग सहित विभाजनों में बदलाव अपरिवर्तनीय हैं। सेटअप पिछली विभाजन संरचना या मिटाए गए डेटा को पुनर्स्थापित नहीं कर सकता।"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "इस स्थापना का नवीनीकरण नहीं किया जा सकता। एक स्वच्छ स्थापना आवश्यक है। स्वच्छ स्थापना करने से पहले अपनी व्यक्तिगत फ़ाइलों का बैकअप लें। स्थापना प्रोग्राम अब बंद हो जाएगा।"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT डिस्क प्रारंभ करें"
+    IDS_GPT_CONFIRM "क्या डिस्क %lu को प्रारंभ करके नए FAT32 EFI और NTFS विभाजनों को फ़ॉर्मेट करना है? ये बदलाव वापस नहीं किए जा सकते।"
+    IDS_GPT_PREPARE_FAILED "स्वचालित GPT तैयारी विफल रही (0x%08lx)।"
+    IDS_GPT_SUMMARY "डिस्क %lu - नया GPT लेआउट"
+END

@@ -24,6 +24,8 @@
  */
 
 #include "intl.h"
+#include <reactos/rc95unattend_win32.h>
+#include <strsafe.h>
 
 #include <debug.h>
 
@@ -36,7 +38,6 @@ Applet(HWND hwnd, UINT uMsg, LPARAM wParam, LPARAM lParam);
 
 
 HINSTANCE hApplet = 0;
-HINF hSetupInf = INVALID_HANDLE_VALUE;
 DWORD IsUnattendedSetupEnabled = 0;
 DWORD UnattendLCID = 0;
 
@@ -87,65 +88,25 @@ InitIntlPropSheetPage(PROPSHEETPAGE *psp, WORD idDlg, DLGPROC DlgProc, LPARAM lP
     psp->lParam = lParam;
 }
 
-BOOL
-OpenSetupInf(VOID)
+static VOID
+ReadSetupAnswer(VOID)
 {
-    PWSTR lpCmdLine;
-    PWSTR lpSwitch;
-    size_t len;
-
-    lpCmdLine = GetCommandLineW();
-
-    lpSwitch = wcsstr(lpCmdLine, L"/f:\"");
-    if (!lpSwitch)
-        return FALSE;
-
-    len = wcslen(lpSwitch);
-    if (len < 5 || lpSwitch[len-1] != L'\"')
-    {
-        DPRINT1("Invalid switch: %ls\n", lpSwitch);
-        return FALSE;
-    }
-
-    lpSwitch[len-1] = L'\0';
-
-    hSetupInf = SetupOpenInfFileW(&lpSwitch[4], NULL, INF_STYLE_OLDNT, NULL);
-    if (hSetupInf == INVALID_HANDLE_VALUE)
-    {
-        DPRINT1("Failed to open INF file: %ls\n", &lpSwitch[4]);
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
-VOID
-ParseSetupInf(VOID)
-{
-    INFCONTEXT InfContext;
-    WCHAR szBuffer[30];
-
-    if (!SetupFindFirstLineW(hSetupInf,
-                             L"Unattend",
-                             L"LocaleID",
-                             &InfContext))
-    {
-        SetupCloseInfFile(hSetupInf);
-        DPRINT1("SetupFindFirstLine failed\n");
+    WCHAR Path[MAX_PATH];
+    RC95_ANSWER Answer;
+    PCWSTR Switch = wcsstr(GetCommandLineW(), L"/f:\"");
+    UINT Length;
+    IsUnattendedSetupEnabled = 0;
+    UnattendLCID = 0;
+    if (!Switch || wcscmp(Switch, L"/f:\"unattend.xml\"") != 0)
         return;
-    }
-
-    if (!SetupGetStringFieldW(&InfContext, 1, szBuffer,
-                              sizeof(szBuffer) / sizeof(WCHAR), NULL))
+    Length = GetSystemDirectoryW(Path, ARRAYSIZE(Path));
+    if (Length && Length < ARRAYSIZE(Path) &&
+        SUCCEEDED(StringCchCatW(Path, ARRAYSIZE(Path), L"\\unattend.xml")) &&
+        Rc95ReadAnswerW(Path, &Answer) && Answer.Enabled)
     {
-        SetupCloseInfFile(hSetupInf);
-        DPRINT1("SetupGetStringField failed\n");
-        return;
+        UnattendLCID = Answer.LocaleID;
+        IsUnattendedSetupEnabled = 1;
     }
-
-    UnattendLCID = wcstoul(szBuffer, NULL, 16);
-    IsUnattendedSetupEnabled = 1;
-    SetupCloseInfFile(hSetupInf);
 }
 
 static int CALLBACK
@@ -174,10 +135,7 @@ Applet(HWND hwnd, UINT uMsg, LPARAM wParam, LPARAM lParam)
     INT nPage = 0;
     LONG ret;
 
-    if (OpenSetupInf())
-    {
-        ParseSetupInf();
-    }
+    ReadSetupAnswer();
 
     if (uMsg == CPL_STARTWPARMSW && lParam != 0)
         nPage = _wtoi((PWSTR)lParam);

@@ -1,4 +1,10 @@
 /*
+ * PROJECT:     RC95-OS SetupAPI
+ * LICENSE:     LGPL-2.1-or-later (https://spdx.org/licenses/LGPL-2.1-or-later)
+ * PURPOSE:     Native SetupAPI file queue operations
+ * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * Setupapi file queue routines
  *
  * Copyright 2002 Alexandre Julliard for CodeWeavers
@@ -1014,6 +1020,7 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
 {
     BOOL rc = FALSE;
     BOOL docopy = TRUE;
+    LPCWSTR copy_source = source;
 #ifdef __REACTOS__
     INT hSource, hTemp;
     OFSTRUCT OfStruct;
@@ -1026,74 +1033,80 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
     TRACE("copy %s to %s style 0x%x\n",debugstr_w(source),debugstr_w(target),style);
 
 #ifdef __REACTOS__
-    /* Get a temp file name */
-    if (!GetTempPathW(ARRAYSIZE(TempPath), TempPath))
+    /* SP_COPY_NODECOMP is used by WIM deployment for genuine loose files.
+     * Do not run LZOpenFile's compressed-name search or unpack the source. */
+    if (!(style & SP_COPY_NODECOMP))
     {
-        ERR("GetTempPathW error\n");
-        return FALSE;
-    }
+        /* Get a temp file name */
+        if (!GetTempPathW(ARRAYSIZE(TempPath), TempPath))
+        {
+            ERR("GetTempPathW error\n");
+            return FALSE;
+        }
 
-    /* Try to open the source file */
-    hSource = LZOpenFileW((LPWSTR)source, &OfStruct, OF_READ);
-    if (hSource < 0)
-    {
-        TRACE("LZOpenFileW(1) error %d %s\n", (int)hSource, debugstr_w(source));
-        return FALSE;
-    }
+        /* Try to open the source file */
+        hSource = LZOpenFileW((LPWSTR)source, &OfStruct, OF_READ);
+        if (hSource < 0)
+        {
+            TRACE("LZOpenFileW(1) error %d %s\n", (int)hSource, debugstr_w(source));
+            return FALSE;
+        }
 
-    if (!GetTempFileNameW(TempPath, L"", 0, TempFile))
-    {
+        if (!GetTempFileNameW(TempPath, L"", 0, TempFile))
+        {
+            dwLastError = GetLastError();
+
+            ERR("GetTempFileNameW(%s) error\n", debugstr_w(TempPath));
+
+            /* Close the source handle */
+            LZClose(hSource);
+
+            /* Restore error condition triggered by GetTempFileNameW */
+            SetLastError(dwLastError);
+
+            return FALSE;
+        }
+
+        /* Extract the compressed file to a temp location */
+        hTemp = LZOpenFileW(TempFile, &OfStruct, OF_CREATE);
+        if (hTemp < 0)
+        {
+            dwLastError = GetLastError();
+
+            ERR("LZOpenFileW(2) error %d %s\n", (int)hTemp, debugstr_w(TempFile));
+
+            /* Close the source handle */
+            LZClose(hSource);
+
+            /* Delete temp file if an error is signaled */
+            DeleteFileW(TempFile);
+
+            /* Restore error condition triggered by LZOpenFileW */
+            SetLastError(dwLastError);
+
+            return FALSE;
+        }
+
+        lRes = LZCopy(hSource, hTemp);
+
         dwLastError = GetLastError();
 
-        ERR("GetTempFileNameW(%s) error\n", debugstr_w(TempPath));
-
-        /* Close the source handle */
         LZClose(hSource);
+        LZClose(hTemp);
 
-        /* Restore error condition triggered by GetTempFileNameW */
-        SetLastError(dwLastError);
+        if (lRes < 0)
+        {
+            ERR("LZCopy error %d (%s, %s)\n", (int)lRes, debugstr_w(source), debugstr_w(TempFile));
 
-        return FALSE;
-    }
+            /* Delete temp file if copy was not successful */
+            DeleteFileW(TempFile);
 
-    /* Extract the compressed file to a temp location */
-    hTemp = LZOpenFileW(TempFile, &OfStruct, OF_CREATE);
-    if (hTemp < 0)
-    {
-        dwLastError = GetLastError();
+            /* Restore error condition triggered by LZCopy */
+            SetLastError(dwLastError);
 
-        ERR("LZOpenFileW(2) error %d %s\n", (int)hTemp, debugstr_w(TempFile));
-
-        /* Close the source handle */
-        LZClose(hSource);
-
-        /* Delete temp file if an error is signaled */
-        DeleteFileW(TempFile);
-
-        /* Restore error condition triggered by LZOpenFileW */
-        SetLastError(dwLastError);
-
-        return FALSE;
-    }
-
-    lRes = LZCopy(hSource, hTemp);
-
-    dwLastError = GetLastError();
-
-    LZClose(hSource);
-    LZClose(hTemp);
-
-    if (lRes < 0)
-    {
-        ERR("LZCopy error %d (%s, %s)\n", (int)lRes, debugstr_w(source), debugstr_w(TempFile));
-
-        /* Delete temp file if copy was not successful */
-        DeleteFileW(TempFile);
-
-        /* Restore error condition triggered by LZCopy */
-        SetLastError(dwLastError);
-
-        return FALSE;
+            return FALSE;
+        }
+        copy_source = TempFile;
     }
 #endif
 
@@ -1120,9 +1133,9 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
          * we just basically unconditionally replace the builtin versions.
          */
         if ((GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) &&
-            (GetFileAttributesW(TempFile) != INVALID_FILE_ATTRIBUTES))
+            (GetFileAttributesW(copy_source) != INVALID_FILE_ATTRIBUTES))
         {
-            VersionSizeSource = GetFileVersionInfoSizeW(TempFile,&zero);
+            VersionSizeSource = GetFileVersionInfoSizeW(copy_source,&zero);
             VersionSizeTarget = GetFileVersionInfoSizeW((LPWSTR)target,&zero);
         }
 
@@ -1142,7 +1155,7 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
             VersionSource = HeapAlloc(GetProcessHeap(),0,VersionSizeSource);
             VersionTarget = HeapAlloc(GetProcessHeap(),0,VersionSizeTarget);
 
-            ret = GetFileVersionInfoW(TempFile,0,VersionSizeSource,VersionSource);
+            ret = GetFileVersionInfoW(copy_source,0,VersionSizeSource,VersionSource);
             if (ret)
               ret = GetFileVersionInfoW((LPWSTR)target, 0, VersionSizeTarget,
                     VersionTarget);
@@ -1209,15 +1222,25 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
             docopy = FALSE;
         }
     }
-    if (style & (SP_COPY_NODECOMP | SP_COPY_LANGUAGEAWARE | SP_COPY_FORCE_IN_USE |
+    if (style & (SP_COPY_LANGUAGEAWARE | SP_COPY_FORCE_IN_USE |
                  SP_COPY_IN_USE_NEEDS_REBOOT | SP_COPY_NOSKIP | SP_COPY_WARNIFSKIP))
     {
         ERR("Unsupported style(s) 0x%x\n",style);
     }
 
+    /* Skipped loose files are not failures and must not delete the source. */
+    if (!docopy && (style & SP_COPY_NODECOMP))
+        return TRUE;
+
     if (docopy)
     {
-        rc = MoveFileExW(TempFile,target,MOVEFILE_REPLACE_EXISTING);
+#ifdef __REACTOS__
+        if (!(style & SP_COPY_NODECOMP))
+            rc = MoveFileExW(TempFile, target, MOVEFILE_REPLACE_EXISTING);
+        else
+#endif
+            rc = CopyFileW(copy_source, target,
+                           !!(style & (SP_COPY_NOOVERWRITE | SP_COPY_FORCE_NOOVERWRITE)));
         TRACE("Did copy... rc was %i\n",rc);
     }
 
@@ -1369,7 +1392,11 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                        queue->delete_queue.count ))) goto done;
         for (op = queue->delete_queue.head; op; op = op->next)
         {
-            build_filepathsW( op, &paths );
+            if (!build_filepathsW( op, &paths ))
+            {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                goto done;
+            }
             op_result = handler( context, SPFILENOTIFY_STARTDELETE, (UINT_PTR)&paths, FILEOP_DELETE);
             if (op_result == FILEOP_ABORT) goto done;
             while (op_result == FILEOP_DOIT)
@@ -1393,7 +1420,11 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                        queue->rename_queue.count ))) goto done;
         for (op = queue->rename_queue.head; op; op = op->next)
         {
-            build_filepathsW( op, &paths );
+            if (!build_filepathsW( op, &paths ))
+            {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                goto done;
+            }
             op_result = handler( context, SPFILENOTIFY_STARTRENAME, (UINT_PTR)&paths, FILEOP_RENAME);
             if (op_result == FILEOP_ABORT) goto done;
             while (op_result == FILEOP_DOIT)
@@ -1420,7 +1451,11 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
         {
             WCHAR newpath[MAX_PATH];
 
-            build_filepathsW( op, &paths );
+            if (!build_filepathsW( op, &paths ))
+            {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                goto done;
+            }
             op_result = handler( context, SPFILENOTIFY_STARTCOPY, (UINT_PTR)&paths, FILEOP_COPY );
             if (op_result == FILEOP_ABORT) goto done;
             if (op_result == FILEOP_NEWPATH) op_result = FILEOP_DOIT;
@@ -1441,8 +1476,8 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                 }
                 if (do_file_copyW( op_result == FILEOP_NEWPATH ? newpath : paths.Source,
                                paths.Target, op->style, handler, context )) break;  /* success */
-                /* try to extract it from the cabinet file */
-                if (op->src_tag)
+                /* A raw loose-file copy must never fall back to a cabinet. */
+                if (op->src_tag && !(op->style & SP_COPY_NODECOMP))
                 {
                     if (extract_cabinet_file( op->src_tag, op->src_root,
                                               op->src_file, paths.Target )) break;

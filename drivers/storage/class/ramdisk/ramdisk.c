@@ -23,6 +23,7 @@
 #include <rtlfuncs.h>
 #include <arc/arc.h>
 #include <reactos/drivers/ntddrdsk.h>
+#include <reactos/drivers/wimfs.h>
 #include "../../../filesystems/fs_rec/fs_rec.h"
 #include <stdio.h>
 #define NDEBUG
@@ -95,6 +96,8 @@ typedef struct _RAMDISK_DRIVE_EXTENSION
 
     /* Data we get from the creator */
     GUID DiskGuid;
+    WIMFS_SOURCE_HINT SourceHint;
+    volatile LONG SourceHintState;
     UNICODE_STRING GuidString;
     UNICODE_STRING SymbolicLinkName;
     ULONG DiskType;
@@ -1265,6 +1268,74 @@ RamdiskDeviceControl(IN PDEVICE_OBJECT DeviceObject,
                 break;
             }
 
+            case IOCTL_WIMFS_SET_SOURCE_HINT:
+            case IOCTL_WIMFS_QUERY_SOURCE_HINT:
+            {
+                GUID Identity = WIMFS_RAMDISK_GUID_INIT;
+                PWIMFS_SOURCE_HINT Hint = Irp->AssociatedIrp.SystemBuffer;
+                ULONG Index;
+                Identity.Data1 = DriveExtension->DiskGuid.Data1;
+                Status = STATUS_INVALID_DEVICE_REQUEST;
+                if (!Identity.Data1 ||
+                    RtlCompareMemory(&Identity, &DriveExtension->DiskGuid, sizeof(GUID)) != sizeof(GUID))
+                    break;
+                if (IoStackLocation->Parameters.DeviceIoControl.IoControlCode ==
+                    IOCTL_WIMFS_SET_SOURCE_HINT)
+                {
+                    if (Irp->RequestorMode != KernelMode) { Status = STATUS_ACCESS_DENIED; break; }
+                    if (!Hint || IoStackLocation->Parameters.DeviceIoControl.InputBufferLength != sizeof(*Hint) ||
+                        Hint->Version != WIMFS_SOURCE_HINT_VERSION || Hint->Size != sizeof(*Hint))
+                    { Status = STATUS_INVALID_PARAMETER; break; }
+                    for (Index = 0; Index < sizeof(Hint->ArcPath) && Hint->ArcPath[Index]; ++Index)
+                    {
+                        CHAR Ch = Hint->ArcPath[Index];
+                        if (!((Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z') ||
+                              (Ch >= '0' && Ch <= '9') || Ch == '(' || Ch == ')'))
+                            break;
+                    }
+                    if (!Index || Index == sizeof(Hint->ArcPath) || Hint->ArcPath[Index])
+                    { Status = STATUS_INVALID_PARAMETER; break; }
+                    if (InterlockedCompareExchange(&DriveExtension->SourceHintState, 1, 0) != 0)
+                    { Status = STATUS_ACCESS_DENIED; break; }
+                    RtlZeroMemory(&DriveExtension->SourceHint, sizeof(*Hint));
+                    DriveExtension->SourceHint.Version = Hint->Version;
+                    DriveExtension->SourceHint.Size = Hint->Size;
+                    RtlCopyMemory(DriveExtension->SourceHint.ArcPath, Hint->ArcPath, Index);
+                    InterlockedExchange(&DriveExtension->SourceHintState, 2);
+                    Status = STATUS_SUCCESS;
+                }
+                else
+                {
+                    if (!Hint || IoStackLocation->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*Hint))
+                    { Status = STATUS_BUFFER_TOO_SMALL; break; }
+                    if (InterlockedCompareExchange(&DriveExtension->SourceHintState, 2, 2) != 2)
+                    { Status = STATUS_NOT_FOUND; break; }
+                    RtlCopyMemory(Hint, &DriveExtension->SourceHint, sizeof(*Hint));
+                    Information = sizeof(*Hint);
+                    Status = STATUS_SUCCESS;
+                }
+                break;
+            }
+            case IOCTL_WIMFS_QUERY_IMAGE:
+            {
+                GUID Identity = WIMFS_RAMDISK_GUID_INIT;
+                Identity.Data1 = DriveExtension->DiskGuid.Data1;
+                if (!Identity.Data1 ||
+                    RtlCompareMemory(&Identity, &DriveExtension->DiskGuid, sizeof(GUID)) != sizeof(GUID))
+                {
+                    Status = STATUS_INVALID_DEVICE_REQUEST;
+                    break;
+                }
+                if (IoStackLocation->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG))
+                {
+                    Status = STATUS_BUFFER_TOO_SMALL;
+                    break;
+                }
+                *(PULONG)Irp->AssociatedIrp.SystemBuffer = Identity.Data1;
+                Information = sizeof(ULONG);
+                Status = STATUS_SUCCESS;
+                break;
+            }
             case IOCTL_DISK_GET_LENGTH_INFO:
             {
                 PGET_LENGTH_INFORMATION LengthInformation = Irp->AssociatedIrp.SystemBuffer;

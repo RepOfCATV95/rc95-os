@@ -9,6 +9,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "ntoskrnl.h"
+#include <reactos/rc95bcdcurrent.h>
 #define NDEBUG
 #include "debug.h"
 
@@ -393,6 +394,54 @@ CmpInitHiveFromFile(IN PCUNICODE_STRING HiveName,
 
     /* Return success */
     return STATUS_SUCCESS;
+}
+
+/*
+ * Publish the loader-selected BCD identity in the volatile HARDWARE hive.
+ * This is optional boot metadata: an older loader, WIM fallback, malformed
+ * token or registry failure must not prevent normal system startup.
+ */
+static
+CODE_SEG("INIT")
+VOID
+CmpPublishCurrentBcdEntry(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    const CHAR *Options = LoaderBlock->LoadOptions;
+    CHAR Guid[39];
+    WCHAR WideGuid[39];
+    SIZE_T Length = 0, Index;
+    UNICODE_STRING KeyName, ValueName;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE KeyHandle;
+    NTSTATUS Status;
+
+    if (!Options)
+        return;
+    while (Length < RC95_BCD_CURRENT_OPTIONS_LIMIT && Options[Length])
+        ++Length;
+    if (Length == RC95_BCD_CURRENT_OPTIONS_LIMIT ||
+        Rc95BcdCurrentScan(Options, Length, Guid) != 1)
+        return;
+
+    for (Index = 0; Index < RTL_NUMBER_OF(WideGuid); ++Index)
+        WideGuid[Index] = (WCHAR)(UCHAR)Guid[Index];
+
+    RtlInitUnicodeString(&KeyName, L"\\Registry\\Machine\\" RC95_BCD_CURRENT_REGISTRY_PATH);
+    InitializeObjectAttributes(&Attributes, &KeyName,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = NtCreateKey(&KeyHandle, KEY_SET_VALUE, &Attributes, 0, NULL,
+                         REG_OPTION_VOLATILE, NULL);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("CM: Could not publish current BCD key (0x%lx)\n", Status);
+        return;
+    }
+    RtlInitUnicodeString(&ValueName, RC95_BCD_CURRENT_REGISTRY_VALUE);
+    Status = NtSetValueKey(KeyHandle, &ValueName, 0, REG_SZ,
+                           WideGuid, sizeof(WideGuid));
+    NtClose(KeyHandle);
+    if (!NT_SUCCESS(Status))
+        DPRINT1("CM: Could not publish current BCD identifier (0x%lx)\n", Status);
 }
 
 CODE_SEG("INIT")
@@ -1850,6 +1899,8 @@ CmInitSystem1(VOID)
         /* Bugcheck */
         KeBugCheckEx(CONFIG_INITIALIZATION_FAILED, 1, 15, Status, 0);
     }
+
+    CmpPublishCurrentBcdEntry(KeLoaderBlock);
 
     /* Free the load options */
     ExFreePoolWithTag(CmpLoadOptions.Buffer, TAG_CM);

@@ -228,11 +228,19 @@ typedef INT64   INTN;
 ///
 /// A value of native width with the highest bit set.
 ///
+#ifdef _WIN64
+#define MAX_BIT     0x8000000000000000ULL
+///
+/// A value of native width with the two highest bits set.
+///
+#define MAX_2_BITS  0xC000000000000000ULL
+#else
 #define MAX_BIT     0x80000000
 ///
 /// A value of native width with the two highest bits set.
 ///
 #define MAX_2_BITS  0xC0000000
+#endif
 
 ///
 /// Maximum legal IA-32 address.

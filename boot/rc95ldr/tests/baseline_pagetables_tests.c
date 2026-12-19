@@ -1,0 +1,404 @@
+#if defined(__linux__) && defined(__x86_64__)
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#endif
+#include "rc95ldri386boot.h"
+#include "rc95ldrrc95nativeprovider.h"
+#include "rc95ldrphysmem.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t *TableAt(RC95LDR_PHYSMEM_ALLOCATION *a, uint64_t pa)
+{
+    assert(pa >= a->PhysicalBase);
+    assert(pa - a->PhysicalBase <= a->MappingLength - 4096u);
+    return (uint64_t *)((uint8_t *)a->WritableMapping +
+        (size_t)(pa - a->PhysicalBase));
+}
+
+static void TestBuildsAmd64Baseline(void)
+{
+    RC95LDR_PHYSMEM_ALLOCATION storage;
+    RC95LDR_RC95_CPU_INFO cpu;
+    RC95LDR_LOADED_MODULE module;
+    RC95LDR_PE_SECTION_INFO sections[2];
+    RC95LDR_FIRMWARE_MEMORY_RANGE range;
+    uint8_t *raw, *aligned;
+    size_t used = 0;
+    uint64_t rootPa, *pml4, *pdpt, *pd, *pt, va;
+    const size_t arenaSize = 4u * 1024u * 1024u;
+
+    raw = (uint8_t *)malloc(arenaSize + 4095u);
+    assert(raw != NULL);
+    aligned = (uint8_t *)(((uintptr_t)raw + 4095u) & ~(uintptr_t)4095u);
+    memset(aligned, 0, arenaSize);
+    memset(&storage, 0, sizeof(storage));
+    storage.PhysicalBase = (uint64_t)(uintptr_t)aligned;
+    storage.PageCount = arenaSize / 4096u;
+    storage.AllocationToken = raw;
+    storage.WritableMapping = aligned;
+    storage.MappingLength = arenaSize;
+    storage.MappingFlags = RC95LDR_PHYSMEM_MAP_WRITABLE;
+    storage.State = 3u;
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.StructureSize = sizeof(cpu);
+    cpu.Version = RC95LDR_RC95_CPU_INFO_VERSION;
+    cpu.PagingMode = RC95LDR_CPU_PAGING_AMD64;
+    cpu.PhysicalAddressBits = 48u;
+    cpu.VirtualAddressBits = 48u;
+    cpu.FeatureFlags = RC95LDR_CPU_FEATURE_LONG_MODE |
+        RC95LDR_CPU_FEATURE_PAE | RC95LDR_CPU_FEATURE_CX8 |
+        RC95LDR_CPU_FEATURE_NX | RC95LDR_CPU_FEATURE_MSR;
+
+    memset(&module, 0, sizeof(module));
+    module.ImageBase = 0xffff800000100000ULL;
+    module.ImageSize = 0x20000u;
+    module.PhysicalBase = 0x00300000u;
+    module.PhysicalSize = 0x20000u;
+    memset(sections, 0, sizeof(sections));
+    sections[0].VirtualAddress = 0x1000u;
+    sections[0].VirtualSize = 0x1000u;
+    sections[0].MappedSize = 0x1000u;
+    sections[0].Characteristics = RC95LDR_PE_SCN_MEM_READ |
+        RC95LDR_PE_SCN_MEM_EXECUTE;
+    sections[1].VirtualAddress = 0x2000u;
+    sections[1].VirtualSize = 0x1000u;
+    sections[1].MappedSize = 0x1000u;
+    sections[1].Characteristics = RC95LDR_PE_SCN_MEM_READ |
+        RC95LDR_PE_SCN_MEM_WRITE;
+    module.PeSections = sections;
+    module.PeSectionCount = 2u;
+    module.PeSizeOfHeaders = 0x400u;
+
+    memset(&range, 0, sizeof(range));
+    range.Base = 0x00200000u;
+    range.Length = 0x00400000u;
+    range.Kind = Rc95LdrFirmwareMemoryAvailable;
+
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+        &cpu, NULL, &storage, &module, 1u, NULL, 0u, &range, 1u,
+        &used, &rootPa) == Rc95LdrSuccess);
+    assert(rootPa == storage.PhysicalBase);
+    assert(used >= 5u * 4096u);
+    assert((used & 4095u) == 0u);
+    assert(used <= storage.MappingLength);
+
+    pml4 = TableAt(&storage, rootPa);
+    assert(pml4[(module.ImageBase >> 39) & 0x1ffu] & 1u);
+    pdpt = TableAt(&storage,
+        pml4[(module.ImageBase >> 39) & 0x1ffu] & 0x000ffffffffff000ULL);
+    pd = TableAt(&storage,
+        pdpt[(module.ImageBase >> 30) & 0x1ffu] & 0x000ffffffffff000ULL);
+    pt = TableAt(&storage,
+        pd[(module.ImageBase >> 21) & 0x1ffu] & 0x000ffffffffff000ULL);
+    va = module.ImageBase;
+    assert((pt[(va >> 12) & 0x1ffu] & 0x000ffffffffff000ULL) ==
+        module.PhysicalBase);
+    assert(pt[(va >> 12) & 0x1ffu] & 1u);
+    /* Headers are read-only; RX text is read-only; RW data is writable.
+       Gaps in SizeOfImage are intentionally not mapped. */
+    assert((pt[((module.ImageBase + 0x0000u) >> 12) & 0x1ffu] & 2u) == 0u);
+    assert((pt[((module.ImageBase + 0x1000u) >> 12) & 0x1ffu] & 2u) == 0u);
+    assert((pt[((module.ImageBase + 0x2000u) >> 12) & 0x1ffu] & 2u) != 0u);
+    assert((pt[((module.ImageBase + 0x0000u) >> 12) & 0x1ffu] & (1ULL << 63)) != 0u);
+    assert((pt[((module.ImageBase + 0x1000u) >> 12) & 0x1ffu] & (1ULL << 63)) == 0u);
+    assert((pt[((module.ImageBase + 0x2000u) >> 12) & 0x1ffu] & (1ULL << 63)) != 0u);
+    assert((pt[((module.ImageBase + 0x3000u) >> 12) & 0x1ffu] & 1u) == 0u);
+
+    /* The kernel's recursive PTE address and early SharedUserData access
+       must work immediately after CR3 is replaced. */
+    assert((pml4[0x1ed] & 0x000ffffffffff000ULL) == rootPa);
+    assert((pml4[0x1ed] & 7u) == 3u);
+    va = UINT64_C(0xfffff78000000000);
+    pdpt = TableAt(&storage, pml4[(va >> 39) & 511u] & 0x000ffffffffff000ULL);
+    pd = TableAt(&storage, pdpt[(va >> 30) & 511u] & 0x000ffffffffff000ULL);
+    pt = TableAt(&storage, pd[(va >> 21) & 511u] & 0x000ffffffffff000ULL);
+    {
+        uint64_t shared = pt[(va >> 12) & 511u];
+        uint64_t *sharedPage = TableAt(&storage, shared & 0x000ffffffffff000ULL);
+        assert((shared & 7u) == 3u);
+        assert(shared & (UINT64_C(1) << 63));
+        for (size_t n = 0; n < 512u; ++n) assert(sharedPage[n] == 0);
+    }
+
+    /* Noncanonical upper addresses and the recursive slot may not be
+       admitted as arbitrary image ranges. */
+    module.ImageBase = UINT64_C(0x0000800000100000);
+    used = 0;
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+        &cpu, NULL, &storage, &module, 1u, NULL, 0u, &range, 1u,
+        &used, &rootPa) == Rc95LdrOutOfBounds);
+    module.ImageBase = UINT64_C(0xfffff68000100000);
+    used = 0;
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+        &cpu, NULL, &storage, &module, 1u, NULL, 0u, &range, 1u,
+        &used, &rootPa) == Rc95LdrInvalidImage);
+    assert(!used && !rootPa);
+    module.ImageBase = UINT64_C(0xffff800000100000);
+
+    /* The builder independently rejects a page-sharing layout even if a
+       caller bypasses the PE parser. */
+    sections[1].VirtualAddress = 0x1800u;
+    used = 0;
+    memset(aligned, 0, arenaSize);
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+        &cpu, NULL, &storage, &module, 1u, NULL, 0u, &range, 1u,
+        &used, &rootPa) == Rc95LdrInvalidImage);
+
+    /* Without NX support, writable non-executable data must not become RWX. */
+    sections[1].VirtualAddress = 0x2000u;
+    cpu.FeatureFlags &= ~RC95LDR_CPU_FEATURE_NX;
+    used = 0;
+    memset(aligned, 0, arenaSize);
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+        &cpu, NULL, &storage, &module, 1u, NULL, 0u, &range, 1u,
+        &used, &rootPa) == Rc95LdrUnsupported);
+    assert(used == 0 && rootPa == 0);
+    for (size_t Index = 0; Index < arenaSize; ++Index)
+        assert(aligned[Index] == 0);
+    cpu.FeatureFlags |= RC95LDR_CPU_FEATURE_NX;
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+        &cpu, NULL, &storage, &module, 1u, NULL, 0u, &range, 1u,
+        &used, &rootPa) == Rc95LdrSuccess);
+
+    /* Rebuild the same inactive root after a driver and ramdisk are admitted.
+       The early broad RAM map must not survive as RWX for either object. */
+    {
+        RC95LDR_LOADED_MODULE lateModules[2];
+        RC95LDR_NATIVE_ALLOCATION backing;
+        lateModules[0] = module;
+        lateModules[1] = module;
+        lateModules[1].ImageBase = lateModules[1].PhysicalBase = 0x00400000u;
+        memset(&backing, 0, sizeof(backing));
+        backing.Kind = RC95LDR_ALLOC_RAMDISK;
+        backing.PhysicalBase = 0x00500000u;
+        backing.Length = 0x20000u;
+        used = 0;
+        assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+            &cpu, NULL, &storage, lateModules, 2u, &backing, 1u, &range, 1u,
+            &used, &rootPa) == Rc95LdrSuccess);
+        assert(rootPa == storage.PhysicalBase);
+        pml4 = TableAt(&storage, rootPa);
+        pdpt = TableAt(&storage, pml4[0] & 0x000ffffffffff000ULL);
+        pd = TableAt(&storage, pdpt[0] & 0x000ffffffffff000ULL);
+        assert(!(pd[2] & 0x80u));
+        pt = TableAt(&storage, pd[2] & 0x000ffffffffff000ULL);
+        assert((pt[1] & 3u) == 1u && !(pt[1] & (1ULL << 63)));
+        assert((pt[2] & 3u) == 3u && (pt[2] & (1ULL << 63)));
+        assert((pt[256] & 3u) == 3u && (pt[256] & (1ULL << 63)));
+    }
+
+    /* Native BIOS mapping: kernel image and retained data have aliases in
+       KSEG0, but unallocated RAM and physical WIM backing do not. */
+    {
+        RC95LDR_NATIVE_ALLOCATION retained[2] = {0};
+        uint64_t bias = RC95LDR_RC95_AMD64_BOOT_BASE;
+        module.Flags = RC95LDR_MODULE_KERNEL;
+        module.ImageBase = bias + module.PhysicalBase;
+        retained[0].Kind = RC95LDR_ALLOC_LOADER_BLOCK;
+        retained[0].PhysicalBase = 0x00400000u;
+        retained[0].Length = 0x2000u;
+        retained[1].Kind = RC95LDR_ALLOC_RAMDISK;
+        retained[1].PhysicalBase = 0x00500000u;
+        retained[1].Length = 0x2000u;
+        used = 0;
+        assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+            &cpu, NULL, &storage, &module, 1, retained, 2, &range, 1,
+            &used, &rootPa) == Rc95LdrSuccess);
+        pml4 = TableAt(&storage, rootPa);
+        /* Simulate the kernel dropping every lower-half PXE. */
+        memset(pml4,0,256u*sizeof(*pml4));
+        pdpt = TableAt(&storage,pml4[(bias>>39)&511] & 0x000ffffffffff000ULL);
+        pd = TableAt(&storage,pdpt[0] & 0x000ffffffffff000ULL);
+        /* Native BIOS VGA diagnostic is a single supervisor-only uncached
+           NX leaf, not an identity mapping of the entire ROM/MMIO hole. */
+        pt = TableAt(&storage,pd[0] & 0x000ffffffffff000ULL);
+        assert(pt[0xb8] == UINT64_C(0x80000000000b801b));
+        assert(pt[0xb7] == 0 && pt[0xb9] == 0);
+        pt = TableAt(&storage,pd[1] & 0x000ffffffffff000ULL);
+        assert((pt[257] & 0x000ffffffffff000ULL)==0x00301000u);
+        assert((pt[257] & 3u)==1u && !(pt[257] & (1ULL<<63)));
+        pt = TableAt(&storage,pd[2] & 0x000ffffffffff000ULL);
+        assert((pt[0] & 0x000ffffffffff000ULL)==0x00400000u);
+        assert((pt[0] & 3u)==3u && (pt[0] & (1ULL<<63)));
+        assert(!(pt[2] & 1u) && !(pt[256] & 1u));
+
+        /* HAL accesses its PTEs by the recursive virtual mapping. All
+           parent entries exist; the leaf entries are intentionally empty. */
+        assert((pml4[511] & 0x87u) == 3u);
+        pdpt = TableAt(&storage, pml4[511] & 0x000ffffffffff000ULL);
+        assert((pdpt[511] & 0x87u) == 3u);
+        pd = TableAt(&storage, pdpt[511] & 0x000ffffffffff000ULL);
+        for (size_t n = 510u; n < 512u; ++n) {
+            assert((pd[n] & 0x87u) == 3u);
+            pt = TableAt(&storage, pd[n] & 0x000ffffffffff000ULL);
+            for (size_t j = 0; j < 512u; ++j)
+                assert(pt[j] == 0);
+        }
+        /* An early HAL-installed LAPIC mapping can now be translated
+           without allocating another paging structure. */
+        va = UINT64_C(0xfffffffffffe0000);
+        pt[(va >> 12) & 511u] = UINT64_C(0x80000000fee0001b);
+        assert((pt[(va >> 12) & 511u] & 0x000ffffffffff000ULL) == 0xfee00000u);
+        assert(pt[((va >> 12) & 511u) + 1u] == 0);
+    }
+
+    free(raw);
+}
+
+static void TestRejectsEmptyAndWrongMode(void)
+{
+    RC95LDR_PHYSMEM_ALLOCATION storage;
+    RC95LDR_RC95_CPU_INFO cpu;
+    RC95LDR_LOADED_MODULE module;
+    RC95LDR_FIRMWARE_MEMORY_RANGE range;
+    size_t used = 0;
+    uint64_t root = 0;
+    memset(&storage, 0, sizeof(storage));
+    memset(&cpu, 0, sizeof(cpu));
+    memset(&module, 0, sizeof(module));
+    memset(&range, 0, sizeof(range));
+    cpu.StructureSize = sizeof(cpu);
+    cpu.Version = RC95LDR_RC95_CPU_INFO_VERSION;
+    cpu.PagingMode = RC95LDR_CPU_PAGING_I386_NONPAE;
+    cpu.PhysicalAddressBits = 32u;
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+        &cpu, NULL, &storage, &module, 1u, NULL, 0u, &range, 1u,
+        &used, &root) == Rc95LdrInvalidParameter);
+}
+
+static uint32_t Get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+        (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void TestI386BootTables(void)
+{
+    uint8_t *buffer = malloc(RC95LDR_I386_BOOT_TABLES_BYTES);
+    const uint32_t base = 0x81000000u, stack = 0x82000000u;
+    const uint32_t trap = 0x101234u, root = 0x300000u;
+    const uint8_t *gdt, *idt, *tss;
+    unsigned i;
+    assert(buffer);
+    memset(buffer, 0xaa, RC95LDR_I386_BOOT_TABLES_BYTES);
+    assert(Rc95LdrBuildI386BootTables(buffer, RC95LDR_I386_BOOT_TABLES_BYTES - 1,
+        base, stack, root, trap) == Rc95LdrInvalidParameter);
+    assert(buffer[0] == 0xaa);
+    assert(Rc95LdrBuildI386BootTables(buffer, RC95LDR_I386_BOOT_TABLES_BYTES,
+        base, stack, root, trap) == Rc95LdrSuccess);
+    assert(buffer[0] == 95 && buffer[1] == 0 &&
+        Get32(buffer + 2) == base + RC95LDR_I386_BOOT_GDT_OFFSET);
+    assert(buffer[6] == 255 && buffer[7] == 7 &&
+        Get32(buffer + 8) == base + RC95LDR_I386_BOOT_IDT_OFFSET);
+    gdt = buffer + RC95LDR_I386_BOOT_GDT_OFFSET;
+    assert(gdt[0x0d] == 0x9a && gdt[0x15] == 0x92);
+    assert(gdt[0x2d] == 0x89 && gdt[0x35] == 0x92);
+    assert((Get32(gdt + 0x2a) & 0xffffffu) == ((base + RC95LDR_I386_BOOT_TSS_OFFSET) & 0xffffffu));
+    assert(gdt[0x2f] == (base >> 24));
+    assert((Get32(gdt + 0x32) & 0xffffffu) == ((base + RC95LDR_I386_BOOT_PCR_OFFSET) & 0xffffffu));
+    assert(gdt[0x37] == (base >> 24));
+    idt = buffer + RC95LDR_I386_BOOT_IDT_OFFSET;
+    for (i = 0; i < 256; ++i) {
+        const uint8_t *gate = idt + i * 8u;
+        assert((Get32(gate) & 0xffffu) == (trap & 0xffffu));
+        assert((Get32(gate) >> 16) == 8u);
+        assert(Get32(gate + 4) == ((trap & 0xffff0000u) | 0x8e00u));
+    }
+    tss = buffer + RC95LDR_I386_BOOT_TSS_OFFSET;
+    assert(Get32(tss + 4) == stack && Get32(tss + 8) == 0x10u);
+    assert(Get32(tss + 28) == root);
+    assert((Get32(tss + 100) >> 16) == RC95LDR_I386_BOOT_TSS_BYTES);
+    assert(tss[104] == 0xff && tss[RC95LDR_I386_BOOT_TSS_BYTES - 1] == 0xff);
+    free(buffer);
+}
+
+/* The baseline builder requires physical == writable virtual storage.
+   On Linux/x64 MAP_32BIT gives us a real, low, page-aligned test arena. */
+#if defined(__linux__) && defined(__x86_64__) && defined(MAP_32BIT)
+static void TestI386Baseline(void)
+{
+    RC95LDR_PHYSMEM_ALLOCATION storage = {0};
+    RC95LDR_RC95_CPU_INFO cpu = {0};
+    RC95LDR_LOADED_MODULE mod = {0};
+    RC95LDR_PE_SECTION_INFO sections[2] = {0};
+    RC95LDR_FIRMWARE_MEMORY_RANGE ranges[2] = {0};
+    RC95LDR_NATIVE_ALLOCATION retained = {0};
+    const size_t bytes = 2u * 1024u * 1024u;
+    uint8_t *arena = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    uint32_t *pd, *pt;
+    uint64_t root = 0;
+    size_t used = 0;
+    unsigned i, shared = (0xffdf0000u >> 12) & 1023u;
+    assert(arena != MAP_FAILED);
+    storage.PhysicalBase = (uintptr_t)arena;
+    storage.PageCount = bytes / 4096u;
+    storage.AllocationToken = arena;
+    storage.WritableMapping = arena;
+    storage.MappingLength = bytes;
+    storage.MappingFlags = RC95LDR_PHYSMEM_MAP_WRITABLE;
+    storage.State = 3;
+    cpu.StructureSize = sizeof(cpu);
+    cpu.Version = RC95LDR_RC95_CPU_INFO_VERSION;
+    cpu.PagingMode = RC95LDR_CPU_PAGING_I386_NONPAE;
+    cpu.PhysicalAddressBits = cpu.VirtualAddressBits = 32u;
+    mod.Flags = RC95LDR_MODULE_KERNEL;
+    mod.PhysicalBase = 0x300000u;
+    mod.ImageBase = RC95LDR_RC95_I386_BOOT_BASE + mod.PhysicalBase;
+    mod.PhysicalSize = mod.ImageSize = 0x4000u;
+    mod.PeSizeOfHeaders = 0x400;
+    mod.PeSections = sections;
+    mod.PeSectionCount = 2;
+    sections[0].VirtualAddress = 0x1000;
+    sections[0].VirtualSize = sections[0].MappedSize = 0x1000;
+    sections[0].Characteristics = RC95LDR_PE_SCN_MEM_READ | RC95LDR_PE_SCN_MEM_EXECUTE;
+    sections[1] = sections[0];
+    sections[1].VirtualAddress = 0x2000;
+    sections[1].Characteristics = RC95LDR_PE_SCN_MEM_READ | RC95LDR_PE_SCN_MEM_WRITE;
+    ranges[0].Base = 0x100000u;
+    ranges[0].Length = 0x1000000u;
+    ranges[0].Kind = Rc95LdrFirmwareMemoryAvailable;
+    ranges[1].Base = 0xc0000000u;
+    ranges[1].Length = 0x1000000u;
+    ranges[1].Kind = Rc95LdrFirmwareMemoryAvailable;
+    retained.Kind = RC95LDR_ALLOC_LOADER_BLOCK;
+    retained.PhysicalBase = 0x800000u;
+    retained.Length = 0x2000u;
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchI386,
+        &cpu, NULL, &storage, &mod, 1, &retained, 1, ranges, 2,
+        &used, &root) == Rc95LdrSuccess);
+    pd = (uint32_t *)arena;
+    assert(pd[768] == ((uint32_t)root | 3u));
+    pt = (uint32_t *)TableAt(&storage, pd[512] & 0xfffff000u);
+    assert(pt[0x301] == 0x301001u && pt[0x302] == 0x302003u);
+    assert(pt[0x303] == 0);
+    pt = (uint32_t *)TableAt(&storage, pd[514] & 0xfffff000u);
+    assert(pt[0] == 0x800003u && pt[1] == 0x801003u && pt[2] == 0);
+    pt = (uint32_t *)TableAt(&storage, pd[769] & 0xfffff000u);
+    for (i = 0; i < 1024; ++i) assert(pt[i] == 0);
+    assert(!pd[770]);
+    pt = (uint32_t *)TableAt(&storage, pd[1023] & 0xfffff000u);
+    for (i = 0; i < 1024; ++i)
+        if (i == shared) assert((pt[i] & 7u) == 3u);
+        else assert(pt[i] == 0);
+    assert(munmap(arena, bytes) == 0);
+}
+#endif
+
+int main(void)
+{
+    TestI386BootTables();
+#if defined(__linux__) && defined(__x86_64__) && defined(MAP_32BIT)
+    TestI386Baseline();
+#endif
+    TestBuildsAmd64Baseline();
+    TestRejectsEmptyAndWrongMode();
+    return 0;
+}
+
+
+

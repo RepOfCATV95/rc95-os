@@ -311,3 +311,26 @@ the Setup program cannot install CATV 95.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Проверка на журналите за възстановяване на предишни инсталации..."
+    IDS_ERROR_RECOVERY_STARTUP "Възстановяването на предишната инсталация е неуспешно (0x%08lx). Инсталацията не може да продължи безопасно. Няма промени в дяловете."
+    IDS_ERROR_RECOVERY_PARTITIONS "Възстановяването на зареждането е неуспешно (0x%08lx). Промените и форматирането на дялове са блокирани. Запазете журнала за възстановяване."
+    IDS_ERROR_RECOVERY_CLEANUP "Някои операции по възстановяване на файлове или почистване на резервни копия са неуспешни. На диска може да има резервни копия."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Инсталацията не е завършена. Промените в дяловете, включително форматирането, са необратими. Предишното разпределение и изтритите данни не могат да бъдат възстановени."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Тази инсталация не може да бъде надстроена. Необходима е чиста инсталация. Направете резервно копие на личните си файлове преди чистата инсталация. Инсталирането ще бъде прекратено."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Инициализиране на GPT диск"
+    IDS_GPT_CONFIRM "Да се инициализира ли диск %lu и да се форматират новите дялове EFI FAT32 и NTFS? Промените са необратими."
+    IDS_GPT_PREPARE_FAILED "Автоматичната подготовка на GPT е неуспешна (0x%08lx)."
+    IDS_GPT_SUMMARY "Диск %lu - ново GPT оформление"
+END

@@ -11,3 +11,5 @@ add_subdirectory(npfs)
 add_subdirectory(ntfs)
 add_subdirectory(udfs)
 add_subdirectory(vfatfs)
+
+add_subdirectory(wimfs)

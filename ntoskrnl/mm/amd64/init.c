@@ -349,7 +349,7 @@ MiBuildNonPagedPool(VOID)
     MmMaximumNonPagedPoolInPages = MmMaximumNonPagedPoolInBytes >> PAGE_SHIFT;
 
     /* Non paged pool starts after the PFN database */
-    MmNonPagedPoolStart = MmPfnDatabase + MxPfnAllocation * PAGE_SIZE;
+    MmNonPagedPoolStart = (PUCHAR)MmPfnDatabase + (SIZE_T)MxPfnAllocation * PAGE_SIZE;
 
     /* Calculate the nonpaged pool expansion start region */
     MmNonPagedPoolExpansionStart = (PCHAR)MmNonPagedPoolStart +
@@ -406,38 +406,69 @@ MiBuildSystemPteSpace(VOID)
     MiFirstReservedZeroingPte->u.Hard.PageFrameNumber = MI_ZERO_PTES;
 }
 
-static
-VOID
-MiSetupPfnForPageTable(
-    PFN_NUMBER PageFrameIndex,
-    PMMPTE PointerPte)
+/* Return only a complete, backed PFN entry. Firmware/MMIO mappings
+ * can legitimately point beyond the database or into sparse holes. */
+static PMMPFN
+MiGetBootPfn(PFN_NUMBER PageFrameIndex)
 {
     PMMPFN Pfn;
-    PMMPDE PointerPde;
+    if (PageFrameIndex > MmHighestPhysicalPage) return NULL;
+    Pfn = &MmPfnDatabase[PageFrameIndex];
+    if (!MmIsAddressValid(Pfn) ||
+        !MmIsAddressValid((PUCHAR)Pfn + sizeof(*Pfn) - 1))
+        return NULL;
+    return Pfn;
+}
 
-    /* Get the pfn entry for this page */
-    Pfn = MiGetPfnEntry(PageFrameIndex);
+static VOID
+MiSetupPfnForPageTable(PFN_NUMBER PageFrameIndex,
+                       PMMPTE PointerPte,
+                       BOOLEAN IsTable)
+{
+    PMMPFN Pfn, Parent;
+    PMMPTE ParentPte;
+    PFN_NUMBER ParentFrame;
 
-    /* Check if it's valid memory */
-    if ((PageFrameIndex <= MmHighestPhysicalPage) &&
-        (MmIsAddressValid(Pfn)) &&
-        (Pfn->u3.e1.PageLocation == ActiveAndValid))
+    /* The PTE which maps the page containing this entry identifies its
+     * parent at every level, without reinterpreting a PXE as a leaf PTE. */
+    ParentPte = MiAddressToPte(PointerPte);
+    ParentFrame = PFN_FROM_PTE(ParentPte);
+    Parent = MiGetBootPfn(ParentFrame);
+    if (!Parent || Parent->u3.e1.PageLocation != ActiveAndValid)
+        KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A1, ParentFrame,
+                     (ULONG_PTR)PointerPte, PageFrameIndex);
+
+    Pfn = MiGetBootPfn(PageFrameIndex);
+    if (Pfn && (Pfn->u3.e1.PageLocation == ActiveAndValid ||
+                Pfn->u3.e1.PageLocation == FreePageList))
     {
-        /* Setup the PFN entry */
-        Pfn->u1.WsIndex = 0;
+        /* Free candidates aren't on a list yet. Claim any still mapped
+         * RAM before the allocator can hand it out. */
+        if (Pfn->u3.e1.PageLocation == FreePageList)
+        {
+            Pfn->u2.ShareCount = 0;
+            Pfn->u3.e1.PageLocation = ActiveAndValid;
+        }
+        if (!Pfn->u3.e2.ReferenceCount)
+        {
+            Pfn->u1.WsIndex = 0;
+            Pfn->PteAddress = PointerPte;
+            Pfn->OriginalPte = *PointerPte;
+            Pfn->u3.e1.CacheAttribute = MiNonCached;
+            Pfn->u3.e2.ReferenceCount = 1;
+            Pfn->u4.PteFrame = ParentFrame;
+        }
         Pfn->u2.ShareCount++;
-        Pfn->PteAddress = PointerPte;
-        Pfn->OriginalPte = *PointerPte;
-        Pfn->u3.e1.PageLocation = ActiveAndValid;
-        Pfn->u3.e1.CacheAttribute = MiNonCached;
-        Pfn->u3.e2.ReferenceCount = 1;
-        Pfn->u4.PteFrame = PFN_FROM_PTE(MiAddressToPte(PointerPte));
+    }
+    else if (IsTable)
+    {
+        /* Every actual paging structure must be backed by owned RAM. */
+        KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A2, PageFrameIndex,
+                     (ULONG_PTR)PointerPte, ParentFrame);
     }
 
-    /* Increase the shared count of the PFN entry for the PDE */
-    PointerPde = MiAddressToPde(MiPteToAddress(PointerPte));
-    Pfn = MiGetPfnEntry(PFN_FROM_PTE(PointerPde));
-    Pfn->u2.ShareCount++;
+    /* MMIO leaves also occupy a slot in their parent page table. */
+    Parent->u2.ShareCount++;
 }
 
 CODE_SEG("INIT")
@@ -445,100 +476,79 @@ static
 VOID
 MiBuildPfnDatabaseFromPageTables(VOID)
 {
-    PVOID Address = NULL;
-    PFN_NUMBER PageFrameIndex;
-    PMMPDE PointerPde;
-    PMMPTE PointerPte;
-    ULONG k, l;
+    PVOID Address;
+    PVOID BootVga = KiRc95GetBootVgaAddress();
+    PFN_NUMBER RootFrame, PageFrameIndex;
+    PMMPTE PointerPxe, PointerPpe, PointerPde, PointerPte;
     PMMPFN Pfn;
-#if (_MI_PAGING_LEVELS >= 3)
-    PMMPDE PointerPpe;
-    ULONG j;
-#endif
-#if (_MI_PAGING_LEVELS == 4)
-    PMMPDE PointerPxe;
-    ULONG i;
-#endif
+    ULONG i, j, k, l;
 
-    /* Manual setup of the top level page directory */
-#if (_MI_PAGING_LEVELS == 4)
-    PageFrameIndex = PFN_FROM_PTE(MiAddressToPte(PXE_BASE));
-#elif (_MI_PAGING_LEVELS == 3)
-    PageFrameIndex = PFN_FROM_PTE(MiAddressToPte(PPE_BASE));
-#else
-    PageFrameIndex = PFN_FROM_PTE(MiAddressToPte(PDE_BASE));
-#endif
-    Pfn = MiGetPfnEntry(PageFrameIndex);
-    ASSERT(Pfn->u3.e1.PageLocation == ActiveAndValid);
+    RootFrame = PFN_FROM_PTE(MiAddressToPte(PXE_BASE));
+    Pfn = MiGetBootPfn(RootFrame);
+    if (!Pfn || (Pfn->u3.e1.PageLocation != ActiveAndValid &&
+                 Pfn->u3.e1.PageLocation != FreePageList))
+        KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A3, RootFrame, 0, 0);
+
+    /* The initial count includes the recursive PML4 entry. Do not walk
+     * through that entry: it exposes the same tables at different levels,
+     * resulting in duplicate references and incorrect owning PTEs. */
     Pfn->u1.WsIndex = 0;
     Pfn->u2.ShareCount = 1;
     Pfn->PteAddress = NULL;
+    Pfn->u3.e1.PageLocation = ActiveAndValid;
     Pfn->u3.e1.CacheAttribute = MiNonCached;
     Pfn->u3.e2.ReferenceCount = 1;
     Pfn->u4.PteFrame = 0;
 
-#if (_MI_PAGING_LEVELS == 4)
-    /* Loop all PXEs in the PML4 */
-    PointerPxe = MiAddressToPxe(Address);
+    PointerPxe = MiAddressToPxe(0);
     for (i = 0; i < PXE_PER_PAGE; i++, PointerPxe++)
     {
-        /* Skip invalid PXEs */
-        if (!PointerPxe->u.Hard.Valid) continue;
+        if (!PointerPxe->u.Hard.Valid ||
+            PointerPxe == (PMMPTE)PXE_SELFMAP) continue;
 
-        /* Handle the PFN */
         PageFrameIndex = PFN_FROM_PXE(PointerPxe);
-        MiSetupPfnForPageTable(PageFrameIndex, PointerPxe);
-
-        /* Get starting VA for this PXE */
+        MiSetupPfnForPageTable(PageFrameIndex, PointerPxe, TRUE);
         Address = MiPxeToAddress(PointerPxe);
-#endif
-#if (_MI_PAGING_LEVELS >= 3)
-        /* Loop all PPEs in this PDP */
+
         PointerPpe = MiAddressToPpe(Address);
         for (j = 0; j < PPE_PER_PAGE; j++, PointerPpe++)
         {
-            /* Skip invalid PPEs */
             if (!PointerPpe->u.Hard.Valid) continue;
-
-            /* Handle the PFN */
+            /* The AMD64 native kernel aperture and MM bootstrap use
+             * 4-KiB mappings. A large leaf is not a child table. */
+            if (PointerPpe->u.Hard.LargePage)
+                KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A4,
+                             (ULONG_PTR)PointerPpe, PointerPpe->u.Long, 3);
             PageFrameIndex = PFN_FROM_PPE(PointerPpe);
-            MiSetupPfnForPageTable(PageFrameIndex, PointerPpe);
-
-            /* Get starting VA for this PPE */
+            MiSetupPfnForPageTable(PageFrameIndex, PointerPpe, TRUE);
             Address = MiPpeToAddress(PointerPpe);
-#endif
-            /* Loop all PDEs in this PD */
+
             PointerPde = MiAddressToPde(Address);
             for (k = 0; k < PDE_PER_PAGE; k++, PointerPde++)
             {
-                /* Skip invalid PDEs */
                 if (!PointerPde->u.Hard.Valid) continue;
-
-                /* Handle the PFN */
+                if (PointerPde->u.Hard.LargePage)
+                    KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A4,
+                                 (ULONG_PTR)PointerPde, PointerPde->u.Long, 2);
                 PageFrameIndex = PFN_FROM_PDE(PointerPde);
-                MiSetupPfnForPageTable(PageFrameIndex, PointerPde);
-
-                /* Get starting VA for this PDE */
+                MiSetupPfnForPageTable(PageFrameIndex, PointerPde, TRUE);
                 Address = MiPdeToAddress(PointerPde);
 
-                /* Loop all PTEs in this PT */
                 PointerPte = MiAddressToPte(Address);
                 for (l = 0; l < PTE_PER_PAGE; l++, PointerPte++)
                 {
-                    /* Skip invalid PTEs */
                     if (!PointerPte->u.Hard.Valid) continue;
-
-                    /* Handle the PFN */
+                    /* This one leaf is removed before MM takes over.
+                     * Leave it unaccounted so removal requires no PFN
+                     * reference manipulation. */
+                    if (BootVga && PointerPte == MiAddressToPte(BootVga))
+                        continue;
                     PageFrameIndex = PFN_FROM_PTE(PointerPte);
-                    MiSetupPfnForPageTable(PageFrameIndex, PointerPte);
+                    MiSetupPfnForPageTable(PageFrameIndex, PointerPte, FALSE);
                 }
             }
-#if (_MI_PAGING_LEVELS >= 3)
         }
-#endif
-#if (_MI_PAGING_LEVELS == 4)
     }
-#endif
 }
 
 CODE_SEG("INIT")
@@ -552,22 +562,20 @@ MiAddDescriptorToDatabase(
     PMMPFN Pfn;
 
     ASSERT(!MiIsMemoryTypeInvisible(MemoryType));
+    if (!PageCount) return;
 
     /* Check if the memory is free */
     if (MiIsMemoryTypeFree(MemoryType))
     {
-        /* Get the last pfn of this descriptor. Note we loop backwards */
-        Pfn = &MmPfnDatabase[BasePage + PageCount - 1];
-
-        /* Loop all pages */
+        /* Mark candidates without linking them. The page-table walk
+         * may discover live mappings to some of these pages. */
+        Pfn = &MmPfnDatabase[BasePage];
         while (PageCount--)
         {
-            /* Add it to the free list */
-            Pfn->u3.e1.CacheAttribute = MiNonCached; // FIXME: Windows ASSERTs MiChached, but why not MiNotMapped?
-            MiInsertPageInFreeList(BasePage + PageCount);
-
-            /* Go to the previous page */
-            Pfn--;
+            Pfn->u3.e1.CacheAttribute = MiNonCached;
+            Pfn->u3.e1.PageLocation = BasePage ? FreePageList : ActiveAndValid;
+            ++BasePage;
+            ++Pfn;
         }
     }
     else if (MemoryType == LoaderXIPRom)
@@ -593,8 +601,13 @@ MiAddDescriptorToDatabase(
     }
     else if (MemoryType == LoaderBad)
     {
-        // FIXME: later
-        ASSERT(FALSE);
+        /* Never publish damaged pages as allocatable RAM. */
+        Pfn = &MmPfnDatabase[BasePage];
+        while (PageCount--)
+        {
+            Pfn->u3.e1.PageLocation = BadPageList;
+            ++Pfn;
+        }
     }
     else
     {
@@ -624,71 +637,123 @@ MiBuildPfnDatabase(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Lock the PFN Database */
     OldIrql = MiAcquirePfnLock();
 
-    /* Map the PDEs and PPEs for the pfn database (ignore holes) */
-#if (_MI_PAGING_LEVELS >= 3)
+    KiRc95BootTrace("RC95: MM PFN; mapping database hierarchy");
     MiMapPPEs(MmPfnDatabase, (PUCHAR)MmPfnDatabase + (MxPfnAllocation * PAGE_SIZE) - 1);
-#endif
     MiMapPDEs(MmPfnDatabase, (PUCHAR)MmPfnDatabase + (MxPfnAllocation * PAGE_SIZE) - 1);
-
-    /* First initialize the color tables */
     MiInitializeColorTables();
 
-    /* Loop the memory descriptors */
+    /* Map all visible descriptor extents before making any pages free. */
+    KiRc95BootTrace("RC95: MM PFN; backing sparse descriptors");
     for (ListEntry = LoaderBlock->MemoryDescriptorListHead.Flink;
          ListEntry != &LoaderBlock->MemoryDescriptorListHead;
          ListEntry = ListEntry->Flink)
     {
-        /* Get the descriptor */
-        Descriptor = CONTAINING_RECORD(ListEntry,
-                                       MEMORY_ALLOCATION_DESCRIPTOR,
-                                       ListEntry);
-
-        /* Skip invisible memory */
+        Descriptor = CONTAINING_RECORD(ListEntry, MEMORY_ALLOCATION_DESCRIPTOR, ListEntry);
         if (MiIsMemoryTypeInvisible(Descriptor->MemoryType)) continue;
-
-        /* If this is the free descriptor, use the copy instead */
         if (Descriptor == MxFreeDescriptor) Descriptor = &MxOldFreeDescriptor;
-
-        /* Get the range for this descriptor */
         BasePage = Descriptor->BasePage;
         PageCount = Descriptor->PageCount;
+        if (!PageCount) continue;
+        if (BasePage > MmHighestPhysicalPage ||
+            PageCount - 1 > MmHighestPhysicalPage - BasePage)
+            KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A5, BasePage, PageCount, MmHighestPhysicalPage);
 
-        /* Map the pages for the database */
         MiMapPTEs(&MmPfnDatabase[BasePage],
-                  (PUCHAR)(&MmPfnDatabase[BasePage + PageCount]) - 1);
-
-        /* If this was the free descriptor, skip the next step */
-        if (Descriptor == &MxOldFreeDescriptor) continue;
-
-        /* Add this descriptor to the database */
-        MiAddDescriptorToDatabase(BasePage, PageCount, Descriptor->MemoryType);
+                  (PUCHAR)&MmPfnDatabase[BasePage + PageCount] - 1);
     }
 
-    /* At this point the whole pfn database is mapped. We are about to add the
-       pages from the free descriptor to the database, so from now on we cannot
-       use it anymore. */
-
-    /* Now add the free descriptor */
-    BasePage = MxFreeDescriptor->BasePage;
-    PageCount = MxFreeDescriptor->PageCount;
-    MiAddDescriptorToDatabase(BasePage, PageCount, LoaderFree);
-
-    /* And finally the memory we used */
+    /* No further early page allocations after this point. Classify both
+     * the surviving free extent and the pages consumed by MxGetNextPage. */
+    KiRc95BootTrace("RC95: MM PFN; classifying physical pages");
+    for (ListEntry = LoaderBlock->MemoryDescriptorListHead.Flink;
+         ListEntry != &LoaderBlock->MemoryDescriptorListHead;
+         ListEntry = ListEntry->Flink)
+    {
+        Descriptor = CONTAINING_RECORD(ListEntry, MEMORY_ALLOCATION_DESCRIPTOR, ListEntry);
+        if (MiIsMemoryTypeInvisible(Descriptor->MemoryType)) continue;
+        MiAddDescriptorToDatabase(Descriptor->BasePage, Descriptor->PageCount,
+                                 Descriptor->MemoryType);
+    }
     BasePage = MxOldFreeDescriptor.BasePage;
     PageCount = MxFreeDescriptor->BasePage - BasePage;
     MiAddDescriptorToDatabase(BasePage, PageCount, LoaderMemoryData);
 
-    /* Reset the descriptor back so we can create the correct memory blocks */
-    *MxFreeDescriptor = MxOldFreeDescriptor;
-
-    /* Now process the page tables */
+    KiRc95BootTrace("RC95: MM PFN; accounting live page tables");
     MiBuildPfnDatabaseFromPageTables();
+
+    /* Publish only unmapped free candidates. Mapped candidates were
+     * claimed by the page-table walk and must not become allocator pages. */
+    KiRc95BootTrace("RC95: MM PFN; publishing free pages");
+    for (ListEntry = LoaderBlock->MemoryDescriptorListHead.Flink;
+         ListEntry != &LoaderBlock->MemoryDescriptorListHead;
+         ListEntry = ListEntry->Flink)
+    {
+        Descriptor = CONTAINING_RECORD(ListEntry, MEMORY_ALLOCATION_DESCRIPTOR, ListEntry);
+        if (!MiIsMemoryTypeFree(Descriptor->MemoryType)) continue;
+        BasePage = Descriptor->BasePage;
+        PageCount = Descriptor->PageCount;
+        while (PageCount--)
+        {
+            PFN_NUMBER Index = BasePage + PageCount;
+            PMMPFN Pfn = &MmPfnDatabase[Index];
+            if (Index && Pfn->u3.e1.PageLocation == FreePageList &&
+                !Pfn->u3.e2.ReferenceCount)
+                MiInsertPageInFreeList(Index);
+        }
+    }
+
+    *MxFreeDescriptor = MxOldFreeDescriptor;
 
     /* PFNs are initialized now! */
     MiPfnsInitialized = TRUE;
 
     /* Release PFN database */
     MiReleasePfnLock(OldIrql);
+}
+
+/* The old native transition stack is already abandoned. MM considers
+ * LoaderOsloaderStack free; it must not retain writable aliases to these
+ * pages when they enter the free list. */
+static CODE_SEG("INIT")
+VOID
+MiReleaseRc95TransitionStacks(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    PLIST_ENTRY Entry;
+    BOOLEAN Changed = FALSE;
+
+    if (!KiRc95HasHighHalfBlock(LoaderBlock)) return;
+    for (Entry = LoaderBlock->MemoryDescriptorListHead.Flink;
+         Entry != &LoaderBlock->MemoryDescriptorListHead;
+         Entry = Entry->Flink)
+    {
+        PMEMORY_ALLOCATION_DESCRIPTOR Descriptor =
+            CONTAINING_RECORD(Entry, MEMORY_ALLOCATION_DESCRIPTOR, ListEntry);
+        PFN_NUMBER Pfn, End;
+        if (Descriptor->MemoryType != LoaderOsloaderStack ||
+            Descriptor->BasePage >= LoaderBlock->Extension->LoaderPagesSpanned ||
+            Descriptor->PageCount > LoaderBlock->Extension->LoaderPagesSpanned -
+                                    Descriptor->BasePage)
+            continue;
+        End = Descriptor->BasePage + Descriptor->PageCount;
+        for (Pfn = Descriptor->BasePage; Pfn < End; ++Pfn)
+        {
+            PVOID Va = (PVOID)(KSEG0_BASE + ((ULONG_PTR)Pfn << PAGE_SHIFT));
+            PMMPTE Pte;
+            if (!MiAddressToPxe(Va)->u.Hard.Valid ||
+                !MiAddressToPpe(Va)->u.Hard.Valid ||
+                MiAddressToPpe(Va)->u.Hard.LargePage ||
+                !MiAddressToPde(Va)->u.Hard.Valid ||
+                MiAddressToPde(Va)->u.Hard.LargePage)
+                continue;
+            Pte = MiAddressToPte(Va);
+            if (Pte->u.Hard.Valid && PFN_FROM_PTE(Pte) == Pfn)
+            {
+                Pte->u.Long = 0;
+                Changed = TRUE;
+            }
+        }
+    }
+    if (Changed) KeFlushCurrentTb();
 }
 
 CODE_SEG("INIT")
@@ -715,15 +780,23 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 //    PrototypePte.u.ProtoAddress
     PrototypePte.u.Soft.PageFileHigh = MI_PTE_LOOKUP_NEEDED;
 
+    KiRc95BootTrace("RC95: MM phase zero; initializing kernel page tables");
     MiInitializePageTable();
+    MiReleaseRc95TransitionStacks(LoaderBlock);
 
+    KiRc95BootTrace("RC95: MM phase zero; building nonpaged pool and system PTEs");
     MiBuildNonPagedPool();
 
     MiBuildSystemPteSpace();
 
+    /* Keep the diagnostic leaf until the bootstrap completes. The PFN
+     * walker explicitly excludes it from permanent accounting. */
+    KiRc95BootTrace("RC95: MM phase zero; constructing PFN database");
+
     /* Map the PFN database pages */
     MiBuildPfnDatabase(LoaderBlock);
 
+    KiRc95BootTrace("RC95: MM PFN complete; preparing system process mappings");
     /* Reset the ref/share count so that MmInitializeProcessAddressSpace works */
     PMMPFN Pfn = MiGetPfnEntry(PFN_FROM_PTE((PMMPTE)PXE_SELFMAP));
     Pfn->u2.ShareCount = 0;
@@ -745,9 +818,11 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     Pfn->u2.ShareCount = 0;
     Pfn->u3.e2.ReferenceCount = 0;
 
+    KiRc95BootTrace("RC95: MM phase zero; initializing pool allocator");
     /* Initialize the nonpaged pool */
     InitializePool(NonPagedPool, 0);
 
+    KiRc95BootTrace("RC95: MM phase zero; initializing system process address space");
     /* Initialize the bogus address space */
     Flags = 0;
     Status = MmInitializeProcessAddressSpace(PsGetCurrentProcess(), NULL, NULL, &Flags, NULL);
@@ -757,6 +832,7 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         return Status;
     }
 
+    KiRc95BootTrace("RC95: MM phase zero; initializing memory balancer");
     /* Initialize the balancer */
     MmInitializeBalancer((ULONG)MmAvailablePages, 0);
 
@@ -772,5 +848,8 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     ASSERT(MiAddressToPde(MmNonPagedPoolStart)->u.Hard.Valid);
     ASSERT(MiAddressToPte(MmNonPagedPoolStart)->u.Hard.Valid);
 
+    KiRc95BootTrace("RC95: MM machine-dependent phase zero complete");
+    KiRc95ReleaseBootVgaMapping();
     return STATUS_SUCCESS;
 }
+

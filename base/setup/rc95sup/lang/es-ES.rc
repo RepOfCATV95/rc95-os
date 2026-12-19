@@ -322,3 +322,26 @@ el programa de instalación no puede instalar CATV 95.\
 \nHaga clic en Aceptar para continuar de todos modos."
     IDS_ERROR_BOOTLDR_FAILED "La instalación no pudo instalar el cargador de arranque (Estado 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Comprobando los diarios de recuperación de instalaciones anteriores..."
+    IDS_ERROR_RECOVERY_STARTUP "Error al recuperar la instalación anterior (0x%08lx). El programa de instalación no puede continuar de forma segura. No se han aplicado cambios a las particiones."
+    IDS_ERROR_RECOVERY_PARTITIONS "Error de recuperación del arranque (0x%08lx). Se han bloqueado los cambios y el formateo de particiones. Conserve el diario de recuperación."
+    IDS_ERROR_RECOVERY_CLEANUP "Algunas operaciones de restauración de archivos o limpieza de copias de seguridad han fallado. Pueden quedar copias de seguridad en el disco."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "La instalación no se completó. Los cambios en las particiones, incluido el formateo, son irreversibles. El programa de instalación no puede restaurar la distribución anterior de particiones ni los datos borrados."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "No se puede actualizar esta instalación. Es necesario realizar una instalación limpia. Haga una copia de seguridad de sus archivos personales antes de realizarla. El programa de instalación se cancelará ahora."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inicializar disco GPT"
+    IDS_GPT_CONFIRM "¿Inicializar el disco %lu y formatear las nuevas particiones EFI FAT32 y de instalación NTFS? Estos cambios son irreversibles."
+    IDS_GPT_PREPARE_FAILED "Error en la preparación automática de GPT (0x%08lx)."
+    IDS_GPT_SUMMARY "Disco %lu - nueva distribución GPT"
+END

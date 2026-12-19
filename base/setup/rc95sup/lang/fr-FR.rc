@@ -311,3 +311,26 @@ le programme d'installation ne peut pas installer ReactOS.\
 \nCliquez sur OK pour continuer quand même."
     IDS_ERROR_BOOTLDR_FAILED "Le programme d'installation n'a pas pu installer le chargeur de démarrage (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Vérification des journaux de récupération des installations précédentes..."
+    IDS_ERROR_RECOVERY_STARTUP "La récupération de l'installation précédente a échoué (0x%08lx). L'installation ne peut pas continuer en toute sécurité. Aucune modification des partitions n'a été appliquée."
+    IDS_ERROR_RECOVERY_PARTITIONS "La récupération du démarrage a échoué (0x%08lx). Les modifications et le formatage des partitions ont été bloqués. Conservez le journal de récupération."
+    IDS_ERROR_RECOVERY_CLEANUP "Certaines opérations de restauration de fichiers ou de nettoyage des sauvegardes ont échoué. Des sauvegardes peuvent rester sur le disque."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "L'installation n'a pas abouti. Les modifications des partitions, y compris le formatage, sont irréversibles. Le programme d'installation ne peut pas restaurer le partitionnement précédent ni les données effacées."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Cette installation ne peut pas être mise à niveau. Une installation propre est nécessaire. Sauvegardez vos fichiers personnels avant de procéder à une installation propre. Le programme d’installation va maintenant s’arrêter."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Initialiser le disque GPT"
+    IDS_GPT_CONFIRM "Initialiser le disque %lu et formater les nouvelles partitions EFI FAT32 et NTFS ? Ces modifications sont irréversibles."
+    IDS_GPT_PREPARE_FAILED "Échec de la préparation automatique GPT (0x%08lx)."
+    IDS_GPT_SUMMARY "Disque %lu - nouvelle disposition GPT"
+END

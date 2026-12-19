@@ -106,7 +106,8 @@ ComputeLayout(IN ULONG ClusterSize)
     ULONG     C;
     ULONGLONG Lcn;
 
-    if (Bps == 0)
+    if (Bps < 512 || Bps > 4096 || (Bps & (Bps - 1)) ||
+        DISK_LEN->Length.QuadPart <= 0 || DISK_LEN->Length.QuadPart % Bps)
         return STATUS_INVALID_PARAMETER;
 
     VolumeBytes   = DISK_LEN->Length.QuadPart;
@@ -119,9 +120,10 @@ ComputeLayout(IN ULONG ClusterSize)
     // Sectors per cluster
     if (ClusterSize != 0)
     {
+        if (ClusterSize < Bps || ClusterSize > 65536 ||
+            (ClusterSize & (ClusterSize - 1)) || ClusterSize % Bps)
+            return STATUS_INVALID_PARAMETER;
         Spc = ClusterSize / Bps;
-        if (Spc == 0)
-            Spc = 1;
     }
     else
     {
@@ -181,6 +183,8 @@ ComputeLayout(IN ULONG ClusterSize)
     {
         ULONGLONG BitmapBytes = CEIL_DIV(LAYOUT.ClusterCount, 8ULL);
         BitmapBytes = (BitmapBytes + 7) & ~7ULL;
+        if (CEIL_DIV(BitmapBytes, (ULONGLONG)C) > MAXULONG)
+            return STATUS_INVALID_PARAMETER;
         LAYOUT.BitmapClusters = (ULONG)CEIL_DIV(BitmapBytes, (ULONGLONG)C);
     }
 
@@ -404,7 +408,8 @@ NtfsFormat(
     }
 
     // Reject impossible geometry before it reaches the layout arithmetic.
-    if (LengthInformation.Length.QuadPart <= 0 ||
+    if (Iosb.Information < sizeof(DiskGeometry) ||
+        LengthInformation.Length.QuadPart <= 0 ||
         DiskGeometry.BytesPerSector < 512 ||
         DiskGeometry.BytesPerSector > 4096 ||
         (DiskGeometry.BytesPerSector & (DiskGeometry.BytesPerSector - 1)) != 0 ||
@@ -431,6 +436,8 @@ NtfsFormat(
     LABEL       = Label;
 
 
+    static const GUID EspType = {0xc12a7328, 0xf81f, 0x11d2, {0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b}};
+    static const GUID MsrType = {0xe3c9e316, 0x0b5c, 0x4db8, {0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae}};
     NtfsFormatData.HiddenSectors = 0;
     PARTITION_INFORMATION_EX PartitionInfo;
     NTSTATUS PartStatus =
@@ -450,6 +457,15 @@ NtfsFormat(
     else
     {
         DPRINT1("IOCTL_DISK_GET_PARTITION_INFO_EX failed (0x%.08x); HiddenSectors=0\n", PartStatus);
+    }
+
+    if (NT_SUCCESS(PartStatus) && NT_SUCCESS(Iosb.Status) &&
+        PartitionInfo.PartitionStyle == PARTITION_STYLE_GPT &&
+        (RtlCompareMemory(&PartitionInfo.Gpt.PartitionType, &EspType, sizeof(GUID)) == sizeof(GUID) ||
+         RtlCompareMemory(&PartitionInfo.Gpt.PartitionType, &MsrType, sizeof(GUID)) == sizeof(GUID)))
+    {
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
     }
 
     // Capture a single timestamp used for every record, so a file's timestamps
@@ -512,12 +528,16 @@ NtfsFormat(
         goto end;
     }
 
-    // Advisory self-check of what was just written, using the same engine as
-    // chkdsk. A finding here points at a formatter bug, not a bad disk, so it
-    // is logged but does not fail the format.
+    Status = NtFlushBuffersFile(DiskHandle, &Iosb);
+    if (!NT_SUCCESS(Status)) goto end;
+
+    // Do not report successful formatting if the new metadata fails verification.
     Status = NtfsLibVerifyVolume(DiskHandle, (ULONGLONG)LengthInformation.Length.QuadPart);
     if (!NT_SUCCESS(Status))
-        DPRINT1("WARNING: post-format verification reported inconsistencies (Status %lx)\n", Status);
+    {
+        DPRINT1("Post-format verification failed (Status %lx)\n", Status);
+        goto end;
+    }
 
     Result = TRUE;
     DPRINT1("NtfsFormat() completed successfully\n");

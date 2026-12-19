@@ -318,3 +318,11 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Hasieratu GPT diskoa"
+    IDS_GPT_CONFIRM "%lu diskoa hasieratu eta FAT32 EFI eta NTFS partizio berriak formateatu? Aldaketa hauek ezin dira desegin."
+    IDS_GPT_PREPARE_FAILED "GPT prestaketa automatikoak huts egin du (0x%08lx)."
+    IDS_GPT_SUMMARY "%lu diskoa - GPT diseinu berria"
+END

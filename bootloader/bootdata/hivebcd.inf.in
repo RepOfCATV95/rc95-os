@@ -1,0 +1,105 @@
+; PROJECT:    Republic of CATV 95 OS Loader
+; LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+; PURPOSE:    Canonical disk-independent BCD INF template
+; COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+;
+; RC95LDR BCD seed template. Input to native-mkhive after UTF-16LE conversion.
+; Keep this source disk-independent: Setup/BCDBOOT must resolve and write
+; real MBR/GPT partition identities before treating a generated store as bootable.
+; Keep UEFI winload.efi as the single source application path; the build
+; derives the BIOS winload.exe entry by replacing that one path.
+; Never substitute a synthetic RAMDISK/SDI backing device identity.
+;
+[Version]
+Signature = "$Windows NT$"
+
+[AddReg]
+BCD,"BCD00000000\Description\Control","System",0x00010001,1
+BCD,"BCD00000000\Description\Control","TreatAtSystem",0x00010001,1
+BCD,"BCD00000000\Description\Control","KeyName",,"BCD00000000"
+
+; RC95LDR's production UEFI path boots the RC95-OS image directly from
+; sources\boot.wim and does not consume this BCD object. This entry describes
+; the BCD-based loader path: WINLOAD is started with the WIM as a RAM disk.
+;
+; The loader (uefi/winload_flow.c) takes the ramdisk target from the loadoptions
+; string, ramdisk=[boot]<path>,{ramdiskoptions-guid}, and the SDI location from
+; {ramdiskoptions}: ramdisksdipath (32000004) plus ramdisksdidevice (31000003).
+; The device must be a GPT/MBR partition identity, which only exists once the
+; target disk does, so 31000003 is deliberately NOT in this template: Setup
+; writes it (docs/SETUP_BCD_MIGRATION.md). Without it the loader fails closed.
+;
+; Object references, lists, integers and booleans use the binary encoding
+; decoded by RC95LDR (GUIDs in little-endian layout; lists have a DWORD count).
+; This is the single source for both firmware stores and the BCD entries in
+; registry.inf. The build replaces only the full WINLOAD application path for
+; BIOS; the UEFI store uses this template unchanged. See the contract test.
+;
+; CATV 95 Boot Manager
+;
+BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Description","Type",0x00010001,0x10100002                                       ; identifier={bootmgr}
+BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\12000004","Element",,"Republic of CATV 95 OS Loader"                   ; description
+BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\12000005","Element",,"en-US"                                           ; locale="en-US"
+BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\14000006","Element",0x1,01,00,00,00,ac,e1,a2,7e,61,2e,28,47,aa,a3,89,6d,9d,0a,9f,0e ; inherit={globalsettings}
+BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\23000003","Element",0x1,c9,dc,19,76,fe,fa,d9,11,b4,11,00,04,76,eb,a2,5f ; default={winload}
+BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\24000001","Element",0x1,01,00,00,00,c9,dc,19,76,fe,fa,d9,11,b4,11,00,04,76,eb,a2,5f ; displayorder={winload}
+BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\24000010","Element",0x1,01,00,00,00,73,1d,72,b2,b4,1d,62,4c,bf,78,c5,48,a8,80,14,2d ; toolsdisplayorder={memdiag}
+BCD,"BCD00000000\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\25000004","Element",0x1,1e,00,00,00,00,00,00,00 ; timeout=30
+
+;
+; CATV 95 Boot Loader
+;
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Description","Type",0x00010001,0x10200003                                       ; identifier={winload}
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\11000001","Element",0x1,\                                              ; device=boot
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    05,00,00,00,\
+    00,00,00,00,\
+    48,00,00,00,\
+    00,00,00,00,\
+    00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+    00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\12000002","Element",,"\WINNT\system32\winload.efi"                     ; BCD application path (WINLOAD)
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\12000004","Element",,"CATV 95 Setup"                                   ; description
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\12000005","Element",,"en-US"                                           ; locale="en-US"
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\14000006","Element",0x1,01,00,00,00,bf,52,fb,6e,66,17,db,41,a6,b3,0e,e5,ef,f7,2b,d7 ; inherit={bootloadersettings}
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\16000060","Element",0x1,01,00,00,00 ; isolatedcontext=Yes
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\22000002","Element",,"\WINNT"                                          ; system root used by the BCD path
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\12000030","Element",,"ramdisk=[boot]\sources\boot.wim,{ae5534e0-a924-466c-b836-758539a3ee3a}"    ; loadoptions: the loader parses ramdisk=[boot]<path>,{guid} from here
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\26000010","Element",0x1,01,00,00,00 ; detecthal=Yes
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\26000022","Element",0x1,01,00,00,00 ; winpe=Yes
+BCD,"BCD00000000\Objects\{7619dcc9-fafe-11d9-b411-000476eba25f}\Elements\260000b0","Element",0x1,01,00,00,00 ; ems=Yes
+
+;
+; Ramdisk Options (ramdiskoptions)
+;
+BCD,"BCD00000000\Objects\{ae5534e0-a924-466c-b836-758539a3ee3a}\Description","Type",0x00010001,0x30000000                                       ; identifier={ramdiskoptions}
+BCD,"BCD00000000\Objects\{ae5534e0-a924-466c-b836-758539a3ee3a}\Elements\32000004","Element",,"\boot\boot.sdi"                                           ; ramdisksdipath=\boot\boot.sdi
+
+;
+; Global Settings
+;
+BCD,"BCD00000000\Objects\{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}\Description","Type",0x00010001,0x20100000                                       ; identifier={globalsettings}
+BCD,"BCD00000000\Objects\{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}\Elements\14000006","Element",0x1,02,00,00,00,6e,85,36,46,0f,54,70,41,a1,30,a8,47,76,f4,c6,54,1b,99,e4,0c,b3,e6,16,4b,b2,3c,5e,0d,92,50,e5,d9 ; inherit={dbgsettings,emssettings}
+
+;
+; Boot Loader Settings
+;
+BCD,"BCD00000000\Objects\{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}\Description","Type",0x00010001,0x20200003                                       ; identifier={bootloadersettings}
+BCD,"BCD00000000\Objects\{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}\Elements\14000006","Element",0x1,01,00,00,00,ac,e1,a2,7e,61,2e,28,47,aa,a3,89,6d,9d,0a,9f,0e ; inherit={globalsettings}
+
+;
+; EMS Settings
+;
+BCD,"BCD00000000\Objects\{0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9}\Description","Type",0x00010001,0x20100000                                       ; identifier={dbgsettings}
+BCD,"BCD00000000\Objects\{0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9}\Elements\16000020","Element",0x1,01,00,00,00 ; bootems=Yes
+
+;
+; Debugger Settings
+;
+BCD,"BCD00000000\Objects\{4636856e-540f-4170-a130-a84776f4c654}\Description","Type",0x00010001,0x20100000                                       ; identifier={dbgsettings}
+BCD,"BCD00000000\Objects\{4636856e-540f-4170-a130-a84776f4c654}\Elements\15000011","Element",0x1,00,00,00,00,00,00,00,00 ; debugtype=Serial
+BCD,"BCD00000000\Objects\{4636856e-540f-4170-a130-a84776f4c654}\Elements\15000013","Element",0x1,01,00,00,00,00,00,00,00 ; debugport=1
+BCD,"BCD00000000\Objects\{4636856e-540f-4170-a130-a84776f4c654}\Elements\15000014","Element",0x1,00,c2,01,00,00,00,00,00 ; baudrate=115200
+
+; EOF

@@ -311,3 +311,26 @@ Program penyetelan tidak bisa memasang ReactOS.\
 \nKlik OK untuk tetap melanjutkan"
     IDS_ERROR_BOOTLDR_FAILED "Penyetelan tidak bisa memasang bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Memeriksa jurnal pemulihan instalasi sebelumnya..."
+    IDS_ERROR_RECOVERY_STARTUP "Pemulihan instalasi sebelumnya gagal (0x%08lx). Setup tidak dapat dilanjutkan dengan aman. Tidak ada perubahan partisi yang diterapkan."
+    IDS_ERROR_RECOVERY_PARTITIONS "Pemulihan boot gagal (0x%08lx). Perubahan dan pemformatan partisi diblokir. Simpan jurnal pemulihan."
+    IDS_ERROR_RECOVERY_CLEANUP "Beberapa operasi pemulihan berkas atau pembersihan cadangan gagal. Cadangan pemulihan mungkin masih ada di disk."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Instalasi tidak selesai. Perubahan partisi, termasuk pemformatan, tidak dapat dibatalkan. Setup tidak dapat memulihkan tata letak partisi sebelumnya atau data yang dihapus."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Instalasi ini tidak dapat ditingkatkan. Instalasi bersih diperlukan. Cadangkan berkas pribadi Anda sebelum melakukan instalasi bersih. Program penataan akan dihentikan sekarang."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inisialisasi disk GPT"
+    IDS_GPT_CONFIRM "Inisialisasi disk %lu dan format partisi EFI FAT32 serta NTFS baru? Perubahan ini tidak dapat dibatalkan."
+    IDS_GPT_PREPARE_FAILED "Persiapan GPT otomatis gagal (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - tata letak GPT baru"
+END

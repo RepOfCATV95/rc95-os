@@ -105,8 +105,18 @@ WimReaderOpenMemory(WIM_READER **Reader, const void *ImageBytes,
     HeaderSize = WimReadLe32(Image + 8);
     if (HeaderSize < WIM_HEADER_MIN_SIZE || HeaderSize > ImageSize)
         return WIM_READER_BAD_HEADER;
-    if (WimReadLe32(Image + 204) != WimReadCrc32(Image, 204))
-        return WIM_READER_BAD_HEADER;
+    /*
+     * The standard WIM header has no checksum: bytes 204..207 belong to its
+     * unused area and are zero in images made by Windows and wimlib. This
+     * library's own writer stores a CRC-32 of the first 204 bytes there, so a
+     * zero field (standard) or a matching CRC is accepted; anything else is
+     * a damaged header.
+     */
+    {
+        uint32_t Stored = WimReadLe32(Image + 204);
+        if (Stored != 0 && Stored != WimReadCrc32(Image, 204))
+            return WIM_READER_BAD_HEADER;
+    }
 
     R = (WIM_READER *)Options->Allocator.Allocate(
         Options->Allocator.Context, sizeof(*R));
@@ -163,6 +173,29 @@ WimReaderOpenMemory(WIM_READER **Reader, const void *ImageBytes,
 Fail:
     memset(R, 0, sizeof(*R));
     Options->Allocator.Free(Options->Allocator.Context, R);
+    return Status;
+}
+
+WIM_READER_STATUS
+WimReaderOpenSource(WIM_READER **Reader, size_t ImageSize,
+                    WIM_READ_AT ReadAt, void *Context,
+                    const WIM_READER_OPTIONS *Options)
+{
+    uint8_t Header[208];
+    WIM_READER_STATUS Status;
+    if (!Reader) return WIM_READER_INVALID_ARGUMENT;
+    *Reader = NULL;
+    if (!ReadAt || ImageSize < sizeof(Header))
+        return WIM_READER_INVALID_ARGUMENT;
+    Status = ReadAt(Context, 0, Header, sizeof(Header));
+    if (Status != WIM_READER_OK) return Status;
+    /* The memory parser accesses only the fixed header during open. */
+    Status = WimReaderOpenMemory(Reader, Header, ImageSize, Options);
+    if (Status == WIM_READER_OK) {
+        (*Reader)->Image = NULL;
+        (*Reader)->ReadAt = ReadAt;
+        (*Reader)->ReadContext = Context;
+    }
     return Status;
 }
 
@@ -354,7 +387,8 @@ WimReaderCompressionAlgorithm(uint32_t Flags)
     switch (Flags & WIM_HEADER_FLAG_COMPRESSION_MASK) {
     case WIM_HEADER_FLAG_COMPRESS_XPRESS:
     case WIM_HEADER_FLAG_COMPRESS_XPRESS_2:
-        return WIM_CODEC_XPRESS;
+        /* The WIM XPRESS flag selects XPRESS-Huffman, not plain LZ77. */
+        return WIM_CODEC_XPRESS_HUFFMAN;
     case WIM_HEADER_FLAG_COMPRESS_LZX:
         return WIM_CODEC_LZX;
     case WIM_HEADER_FLAG_COMPRESS_LZMS:
@@ -411,10 +445,23 @@ WimReaderReadResource(const WIM_READER *Reader,
         return WIM_READER_BAD_RESOURCE;
 
     OutputSize = (size_t)OutputSize64;
+    if (Reader->ReadAt)
+        return WimReaderReadResourceRange(Reader, Descriptor, 0, Output, OutputSize, OutputUsed);
     if (!(Descriptor->Flags & WIM_RESOURCE_FLAG_COMPRESSED)) {
         if (Descriptor->CompressedSize != OutputSize64)
             return WIM_READER_BAD_RESOURCE;
-        memcpy(Output, Reader->Image + (size_t)Descriptor->Offset, OutputSize);
+        if (Reader->Progress) {
+            size_t Done = 0;
+            while (Done < OutputSize) {
+                size_t Take = OutputSize - Done;
+                if (Take > 256u * 1024u) Take = 256u * 1024u;
+                memcpy(Output + Done, Reader->Image + (size_t)Descriptor->Offset + Done, Take);
+                Done += Take;
+                Reader->Progress(Reader->ProgressContext);
+            }
+        } else {
+            memcpy(Output, Reader->Image + (size_t)Descriptor->Offset, OutputSize);
+        }
         *OutputUsed = OutputSize;
         return WIM_READER_OK;
     }
@@ -498,6 +545,7 @@ WimReaderReadResource(const WIM_READER *Reader,
 
             OutOffset += ChunkOutputSize;
             PreviousOffset = ChunkEnd;
+            if (Reader->Progress) Reader->Progress(Reader->ProgressContext);
         }
     }
 
@@ -505,4 +553,94 @@ WimReaderReadResource(const WIM_READER *Reader,
         return WIM_READER_CORRUPT_DATA;
     *OutputUsed = OutputSize;
     return WIM_READER_OK;
+}
+
+static WIM_READER_STATUS ReadSourceBytes(const WIM_READER *R, uint64_t Offset, void *Buffer, size_t Length)
+{
+    if (!WimRangeIsValid(Offset, Length, R->ImageSize)) return WIM_READER_BAD_RESOURCE;
+    if (R->ReadAt) return R->ReadAt(R->ReadContext, Offset, Buffer, Length);
+    memcpy(Buffer, R->Image + (size_t)Offset, Length);
+    return WIM_READER_OK;
+}
+
+WIM_READER_STATUS WimReaderReadResourceRange(const WIM_READER *R,
+    const WIM_RESOURCE_DESCRIPTOR *D, uint64_t Offset, uint8_t *Output,
+    size_t Length, size_t *Used)
+{
+    uint64_t Count, Table, Payload, I, Start, End, Base;
+    size_t Chunk, Stored, Skip, Copy;
+    unsigned Width;
+    uint8_t Entry[8], *Input = NULL, *Decoded = NULL;
+    WIM_READER_STATUS Status = WIM_READER_BAD_RESOURCE;
+    WIM_CODEC_ALLOCATOR A;
+    if (!Used) return WIM_READER_INVALID_ARGUMENT;
+    *Used = 0;
+    if (!R || !D || (!Output && Length) || Offset > D->OriginalSize ||
+        Length > D->OriginalSize - Offset) return WIM_READER_INVALID_ARGUMENT;
+    if (!Length) return WIM_READER_OK;
+    if ((D->Flags & (WIM_RESOURCE_FLAG_SPANNED | WIM_RESOURCE_FLAG_SOLID)) ||
+        D->Offset < R->Header.HeaderSize ||
+        !WimRangeIsValid(D->Offset, D->CompressedSize, R->ImageSize))
+        return WIM_READER_BAD_RESOURCE;
+    if (!(D->Flags & WIM_RESOURCE_FLAG_COMPRESSED)) {
+        if (D->CompressedSize != D->OriginalSize) return WIM_READER_BAD_RESOURCE;
+        Status = ReadSourceBytes(R, D->Offset + Offset, Output, Length);
+        if (Status == WIM_READER_OK) *Used = Length;
+        return Status;
+    }
+    Chunk = R->Header.ChunkSize;
+    if (!WimIsPowerOfTwo(Chunk) || Chunk > 16u*1024u*1024u)
+        return WIM_READER_BAD_HEADER;
+    Count = (D->OriginalSize - 1) / Chunk + 1;
+    Width = D->OriginalSize <= UINT32_MAX ? 4 : 8;
+    if (Count - 1 > UINT64_MAX / Width) return WIM_READER_BAD_RESOURCE;
+    Table = (Count - 1) * Width;
+    if (Table >= D->CompressedSize) return WIM_READER_BAD_RESOURCE;
+    Payload = D->CompressedSize - Table;
+    A = R->Options.Allocator;
+    Input = A.Allocate(A.Context, Chunk);
+    Decoded = A.Allocate(A.Context, Chunk);
+    if (!Input || !Decoded) { Status = WIM_READER_OUT_OF_MEMORY; goto Done; }
+    while (Length) {
+        WIM_READER Local = *R;
+        WIM_RESOURCE_DESCRIPTOR Part = *D;
+        size_t Actual, Produced;
+        I = Offset / Chunk;
+        Base = I * Chunk;
+        Actual = (size_t)((D->OriginalSize - Base < Chunk) ? D->OriginalSize - Base : Chunk);
+        Start = 0; End = Payload;
+        if (I) {
+            Status = ReadSourceBytes(R, D->Offset + (I-1)*Width, Entry, Width);
+            if (Status != WIM_READER_OK) goto Done;
+            Start = WimGetChunkOffset(Entry, 0, Width);
+        }
+        if (I+1 < Count) {
+            Status = ReadSourceBytes(R, D->Offset + I*Width, Entry, Width);
+            if (Status != WIM_READER_OK) goto Done;
+            End = WimGetChunkOffset(Entry, 0, Width);
+        }
+        if (End <= Start || End > Payload || End-Start > Actual) {
+            Status = WIM_READER_CORRUPT_DATA; goto Done;
+        }
+        Stored = (size_t)(End-Start);
+        Status = ReadSourceBytes(R, D->Offset + Table + Start, Input, Stored);
+        if (Status != WIM_READER_OK) goto Done;
+        Local.ReadAt = NULL; Local.Image = Input; Local.ImageSize = Stored;
+        Local.Header.HeaderSize = 0;
+        Part.Offset = 0; Part.CompressedSize = Stored; Part.OriginalSize = Actual;
+        Status = WimReaderReadResource(&Local, &Part, Decoded, Actual, &Produced);
+        if (Status != WIM_READER_OK) goto Done;
+        if (Produced != Actual) { Status = WIM_READER_CORRUPT_DATA; goto Done; }
+        Skip = (size_t)(Offset - Base);
+        Copy = Actual - Skip;
+        if (Copy > Length) Copy = Length;
+        memcpy(Output, Decoded + Skip, Copy);
+        Output += Copy; Offset += Copy; Length -= Copy; *Used += Copy;
+    }
+    Status = WIM_READER_OK;
+Done:
+    if (Input) A.Free(A.Context, Input);
+    if (Decoded) A.Free(A.Context, Decoded);
+    if (Status != WIM_READER_OK) *Used = 0;
+    return Status;
 }

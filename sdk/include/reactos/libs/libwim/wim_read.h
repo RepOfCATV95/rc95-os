@@ -31,7 +31,11 @@ typedef struct _WIM_READER_OPTIONS {
 typedef struct _WIM_READER WIM_READER;
 struct _WIM_IMAGE_CATALOGUE;
 
+typedef WIM_READER_STATUS (*WIM_READ_AT)(void *, uint64_t, void *, size_t);
+
 struct _WIM_READER {
+    WIM_READ_AT ReadAt;
+    void *ReadContext;
     const uint8_t *Image;
     size_t ImageSize;
     WIM_HEADER_INFO Header;
@@ -40,6 +44,9 @@ struct _WIM_READER {
     size_t LookupEntryCount;
     WIM_READER_OPTIONS Options;
     struct _WIM_IMAGE_CATALOGUE *Catalogue;
+    /* Optional synchronous notification; must not reenter this reader. */
+    void (*Progress)(void *);
+    void *ProgressContext;
 };
 
 /* The caller owns ImageBytes and must retain it until WimReaderClose(). */
@@ -48,6 +55,9 @@ WIM_READER_STATUS WimReaderOpenMemory(
     const void *ImageBytes,
     size_t ImageSize,
     const WIM_READER_OPTIONS *Options);
+WIM_READER_STATUS WimReaderOpenSource(WIM_READER **Reader, size_t ImageSize,
+    WIM_READ_AT ReadAt, void *Context, const WIM_READER_OPTIONS *Options);
+WIM_READER_STATUS WimReaderReadResourceRange(const WIM_READER *, const WIM_RESOURCE_DESCRIPTOR *, uint64_t, uint8_t *, size_t, size_t *);
 void WimReaderClose(WIM_READER *Reader);
 WIM_READER_STATUS WimReaderGetHeaderInfo(
     const WIM_READER *Reader,

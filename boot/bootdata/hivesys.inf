@@ -1993,6 +1993,13 @@ HKLM,"SYSTEM\CurrentControlSet\Services\Netlogon","ImagePath",0x00020000,"%Syste
 HKLM,"SYSTEM\CurrentControlSet\Services\NetLogon","Start",0x00010001,0x00000003
 HKLM,"SYSTEM\CurrentControlSet\Services\Netlogon","Type",0x00010001,0x00000020
 
+; WIMFS boot filesystem driver
+HKLM,"SYSTEM\CurrentControlSet\Services\WimFs","ErrorControl",0x00010001,0x00000001
+HKLM,"SYSTEM\CurrentControlSet\Services\WimFs","Group",0x00000000,"Boot File System"
+HKLM,"SYSTEM\CurrentControlSet\Services\WimFs","ImagePath",0x00020000,"system32\drivers\wimfs.sys"
+HKLM,"SYSTEM\CurrentControlSet\Services\WimFs","Start",0x00010001,0x00000000
+HKLM,"SYSTEM\CurrentControlSet\Services\WimFs","Type",0x00010001,0x00000002
+
 ; NTFS filesystem driver
 HKLM,"SYSTEM\CurrentControlSet\Services\Ntfs","ErrorControl",0x00010001,0x00000001
 HKLM,"SYSTEM\CurrentControlSet\Services\Ntfs","Group",0x00000000,"File System"

@@ -1,11 +1,12 @@
 /*
  * COPYRIGHT:       See COPYING in the top level directory
- * PROJECT:         ReactOS Setup Library
+ * PROJECT:         CATV 95 Setup Library
  * FILE:            base/setup/lib/setuplib.c
  * PURPOSE:         Setup Library - Main initialization helpers
  * PROGRAMMERS:     Casper S. Hornstrup (chorns@users.sourceforge.net)
  *                  Hermes Belusca-Maito (hermes.belusca@sfr.fr)
  *                  Whindmar Saksit <whindsaks@proton.me>
+ *              Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 /* INCLUDES *****************************************************************/
@@ -25,490 +26,158 @@
 
 HANDLE ProcessHeap;
 BOOLEAN IsUnattendedSetup = FALSE;
-static PCWSTR InfUnattendSignature = L"$ReactOS$";
+/* The answer is read once from the same media root as install.wim. Retain
+ * those validated bytes for second stage; never reopen a removable file
+ * after the installation target has been authorized. */
+static CHAR AnswerBytes[RC95_ANSWER_MAX_BYTES];
+static ULONG AnswerSize;
 
-/* FUNCTIONS ****************************************************************/
-
-static int
-CompareInfFirstLineString(
-    _In_ HINF hInf,
-    _In_ PCWSTR Section,
-    _In_ PCWSTR Name,
-    _In_ PCWSTR String)
+static NTSTATUS
+ReadSetupAnswer(PUSETUP_DATA Data)
 {
-    INFCONTEXT Context;
-    PCWSTR Value;
-    int Result = STATUS_UNSUCCESSFUL;
-
-    if (!SpInfFindFirstLine(hInf, Section, Name, &Context))
-        return Result;
-
-    if (!INF_GetData(&Context, NULL, &Value))
-        return Result;
-
-    Result = _wcsicmp(Value, String);
-
-    INF_FreeData(Value);
-    return Result;
-}
-
-static BOOLEAN
-IsInfUnattendSetupEnabled(
-    _In_ PUSETUP_DATA pSetupData,
-    _In_ PCWSTR InfPath,
-    _In_ BOOLEAN CheckDetached)
-{
-    HINF hInf;
-    UINT ErrorLine;
-    BOOLEAN Result = FALSE;
-
-    hInf = SpInfOpenInfFile(InfPath,
-                            NULL,
-                            INF_STYLE_OLDNT,
-                            pSetupData->LanguageId,
-                            &ErrorLine);
-    if (hInf == INVALID_HANDLE_VALUE)
-        return Result;
-
-    /* Verify supported inf 'Signature' key */
-    if (CompareInfFirstLineString(hInf, L"Unattend", L"Signature", InfUnattendSignature) != 0)
-    {
-        DPRINT("Signature not %ls\n", InfUnattendSignature);
-        goto Quit;
-    }
-
-    /* Check whether unattended setup is enabled */
-    if (CompareInfFirstLineString(hInf, L"Unattend", L"UnattendSetupEnabled", L"yes") != 0)
-        goto Quit;
-
-    /* Extra safety check for inf files not on the ISO */
-    if (CheckDetached && CompareInfFirstLineString(hInf, L"Unattend", L"UnattendForDetached", L"yes") != 0)
-        goto Quit;
-
-    Result = TRUE;
-Quit:
-    SpInfCloseInfFile(hInf);
-    return Result;
-}
-
-static BOOLEAN
-GetUnattendInfPath(
-    _In_ PUSETUP_DATA pSetupData,
-    _Out_writes_z_(cch) PWSTR InfPath,
-    _In_ SIZE_T cch)
-{
-    static WCHAR UnattendInfPath[MAX_PATH] = {UNICODE_NULL};
-    static BOOLEAN UnattendInfLookedUp = FALSE;
+    WCHAR Path[MAX_PATH];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+    FILE_STANDARD_INFORMATION Info;
+    HANDLE File;
     NTSTATUS Status;
-    USHORT Types;
 
-    /* If the unattend.inf file has already been looked for, return
-     * its cached path if it was found, or fail otherwise. */
-    if (UnattendInfLookedUp)
-        goto Quit;
-
-    UnattendInfLookedUp = TRUE;
-
-    /* Find first the default unattend.inf file on the installation media.
-     * If it specifies an unattended setup, we have found it. */
-    Status = CombinePaths(UnattendInfPath, _countof(UnattendInfPath), 2,
-                          pSetupData->SourcePath.Buffer, L"unattend.inf");
-    if (NT_SUCCESS(Status) && DoesFileExist(NULL, UnattendInfPath) &&
-        IsInfUnattendSetupEnabled(pSetupData, UnattendInfPath, FALSE))
+    AnswerSize = 0;
+    Status = CombinePaths(Path, ARRAYSIZE(Path), 2,
+                          Data->SourceRootPath.Buffer, L"sources\\unattend.xml");
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&File, FILE_READ_DATA | SYNCHRONIZE, &Attributes, &Io,
+                        FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = NtQueryInformationFile(File, &Io, &Info, sizeof(Info), FileStandardInformation);
+    if (NT_SUCCESS(Status))
     {
-        return NT_SUCCESS(RtlStringCchCopyW(InfPath, cch, UnattendInfPath));
-    }
-
-    /*
-     * The default unattend.inf file does not exist, or does not enable an
-     * unattended setup. Check all DOS drives, removable first, then fixed,
-     * for an alternative unattend.inf that enables unattended setup.
-     * If we find one, use it; otherwise, return the default unattend.inf
-     * path, if it exists.
-     */
-    for (Types = 0; Types <= 1; ++Types)
-    {
-        CHAR Drive;
-        for (Drive = 'A'; Drive <= 'Z'; ++Drive)
+        if (Info.EndOfFile.QuadPart <= 0 || Info.EndOfFile.QuadPart > sizeof(AnswerBytes))
+            Status = STATUS_INVALID_PARAMETER;
+        else
         {
-            UCHAR DriveType;
-            WCHAR szInf[MAX_PATH];
-            UNICODE_STRING NtDrive = {0, sizeof(szInf), szInf};
-
-            DriveType = GetNtDevicePathOfDriveNumber(Drive - 'A', &NtDrive);
-            if (DriveType <= DRIVE_NO_ROOT_DIR)
-                continue; /* Invalid drive */
-            if ((Types == 0) != (DriveType == DRIVE_REMOVABLE || DriveType == DRIVE_CDROM))
-                continue; /* Not the expected drive type */
-
-            Status = ConcatPaths(szInf, _countof(szInf), 1, L"unattend.inf");
-            if (NT_SUCCESS(Status) && DoesFileExist(NULL, szInf) &&
-                IsInfUnattendSetupEnabled(pSetupData, szInf, TRUE))
+            ULONG Size = (ULONG)Info.EndOfFile.QuadPart;
+            Status = NtReadFile(File, NULL, NULL, NULL, &Io, AnswerBytes, Size, NULL, NULL);
+            if (NT_SUCCESS(Status))
             {
-                /* Cache the alternative unattend.inf path and return it */
-                (void)RtlStringCchCopyW(UnattendInfPath, _countof(UnattendInfPath), szInf);
-                return NT_SUCCESS(RtlStringCchCopyW(InfPath, cch, szInf));
+                if (Io.Information != Size || !Rc95ParseAnswer(AnswerBytes, Size, &Data->Answer))
+                    Status = STATUS_INVALID_PARAMETER;
+                else
+                    AnswerSize = Size;
             }
         }
     }
-    /* Fall back to the default unattend.inf path */
-
-Quit:
-    /* Return the cached unattend.inf path if it was found, or fail otherwise */
-    if (*UnattendInfPath)
-        return NT_SUCCESS(RtlStringCchCopyW(InfPath, cch, UnattendInfPath));
-    return FALSE;
+    NtClose(File);
+    return Status;
 }
 
 BOOLEAN
 NTAPI
-CheckUnattendedSetup(
-    IN OUT PUSETUP_DATA pSetupData)
+CheckUnattendedSetup(IN OUT PUSETUP_DATA Data)
 {
-    INFCONTEXT Context;
-    HINF UnattendInf;
-    UINT ErrorLine;
-    INT IntValue;
-    PCWSTR Value;
-    WCHAR UnattendInfPath[MAX_PATH];
-
-    if (!GetUnattendInfPath(pSetupData, UnattendInfPath, ARRAYSIZE(UnattendInfPath)))
+    SIZE_T I;
+    IsUnattendedSetup = FALSE;
+    RtlZeroMemory(&Data->Answer, sizeof(Data->Answer));
+    Data->AnswerStatus = ReadSetupAnswer(Data);
+    if (Data->AnswerStatus == STATUS_OBJECT_NAME_NOT_FOUND ||
+        Data->AnswerStatus == STATUS_OBJECT_PATH_NOT_FOUND)
     {
-        DPRINT("Does not exist: %S\n", UnattendInfPath);
-        return IsUnattendedSetup;
+        Data->AnswerStatus = STATUS_SUCCESS;
+        return FALSE;
     }
-    DPRINT1("UnattendInf path: '%S'\n", UnattendInfPath);
+    if (!NT_SUCCESS(Data->AnswerStatus) || !Data->Answer.Enabled)
+        return FALSE;
 
-    /* Load 'unattend.inf' from installation media */
-    UnattendInf = SpInfOpenInfFile(UnattendInfPath,
-                                   NULL,
-                                   INF_STYLE_OLDNT,
-                                   pSetupData->LanguageId,
-                                   &ErrorLine);
-    if (UnattendInf == INVALID_HANDLE_VALUE)
+    if (Data->Answer.DiskStyle != 1 && Data->Answer.DiskStyle != 2)
     {
-        DPRINT("SpInfOpenInfFile() failed\n");
-        return IsUnattendedSetup;
+        Data->AnswerStatus = STATUS_INVALID_PARAMETER;
+        return FALSE;
     }
-
-    /* Open 'Unattend' section */
-    if (!SpInfFindFirstLine(UnattendInf, L"Unattend", L"Signature", &Context))
+    for (I = 0; Data->Answer.InstallationDirectory[I]; ++I)
+        Data->InstallationDirectory[I] = (WCHAR)(UCHAR)Data->Answer.InstallationDirectory[I];
+    Data->InstallationDirectory[I] = UNICODE_NULL;
+    if (!IsValidInstallDirectory(Data->InstallationDirectory))
     {
-        DPRINT("SpInfFindFirstLine() failed for section 'Unattend'\n");
-        goto Quit;
+        Data->AnswerStatus = STATUS_INVALID_PARAMETER;
+        return FALSE;
     }
-
-    /* Get pointer 'Signature' key */
-    if (!INF_GetData(&Context, NULL, &Value))
-    {
-        DPRINT("INF_GetData() failed for key 'Signature'\n");
-        goto Quit;
-    }
-
-    /* Check 'Signature' string */
-    if (_wcsicmp(Value, InfUnattendSignature) != 0)
-    {
-        DPRINT("Signature not %ls\n", InfUnattendSignature);
-        INF_FreeData(Value);
-        goto Quit;
-    }
-
-    INF_FreeData(Value);
-
-    /* Check if Unattend setup is enabled */
-    if (!SpInfFindFirstLine(UnattendInf, L"Unattend", L"UnattendSetupEnabled", &Context))
-    {
-        DPRINT("Can't find key 'UnattendSetupEnabled'\n");
-        goto Quit;
-    }
-
-    if (!INF_GetData(&Context, NULL, &Value))
-    {
-        DPRINT("Can't read key 'UnattendSetupEnabled'\n");
-        goto Quit;
-    }
-
-    if (_wcsicmp(Value, L"yes") != 0)
-    {
-        DPRINT("Unattend setup is disabled by 'UnattendSetupEnabled' key!\n");
-        INF_FreeData(Value);
-        goto Quit;
-    }
-
-    INF_FreeData(Value);
-
-    /* Search for 'DestinationDiskNumber' */
-    if (!SpInfFindFirstLine(UnattendInf, L"Unattend", L"DestinationDiskNumber", &Context))
-    {
-        DPRINT("SpInfFindFirstLine() failed for key 'DestinationDiskNumber'\n");
-        goto Quit;
-    }
-
-    if (!SpInfGetIntField(&Context, 1, &IntValue))
-    {
-        DPRINT("SpInfGetIntField() failed for key 'DestinationDiskNumber'\n");
-        goto Quit;
-    }
-
-    pSetupData->DestinationDiskNumber = (LONG)IntValue;
-
-    /* Search for 'DestinationPartitionNumber' */
-    if (!SpInfFindFirstLine(UnattendInf, L"Unattend", L"DestinationPartitionNumber", &Context))
-    {
-        DPRINT("SpInfFindFirstLine() failed for key 'DestinationPartitionNumber'\n");
-        goto Quit;
-    }
-
-    if (!SpInfGetIntField(&Context, 1, &IntValue))
-    {
-        DPRINT("SpInfGetIntField() failed for key 'DestinationPartitionNumber'\n");
-        goto Quit;
-    }
-
-    pSetupData->DestinationPartitionNumber = (LONG)IntValue;
-
-    /* Search for 'InstallationDirectory' (optional) */
-    if (SpInfFindFirstLine(UnattendInf, L"Unattend", L"InstallationDirectory", &Context))
-    {
-        if (INF_GetData(&Context, NULL, &Value))
-        {
-            RtlStringCchCopyW(pSetupData->InstallationDirectory,
-                              ARRAYSIZE(pSetupData->InstallationDirectory),
-                              Value);
-            INF_FreeData(Value);
-        }
-        else
-        {
-            DPRINT("INF_GetData() failed for key 'InstallationDirectory'\n");
-        }
-    }
-
+    RtlStringCchPrintfW(Data->LocaleID, ARRAYSIZE(Data->LocaleID), L"%08lx",
+                        (ULONG)Data->Answer.LocaleID);
+    Data->DestinationDiskNumber = -1;
+    Data->DestinationPartitionNumber = -1;
+    Data->AutoPartition = 0;
+    Data->BootLoaderLocation = 2;
+    Data->FormatPartition = Data->Answer.FormatPartition;
+    Data->FsType = Data->Answer.FileSystem;
     IsUnattendedSetup = TRUE;
-    DPRINT("Running unattended setup\n");
-
-    /* Search for 'BootLoaderLocation' (optional) */
-    if (SpInfFindFirstLine(UnattendInf, L"Unattend", L"BootLoaderLocation", &Context))
-    {
-        if (SpInfGetIntField(&Context, 1, &IntValue))
-            pSetupData->BootLoaderLocation = IntValue;
-    }
-
-    /* Search for 'FormatPartition' (optional) */
-    if (SpInfFindFirstLine(UnattendInf, L"Unattend", L"FormatPartition", &Context))
-    {
-        if (SpInfGetIntField(&Context, 1, &IntValue))
-            pSetupData->FormatPartition = IntValue;
-    }
-
-    /* Search for 'AutoPartition' (optional) */
-    if (SpInfFindFirstLine(UnattendInf, L"Unattend", L"AutoPartition", &Context))
-    {
-        if (SpInfGetIntField(&Context, 1, &IntValue))
-            pSetupData->AutoPartition = IntValue;
-    }
-
-    /* Search for 'LocaleID' (optional) */
-    if (SpInfFindFirstLine(UnattendInf, L"Unattend", L"LocaleID", &Context))
-    {
-        if (INF_GetData(&Context, NULL, &Value))
-        {
-            LONG Id = wcstol(Value, NULL, 16);
-            RtlStringCchPrintfW(pSetupData->LocaleID,
-                                ARRAYSIZE(pSetupData->LocaleID),
-                                L"%08lx", Id);
-            INF_FreeData(Value);
-        }
-    }
-
-    /* Search for 'FsType' (optional) */
-    if (SpInfFindFirstLine(UnattendInf, L"Unattend", L"FsType", &Context))
-    {
-        if (SpInfGetIntField(&Context, 1, &IntValue))
-            pSetupData->FsType = IntValue;
-    }
-
-Quit:
-    SpInfCloseInfFile(UnattendInf);
-    return IsUnattendedSetup;
+    return TRUE;
 }
 
-VOID
+NTSTATUS
 NTAPI
-InstallSetupInfFile(
-    IN OUT PUSETUP_DATA pSetupData)
+InstallSetupInfFile(IN OUT PUSETUP_DATA Data)
 {
+    static const CHAR Disabled[] =
+        "<unattend xmlns=\"" RC95_ANSWER_NAMESPACE "\"><Enabled>0</Enabled></unattend>";
+    PINICACHE Cache;
+    PINI_SECTION Section;
+    WCHAR Path[MAX_PATH], Value[MAX_PATH];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+    HANDLE File;
     NTSTATUS Status;
-    PINICACHE IniCache;
+    const CHAR *Bytes = AnswerSize ? AnswerBytes : Disabled;
+    ULONG Size = AnswerSize ? AnswerSize : sizeof(Disabled) - 1;
 
-#if 0 // HACK FIXME!
-    PINICACHE UnattendCache;
-    PINICACHEITERATOR Iterator;
-#else
-    // WCHAR CrLf[] = {L'\r', L'\n'};
-    CHAR CrLf[] = {'\r', '\n'};
-    HANDLE FileHandle, UnattendFileHandle, SectionHandle;
-    FILE_STANDARD_INFORMATION FileInfo;
-    ULONG FileSize;
-    PVOID ViewBase;
-    UNICODE_STRING FileName;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    IO_STATUS_BLOCK IoStatusBlock;
-#endif
-
-    PINI_SECTION IniSection;
-    WCHAR PathBuffer[MAX_PATH];
-    WCHAR UnattendInfPath[MAX_PATH];
-
-    /* Create a $winnt$.inf file with default entries */
-    IniCache = IniCacheCreate();
-    if (!IniCache)
-        return;
-
-#if 0 /* If you need to put something in this section, do it after the merge with Unattend.inf */
-    IniSection = IniAddSection(IniCache, L"SetupParams");
-    if (IniSection)
+    /* $winnt$.inf remains an internal source-path record, not an answer file.
+     * syssetup and other source-location consumers still need this metadata. */
+    Cache = IniCacheCreate();
+    if (!Cache) return STATUS_NO_MEMORY;
+    Section = IniAddSection(Cache, L"Data");
+    if (!Section)
     {
-        /* Key "skipmissingfiles" */
-        // RtlStringCchPrintfW(PathBuffer, ARRAYSIZE(PathBuffer),
-                            // L"\"%s\"", L"WinNt5.2");
-        // IniAddKey(IniSection, L"Version", PathBuffer);
+        IniCacheDestroy(Cache);
+        return STATUS_NO_MEMORY;
     }
-#endif
-
-    IniSection = IniAddSection(IniCache, L"Data");
-    if (IniSection)
+    if (!IniAddKey(Section, L"UnattendedInstall", IsUnattendedSetup ? L"\"yes\"" : L"\"no\"") ||
+        !IniAddKey(Section, L"ProductType", L"\"winnt\""))
     {
-        RtlStringCchPrintfW(PathBuffer, ARRAYSIZE(PathBuffer),
-                            L"\"%s\"", IsUnattendedSetup ? L"yes" : L"no");
-        IniAddKey(IniSection, L"UnattendedInstall", PathBuffer);
-
-        // "floppylessbootpath" (yes/no)
-
-        RtlStringCchPrintfW(PathBuffer, ARRAYSIZE(PathBuffer),
-                            L"\"%s\"", L"winnt");
-        IniAddKey(IniSection, L"ProductType", PathBuffer);
-
-        RtlStringCchPrintfW(PathBuffer, ARRAYSIZE(PathBuffer),
-                            L"\"%s\\\"", pSetupData->SourceRootPath.Buffer);
-        IniAddKey(IniSection, L"SourcePath", PathBuffer);
-
-        // "floppyless" ("0")
+        IniCacheDestroy(Cache);
+        return STATUS_NO_MEMORY;
     }
-
-#if 0
-
-    /* TODO: Append the standard unattend.inf file */
-    if (!GetUnattendInfPath(pSetupData, UnattendInfPath, ARRAYSIZE(UnattendInfPath)))
+    Status = RtlStringCchPrintfW(Value, ARRAYSIZE(Value), L"\"%s\\\"", Data->SourceRootPath.Buffer);
+    if (NT_SUCCESS(Status))
     {
-        DPRINT("Does not exist: %S\n", UnattendInfPath);
-        goto Quit;
+        if (!IniAddKey(Section, L"SourcePath", Value))
+        {
+            IniCacheDestroy(Cache);
+            return STATUS_NO_MEMORY;
+        }
+        Status = CombinePaths(Path, ARRAYSIZE(Path), 2, Data->DestinationPath.Buffer,
+                              L"System32\\$winnt$.inf");
+        if (NT_SUCCESS(Status)) Status = IniCacheSave(Cache, Path);
     }
+    IniCacheDestroy(Cache);
+    if (!NT_SUCCESS(Status)) return Status;
 
-    Status = IniCacheLoad(&UnattendCache, UnattendInfPath, FALSE);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("Cannot load %S as an INI file!\n", UnattendInfPath);
-        goto Quit;
-    }
-
-    IniCacheDestroy(UnattendCache);
-
-Quit:
-    CombinePaths(PathBuffer, ARRAYSIZE(PathBuffer), 2,
-                 pSetupData->DestinationPath.Buffer, L"System32\\$winnt$.inf");
-    IniCacheSave(IniCache, PathBuffer);
-    IniCacheDestroy(IniCache);
-
-#else
-
-    CombinePaths(PathBuffer, ARRAYSIZE(PathBuffer), 2,
-                 pSetupData->DestinationPath.Buffer, L"System32\\$winnt$.inf");
-    IniCacheSave(IniCache, PathBuffer);
-    IniCacheDestroy(IniCache);
-
-    /* TODO: Append the standard unattend.inf file */
-    if (!GetUnattendInfPath(pSetupData, UnattendInfPath, ARRAYSIZE(UnattendInfPath)))
-    {
-        DPRINT("Does not exist: %S\n", UnattendInfPath);
-        return;
-    }
-
-    RtlInitUnicodeString(&FileName, PathBuffer);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &FileName,
-                               OBJ_CASE_INSENSITIVE | OBJ_OPENIF,
-                               NULL,
-                               NULL);
-    Status = NtOpenFile(&FileHandle,
-                        FILE_APPEND_DATA | SYNCHRONIZE,
-                        &ObjectAttributes,
-                        &IoStatusBlock,
-                        FILE_SHARE_READ,
-                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("Cannot load %S as an INI file!\n", PathBuffer);
-        return;
-    }
-
-    /* Query the file size */
-    Status = NtQueryInformationFile(FileHandle,
-                                    &IoStatusBlock,
-                                    &FileInfo,
-                                    sizeof(FileInfo),
-                                    FileStandardInformation);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT("NtQueryInformationFile() failed (Status %lx)\n", Status);
-        FileInfo.EndOfFile.QuadPart = 0ULL;
-    }
-
-    Status = OpenAndMapFile(NULL,
-                            UnattendInfPath,
-                            &UnattendFileHandle,
-                            &FileSize,
-                            &SectionHandle,
-                            &ViewBase,
-                            FALSE);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("Cannot load %S !\n", UnattendInfPath);
-        NtClose(FileHandle);
-        return;
-    }
-
-    /* Write to the INI file */
-
-    /* "\r\n" */
-    Status = NtWriteFile(FileHandle,
-                         NULL,
-                         NULL,
-                         NULL,
-                         &IoStatusBlock,
-                         (PVOID)CrLf,
-                         sizeof(CrLf),
-                         &FileInfo.EndOfFile,
-                         NULL);
-
-    Status = NtWriteFile(FileHandle,
-                         NULL,
-                         NULL,
-                         NULL,
-                         &IoStatusBlock,
-                         ViewBase,
-                         FileSize,
-                         NULL,
-                         NULL);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT("NtWriteFile() failed (Status %lx)\n", Status);
-    }
-
-    /* Finally, unmap and close the file */
-    UnMapAndCloseFile(UnattendFileHandle, SectionHandle, ViewBase);
-
-    NtClose(FileHandle);
-#endif
+    Status = CombinePaths(Path, ARRAYSIZE(Path), 2, Data->DestinationPath.Buffer,
+                          L"System32\\unattend.xml");
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtCreateFile(&File, FILE_WRITE_DATA | SYNCHRONIZE, &Attributes, &Io,
+                          NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
+                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = NtWriteFile(File, NULL, NULL, NULL, &Io, (PVOID)Bytes, Size, NULL, NULL);
+    if (NT_SUCCESS(Status))
+        Status = Io.Information == Size ? NtFlushBuffersFile(File, &Io) : STATUS_DISK_FULL;
+    NtClose(File);
+    return Status;
 }
 
 /**
@@ -538,152 +207,60 @@ GetSourcePaths(
     _Out_ PUNICODE_STRING SourceRootDir)
 {
     NTSTATUS Status;
-    ULONG BufferSize;
     PWCHAR Ptr;
-    HANDLE LinkHandle;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    IO_STATUS_BLOCK IoStatusBlock;
     struct { OBJECT_NAME_INFORMATION; WCHAR Buffer[MAX_PATH]; } ImageFileBuffer;
     PUNICODE_STRING InstallSourcePath = &ImageFileBuffer.Name;
-    struct { OBJECT_NAME_INFORMATION; WCHAR Buffer[MAX_PATH]; } SystemRootBuffer;
-    PUNICODE_STRING SystemRootPath = &SystemRootBuffer.Name;
-    const UNICODE_STRING SystemRoot = RTL_CONSTANT_STRING(L"\\SystemRoot");
 
-    /* Retrieve the installer's full image file path */
+    RtlInitUnicodeString(SourcePath, NULL);
+    RtlInitUnicodeString(SourceRootPath, NULL);
+    RtlInitUnicodeString(SourceRootDir, NULL);
+
+    /* Keep the actual launch medium. The running system's \SystemRoot
+     * may designate boot.wim, which is not the external installation media. */
     RtlInitEmptyUnicodeString(InstallSourcePath,
                               ImageFileBuffer.Buffer,
                               sizeof(ImageFileBuffer.Buffer));
-    BufferSize = sizeof(ImageFileBuffer);
     Status = NtQueryInformationProcess(NtCurrentProcess(),
                                        ProcessImageFileName,
                                        InstallSourcePath,
-                                       BufferSize,
+                                       sizeof(ImageFileBuffer),
                                        NULL);
-    // STATUS_INFO_LENGTH_MISMATCH or STATUS_BUFFER_TOO_SMALL ?
     if (!NT_SUCCESS(Status))
         return Status;
-    ASSERT(InstallSourcePath->Length < InstallSourcePath->MaximumLength);
 
-    /* Go to the beginning of the path component, stop at the separator */
-    Ptr = ImageFileBuffer.Buffer + (InstallSourcePath->Length / sizeof(WCHAR));
-    while ((Ptr > ImageFileBuffer.Buffer) && (*Ptr != OBJ_NAME_PATH_SEPARATOR))
+    /* The query returns a counted string, not necessarily at Buffer[0].
+     * Strip the executable name without reading past its length. */
+    if (!InstallSourcePath->Buffer || !InstallSourcePath->Length ||
+        InstallSourcePath->Length % sizeof(WCHAR) ||
+        InstallSourcePath->Length > InstallSourcePath->MaximumLength)
+        return STATUS_DATA_ERROR;
+    Ptr = InstallSourcePath->Buffer + InstallSourcePath->Length / sizeof(WCHAR);
+    while (Ptr > InstallSourcePath->Buffer && Ptr[-1] != OBJ_NAME_PATH_SEPARATOR)
         --Ptr;
-    /* Strip the trailing file name (at the separator or beginning of buffer)
-     * and manually NULL-terminate */
-    InstallSourcePath->Length = (ULONG_PTR)Ptr - (ULONG_PTR)ImageFileBuffer.Buffer;
-    InstallSourcePath->Buffer[InstallSourcePath->Length / sizeof(WCHAR)] = UNICODE_NULL;
+    if (Ptr == InstallSourcePath->Buffer)
+        return STATUS_OBJECT_PATH_NOT_FOUND;
+    *--Ptr = UNICODE_NULL;
 
-
-    /*
-     * Now, resolve the \SystemRoot symlink target full path.
-     *
-     * The symlink target path resolution requires reparsing, because it
-     * can reference other symlinks. This is what happens, for example when
-     * booting the installation from a removable hard-disk. We can have:
-     *
-     *          \SystemRoot ---> \Device\Harddisk1\Partition1\ReactOS
-     * and:     \Device\Harddisk1\Partition1 ---> \Device\HarddiskVolume2
-     * etc.
-     * and we wish to resolve \SystemRoot to: \Device\HarddiskVolume2\ReactOS
-     *
-     * We then verify whether it prefixes the image file path obtained
-     * from the step above, which is a fully reparsed path.
-     *
-     * - Using NtOpenSymbolicLinkObject(SYMBOLIC_LINK_QUERY) followed by
-     *   NtQuerySymbolicLinkObject() would only resolve the first symlink
-     *   but not the others (\Device\Harddisk1\Partition1 left as is).
-     *
-     * - Since \SystemRoot has to point to a directory, we try opening
-     *   the directory itself: NtOpenFile(..., FILE_DIRECTORY_FILE).
-     *
-     * - A call to NtQueryInformationFile(FileNameInformation) alone on
-     *   the obtained handle would only retrieve the FS directory name,
-     *   i.e. \ReactOS , but not the whole NT path.
-     *
-     * - We therefore use NtQueryObject(), which allows retrieving the
-     *   full resolved NT path (device name + FS directory name).
-     */
-
-    InitializeObjectAttributes(&ObjectAttributes,
-                               (PUNICODE_STRING)&SystemRoot,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-
-    RtlInitEmptyUnicodeString(SystemRootPath,
-                              SystemRootBuffer.Buffer,
-                              sizeof(SystemRootBuffer.Buffer));
-
-    Status = NtOpenFile(&LinkHandle,
-                        SYNCHRONIZE,
-                        &ObjectAttributes,
-                        &IoStatusBlock,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
-                            /*| FILE_OPEN_FOR_BACKUP_INTENT*/);
-    if (NT_SUCCESS(Status))
-    {
-        /* Resolve the path and close its handle */
-        Status = NtQueryObject(LinkHandle,
-                               ObjectNameInformation,
-                               &SystemRootBuffer,
-                               sizeof(SystemRootBuffer),
-                               &BufferSize);
-        NtClose(LinkHandle);
-    }
-    /* If any of the calls above failed, try to naively resolve the symlink */
-    if (!NT_SUCCESS(Status))
-    {
-        RtlInitEmptyUnicodeString(SystemRootPath,
-                                  SystemRootBuffer.Buffer,
-                                  sizeof(SystemRootBuffer.Buffer));
-
-        Status = NtOpenSymbolicLinkObject(&LinkHandle,
-                                          SYMBOLIC_LINK_QUERY,
-                                          &ObjectAttributes);
-        if (NT_SUCCESS(Status))
-        {
-            /* Resolve the link and close its handle */
-            Status = NtQuerySymbolicLinkObject(LinkHandle,
-                                               SystemRootPath,
-                                               &BufferSize);
-            NtClose(LinkHandle);
-        }
-    }
-    ASSERT(SystemRootPath->Length < SystemRootPath->MaximumLength);
-
-    /*
-     * If the resolved \SystemRoot is a prefix of the image file path,
-     * use \SystemRoot instead as the installation source path.
-     *
-     * If opening the \SystemRoot link failed (usually due to wrong
-     * access rights), do not consider this as a fatal error, and
-     * use the image file path as the installation source path.
-     */
-    if (NT_SUCCESS(Status) && RtlPrefixUnicodeString(SystemRootPath, InstallSourcePath, TRUE))
-        InstallSourcePath = SystemRootPath;
-
-
-    /*
-     * Retrieve the different source path components.
-     */
-    RtlCreateUnicodeString(SourcePath, InstallSourcePath->Buffer);
-
-    /* Isolate and strip the trailing (source root) directory */
+    if (!RtlCreateUnicodeString(SourcePath, InstallSourcePath->Buffer))
+        goto NoMemory;
     Ptr = wcsrchr(InstallSourcePath->Buffer, OBJ_NAME_PATH_SEPARATOR);
-    if (Ptr)
+    if (!Ptr)
     {
-        RtlCreateUnicodeString(SourceRootDir, Ptr);
-        *Ptr = UNICODE_NULL;
+        RtlFreeUnicodeString(SourcePath);
+        return STATUS_OBJECT_PATH_NOT_FOUND;
     }
-    else
-    {
-        RtlCreateUnicodeString(SourceRootDir, L"");
-    }
-
-    RtlCreateUnicodeString(SourceRootPath, InstallSourcePath->Buffer);
-
+    if (!RtlCreateUnicodeString(SourceRootDir, Ptr))
+        goto NoMemory;
+    *Ptr = UNICODE_NULL;
+    if (!RtlCreateUnicodeString(SourceRootPath, InstallSourcePath->Buffer))
+        goto NoMemory;
     return STATUS_SUCCESS;
+
+NoMemory:
+    RtlFreeUnicodeString(SourcePath);
+    RtlFreeUnicodeString(SourceRootPath);
+    RtlFreeUnicodeString(SourceRootDir);
+    return STATUS_NO_MEMORY;
 }
 
 ERROR_NUMBER
@@ -697,7 +274,7 @@ LoadSetupInf(
     WCHAR FileNameBuffer[MAX_PATH];
 
     CombinePaths(FileNameBuffer, ARRAYSIZE(FileNameBuffer), 2,
-                 pSetupData->SourcePath.Buffer, L"txtsetup.sif");
+                 pSetupData->SourcePath.Buffer, L"setupdata.inf");
 
     DPRINT("SetupInf path: '%S'\n", FileNameBuffer);
 
@@ -1201,7 +778,7 @@ InitializeSetup(
     pSetupData->AutoPartition = 0;
     pSetupData->FsType = 0;
 
-    /* Load 'txtsetup.sif' from the installation media */
+    /* Load the internal Setup metadata catalog from the installation media */
     Error = LoadSetupInf(pSetupData);
     if (Error != ERROR_SUCCESS)
     {
@@ -1300,7 +877,15 @@ UpdateRegistry(
 
     if (RepairUpdateFlag)
     {
-        DPRINT1("TODO: Updating / repairing the registry is not completely implemented yet!\n");
+        /* An in-place upgrade must never recreate an existing hive. */
+        Status = VerifyRegistryHives(&pSetupData->DestinationPath, &ShouldRepairRegistry);
+        if (!NT_SUCCESS(Status) || ShouldRepairRegistry)
+            return ERROR_INITIALIZE_REGISTRY;
+        if (StatusRoutine) StatusRoutine(RegHiveUpdate);
+        Status = MigrateUpgradeRegistry(&pSetupData->DestinationPath,
+                                        pSetupData->SourcePath.Buffer,
+                                        pSetupData->LanguageId);
+        return NT_SUCCESS(Status) ? NOT_AN_ERROR : ERROR_IMPORT_HIVE;
 
         /* Verify the registry hives and check whether we need to update or repair any of them */
         Status = VerifyRegistryHives(&pSetupData->DestinationPath, &ShouldRepairRegistry);

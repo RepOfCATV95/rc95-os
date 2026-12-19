@@ -311,3 +311,26 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Проверка журналов восстановления предыдущих установок..."
+    IDS_ERROR_RECOVERY_STARTUP "Не удалось восстановить предыдущую установку (0x%08lx). Безопасное продолжение установки невозможно. Разделы не изменены."
+    IDS_ERROR_RECOVERY_PARTITIONS "Ошибка восстановления загрузки (0x%08lx). Изменение и форматирование разделов заблокированы. Сохраните журнал восстановления."
+    IDS_ERROR_RECOVERY_CLEANUP "Некоторые операции восстановления файлов или удаления резервных копий завершились ошибкой. На диске могут остаться резервные копии."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Установка не завершена. Изменения разделов, включая форматирование, необратимы. Программа установки не может восстановить прежнюю разметку или удалённые данные."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Обновление этой установки невозможно. Требуется чистая установка. Перед выполнением чистой установки создайте резервную копию личных файлов. Работа программы установки будет прервана."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Инициализация диска GPT"
+    IDS_GPT_CONFIRM "Инициализировать диск %lu и отформатировать новые разделы EFI FAT32 и NTFS? Эти изменения необратимы."
+    IDS_GPT_PREPARE_FAILED "Ошибка автоматической подготовки GPT (0x%08lx)."
+    IDS_GPT_SUMMARY "Диск %lu - новая разметка GPT"
+END

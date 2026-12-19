@@ -319,3 +319,26 @@ BEGIN
 \n按［確定］照常繼續安裝。"
     IDS_ERROR_BOOTLDR_FAILED "安裝程式無法安裝載入程式 (狀態碼：0x%08lx) 。"
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "正在檢查先前安裝的復原日誌..."
+    IDS_ERROR_RECOVERY_STARTUP "先前的安裝復原失敗 (0x%08lx)。安裝程式無法安全繼續。未變更任何磁碟分割區。"
+    IDS_ERROR_RECOVERY_PARTITIONS "開機復原失敗 (0x%08lx)。已阻止磁碟分割區變更及格式化。請保留復原日誌。"
+    IDS_ERROR_RECOVERY_CLEANUP "部分檔案還原或備份清理作業失敗。磁碟上可能仍有復原備份。"
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "安裝未完成。包括格式化在內的磁碟分割區變更無法復原。安裝程式無法還原先前的分割配置或已清除的資料。"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "無法升級此安裝。必須執行全新安裝。請在執行全新安裝之前備份個人檔案。安裝程式現在將中止。"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "初始化 GPT 磁碟"
+    IDS_GPT_CONFIRM "是否初始化磁碟 %lu 並格式化新的 FAT32 EFI 分割區和 NTFS 安裝分割區？這些變更無法復原。"
+    IDS_GPT_PREPARE_FAILED "自動準備 GPT 失敗 (0x%08lx)。"
+    IDS_GPT_SUMMARY "磁碟 %lu - 新 GPT 配置"
+END

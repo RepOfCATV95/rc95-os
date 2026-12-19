@@ -12,6 +12,7 @@
 #include <ntoskrnl.h>
 #include <reactos/buildno.h>
 #include "inbv/logo.h"
+#include "bgk/include/bgfx.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -230,65 +231,107 @@ ExpInitNls(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Check if this is boot-time phase 0 initialization */
     if (!ExpInitializationPhase)
     {
-        /* Loop the memory descriptors */
-        ListHead = &LoaderBlock->MemoryDescriptorListHead;
-        NextEntry = ListHead->Flink;
-        while (NextEntry != ListHead)
+        ULONG NativeSizes[3];
+        if (KiRc95QueryNlsSizes(LoaderBlock, NativeSizes))
         {
-            /* Get the current block */
-            MdBlock = CONTAINING_RECORD(NextEntry,
-                                        MEMORY_ALLOCATION_DESCRIPTOR,
-                                        ListEntry);
+            SIZE_T Offsets[3], Cursor = 0;
+            PVOID Sources[3];
+            ULONG i;
 
-            /* Check if this is an NLS block */
-            if (MdBlock->MemoryType == LoaderNlsData)
+            Sources[0] = LoaderBlock->NlsData->AnsiCodePageData;
+            Sources[1] = LoaderBlock->NlsData->OemCodePageData;
+            Sources[2] = LoaderBlock->NlsData->UnicodeCodePageData;
+            for (i = 0; i < RTL_NUMBER_OF(NativeSizes); ++i)
             {
-                /* Increase the table size */
-                ExpNlsTableSize += MdBlock->PageCount * PAGE_SIZE;
-
-                /* FreeLdr-specific */
-                NlsTableSizes[NlsTablesEncountered] = MdBlock->PageCount * PAGE_SIZE;
-                NlsTablesEncountered++;
-                ASSERT(NlsTablesEncountered < 4);
+                /* RtlInitNlsTables consumes USHORT tables; maintain alignment
+                 * even if the loader provided a gap between the three files. */
+                if (Cursor > MAXULONG - 1u)
+                    KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+                Cursor = (Cursor + 1u) & ~(SIZE_T)1u;
+                Offsets[i] = Cursor;
+                if (!NativeSizes[i] || NativeSizes[i] > MAXULONG - Cursor)
+                    KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+                Cursor += NativeSizes[i];
             }
+            if (Cursor > MAXULONG - (PAGE_SIZE - 1u))
+                KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+            ExpNlsTableSize = (Cursor + PAGE_SIZE - 1u) & ~(SIZE_T)(PAGE_SIZE - 1u);
+            ExpNlsTableBase = ExAllocatePoolWithTag(NonPagedPool,
+                                                    ExpNlsTableSize, TAG_RTLI);
+            if (!ExpNlsTableBase) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+            RtlZeroMemory(ExpNlsTableBase, ExpNlsTableSize);
+            for (i = 0; i < RTL_NUMBER_OF(NativeSizes); ++i)
+                RtlCopyMemory((PUCHAR)ExpNlsTableBase + Offsets[i],
+                              Sources[i], NativeSizes[i]);
 
-            /* Go to the next block */
-            NextEntry = MdBlock->ListEntry.Flink;
-        }
-
-        /* Allocate the a new buffer since loader memory will be freed */
-        ExpNlsTableBase = ExAllocatePoolWithTag(NonPagedPool,
-                                                ExpNlsTableSize,
-                                                TAG_RTLI);
-        if (!ExpNlsTableBase) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
-
-        /* Copy the codepage data in its new location. */
-        if (NlsTablesEncountered == 1)
-        {
-            /* Ntldr-way boot process */
-            RtlCopyMemory(ExpNlsTableBase,
-                          LoaderBlock->NlsData->AnsiCodePageData,
-                          ExpNlsTableSize);
+            ExpAnsiCodePageDataOffset = (ULONG)Offsets[0];
+            ExpOemCodePageDataOffset = (ULONG)Offsets[1];
+            ExpUnicodeCaseTableDataOffset = (ULONG)Offsets[2];
         }
         else
         {
-            /*
-            * In NT, the memory blocks are contiguous, but in ReactOS they aren't,
-            * so unless someone fixes FreeLdr, we'll have to use this icky hack.
-            */
-            RtlCopyMemory(ExpNlsTableBase,
-                          LoaderBlock->NlsData->AnsiCodePageData,
-                          NlsTableSizes[0]);
+            /* Legacy loader layout: derive transport size from NLS descriptors. */
+            ListHead = &LoaderBlock->MemoryDescriptorListHead;
+            NextEntry = ListHead->Flink;
+            while (NextEntry != ListHead)
+            {
+                /* Get the current block */
+                MdBlock = CONTAINING_RECORD(NextEntry,
+                                            MEMORY_ALLOCATION_DESCRIPTOR,
+                                            ListEntry);
 
-            RtlCopyMemory((PVOID)((ULONG_PTR)ExpNlsTableBase + NlsTableSizes[0]),
-                          LoaderBlock->NlsData->OemCodePageData,
-                          NlsTableSizes[1]);
+                /* Check if this is an NLS block */
+                if (MdBlock->MemoryType == LoaderNlsData)
+                {
+                    /* Increase the table size */
+                    if (NlsTablesEncountered >= RTL_NUMBER_OF(NlsTableSizes) ||
+                        MdBlock->PageCount > (MAXULONG_PTR - ExpNlsTableSize) / PAGE_SIZE)
+                        KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+                    ExpNlsTableSize += MdBlock->PageCount * PAGE_SIZE;
 
-            RtlCopyMemory((PVOID)((ULONG_PTR)ExpNlsTableBase + NlsTableSizes[0] +
-                          NlsTableSizes[1]),
-                          LoaderBlock->NlsData->UnicodeCodePageData,
-                          NlsTableSizes[2]);
-            /* End of Hack */
+                    /* FreeLdr-specific */
+                    NlsTableSizes[NlsTablesEncountered++] = MdBlock->PageCount * PAGE_SIZE;
+                }
+
+                /* Go to the next block */
+                NextEntry = MdBlock->ListEntry.Flink;
+            }
+
+            if (!ExpNlsTableSize) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+            /* Allocate the a new buffer since loader memory will be freed */
+            ExpNlsTableBase = ExAllocatePoolWithTag(NonPagedPool,
+                                                    ExpNlsTableSize,
+                                                    TAG_RTLI);
+            if (!ExpNlsTableBase) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+
+            /* Copy the codepage data in its new location. */
+            if (NlsTablesEncountered == 1)
+            {
+                /* Ntldr-way boot process */
+                RtlCopyMemory(ExpNlsTableBase,
+                              LoaderBlock->NlsData->AnsiCodePageData,
+                              ExpNlsTableSize);
+            }
+            else
+            {
+                /*
+                * In NT, the memory blocks are contiguous, but in ReactOS they aren't,
+                * so unless someone fixes FreeLdr, we'll have to use this icky hack.
+                */
+                RtlCopyMemory(ExpNlsTableBase,
+                              LoaderBlock->NlsData->AnsiCodePageData,
+                              NlsTableSizes[0]);
+
+                RtlCopyMemory((PVOID)((ULONG_PTR)ExpNlsTableBase + NlsTableSizes[0]),
+                              LoaderBlock->NlsData->OemCodePageData,
+                              NlsTableSizes[1]);
+
+                RtlCopyMemory((PVOID)((ULONG_PTR)ExpNlsTableBase + NlsTableSizes[0] +
+                              NlsTableSizes[1]),
+                              LoaderBlock->NlsData->UnicodeCodePageData,
+                              NlsTableSizes[2]);
+                /* End of Hack */
+            }
         }
 
         /* Initialize and reset the NLS TAbles */
@@ -335,10 +378,11 @@ ExpInitNls(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     }
 
     /* Map the NLS Section in system space */
+    ViewSize = ExpNlsTableSize;
     Status = MmMapViewInSystemSpace(ExpNlsSectionPointer,
                                     &SectionBase,
-                                    &ExpNlsTableSize);
-    if (!NT_SUCCESS(Status))
+                                    &ViewSize);
+    if (!NT_SUCCESS(Status) || ViewSize < ExpNlsTableSize)
     {
         /* Failed */
         KeBugCheckEx(PHASE1_INITIALIZATION_FAILED, Status, 3, 0, 0);
@@ -364,6 +408,7 @@ ExpInitNls(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Reset the base to 0 */
     SectionBase = NULL;
+    ViewSize = 0;
 
     /* Map the section in the system process */
     Status = MmMapViewOfSection(ExpNlsSectionPointer,
@@ -779,7 +824,7 @@ ExpIsLoaderValid(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     Extension = LoaderBlock->Extension;
 
     /* Validate the size (Windows 2003 loader doesn't provide more) */
-    if (Extension->Size < LOADER_PARAMETER_EXTENSION_MIN_SIZE) return FALSE;
+    if (!Extension || Extension->Size < LOADER_PARAMETER_EXTENSION_MIN_SIZE) return FALSE;
 
     /* Don't validate upper versions */
     if (Extension->MajorVersion > 5) return TRUE;
@@ -945,15 +990,18 @@ ExpInitializeExecutive(IN ULONG Cpu,
     PCHAR RcEnd = NULL;
     CHAR VersionBuffer[65];
 
+#ifdef _M_AMD64
+    if (!Cpu) KiRc95BootTrace("RC95: executive phase zero; validating loader extension");
+#endif
     /* Validate Loader */
     if (!ExpIsLoaderValid(LoaderBlock))
     {
         /* Invalid loader version */
         KeBugCheckEx(MISMATCHED_HAL,
                      3,
-                     LoaderBlock->Extension->Size,
-                     LoaderBlock->Extension->MajorVersion,
-                     LoaderBlock->Extension->MinorVersion);
+                     LoaderBlock->Extension ? LoaderBlock->Extension->Size : 0,
+                     LoaderBlock->Extension ? LoaderBlock->Extension->MajorVersion : 0,
+                     LoaderBlock->Extension ? LoaderBlock->Extension->MinorVersion : 0);
     }
 
     /* Initialize PRCB pool lookaside pointers */
@@ -1037,6 +1085,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
         }
     }
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; initializing NLS tables");
+#endif
     /* Setup NLS Base and offsets */
     NlsData = LoaderBlock->NlsData;
     ExpNlsTableBase = NlsData->AnsiCodePageData;
@@ -1056,6 +1107,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
                      &ExpNlsTableInfo);
     RtlResetRtlTranslations(&ExpNlsTableInfo);
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; initializing HAL and clocks");
+#endif
     /* Now initialize the HAL */
     if (!HalInitSystem(ExpInitializationPhase, LoaderBlock))
     {
@@ -1063,6 +1117,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
         KeBugCheck(HAL_INITIALIZATION_FAILED);
     }
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: HAL phase zero complete; enabling interrupts");
+#endif
     /* Make sure interrupts are active now */
     _enable();
 
@@ -1076,11 +1133,13 @@ ExpInitializeExecutive(IN ULONG Cpu,
 #endif
 
     /* Setup NT System Root Path */
-    sprintf(Buffer, "C:%s", LoaderBlock->NtBootPathName);
+    Status = RtlStringCbPrintfA(Buffer, sizeof(Buffer), "C:%s", LoaderBlock->NtBootPathName);
+    if (!NT_SUCCESS(Status)) KeBugCheck(SESSION3_INITIALIZATION_FAILED);
 
-    /* Convert to ANSI_STRING and null-terminate it */
+    /* Strip only an actual trailing separator, not the last path character. */
     RtlInitString(&AnsiPath, Buffer);
-    Buffer[--AnsiPath.Length] = ANSI_NULL;
+    if (AnsiPath.Length > 3 && Buffer[AnsiPath.Length - 1] == '\\')
+        Buffer[--AnsiPath.Length] = ANSI_NULL;
 
     /* Get the string from KUSER_SHARED_DATA's buffer */
     RtlInitEmptyUnicodeString(&NtSystemRoot,
@@ -1094,6 +1153,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
     /* Setup bugcheck messages */
     KiInitializeBugCheck();
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; reading SYSTEM hive settings");
+#endif
     /* Setup initial system settings */
     CmGetSystemControlValues(LoaderBlock->RegistryBase, CmControlVector);
 
@@ -1110,8 +1172,15 @@ ExpInitializeExecutive(IN ULONG Cpu,
     /* Initialize the executive at phase 0 */
     if (!ExInitSystem()) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; initializing memory manager");
+#endif
     /* Initialize the memory manager at phase 0 */
     if (!MmArmInitSystem(0, LoaderBlock)) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+#ifdef _M_AMD64
+    KiRc95ResumeBootTrace();
+    KiRc95BootTrace("RC95: memory manager phase zero complete; initializing executive services");
+#endif
 
     /* Load boot symbols */
     ExpLoadBootSymbols(LoaderBlock);
@@ -1136,6 +1205,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
     SharedUserData->Reserved3 = (ULONG_PTR)MmSystemRangeStart;
 #endif
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; relocating NLS files");
+#endif
     /* Make a copy of the NLS Tables */
     ExpInitNls(LoaderBlock);
 
@@ -1314,6 +1386,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
     }
 #endif
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; starting object and process managers");
+#endif
     /* Create the Basic Object Manager Types to allow new Object Types */
     if (!ObInitSystem()) KeBugCheck(OBJECT_INITIALIZATION_FAILED);
 
@@ -1386,6 +1461,9 @@ Phase1InitializationDiscard(IN PVOID Context)
     }
 
     /* Set to phase 1 */
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase one entered");
+#endif
     ExpInitializationPhase = 1;
 
     /* Set us at maximum priority */
@@ -1409,6 +1487,10 @@ Phase1InitializationDiscard(IN PVOID Context)
 #endif
 
     /* Setup the boot video driver */
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase one; transferring display to boot video");
+    KiRc95FinishBootTrace();
+#endif
     InbvEnableBootDriver(!NoGuiBoot);
     InbvDriverInitialize(LoaderBlock, IDB_MAX_RESOURCES);
 
@@ -1417,7 +1499,7 @@ Phase1InitializationDiscard(IN PVOID Context)
     {
         /* It is, display the boot logo and enable printing strings */
         InbvEnableDisplayString(SosEnabled);
-        DisplayBootBitmap(SosEnabled);
+        DisplayGopBitmap(SosEnabled);
     }
     else
     {
@@ -2023,6 +2105,9 @@ Phase1InitializationDiscard(IN PVOID Context)
     /* Update progress bar */
     InbvUpdateProgressBar(100);
 
+    /* Clear the screen */
+    if (InbvIsBootDriverInstalled() && BGFXGraphicsActive) FinalizeBootLogo();
+
     /* Allow strings to be displayed */
     InbvEnableDisplayString(TRUE);
 
@@ -2077,3 +2162,4 @@ Phase1Initialization(IN PVOID Context)
     /* Jump into zero page thread */
     MmZeroPageThread();
 }
+

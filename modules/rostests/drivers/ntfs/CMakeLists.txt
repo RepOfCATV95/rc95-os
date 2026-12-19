@@ -49,5 +49,9 @@ target_include_directories(ntfs_test PRIVATE
 target_compile_definitions(ntfs_test PRIVATE __KERNEL__ NTFS_TEST_BUILD NTFS_LOGFILE_KERNEL_BUILD)
 set_module_type(ntfs_test kernelmodedriver)
 target_link_libraries(ntfs_test ${PSEH_LIB})
+if(MSVC)
+    # Match the kernel test harness stack-probe dependency.
+    target_link_libraries(ntfs_test chkstk)
+endif()
 add_importlibs(ntfs_test ntoskrnl hal)
 add_rostests_file(TARGET ntfs_test)

@@ -23,8 +23,54 @@ BOOLEAN x86BiosIsInitialized;
 LONG x86BiosBufferIsAllocated = 0;
 PUCHAR x86BiosMemoryMapping;
 
-/* This the physical address of the bios buffer */
+/* The emulator's segment:offset is independent of its RAM backing PFN. */
 ULONG64 x86BiosBufferPhysical;
+static ULONG x86BiosBufferGuestAddress;
+
+#ifdef _M_AMD64
+static ULONG
+HalpChooseBiosGuestScratch(PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    PLIST_ENTRY Entry;
+    ULONG Pfn;
+
+    /* Choose a conventional-memory hole in the emulated view, never a
+     * page that will be mapped to actual firmware or video/ROM memory. */
+    for (Pfn = 0x20; Pfn < 0x80; ++Pfn)
+    {
+        for (Entry = LoaderBlock->MemoryDescriptorListHead.Flink;
+             Entry != &LoaderBlock->MemoryDescriptorListHead;
+             Entry = Entry->Flink)
+        {
+            PMEMORY_ALLOCATION_DESCRIPTOR Descriptor =
+                CONTAINING_RECORD(Entry, MEMORY_ALLOCATION_DESCRIPTOR, ListEntry);
+            if (Pfn >= Descriptor->BasePage &&
+                Pfn - Descriptor->BasePage < Descriptor->PageCount)
+            {
+                if (Descriptor->MemoryType != LoaderFirmwarePermanent &&
+                    Descriptor->MemoryType != LoaderSpecialMemory &&
+                    Descriptor->MemoryType != LoaderBad)
+                    return Pfn * PAGE_SIZE;
+                break;
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
+static BOOLEAN
+HalpZeroBiosScratch(ULONG64 Address)
+{
+    PHYSICAL_ADDRESS PhysicalAddress;
+    PVOID Mapping;
+    PhysicalAddress.QuadPart = Address;
+    Mapping = HalpMapPhysicalMemory64(PhysicalAddress, 1);
+    if (!Mapping) return FALSE;
+    RtlZeroMemory(Mapping, PAGE_SIZE);
+    HalpUnmapVirtualAddress(Mapping, 1);
+    return TRUE;
+}
 
 VOID
 NTAPI
@@ -61,38 +107,56 @@ HalInitializeBios(
 
     if (Phase == 0)
     {
-        /* Allocate one page for a fallback mapping */
+        /* The fallback is mapped into the emulator's 1 MiB window; its
+         * physical page need not itself be conventional memory on AMD64. */
         PhysicalAddress = HalpAllocPhysicalMemory(LoaderBlock,
+#ifdef _M_AMD64
+                                                  0x100000000ULL,
+#else
                                                   0x100000,
+#endif
                                                   1,
                                                   FALSE);
-        if (PhysicalAddress == 0)
+        if (!PhysicalAddress || !HalpZeroBiosScratch(PhysicalAddress))
         {
-            ASSERT(FALSE);
+            DPRINT1("HAL: no BIOS emulator fallback page\n");
+            return;
         }
-
         x86BiosFallbackPfn = PhysicalAddress / PAGE_SIZE;
-        ASSERT(x86BiosFallbackPfn != 0);
 
-        /* Allocate a page for the buffer allocation */
+        /* Prefer a genuine conventional-memory buffer, but BIOS native
+         * loader reservations may consume every low free page. */
         x86BiosBufferPhysical = HalpAllocPhysicalMemory(LoaderBlock,
-                                                        0x100000,
-                                                        1,
-                                                        FALSE);
-        if (x86BiosBufferPhysical == 0)
+                                                        0x100000, 1, FALSE);
+        x86BiosBufferGuestAddress = (ULONG)x86BiosBufferPhysical;
+#ifdef _M_AMD64
+        if (!x86BiosBufferPhysical)
         {
-            ASSERT(FALSE);
+            x86BiosBufferGuestAddress = HalpChooseBiosGuestScratch(LoaderBlock);
+            if (x86BiosBufferGuestAddress)
+                x86BiosBufferPhysical = HalpAllocPhysicalMemory(LoaderBlock,
+                    0x100000000ULL, 1, FALSE);
+        }
+#endif
+        if (!x86BiosBufferPhysical ||
+            !HalpZeroBiosScratch(x86BiosBufferPhysical))
+        {
+            x86BiosBufferPhysical = 0;
+            x86BiosBufferGuestAddress = 0;
+            DPRINT1("HAL: BIOS emulation disabled; no scratch buffer\n");
         }
     }
     else
     {
 
-        /* Allocate an MDL for 1MB */
+        /* Phase zero can fail safely on memory-constrained firmware.
+         * Never map PFN zero as a writable scratch page or dereference a
+         * failed MDL allocation. BIOS emulation is optional. */
+        if (!x86BiosFallbackPfn || !x86BiosBufferPhysical ||
+            !x86BiosBufferGuestAddress)
+            return;
         Mdl = IoAllocateMdl(NULL, 0x100000, FALSE, FALSE, NULL);
-        if (!Mdl)
-        {
-            ASSERT(FALSE);
-        }
+        if (!Mdl) return;
 
         /* Get pointer to the pfn array */
         PfnArray = MmGetMdlPfnArray(Mdl);
@@ -132,14 +196,18 @@ HalInitializeBios(
         }
 
         /* Map this page proper, too */
-        Pfn = x86BiosBufferPhysical / PAGE_SIZE;
-        PfnArray[Pfn] = Pfn;
+        Pfn = x86BiosBufferGuestAddress / PAGE_SIZE;
+        PfnArray[Pfn] = x86BiosBufferPhysical / PAGE_SIZE;
 
         Mdl->MdlFlags = MDL_PAGES_LOCKED;
 
         /* Map the MDL to system space */
         x86BiosMemoryMapping = MmGetSystemAddressForMdlSafe(Mdl, HighPagePriority);
-        ASSERT(x86BiosMemoryMapping);
+        if (!x86BiosMemoryMapping)
+        {
+            IoFreeMdl(Mdl);
+            return;
+        }
 
         DPRINT1("*x86BiosMemoryMapping: %p, %p\n",
                 *(PVOID*)x86BiosMemoryMapping, *(PVOID*)(x86BiosMemoryMapping + 8));
@@ -172,7 +240,7 @@ x86BiosAllocateBuffer(
 
     /* The buffer is sufficient, return hardcoded address and size */
     *Size = PAGE_SIZE;
-    *Segment = x86BiosBufferPhysical / 16;
+    *Segment = (USHORT)(x86BiosBufferGuestAddress / 16);
     *Offset = 0;
 
     return STATUS_SUCCESS;
@@ -185,7 +253,7 @@ x86BiosFreeBuffer(
     _In_ USHORT Offset)
 {
     /* Check if the system is initialized and if the address matches */
-    if (!x86BiosIsInitialized || (Segment != 0x2000) || (Offset != 0))
+    if (!x86BiosIsInitialized || (Segment != x86BiosBufferGuestAddress / 16) || (Offset != 0))
     {
         /* Something was wrong, fail */
         return STATUS_INVALID_PARAMETER;
@@ -216,7 +284,7 @@ x86BiosReadMemory(
     Address = (Segment << 4) + Offset;
 
     /* Check if it's valid */
-    if (!x86BiosIsInitialized || ((Address + Size) > 0x100000))
+    if (!x86BiosIsInitialized || Address > 0x100000 || Size > 0x100000 - Address)
     {
         /* Invalid */
         return STATUS_INVALID_PARAMETER;
@@ -243,7 +311,7 @@ x86BiosWriteMemory(
     Address = (Segment << 4) + Offset;
 
     /* Check if it's valid */
-    if (!x86BiosIsInitialized || ((Address + Size) > 0x100000))
+    if (!x86BiosIsInitialized || Address > 0x100000 || Size > 0x100000 - Address)
     {
         /* Invalid */
         return STATUS_INVALID_PARAMETER;
@@ -522,3 +590,4 @@ HalpBiosDisplayReset(VOID)
     return Success;
 }
 #endif // _M_AMD64
+

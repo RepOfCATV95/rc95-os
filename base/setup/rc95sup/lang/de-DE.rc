@@ -311,3 +311,26 @@ the Setup program cannot install CATV 95.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Wiederherstellungsprotokolle früherer Installationen werden überprüft..."
+    IDS_ERROR_RECOVERY_STARTUP "Die Wiederherstellung der vorherigen Installation ist fehlgeschlagen (0x%08lx). Setup kann nicht sicher fortgesetzt werden. Es wurden keine Partitionsänderungen vorgenommen."
+    IDS_ERROR_RECOVERY_PARTITIONS "Die Startwiederherstellung ist fehlgeschlagen (0x%08lx). Partitionsänderungen und Formatierung wurden gesperrt. Bewahren Sie das Wiederherstellungsprotokoll auf."
+    IDS_ERROR_RECOVERY_CLEANUP "Einige Dateiwiederherstellungen oder Bereinigungen von Sicherungen sind fehlgeschlagen. Sicherungen können auf dem Datenträger verbleiben."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Die Installation wurde nicht abgeschlossen. Partitionsänderungen einschließlich Formatierung sind unumkehrbar. Setup kann die vorherige Partitionierung oder gelöschte Daten nicht wiederherstellen."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Diese Installation kann nicht aktualisiert werden. Eine Neuinstallation ist erforderlich. Sichern Sie Ihre persönlichen Dateien vor der Neuinstallation. Setup wird jetzt abgebrochen."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT-Datenträger initialisieren"
+    IDS_GPT_CONFIRM "Datenträger %lu initialisieren und neue FAT32-EFI- und NTFS-Installationspartitionen formatieren? Diese Änderungen sind unwiderruflich."
+    IDS_GPT_PREPARE_FAILED "Automatische GPT-Vorbereitung fehlgeschlagen (0x%08lx)."
+    IDS_GPT_SUMMARY "Datenträger %lu - neues GPT-Layout"
+END

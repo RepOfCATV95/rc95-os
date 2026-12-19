@@ -42,6 +42,10 @@ if(ARCH STREQUAL "i386")
         except/i386/chkstk_ms.s
         math/i386/alldiv_asm.s
         math/i386/aulldiv_asm.s
+        math/i386/allshl_asm.s
+        math/i386/allshr_asm.s
+        math/i386/aullshr_asm.s
+        math/i386/aullrem_asm.s
         )
     if (CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
         list(APPEND MSVCRTEX_ASM_SOURCE

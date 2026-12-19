@@ -313,3 +313,26 @@ the Setup program cannot install ReactOS.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
 END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "בודק יומני שחזור של התקנות קודמות..."
+    IDS_ERROR_RECOVERY_STARTUP "שחזור ההתקנה הקודמת נכשל (0x%08lx). אין אפשרות להמשיך בהתקנה בבטחה. לא בוצעו שינויים במחיצות."
+    IDS_ERROR_RECOVERY_PARTITIONS "שחזור האתחול נכשל (0x%08lx). שינויים במחיצות ואתחולן נחסמו. יש לשמור את יומן השחזור."
+    IDS_ERROR_RECOVERY_CLEANUP "חלק מפעולות שחזור הקבצים או ניקוי הגיבויים נכשלו. ייתכן שגיבויי שחזור נותרו בדיסק."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "ההתקנה לא הושלמה. שינויים במחיצות, לרבות פרמוט, אינם הפיכים. תוכנית ההתקנה אינה יכולה לשחזר את מבנה המחיצות הקודם או נתונים שנמחקו."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "לא ניתן לשדרג התקנה זו. נדרשת התקנה נקייה. יש לגבות את הקבצים האישיים לפני ביצוע התקנה נקייה. תוכנית ההתקנה תופסק כעת."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "אתחול דיסק GPT"
+    IDS_GPT_CONFIRM "לאתחל את דיסק %lu ולפרמט מחיצות EFI FAT32 ו-NTFS חדשות? לא ניתן לבטל שינויים אלה."
+    IDS_GPT_PREPARE_FAILED "הכנת GPT אוטומטית נכשלה (0x%08lx)."
+    IDS_GPT_SUMMARY "דיסק %lu - פריסת GPT חדשה"
+END

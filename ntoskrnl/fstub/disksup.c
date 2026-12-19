@@ -14,6 +14,10 @@
 #include <ntoskrnl.h>
 #include <internal/hal.h>
 
+PVOID FstubBeginSectorUndo(PDEVICE_OBJECT Device);
+NTSTATUS FstubCaptureUndoSector(PDEVICE_OBJECT Device, ULONG Size, ULONGLONG Offset);
+NTSTATUS FstubEndSectorUndo(PVOID Cookie, NTSTATUS Status);
+
 #define NDEBUG
 #include <debug.h>
 
@@ -2268,7 +2272,7 @@ xHalIoSetPartitionInformation(IN PDEVICE_OBJECT DeviceObject,
 
 NTSTATUS
 FASTCALL
-xHalIoWritePartitionTable(IN PDEVICE_OBJECT DeviceObject,
+xHalIoWritePartitionTableInternal(IN PDEVICE_OBJECT DeviceObject,
                           IN ULONG SectorSize,
                           IN ULONG SectorsPerTrack,
                           IN ULONG NumberOfHeads,
@@ -2506,6 +2510,9 @@ xHalIoWritePartitionTable(IN PDEVICE_OBJECT DeviceObject,
             /* If we unbiased for EZ-Drive, rebias now */
             if (IsEzDrive && !Offset.QuadPart) Offset.QuadPart = 512;
 
+            Status = FstubCaptureUndoSector(DeviceObject, BufferSize, Offset.QuadPart);
+            if (!NT_SUCCESS(Status)) break;
+
             /* Build the write IRP */
             Irp = IoBuildSynchronousFsdRequest(IRP_MJ_WRITE,
                                                DeviceObject,
@@ -2553,6 +2560,22 @@ xHalIoWritePartitionTable(IN PDEVICE_OBJECT DeviceObject,
     /* If we had a buffer, free it, then return status */
     if (Buffer) ExFreePoolWithTag(Buffer, TAG_FILE_SYSTEM);
     return Status;
+}
+
+NTSTATUS FASTCALL
+xHalIoWritePartitionTable(IN PDEVICE_OBJECT DeviceObject,
+                          IN ULONG SectorSize,
+                          IN ULONG SectorsPerTrack,
+                          IN ULONG NumberOfHeads,
+                          IN PDRIVE_LAYOUT_INFORMATION PartitionBuffer)
+{
+    PVOID Cookie = FstubBeginSectorUndo(DeviceObject);
+    NTSTATUS Status;
+    if (Cookie == (PVOID)(ULONG_PTR)1) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = xHalIoWritePartitionTableInternal(DeviceObject, SectorSize,
+                                               SectorsPerTrack, NumberOfHeads,
+                                               PartitionBuffer);
+    return FstubEndSectorUndo(Cookie, Status);
 }
 
 /* PUBLIC FUNCTIONS **********************************************************/

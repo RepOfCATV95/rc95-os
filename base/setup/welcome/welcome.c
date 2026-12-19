@@ -395,8 +395,8 @@ AddNewTopicEx(
     {
         pTopic->bIsCommand = TRUE;
 
-        /* Check for special applications: ReactOS Installer */
-        if (_tcsicmp(szCommand, TEXT("reactos.exe")) == 0)
+        /* Check for special applications: Republic of CATV 95 Setup */
+        if (_tcsicmp(szCommand, TEXT("rc95sup.exe")) == 0)
         {
             ExpandInstallerPath(szCommand, pTopic->szCommand, ARRAYSIZE(pTopic->szCommand));
         }
@@ -1003,7 +1003,7 @@ RunAction(INT nTopic)
 
         if (!_tcsnicmp(Command, TEXT("<msg>"), 5))
         {
-            MessageBox(hWndMain, Command + 5, TEXT("ReactOS"), MB_OK | MB_TASKMODAL);
+            MessageBox(hWndMain, Command + 5, TEXT("CATV 95"), MB_OK | MB_TASKMODAL);
             return TRUE;
         }
     }
@@ -1353,7 +1353,7 @@ OnPaint(HWND hWnd, WPARAM wParam, LPARAM lParam)
 
     /* Draw version information */
     StringCchCopy(szVersion, ARRAYSIZE(szVersion),
-                  TEXT("ReactOS ") TEXT(KERNEL_VERSION_STR));
+                  TEXT("Republic of CATV 95 ") TEXT(KERNEL_VERSION_STR));
 
     /*
      * Compute the original rect (position & size) of the version info,

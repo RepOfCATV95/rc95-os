@@ -1,0 +1,6 @@
+add_executable(win32_mkbtrfs mkbtrfs.c)
+set_module_type(win32_mkbtrfs win32cui UNICODE)
+set_target_properties(win32_mkbtrfs PROPERTIES OUTPUT_NAME "mkbtrfs")
+target_link_libraries(win32_mkbtrfs btrfslib)
+add_importlibs(win32_mkbtrfs msvcrt kernel32 ntdll)
+add_cd_file(TARGET win32_mkbtrfs DESTINATION reactos/system32 FOR all)
