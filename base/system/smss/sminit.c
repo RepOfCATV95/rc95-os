@@ -9,7 +9,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "smss.h"
-#include <ntdddisk.h>
+#include <winioctl.h> /* Partition information and disk IOCTLs */
 
 #define NDEBUG
 #include <debug.h>
