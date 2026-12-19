@@ -25,7 +25,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIOS = ROOT / "bios"
 SDK_ASM = ROOT.parents[1] / "sdk" / "include" / "asm"
 LOAD = 0x100000
-STACK_SIZE = 0x4000
+STACK_SIZE = 0x80000
 
 STUB = r"""
 #include <stdint.h>

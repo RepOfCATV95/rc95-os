@@ -50,7 +50,7 @@ def main():
             "b011"             # failure: mov al, 0x11
             "e6f4faf4ebfc"     # report: out 0xf4, al; cli; hlt; loop
         )
-        payload.write_bytes(code.ljust(0x6000, b"\0"))
+        payload.write_bytes(code.ljust(0x82000, b"\0"))
         cd_image = root / "eltorito.img"
         cd_options = ["--cd-boot-sector", str(args.cd_stage0.resolve()),
                       "--cd-boot-image", str(cd_image)] if args.cd_stage0 else []
@@ -62,7 +62,7 @@ def main():
             "--stage1-entry-address", "0x100000",
             "--stage1-startup-address", "0x100100",
             "--stage1-provider-address", "0x100200",
-            "--stage1-stack-top", "0x106000",
+            "--stage1-stack-top", "0x182000",
             "--segment", f"0x100000:{payload}", *cd_options,
         ], check=True)
         if args.cd_stage0:
@@ -89,7 +89,7 @@ def main():
             damaged = bytearray(original)
             # B95I is block-aligned; validate the unique manifest header.
             offsets = [i for i in range(block, len(damaged), block)
-                       if damaged[i:i+8] == b"B95I\\x01\\x00\\x18\\x02"]
+                       if damaged[i:i+8] == b"B95I\x01\x00\x18\x02"]
             if len(offsets) != 1:
                 raise RuntimeError("cannot uniquely locate B95I")
             record = offsets[0] + 24

@@ -37,7 +37,7 @@ class BiosImagePackerTests(unittest.TestCase):
         B95C.pack_into(stage1, 64, 0x43353942, 2, B95C.size,
                        0, 0, 0, 0, 0, 9)
         self.stage1.write_bytes(stage1)
-        payload = bytearray(0x6000)
+        payload = bytearray(0x82000)
         marker = b"RC95LDR-protected-stage\x00"
         payload[:len(marker)] = marker
         self.payload.write_bytes(payload)
@@ -54,7 +54,7 @@ class BiosImagePackerTests(unittest.TestCase):
             "--entry", "0x100200",
             "--stage1-startup-address", "0x100000",
             "--stage1-provider-address", "0x100100",
-            "--stage1-stack-top", "0x106000",
+            "--stage1-stack-top", "0x182000",
             "--stage1-entry-address", "0x100200",
             "--segment", f"0x100000:{self.payload}",
             *extra,
@@ -65,20 +65,22 @@ class BiosImagePackerTests(unittest.TestCase):
         self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
         return result
 
-    def test_amd64_stack_contract(self):
-        # Production AMD64 needs a larger stack than the i386 fixture.
-        result = self.run_packer("--arch", "amd64", expect=1)
-        self.assertIn("protected stack top", result.stderr)
-        payload = bytearray(0x82000)
-        payload[:15] = b"RC95LDR-AMD64\0\0"
-        self.payload.write_bytes(payload)
-        self.run_packer("--arch", "amd64", "--stage1-stack-top", "0x182000")
-        # A nonzero byte anywhere in the 512-KiB stack is rejected.
-        payload[0x2000] = 1
-        self.payload.write_bytes(payload)
-        result = self.run_packer("--arch", "amd64", "--stage1-stack-top",
-                                 "0x182000", expect=1)
-        self.assertIn("zero-filled", result.stderr)
+    def test_architecture_stack_contract(self):
+        for arch in ("i386", "amd64"):
+            with self.subTest(arch=arch):
+                # The old 16-KiB image stack is no longer valid for either
+                # native image. Both require a complete 512-KiB extent.
+                self.payload.write_bytes(bytes(0x6000))
+                result = self.run_packer("--arch", arch, "--stage1-stack-top",
+                                         "0x106000", expect=1)
+                self.assertIn("protected stack top", result.stderr)
+                payload = bytearray(0x82000)
+                self.payload.write_bytes(payload)
+                self.run_packer("--arch", arch)
+                payload[0x2000] = 1
+                self.payload.write_bytes(payload)
+                result = self.run_packer("--arch", arch, expect=1)
+                self.assertIn("zero-filled", result.stderr)
 
     def test_b95s_header_and_b95i_manifest_are_separate(self):
         self.run_packer()
@@ -96,7 +98,7 @@ class BiosImagePackerTests(unittest.TestCase):
         self.assertEqual(crc, zlib.crc32(stage1_bytes) & 0xFFFFFFFF)
         config = B95C.unpack_from(stage1_bytes, 64)
         self.assertEqual(config, (0x43353942, 2, 32, 0x100000,
-                                  0x100100, 0x106000, 0x100200, 3, 9))
+                                  0x100100, 0x182000, 0x100200, 3, 9))
         original_stage1 = self.stage1.read_bytes()
         self.assertEqual(stage1_bytes[:64], original_stage1[:64])
         self.assertEqual(stage1_bytes[64 + B95C.size:],
@@ -129,7 +131,7 @@ class BiosImagePackerTests(unittest.TestCase):
         self.assertEqual(fields[6], zlib.crc32(stage1_image) & 0xFFFFFFFF)
         self.assertEqual(B95C.unpack_from(stage1_image, 64),
                          (0x43353942, 2, 32, 0x100000,
-                          0x100100, 0x106000, 0x100200, 17, 11))
+                          0x100100, 0x182000, 0x100200, 17, 11))
         self.assertEqual(len(image) % CD_SECTOR_SIZE, 0)
         self.assertGreaterEqual(len(image), CD_LOAD_SECTORS * 512)
         signature, version, header_size, count, flags, image_entry = B95I.unpack_from(
@@ -145,9 +147,9 @@ class BiosImagePackerTests(unittest.TestCase):
         self.assertEqual(payload, self.payload.read_bytes())
 
     def test_rejects_nonzero_initial_stack(self):
-        for offset in (0x2000, 0x4000, 0x5fff):
+        for offset in (0x2000, 0x4000, 0x81fff):
             with self.subTest(offset=offset):
-                payload = bytearray(0x6000)
+                payload = bytearray(0x82000)
                 payload[offset] = 1
                 self.payload.write_bytes(payload)
                 result = self.run_packer(expect=1)
@@ -168,7 +170,7 @@ class BiosImagePackerTests(unittest.TestCase):
         image = self.output.read_bytes()
         lba, length, address, expected, flags = SEGMENT.unpack_from(
             image, 3 * 512 + B95I.size)
-        self.assertEqual((address, length, flags), (0x100000, 0x6000, 0))
+        self.assertEqual((address, length, flags), (0x100000, 0x82000, 0))
         payload = image[lba * 512:lba * 512 + length]
         self.assertEqual(expected, zlib.crc32(payload))
         binary = self.root / "payload.bin"
@@ -181,9 +183,9 @@ class BiosImagePackerTests(unittest.TestCase):
             + r"""
 int main(int argc, char **argv)
 {
-    uint8_t bytes[0x6000];
+    uint8_t bytes[0x82000];
     uint64_t base = (uintptr_t)bytes;
-    uint64_t bottom = base + 0x2000, top = base + 0x6000;
+    uint64_t bottom = base + 0x2000, top = base + 0x82000;
     uint32_t expected = EXPECTED;
     FILE *f;
     if (argc != 2 || !(f = fopen(argv[1], "rb"))) return 1;
@@ -193,8 +195,8 @@ int main(int argc, char **argv)
         return 3;
     /* Simulate return address, shadow space and C stack writes. */
     bytes[0x2000] = 0x55;
-    bytes[0x5fd8] = 0x42;
-    bytes[0x5fff] = 0xa5;
+    bytes[0x81fd8] = 0x42;
+    bytes[0x81fff] = 0xa5;
     if (Rc95LdrBiosStage1Crc32(bytes, sizeof(bytes), 0, 0) == expected)
         return 4;
     if (Rc95LdrBiosStage1Crc32(bytes, sizeof(bytes), bottom, top) != expected)
@@ -204,7 +206,7 @@ int main(int argc, char **argv)
         return 6;
     bytes[0x1fff] ^= 1;
     /* Also exercise an interior stack range: top is exclusive. */
-    bytes[0x5fd8] = bytes[0x5fff] = 0;
+    bytes[0x81fd8] = bytes[0x81fff] = 0;
     top = base + 0x4000;
     if (Rc95LdrBiosStage1Crc32(bytes, sizeof(bytes), bottom, top) != expected)
         return 7;
@@ -261,7 +263,7 @@ int main(int argc, char **argv)
         self.assertEqual(fields[6], zlib.crc32(stage1_image) & 0xFFFFFFFF)
         self.assertEqual(B95C.unpack_from(stage1_image, 64),
                          (0x43353942, 2, 32, 0x100000,
-                          0x100100, 0x106000, 0x100200, 66, 9))
+                          0x100100, 0x182000, 0x100200, 66, 9))
         self.assertEqual(stage1_image[:64], stage1[:64])
         self.assertEqual(stage1_image[64 + B95C.size:],
                          stage1[64 + B95C.size:])
