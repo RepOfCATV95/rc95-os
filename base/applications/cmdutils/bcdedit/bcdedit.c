@@ -15,23 +15,25 @@
 #include "bcdedit.h"
 #include "bcdlive.h"
 #include "rc95bcddevice.h"
+#include <reactos/rc95bcdcurrent.h>
 #include <string.h>
 
 VOID
 Usage(VOID)
 {
     wprintf(L"BCDEDIT - Boot Configuration Data store editor\n\n"
-            L"Usage: bcdedit [/system | /store <BCD-file>] /enum [all|{object-guid}]\n"
+            L"Usage: bcdedit [/system | /store <BCD-file>] /enum [all|{current}|{object-guid}]\n"
             L"       bcdedit [/system | /store <BCD-file>] /validate\n"
-            L"       bcdedit [/system | /store <BCD-file>] /set {guid|default} quietboot|sos yes|no\n"
-            L"       bcdedit [/system | /store <BCD-file>] /set {guid|default} loadoptions|description <text>\n"
+            L"       bcdedit [/system | /store <BCD-file>] /set {guid|default|current} quietboot|sos yes|no\n"
+            L"       bcdedit [/system | /store <BCD-file>] /set {guid|default|current} loadoptions|description <text>\n"
             L"       bcdedit /?\n\n"
             L"Without /store, BCDEDIT uses the mounted HKLM\\BCD00000000 system hive.\n"
             L"Without an operation, BCDEDIT enumerates the chosen store.\n"
             L"Run elevated for system-store access and edits.\n"
             L"Offline BIOS store: S:\\Boot\\BCD; UEFI store: S:\\EFI\\catv95\\Boot\\BCD.\n"
             L"BCD-Template files are not editable. Never use /store on a mounted hive.\n"
-            L"{bootmgr} and {default} are supported; use the explicit GUID for other objects.\n");
+            L"{current} selects the entry used for this boot (live system store only).\n"
+            L"{bootmgr}, {default} and explicit object GUIDs are also supported.\n");
 }
 
 BOOL
@@ -148,13 +150,28 @@ NormalizeObjectName(PCWSTR Input, char Output[39])
 }
 
 static BOOL
-ResolveObjectName(const RC95BCD_HIVE *Hive, PCWSTR Input, char Name[39])
+ResolveObjectName(const RC95BCD_HIVE *Hive, PCWSTR Input, char Name[39], BOOL Live)
 {
     RC95BCD_VALUE Value;
     RC95BCD_ELEMENT_VIEW View;
     uint32_t Manager;
     WCHAR Display[39];
 
+    if (!_wcsicmp(Input, L"{current}"))
+    {
+        if (!Live)
+        {
+            fwprintf(stderr, L"BCDEDIT: {current} is only defined for the live system store.\n");
+            return FALSE;
+        }
+        if (!ResolveCurrentBcdEntry(Hive, Name))
+        {
+            fwprintf(stderr, L"BCDEDIT: the running boot entry was not published or is absent from this store.\n"
+                     L"Boot with the updated RC95LDR and kernel, or use an explicit object GUID.\n");
+            return FALSE;
+        }
+        return TRUE;
+    }
     if (_wcsicmp(Input, L"{default}"))
         return NormalizeObjectName(Input, Name);
     if (Rc95BcdFindObject(Hive, RC95BCD_BOOTMGR_GUID, &Manager) != Rc95LdrSuccess ||
@@ -429,6 +446,18 @@ ParseSetting(PCWSTR Setting, PCWSTR Argument, uint32_t *Id,
         *Id = !_wcsicmp(Setting, L"description") ? 0x12000004u : RC95BCD_LIBRARY_LOAD_OPTIONS_STRING;
         if (wcslen(Argument) > 1023u)
             return FALSE;
+        if (*Id == RC95BCD_LIBRARY_LOAD_OPTIONS_STRING)
+        {
+            char Options[1024];
+            size_t I, Count = wcslen(Argument);
+            for (I = 0; I < Count; ++I)
+                Options[I] = Argument[I] <= 0x7f ? (char)Argument[I] : '?';
+            if (Rc95BcdCurrentScan(Options, Count, NULL) != 0)
+            {
+                fwprintf(stderr, L"BCDEDIT: RC95BCDENTRY is reserved loader metadata.\n");
+                return FALSE;
+            }
+        }
         *Data = (const BYTE *)Argument;
         *Length = (uint32_t)((wcslen(Argument) + 1u) * sizeof(WCHAR));
     }
@@ -655,7 +684,7 @@ wmain(int argc, WCHAR **argv)
         Status = Rc95BcdValidateHiveBins(Image, ImageSize);
     if (Status != Rc95LdrSuccess)
         fwprintf(stderr, L"BCDEDIT: invalid or unsupported BCD hive (status %u).\n", (unsigned)Status);
-    else if (ObjectArg && !ResolveObjectName(&Hive, ObjectArg, ObjectName))
+    else if (ObjectArg && !ResolveObjectName(&Hive, ObjectArg, ObjectName, LiveRoot != NULL))
         fwprintf(stderr, L"BCDEDIT: invalid or unresolved object: %s\n", ObjectArg);
     else if (Operation == 1)
         Success = ObjectArg ? EnumerateObject(&Hive, ObjectName, ObjectArg) : EnumerateAllObjects(&Hive);

@@ -5,6 +5,7 @@
 #include "rc95ldrwinload.h"
 #include "rc95bcdwalk.h"
 #include "rc95ldr_volumeprovider.h"
+#include <reactos/rc95bcdcurrent.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -216,7 +217,7 @@ typedef struct _RC95LDR_RC95_NATIVE_PROVIDER_RESULT {
     RC95LDR_PHYSMEM_OPS PhysicalMemory;
     RC95LDR_OS_PROFILE Profile;
     RC95LDR_NATIVE_LOADER_INPUT BaseInput;
-    char BcdLoadOptions[RC95LDR_MAX_BCD_STRING_CHARS + RC95LDR_MAX_KERNEL_SWITCH_CHARS + 1];
+    char BcdLoadOptions[RC95LDR_MAX_BCD_STRING_CHARS + RC95LDR_MAX_KERNEL_SWITCH_CHARS + RC95_BCD_CURRENT_EXTRA + 1];
     RC95LDR_LOADED_MODULE Modules[RC95LDR_MODULE_MAX];
     RC95LDR_PHYSMEM_ALLOCATION Allocations[RC95LDR_RC95_PROVIDER_ALLOCATION_MAX];
     RC95LDR_NATIVE_ALLOCATION NativeAllocations[RC95LDR_MEMORYMAP_MAX_RESERVATIONS];

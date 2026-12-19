@@ -15,6 +15,7 @@
 #include "bcdedit.h"
 #include "bcdlive.h"
 #include "bcdlive_policy.h"
+#include <reactos/rc95bcdcurrent.h>
 
 static LONG
 QueryRegistryString(HKEY Root, PCWSTR KeyName, PCWSTR ValueName,
@@ -66,6 +67,34 @@ OpenLiveStore(HKEY *Root, PWSTR Path, DWORD PathCapacity)
     if (!BcdIsCanonicalLivePath(Partition, Path))
         return ERROR_INVALID_DATA;
     return RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"BCD00000000", 0, KEY_READ, Root);
+}
+
+/* Unlike {default}, this identity comes from the boot that is running.
+ * The HARDWARE hive is rebuilt each boot, so a missing handoff never falls
+ * back to stale persistent configuration. */
+BOOL
+ResolveCurrentBcdEntry(const RC95BCD_HIVE *Hive, char Name[39])
+{
+    WCHAR WideGuid[39 + 1];
+    uint32_t Object;
+    RC95BCD_VALUE Value;
+    RC95BCD_ELEMENT_VIEW View;
+
+    if (QueryRegistryString(HKEY_LOCAL_MACHINE, RC95_BCD_CURRENT_REGISTRY_PATH,
+                            RC95_BCD_CURRENT_REGISTRY_VALUE,
+                            WideGuid, ARRAYSIZE(WideGuid)) != ERROR_SUCCESS ||
+        wcslen(WideGuid) != RC95_BCD_CURRENT_GUID_CHARS ||
+        !NormalizeObjectName(WideGuid, Name) ||
+        !Rc95BcdCurrentGuid(Name, RC95_BCD_CURRENT_GUID_CHARS, NULL) ||
+        Rc95BcdFindObject(Hive, Name, &Object) != Rc95LdrSuccess ||
+        Rc95BcdFindElement(Hive, Object, RC95BCD_OSLOADER_SYSTEM_ROOT, &Value) != Rc95LdrSuccess ||
+        Rc95BcdDecodeElement(RC95BCD_OSLOADER_SYSTEM_ROOT, &Value, &View) != Rc95LdrSuccess ||
+        View.Kind != Rc95BcdElementString || !View.StringCharacters ||
+        Rc95BcdFindElement(Hive, Object, RC95BCD_OSLOADER_OS_DEVICE, &Value) != Rc95LdrSuccess ||
+        Rc95BcdDecodeElement(RC95BCD_OSLOADER_OS_DEVICE, &Value, &View) != Rc95LdrSuccess ||
+        View.Kind != Rc95BcdElementDevice)
+        return FALSE;
+    return TRUE;
 }
 
 /* An explicit /store edit must never replace the registry manager's open

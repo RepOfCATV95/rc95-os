@@ -1034,6 +1034,32 @@ Rc95LdrPrepareRc95NativeInput(
         BaseInput.LoadOptions = Result->BcdLoadOptions;
     }
 
+    /* Preserve the selected BCD object identity independently of Default.
+       The private token is appended only to RC95's native handoff, never
+       to the stored load-options element. Direct/WIM fallback requests
+       without an actual BCD object do not advertise a current entry. */
+    if (BaseInput.LoadOptions) {
+        size_t Ch = 0;
+        while (Ch < RC95_BCD_CURRENT_OPTIONS_LIMIT && BaseInput.LoadOptions[Ch]) ++Ch;
+        if (Ch == RC95_BCD_CURRENT_OPTIONS_LIMIT ||
+            Rc95BcdCurrentScan(BaseInput.LoadOptions, Ch, NULL) != 0) {
+            Status = Rc95LdrCorruptData;
+            goto Failure;
+        }
+    }
+    if (Input->SelectedInstallation) {
+        const RC95BCD_GUID *Id = &Result->ActiveInstallation.BootEntryId;
+        char Guid[39];
+        if (Rc95BcdCurrentFormat(Id->Data1, Id->Data2, Id->Data3, Id->Data4, Guid)) {
+            if (!Rc95BcdCurrentAppend(BaseInput.LoadOptions, Result->BcdLoadOptions,
+                                      sizeof(Result->BcdLoadOptions), Guid)) {
+                Status = Rc95LdrCorruptData;
+                goto Failure;
+            }
+            BaseInput.LoadOptions = Result->BcdLoadOptions;
+        }
+    }
+
     Result->BaseInput = BaseInput;
     Request->BaseInput = &Result->BaseInput;
 

@@ -303,17 +303,24 @@ operations; other registry clients must not mutate the same store concurrently.
 It never replaces a mounted backing file. `/store` remains available for
 detached hive files, including in recovery environments. Supported edits
 are quietboot, sos, loadoptions and description; the explicit loader GUID
-or `{default}` is required for OS-loader options. `{current}` is not inferred
-from the default, as the default entry may differ from the running OS.
+or `{default}` may select OS-loader options. Live commands also support
+`{current}`: RC95LDR appends a private RC95BCDENTRY token containing the
+selected BCD object's GUID to the native kernel handoff. The kernel validates
+the unique token and publishes CurrentBcdEntry under HKLM\HARDWARE\RC95LDR.
+BCDEDIT resolves this identifier against the mounted store and validates that
+the object is an OS-loader entry. The volatile key is never reused from a
+previous boot; missing, ambiguous, nil or deleted identifiers fail closed.
+`{current}` is intentionally unavailable for detached /store files and is
+never substituted with Default.
 
 On an installed system from an elevated prompt:
 
 ```cmd
 bcdedit
 bcdedit /system /validate
-bcdedit /set {default} quietboot yes
-bcdedit /enum {default}
-bcdedit /set {default} quietboot no
+bcdedit /set {current} quietboot yes
+bcdedit /enum {current}
+bcdedit /set {current} quietboot no
 ```
 
 The change takes effect during the next boot. Test on both a BIOS MBR
