@@ -426,6 +426,12 @@ MiScanMemoryDescriptors(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         if (MiIsMemoryTypeInvisible(Descriptor->MemoryType))
             continue;
 
+        /* A zero-length descriptor must not underflow the highest PFN. */
+        if (!Descriptor->PageCount) continue;
+        if (Descriptor->PageCount - 1 > MAXULONG_PTR - Descriptor->BasePage)
+            KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A5,
+                         Descriptor->BasePage, Descriptor->PageCount, 0);
+
         /* Check if this isn't bad memory */
         if (Descriptor->MemoryType != LoaderBad)
         {
@@ -441,12 +447,9 @@ MiScanMemoryDescriptors(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         }
 
         /* Check if this is the new highest page */
-        PageFrameIndex = Descriptor->BasePage + Descriptor->PageCount;
+        PageFrameIndex = Descriptor->BasePage + Descriptor->PageCount - 1;
         if (PageFrameIndex > MmHighestPhysicalPage)
-        {
-            /* Update the highest page */
-            MmHighestPhysicalPage = PageFrameIndex - 1;
-        }
+            MmHighestPhysicalPage = PageFrameIndex;
 
         /* Check if this is free memory */
         if (MiIsMemoryTypeFree(Descriptor->MemoryType))

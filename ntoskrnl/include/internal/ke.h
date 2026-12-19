@@ -792,6 +792,7 @@ KiRc95HasHighHalfBlock(
 
 #ifdef _M_AMD64
 VOID NTAPI KiRc95BootTrace(const CHAR *Message);
+PVOID NTAPI KiRc95GetBootVgaAddress(VOID);
 VOID NTAPI KiRc95ReleaseBootVgaMapping(VOID);
 VOID NTAPI KiRc95ResumeBootTrace(VOID);
 VOID NTAPI KiRc95FinishBootTrace(VOID);

@@ -76,6 +76,14 @@ KiRc95BootTrace(const CHAR *Message)
         Screen[i] = 0x0F20;
 }
 
+CODE_SEG("INIT")
+PVOID NTAPI
+KiRc95GetBootVgaAddress(VOID)
+{
+    return KiRc95BootVgaMapped ?
+        (PVOID)(ULONG_PTR)RC95LDR_RC95_AMD64_BOOT_VGA_VIRTUAL : NULL;
+}
+
 /* Leave no debug MMIO mapping in the memory manager's permanent direct map.
  * The native bootstrap installs the recursive four-level PTE mapping. */
 CODE_SEG("INIT")
