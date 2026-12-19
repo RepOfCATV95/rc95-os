@@ -363,6 +363,33 @@ NoBackupAndChangedVolume(void)
     assert(V.Backup[0] == 0xA5);
 }
 
+
+static void
+StagedImage(void)
+{
+    FAKE_VOLUME V;
+    BOOTSECT_LAYOUT L;
+    BOOTSECT_IO Io = { &V, FakeRead, FakeWrite, FakeFlush };
+    uint8_t Image[512];
+    int Changed;
+
+    Fat16(&V);
+    assert(Layout(&V, FAT16_SECTORS, &L) == BootsectSuccess);
+    memcpy(Image, Rc95Fat16Image, sizeof(Image));
+    assert(BootsectUpdateWithImage(&Io, &L, V.Front, Image, 511, 0, &Changed) == BootsectInvalidImage);
+    Image[3] = 1;
+    assert(BootsectUpdateWithImage(&Io, &L, V.Front, Image, sizeof(Image), 0, &Changed) == BootsectInvalidImage);
+    Image[3] = 0;
+    Image[510] = 0;
+    assert(BootsectUpdateWithImage(&Io, &L, V.Front, Image, sizeof(Image), 0, &Changed) == BootsectInvalidImage);
+    assert(V.Reads == 0 && V.Writes == 0);
+    Image[510] = 0x55;
+    assert(BootsectUpdateWithImage(&Io, &L, V.Front, Image, sizeof(Image), 1, &Changed) == BootsectSuccess && Changed);
+    assert(V.Writes == 0);
+    assert(BootsectUpdateWithImage(&Io, &L, V.Front, Image, sizeof(Image), 0, &Changed) == BootsectSuccess && Changed);
+    assert(V.Writes == 1);
+}
+
 int main(void)
 {
     Validation();
@@ -371,6 +398,7 @@ int main(void)
     Install(Ntfs, NTFS_SECTORS, Rc95NtfsImage, 3);
     Rollback();
     NoBackupAndChangedVolume();
+    StagedImage();
     puts("bootsect: all host regression tests passed");
     return 0;
 }

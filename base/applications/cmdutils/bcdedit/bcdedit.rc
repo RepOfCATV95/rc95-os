@@ -7,5 +7,5 @@
 
  #define REACTOS_STR_FILE_DESCRIPTION   "Republic of CATV 95 BCD Editor"
  #define REACTOS_STR_INTERNAL_NAME      "bcdboot"
- #define REACTOS_STR_ORIGINAL_FILENAME  "bcdboot.exe"
+ #define REACTOS_STR_ORIGINAL_FILENAME  "bcdedit.exe"
  #include <reactos/version.rc>

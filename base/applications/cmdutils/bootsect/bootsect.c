@@ -9,6 +9,7 @@
 #include <winioctl.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <strsafe.h>
 
 #include "bootsect_core.h"
 
@@ -28,13 +29,15 @@ static void
 Usage(void)
 {
     wprintf(L"RC95-OS Bootsect - native RC95LDR BIOS volume boot code\n"
-            L"Usage: bootsect [/rc95ldr] [/check] <drive:>\n"
+            L"Usage: bootsect [/rc95ldr] [/check] [/source <WINNT-directory>] <drive:>\n"
             L"       bootsect /?\n\n"
             L"  /rc95ldr  Install boot code that loads \\RC95LDR.SYS (default).\n"
-            L"  /check    Inspect the volume without writing; report pending changes.\n\n"
+            L"  /check    Inspect the volume without writing; report pending changes.\n"
+            L"  /source   Read the matching staged Boot\\PCAT image rather than embedded code.\n\n"
             L"Supported volumes: FAT16, FAT32 and NTFS with 512-byte logical sectors.\n"
             L"The volume must be lockable to update it. Administrator access is required.\n"
-            L"Bootsect does not install RC95LDR.SYS, change the MBR or edit BCD.\n");
+            L"Use BCDBOOT <WINNT-directory> /s <drive:> /f BIOS for RC95LDR.SYS and Boot\\BCD.\n"
+            L"Bootsect does not change the MBR or edit BCD.\n");
 }
 
 static void
@@ -200,6 +203,9 @@ ReportResult(BOOTSECT_RESULT Result, DWORD Error)
         case BootsectUnsupportedLayout:
             Message = L"The volume layout is incompatible with the native BIOS boot code.";
             break;
+        case BootsectInvalidImage:
+            Message = L"The staged PCAT boot image is missing or has an invalid VBR layout.";
+            break;
         case BootsectReadFailed:
             Message = L"Unable to capture the existing boot sectors; nothing was written.";
             break;
@@ -223,12 +229,37 @@ ReportResult(BOOTSECT_RESULT Result, DWORD Error)
         ReportError(L"Raw volume I/O", Error);
 }
 
+/* Read staged images before locking the destination; the source installation
+ * can be on that very volume. Only the selected filesystem image is required. */
+static unsigned
+ReadPcatImage(PCWSTR Source, PCWSTR Name, BYTE *Buffer, DWORD Expected)
+{
+    WCHAR Path[MAX_PATH * 4];
+    HANDLE File;
+    LARGE_INTEGER Size;
+    DWORD Read = 0;
+    if (FAILED(StringCchPrintfW(Path, ARRAYSIZE(Path), L"%s\\Boot\\PCAT\\%s", Source, Name)))
+        return 0;
+    File = CreateFileW(Path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (File == INVALID_HANDLE_VALUE)
+        return 0;
+    if (!GetFileSizeEx(File, &Size) || Size.QuadPart != Expected ||
+        !ReadFile(File, Buffer, Expected, &Read, NULL) || Read != Expected)
+        Read = 0;
+    CloseHandle(File);
+    return Read;
+}
+
 int wmain(int argc, WCHAR **argv)
 {
     WCHAR Root[] = L"X:\\";
     WCHAR Device[] = L"\\\\.\\X:";
     WCHAR FileSystem[32];
     WCHAR Drive = 0;
+    PCWSTR Source = NULL;
+    BYTE Fat16[512], Fat32[512], Ntfs[4096];
+    unsigned Fat16Size = 0, Fat32Size = 0, NtfsSize = 0;
     int CheckOnly = 0, NativeOption = 0, Changed, Index, ExitCode = 1;
     BOOL Locked = FALSE;
     unsigned BytesPerSector;
@@ -254,6 +285,8 @@ int wmain(int argc, WCHAR **argv)
             NativeOption = 1;
         else if (!_wcsicmp(Arg, L"/check") && !CheckOnly)
             CheckOnly = 1;
+        else if (!_wcsicmp(Arg, L"/source") && !Source && Index + 1 < argc)
+            Source = argv[++Index];
         else if (!Drive && wcslen(Arg) == 2 && Arg[1] == L':' &&
                  ((Arg[0] >= L'A' && Arg[0] <= L'Z') ||
                   (Arg[0] >= L'a' && Arg[0] <= L'z')))
@@ -292,6 +325,13 @@ int wmain(int argc, WCHAR **argv)
     {
         ReportResult(BootsectUnsupportedFilesystem, 0);
         return 1;
+    }
+
+    if (Source)
+    {
+        Fat16Size = ReadPcatImage(Source, L"fat16_mbr.bin", Fat16, sizeof(Fat16));
+        Fat32Size = ReadPcatImage(Source, L"fat_mbr.bin", Fat32, sizeof(Fat32));
+        NtfsSize = ReadPcatImage(Source, L"ntfs_mbr.bin", Ntfs, sizeof(Ntfs));
     }
 
     ZeroMemory(&Volume, sizeof(Volume));
@@ -388,7 +428,17 @@ int wmain(int argc, WCHAR **argv)
     Io.Read = ReadSectors;
     Io.Write = WriteSectors;
     Io.Flush = FlushVolume;
-    Result = BootsectUpdate(&Io, &Layout, Primary, CheckOnly, &Changed);
+    if (Source)
+    {
+        const BYTE *Image = Layout.FileSystem == BootsectFat16 ? Fat16 :
+                            Layout.FileSystem == BootsectFat32 ? Fat32 : Ntfs;
+        unsigned ImageSize = Layout.FileSystem == BootsectFat16 ? Fat16Size :
+                             Layout.FileSystem == BootsectFat32 ? Fat32Size : NtfsSize;
+        Result = BootsectUpdateWithImage(&Io, &Layout, Primary, Image, ImageSize,
+                                         CheckOnly, &Changed);
+    }
+    else
+        Result = BootsectUpdate(&Io, &Layout, Primary, CheckOnly, &Changed);
     if (Result != BootsectSuccess)
     {
         ReportResult(Result, Volume.FirstError);
@@ -403,7 +453,7 @@ int wmain(int argc, WCHAR **argv)
         wprintf(L"The native RC95LDR boot code would be updated. Nothing was written.\n");
     else
         wprintf(L"The native RC95LDR volume boot code was installed and verified.\n"
-                L"BIOS boot also requires \\RC95LDR.SYS and a valid boot configuration.\n");
+                L"BIOS boot also requires \\RC95LDR.SYS and \\Boot\\BCD (use BCDBOOT /f BIOS).\n");
 
     ExitCode = 0;
 

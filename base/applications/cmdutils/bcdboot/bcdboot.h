@@ -68,7 +68,7 @@ BOOL
 CreateWindowsLoaderObject(PCWSTR StorePath,
                           const DESTINATION_PARTITION *Partition,
                           PCWSTR SystemRoot,
-                          BOOT_MODE Mode, BOOL Verbose);
+                          BOOT_MODE Mode, BOOL Verbose, BOOL PreserveSettings);
 
 BOOL
 CopyBcdTemplate(PCWSTR WindowsDirectory,

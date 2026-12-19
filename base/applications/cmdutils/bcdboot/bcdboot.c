@@ -40,6 +40,8 @@ ResolveDestinationPartition(PCWSTR PartDest,
     PDRIVE_LAYOUT_INFORMATION_EX Layout =
         (PDRIVE_LAYOUT_INFORMATION_EX)LayoutBuffer;
     DWORD BytesReturned, Index;
+    STORAGE_DEVICE_NUMBER DeviceNumber;
+    PARTITION_INFORMATION_EX VolumePartition;
     BOOL Found = FALSE;
     DWORD Error = ERROR_SUCCESS;
     GUID ZeroGuid;
@@ -80,37 +82,66 @@ ResolveDestinationPartition(PCWSTR PartDest,
                             _countof(VolumeMountPoint)))
         return FALSE;
 
-    if (!GetVolumeNameForVolumeMountPointW(VolumeMountPoint, VolumeName,
-                                           _countof(VolumeName)))
-        return FALSE;
-
-    /* Open the volume device, not the root directory of the volume. */
-    if (VolumeName[wcslen(VolumeName) - 1] == L'\\')
-        VolumeName[wcslen(VolumeName) - 1] = UNICODE_NULL;
-    VolumeHandle = CreateFileW(VolumeName, 0,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+    if (wcslen(VolumeMountPoint) == 3 && VolumeMountPoint[1] == L':')
+    {
+        if (FAILED(StringCchPrintfW(VolumeName, _countof(VolumeName),
+                                    L"\\\\.\\%c:", VolumeMountPoint[0])))
+            return FALSE;
+    }
+    else
+    {
+        if (!GetVolumeNameForVolumeMountPointW(VolumeMountPoint, VolumeName,
+                                               _countof(VolumeName)))
+            return FALSE;
+        if (VolumeName[wcslen(VolumeName) - 1] == L'\\')
+            VolumeName[wcslen(VolumeName) - 1] = UNICODE_NULL;
+    }
+    VolumeHandle = CreateFileW(VolumeName, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                NULL, OPEN_EXISTING, 0, NULL);
     if (VolumeHandle == INVALID_HANDLE_VALUE)
         return FALSE;
 
-    if (!DeviceIoControl(VolumeHandle, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                         NULL, 0, Extents, sizeof(ExtentsBuffer),
-                         &BytesReturned, NULL))
+    if (!DeviceIoControl(VolumeHandle, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                         NULL, 0, &DeviceNumber, sizeof(DeviceNumber), &BytesReturned, NULL) ||
+        BytesReturned < sizeof(DeviceNumber) ||
+        DeviceNumber.DeviceType != FILE_DEVICE_DISK ||
+        DeviceNumber.PartitionNumber == 0 || DeviceNumber.PartitionNumber == MAXDWORD ||
+        !DeviceIoControl(VolumeHandle, IOCTL_DISK_GET_PARTITION_INFO_EX,
+                         NULL, 0, &VolumePartition, sizeof(VolumePartition), &BytesReturned, NULL) ||
+        BytesReturned < sizeof(VolumePartition) ||
+        VolumePartition.PartitionNumber != DeviceNumber.PartitionNumber ||
+        VolumePartition.StartingOffset.QuadPart <= 0 ||
+        VolumePartition.PartitionLength.QuadPart <= 0)
     {
-        Error = GetLastError();
+        Error = ERROR_INVALID_DATA;
         goto Cleanup;
     }
 
-    if (BytesReturned < FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) + sizeof(DISK_EXTENT) ||
-        Extents->NumberOfDiskExtents != 1)
+    /* Native partmgr may not implement the volume-manager extent IOCTL. */
+    if (DeviceIoControl(VolumeHandle, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                        NULL, 0, Extents, sizeof(ExtentsBuffer), &BytesReturned, NULL))
     {
-        Error = ERROR_NOT_SUPPORTED;
-        goto Cleanup;
+        if (BytesReturned < FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) + sizeof(DISK_EXTENT) ||
+            Extents->NumberOfDiskExtents != 1 ||
+            Extents->Extents[0].DiskNumber != DeviceNumber.DeviceNumber ||
+            Extents->Extents[0].StartingOffset.QuadPart != VolumePartition.StartingOffset.QuadPart ||
+            Extents->Extents[0].ExtentLength.QuadPart != VolumePartition.PartitionLength.QuadPart)
+        {
+            Error = ERROR_NOT_SUPPORTED;
+            goto Cleanup;
+        }
+    }
+    else
+    {
+        Error = GetLastError();
+        if (Error != ERROR_INVALID_FUNCTION && Error != ERROR_NOT_SUPPORTED &&
+            Error != ERROR_CALL_NOT_IMPLEMENTED && Error != ERROR_INVALID_PARAMETER)
+            goto Cleanup;
+        Error = ERROR_SUCCESS;
     }
 
     if (FAILED(StringCchPrintfW(DiskPath, _countof(DiskPath),
-                                L"\\\\.\\PhysicalDrive%lu",
-                                Extents->Extents[0].DiskNumber)))
+                                L"\\\\.\\PhysicalDrive%lu", DeviceNumber.DeviceNumber)))
     {
         Error = ERROR_INVALID_NAME;
         goto Cleanup;
@@ -151,14 +182,21 @@ ResolveDestinationPartition(PCWSTR PartDest,
     {
         const PARTITION_INFORMATION_EX *Entry = &Layout->PartitionEntry[Index];
 
-        if (Entry->PartitionNumber != 0 &&
-            Entry->StartingOffset.QuadPart ==
-                Extents->Extents[0].StartingOffset.QuadPart &&
-            Entry->PartitionLength.QuadPart ==
-                Extents->Extents[0].ExtentLength.QuadPart)
+        if (Entry->PartitionNumber == DeviceNumber.PartitionNumber &&
+            Entry->PartitionStyle == VolumePartition.PartitionStyle &&
+            Entry->PartitionStyle == Layout->PartitionStyle &&
+            Entry->StartingOffset.QuadPart == VolumePartition.StartingOffset.QuadPart &&
+            Entry->PartitionLength.QuadPart == VolumePartition.PartitionLength.QuadPart &&
+            (Entry->PartitionStyle != PARTITION_STYLE_GPT ||
+             IsEqualGUID(&Entry->Gpt.PartitionId, &VolumePartition.Gpt.PartitionId)))
         {
+            if (Found)
+            {
+                Error = ERROR_INVALID_DATA;
+                goto Cleanup;
+            }
             ZeroMemory(aPart, sizeof(*aPart));
-            aPart->DiskNumber = Extents->Extents[0].DiskNumber;
+            aPart->DiskNumber = DeviceNumber.DeviceNumber;
             aPart->PartitionNumber = Entry->PartitionNumber;
             aPart->StartingOffset = Entry->StartingOffset;
             aPart->PartitionStyle = Entry->PartitionStyle;
@@ -190,7 +228,6 @@ ResolveDestinationPartition(PCWSTR PartDest,
             }
 
             Found = TRUE;
-            break;
         }
     }
 
@@ -202,7 +239,7 @@ Cleanup:
         CloseHandle(DiskHandle);
     CloseHandle(VolumeHandle);
 
-    if (!Found)
+    if (!Found || Error != ERROR_SUCCESS)
     {
         SetLastError(Error != ERROR_SUCCESS ? Error : ERROR_NOT_FOUND);
         return FALSE;
@@ -216,12 +253,12 @@ Usage(VOID)
 {
     wprintf(L"BCDBOOT - Boot environment deployment tool\n\n"
             L"Usage: bcdboot <Windows-directory> /s <system-volume> [/f BIOS|UEFI|ALL] [/v]\n\n"
-            L"  <Windows-directory>  Windows installation root (for example C:\\Windows)\n"
+            L"  <Windows-directory>  Installed system root (for example C:\\WINNT)\n"
             L"  /s <volume>          Destination system volume (for example S:)\n"
-            L"  /f <firmware>        BIOS, UEFI, or ALL (default: ALL)\n"
+            L"  /f <firmware>        BIOS, UEFI, or ALL (default: GPT=UEFI, MBR=BIOS)\n"
             L"  /v                   Display copied files and resolved partition identity\n"
             L"  /?                   Display this help\n\n"
-            L"The command copies the boot manager and BCD template. It does not format\n"
+            L"The command deploys the staged Boot\\PCAT or Boot\\EFI files and a BCD store. It does not format\n"
             L"the destination, write a partition boot sector, or modify firmware NVRAM.\n");
 }
 
@@ -278,7 +315,7 @@ CopyBootFile(PCWSTR SourceRoot, PCWSTR SourceRelative,
 
     wcscpy(Directory, Destination);
     Slash = wcsrchr(Directory, L'\\');
-    if (Slash)
+    if (Slash && Slash > Directory + 2)
     {
         *Slash = UNICODE_NULL;
         if (!EnsureDirectory(Directory))
@@ -331,7 +368,7 @@ ValidateBcdStore(PCWSTR Path, BOOL Verbose, BOOL RequireWindowsLoader)
 
     if (!GetFileSizeEx(File, &FileSize) ||
         FileSize.QuadPart < RC95BCD_HIVE_HEADER_SIZE ||
-        (ULONGLONG)FileSize.QuadPart > MAXDWORD)
+        (ULONGLONG)FileSize.QuadPart > 16u * 1024u * 1024u)
     {
         wprintf(L"BCDBOOT: invalid BCD store size for %s\n", Path);
         goto Cleanup;
@@ -514,7 +551,7 @@ BOOL
 CreateWindowsLoaderObject(PCWSTR StorePath,
                           const DESTINATION_PARTITION *Partition,
                           PCWSTR SystemRoot,
-                          BOOT_MODE Mode, BOOL Verbose)
+                          BOOT_MODE Mode, BOOL Verbose, BOOL PreserveSettings)
 {
     static const char LoaderGuid[] = "{7619dcc9-fafe-11d9-b411-000476eba25f}";
     static const GUID LoaderId = {0x7619dcc9,0xfafe,0x11d9,{0xb4,0x11,0x00,0x04,0x76,0xeb,0xa2,0x5f}};
@@ -572,11 +609,12 @@ CreateWindowsLoaderObject(PCWSTR StorePath,
         !SET_ELEMENT(0x21000001u, Device, DeviceLength) ||
         !SET_ELEMENT(0x12000002u, LoaderPath, (wcslen(LoaderPath) + 1u) * sizeof(WCHAR)) ||
         !SET_ELEMENT(0x22000002u, SystemRoot, (wcslen(SystemRoot) + 1u) * sizeof(WCHAR)) ||
-        !SET_ELEMENT(0x12000030u, Options, sizeof(Options)) ||
-        !SET_ELEMENT(0x12000004u, Name, sizeof(Name)) ||
         !SET_ELEMENT(0x26000022u, &WinPe, sizeof(WinPe)) ||
-        Rc95BcdSetBootManagerSelection(Image, Size, Scratch, ScratchSize,
-                                      Manager, (const uint8_t *)&LoaderId) != Rc95LdrSuccess ||
+        (!PreserveSettings &&
+         (!SET_ELEMENT(0x12000030u, Options, sizeof(Options)) ||
+          !SET_ELEMENT(0x12000004u, Name, sizeof(Name)) ||
+          Rc95BcdSetBootManagerSelection(Image, Size, Scratch, ScratchSize,
+                                        Manager, (const uint8_t *)&LoaderId) != Rc95LdrSuccess)) ||
         Rc95BcdValidateHiveBins(Image, Size) != Rc95LdrSuccess)
         goto Cleanup;
 #undef SET_ELEMENT
@@ -589,7 +627,7 @@ CreateWindowsLoaderObject(PCWSTR StorePath,
         goto Cleanup;
     Success = TRUE;
     if (Verbose)
-        wprintf(L"  Personalized BCD template for %s\\n", SystemRoot);
+        wprintf(L"  Personalized BCD template for %s\n", SystemRoot);
 
 Cleanup:
     if (File != INVALID_HANDLE_VALUE)
@@ -612,6 +650,8 @@ CopyBcdTemplate(PCWSTR WindowsDirectory,
     WCHAR Directory[MAX_PATH * 4], Temp[MAX_PATH];
     WCHAR *Slash;
     BOOL Success = FALSE;
+    PCWSTR Seed;
+    DWORD Attributes;
 
     if (!JoinPath(Source, _countof(Source), WindowsDirectory, SourceRelative) ||
         !JoinPath(Destination, _countof(Destination), SystemVolume, DestinationRelative) ||
@@ -626,17 +666,29 @@ CopyBcdTemplate(PCWSTR WindowsDirectory,
         !GetTempFileNameW(Directory, L"BCD", 0, Temp))
         return FALSE;
 
+    /* Preserve other objects in a valid existing CATV store. Never replace
+       an unreadable or unrecognized existing store with the template. */
+    Attributes = GetFileAttributesW(Destination);
+    Seed = Source;
+    if (Attributes != INVALID_FILE_ATTRIBUTES)
+        Seed = Destination;
+    else if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+    {
+        DeleteFileW(Temp);
+        return FALSE;
+    }
+
     /* Do not publish an unpersonalized seed or replace a store on failure. */
-    if (CopyFileW(Source, Temp, FALSE) &&
+    if (CopyFileW(Seed, Temp, FALSE) &&
         SetFileAttributesW(Temp, FILE_ATTRIBUTE_NORMAL) &&
         ValidateBcdStore(Temp, Verbose, FALSE) &&
-        CreateWindowsLoaderObject(Temp, Partition, SystemRoot, Mode, Verbose) &&
+        CreateWindowsLoaderObject(Temp, Partition, SystemRoot, Mode, Verbose, Seed == Destination) &&
         ValidateBcdStore(Temp, Verbose, TRUE) &&
         MoveFileExW(Temp, Destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         Success = TRUE;
     if (!Success)
     {
-        wprintf(L"BCDBOOT: failed to deploy BCD template to %s (error %lu)\\n",
+        wprintf(L"BCDBOOT: failed to deploy BCD template to %s (error %lu)\n",
                 Destination, GetLastError());
         DeleteFileW(Temp);
     }
@@ -649,6 +701,7 @@ wmain(int argc, WCHAR **argv)
     WCHAR WindowsDirectory[MAX_PATH * 4] = L"";
     WCHAR SystemVolume[MAX_PATH * 4] = L"";
     BOOT_MODE Mode = BootModeAll;
+    BOOL ModeSpecified = FALSE;
     BOOL Verbose = FALSE;
     int i;
     BOOL Success = TRUE;
@@ -680,6 +733,7 @@ wmain(int argc, WCHAR **argv)
         else if (_wcsicmp(argv[i], L"/f") == 0 && i + 1 < argc)
         {
             PCWSTR Value = argv[++i];
+            ModeSpecified = TRUE;
             if (_wcsicmp(Value, L"BIOS") == 0)
                 Mode = BootModeBios;
             else if (_wcsicmp(Value, L"UEFI") == 0)
@@ -702,18 +756,31 @@ wmain(int argc, WCHAR **argv)
         }
     }
 
-    if (!SystemVolume[0])
+    if ((wcslen(SystemVolume) != 2 && wcslen(SystemVolume) != 3) ||
+        !((SystemVolume[0] >= L'A' && SystemVolume[0] <= L'Z') ||
+          (SystemVolume[0] >= L'a' && SystemVolume[0] <= L'z')) ||
+        SystemVolume[1] != L':' ||
+        (SystemVolume[2] && SystemVolume[2] != L'\\'))
     {
         fwprintf(stderr, L"BCDBOOT: /s <system-volume> is required.\n");
         return 1;
     }
 
+    SystemVolume[2] = L'\\';
+    SystemVolume[3] = UNICODE_NULL;
+    if (GetDriveTypeW(SystemVolume) != DRIVE_FIXED &&
+        GetDriveTypeW(SystemVolume) != DRIVE_REMOVABLE)
+        return 1;
+
     if (!ResolveDestinationPartition(SystemVolume, &DestinationPartition))
     {
-        fwprintf(stderr, L"BCDBOOT: cannot resolve %s to one MBR/GPT partition (error %lu).\\n",
+        fwprintf(stderr, L"BCDBOOT: cannot resolve %s to one MBR/GPT partition (error %lu).\n",
                  SystemVolume, GetLastError());
         return 1;
     }
+
+    if (!ModeSpecified)
+        Mode = DestinationPartition.PartitionStyle == PARTITION_STYLE_GPT ? BootModeUefi : BootModeBios;
 
     /* /s selects where the boot files go, not which partition contains the OS. */
     FullLength = GetFullPathNameW(WindowsDirectory, _countof(FullWindowsDirectory),
@@ -722,13 +789,13 @@ wmain(int argc, WCHAR **argv)
         !GetVolumePathNameW(FullWindowsDirectory, VolumeRoot, _countof(VolumeRoot)) ||
         !ResolveDestinationPartition(FullWindowsDirectory, &OsPartition))
     {
-        fwprintf(stderr, L"BCDBOOT: cannot resolve the installed OS partition.\\n");
+        fwprintf(stderr, L"BCDBOOT: cannot resolve the installed OS partition.\n");
         return 1;
     }
     RootLength = wcslen(VolumeRoot);
     if (!RootLength || _wcsnicmp(FullWindowsDirectory, VolumeRoot, RootLength) ||
         !FullWindowsDirectory[RootLength] ||
-        FAILED(StringCchPrintfW(SystemRoot, _countof(SystemRoot), L"\\\\%s",
+        FAILED(StringCchPrintfW(SystemRoot, _countof(SystemRoot), L"\\%s",
                                 FullWindowsDirectory + RootLength)))
         return 1;
     while (wcslen(SystemRoot) > 1 && SystemRoot[wcslen(SystemRoot) - 1] == L'\\')
@@ -741,33 +808,116 @@ wmain(int argc, WCHAR **argv)
                 DestinationPartition.PartitionNumber,
                 (unsigned __int64)DestinationPartition.StartingOffset.QuadPart);
         if (DestinationPartition.PartitionStyle == PARTITION_STYLE_MBR)
-            wprintf(L"MBR signature %08lx\\n", DestinationPartition.MbrSignature);
+            wprintf(L"MBR signature %08lx\n", DestinationPartition.MbrSignature);
         else
-            wprintf(L"GPT disk/partition GUID identity resolved\\n");
+            wprintf(L"GPT disk/partition GUID identity resolved\n");
+    }
+
+    /* The WIM stages firmware-specific binaries and templates under WINNT\Boot.
+       Validate all selected source files before copying either firmware family. */
+    {
+        static const PCWSTR BiosFiles[] = {
+            L"Boot\\PCAT\\rc95ldr.sys", L"Boot\\PCAT\\winload.exe",
+            L"Boot\\PCAT\\BCD-Template"
+        };
+        static const PCWSTR EfiFiles[] = {
+            L"Boot\\EFI\\rc95ldr.efi", L"Boot\\EFI\\bootmgfw.efi",
+            L"Boot\\EFI\\winload.efi", L"Boot\\EFI\\BCD-Template"
+        };
+        WCHAR Path[MAX_PATH * 4], Fs[32];
+        unsigned j, Group;
+        for (Group = 0; Group < 2; ++Group)
+        {
+            const PCWSTR *Files = Group ? EfiFiles : BiosFiles;
+            unsigned Count = Group ? _countof(EfiFiles) : _countof(BiosFiles);
+            if ((Group && Mode == BootModeBios) || (!Group && Mode == BootModeUefi))
+                continue;
+            if (Group && (!GetVolumeInformationW(SystemVolume, NULL, 0, NULL, NULL,
+                                                  NULL, Fs, _countof(Fs)) ||
+                          (_wcsicmp(Fs, L"FAT") && _wcsicmp(Fs, L"FAT32"))))
+            {
+                fwprintf(stderr, L"BCDBOOT: UEFI requires a FAT system volume.\n");
+                return 1;
+            }
+            for (j = 0; j < Count; ++j)
+            {
+                DWORD Attributes;
+                if (!JoinPath(Path, _countof(Path), FullWindowsDirectory, Files[j]))
+                    return 1;
+                Attributes = GetFileAttributesW(Path);
+                if (Attributes == INVALID_FILE_ATTRIBUTES || (Attributes & FILE_ATTRIBUTE_DIRECTORY))
+                {
+                    fwprintf(stderr, L"BCDBOOT: missing staged boot file %s\n", Path);
+                    return 1;
+                }
+                if (j == Count - 1 && !ValidateBcdStore(Path, Verbose, FALSE))
+                    return 1;
+            }
+        }
     }
 
     if (Mode == BootModeBios || Mode == BootModeAll)
     {
-        if (!CopyBootFile(WindowsDirectory, L"System32\\rc95ldr.sys",
+        if (!CopyBootFile(FullWindowsDirectory, L"Boot\\PCAT\\winload.exe",
+                          FullWindowsDirectory, L"System32\\winload.exe", Verbose) ||
+            !CopyBootFile(FullWindowsDirectory, L"Boot\\PCAT\\rc95ldr.sys",
                           SystemVolume, L"rc95ldr.sys", Verbose) ||
-            !CopyBcdTemplate(WindowsDirectory, L"System32\\Config\\BCD-Template",
+            !CopyBcdTemplate(FullWindowsDirectory, L"Boot\\PCAT\\BCD-Template",
                              SystemVolume, L"Boot\\BCD", &OsPartition, SystemRoot, BootModeBios, Verbose))
             Success = FALSE;
     }
 
-    if (Mode == BootModeUefi || Mode == BootModeAll)
+    if (Success && (Mode == BootModeUefi || Mode == BootModeAll))
     {
-        if (!CopyBootFile(WindowsDirectory, L"System32\\rc95ldr.efi",
-                          SystemVolume, L"EFI\\Microsoft\\Boot\\bootmgfw.efi", Verbose) ||
-            !CopyBootFile(WindowsDirectory, L"System32\\rc95ldr.efi",
+        static const PCWSTR OptionalEfi[] = { L"veneer.efi", L"mkbtrfs.efi" };
+        WCHAR Source[128], Destination[128], Path[MAX_PATH * 4];
+        unsigned j;
+        if (!CopyBootFile(FullWindowsDirectory, L"Boot\\EFI\\winload.efi",
+                          FullWindowsDirectory, L"System32\\winload.efi", Verbose) ||
+            !CopyBootFile(FullWindowsDirectory, L"Boot\\EFI\\bootmgfw.efi",
                           SystemVolume, L"EFI\\catv95\\Boot\\bootmgfw.efi", Verbose) ||
-            !CopyBcdTemplate(WindowsDirectory, L"System32\\Config\\BCD-Template",
-                             SystemVolume, L"EFI\\catv95\\Boot\\BCD",
-                             &OsPartition, SystemRoot, BootModeUefi, Verbose) ||
-            !CopyBcdTemplate(WindowsDirectory, L"System32\\Config\\BCD-Template",
-                             SystemVolume, L"EFI\\Microsoft\\Boot\\BCD",
-                             &OsPartition, SystemRoot, BootModeUefi, Verbose))
+            !CopyBootFile(FullWindowsDirectory, L"Boot\\EFI\\rc95ldr.efi",
+                          SystemVolume, L"EFI\\catv95\\Boot\\rc95ldr.efi", Verbose) ||
+            !CopyBootFile(FullWindowsDirectory, L"Boot\\EFI\\rc95ldr.efi",
+                          SystemVolume, L"EFI\\rc95ldr\\rc95ldr.efi", Verbose) ||
+            !CopyBootFile(FullWindowsDirectory, L"Boot\\EFI\\winload.efi",
+                          SystemVolume, L"EFI\\rc95ldr\\winload.efi", Verbose))
             Success = FALSE;
+#if defined(_M_AMD64) || defined(_M_IX86)
+        /* Do not overwrite an existing removable-media boot manager. */
+        if (Success)
+        {
+#ifdef _M_AMD64
+            PCWSTR Fallback = L"EFI\\Boot\\bootx64.efi";
+#else
+            PCWSTR Fallback = L"EFI\\Boot\\bootia32.efi";
+#endif
+            if (!JoinPath(Path, _countof(Path), SystemVolume, Fallback))
+                Success = FALSE;
+            else if (GetFileAttributesW(Path) == INVALID_FILE_ATTRIBUTES)
+            {
+                DWORD Error = GetLastError();
+                if (Error == ERROR_FILE_NOT_FOUND || Error == ERROR_PATH_NOT_FOUND)
+                    Success = CopyBootFile(FullWindowsDirectory, L"Boot\\EFI\\rc95ldr.efi",
+                                           SystemVolume, Fallback, Verbose);
+                else
+                    Success = FALSE;
+            }
+        }
+#endif
+        for (j = 0; Success && j < _countof(OptionalEfi); ++j)
+        {
+            if (FAILED(StringCchPrintfW(Source, _countof(Source), L"Boot\\EFI\\%s", OptionalEfi[j])) ||
+                FAILED(StringCchPrintfW(Destination, _countof(Destination), L"EFI\\rc95ldr\\%s", OptionalEfi[j])) ||
+                !JoinPath(Path, _countof(Path), FullWindowsDirectory, Source))
+                Success = FALSE;
+            else if (GetFileAttributesW(Path) != INVALID_FILE_ATTRIBUTES)
+                Success = CopyBootFile(FullWindowsDirectory, Source, SystemVolume, Destination, Verbose);
+        }
+        if (Success)
+            Success = CopyBcdTemplate(FullWindowsDirectory, L"Boot\\EFI\\BCD-Template",
+                                      SystemVolume, L"EFI\\catv95\\Boot\\BCD",
+                                      &OsPartition, SystemRoot, BootModeUefi, Verbose);
     }
 
     if (!Success)

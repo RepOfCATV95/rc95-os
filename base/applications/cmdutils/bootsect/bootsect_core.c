@@ -219,17 +219,18 @@ VerifyRange(const BOOTSECT_IO *Io, const BOOTSECT_RANGE *Range,
 }
 
 BOOTSECT_RESULT
-BootsectUpdate(
+BootsectUpdateWithImage(
     const BOOTSECT_IO *Io,
     const BOOTSECT_LAYOUT *Layout,
     const uint8_t *Primary,
+    const uint8_t *Image,
+    unsigned ImageBytes,
     int CheckOnly,
     int *Changed)
 {
     uint8_t Before[BOOTSECT_MAX_SECTORS * BOOTSECT_SECTOR_SIZE];
     uint8_t After[sizeof(Before)], Scratch[sizeof(Before)];
     uint8_t BackupBefore[BOOTSECT_SECTOR_SIZE];
-    const uint8_t *Image;
     unsigned Length, Count = 0, Index;
     BOOTSECT_RANGE Ranges[3];
     int Restored = 1;
@@ -237,13 +238,27 @@ BootsectUpdate(
     *Changed = 0;
     switch (Layout->FileSystem)
     {
-        case BootsectFat16: Image = Rc95Fat16Image; break;
-        case BootsectFat32: Image = Rc95Fat32Image; break;
-        case BootsectNtfs: Image = Rc95NtfsImage; break;
+        case BootsectFat16:
+        case BootsectFat32:
+            if (Layout->ImageSectors != 1 || Layout->BpbEnd != 0x5a)
+                return BootsectInvalidImage;
+            break;
+        case BootsectNtfs:
+            if (Layout->ImageSectors != 8 || Layout->BpbEnd != 0x54)
+                return BootsectInvalidImage;
+            break;
         default: return BootsectUnsupportedFilesystem;
     }
 
     Length = Layout->ImageSectors * BOOTSECT_SECTOR_SIZE;
+    if (!Image || ImageBytes != Length || Image[0] != 0xeb ||
+        Image[1] != Layout->BpbEnd - 2 || Image[2] != 0x90 ||
+        Image[510] != 0x55 || Image[511] != 0xaa)
+        return BootsectInvalidImage;
+    for (Index = 3; Index < Layout->BpbEnd; ++Index)
+        if (Image[Index])
+            return BootsectInvalidImage;
+
     if (!Io->Read(Io->Context, 0, Layout->ImageSectors, Before))
         return BootsectReadFailed;
     if (memcmp(Before, Primary, BOOTSECT_SECTOR_SIZE))
@@ -323,4 +338,24 @@ Rollback:
     }
 
     return Restored ? BootsectRestored : BootsectRestoreFailed;
+}
+
+BOOTSECT_RESULT
+BootsectUpdate(
+    const BOOTSECT_IO *Io,
+    const BOOTSECT_LAYOUT *Layout,
+    const uint8_t *Primary,
+    int CheckOnly,
+    int *Changed)
+{
+    const uint8_t *Image;
+    unsigned Size;
+    switch (Layout->FileSystem)
+    {
+        case BootsectFat16: Image = Rc95Fat16Image; Size = sizeof(Rc95Fat16Image); break;
+        case BootsectFat32: Image = Rc95Fat32Image; Size = sizeof(Rc95Fat32Image); break;
+        case BootsectNtfs: Image = Rc95NtfsImage; Size = sizeof(Rc95NtfsImage); break;
+        default: return BootsectUnsupportedFilesystem;
+    }
+    return BootsectUpdateWithImage(Io, Layout, Primary, Image, Size, CheckOnly, Changed);
 }

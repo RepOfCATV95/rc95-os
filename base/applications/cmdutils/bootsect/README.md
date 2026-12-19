@@ -12,6 +12,8 @@ Run from an elevated command prompt:
 bootsect /?
 bootsect /check D:
 bootsect /rc95ldr D:
+bootsect /source C:\WINNT /check D:
+bootsect /source C:\WINNT D:
 ```
 
 `/rc95ldr` is the default; `/check` snapshots and validates the planned
@@ -21,7 +23,14 @@ lock, so use a recovery environment for a busy system volume.
 
 The RC95LDR BIOS loader requires `RC95LDR.SYS` in the volume root and a
 suitable BIOS boot configuration. This utility does not check or deploy
-those files.
+those files. Use `bcdboot C:\WINNT /s D: /f BIOS` to deploy them.
+
+`/source <WINNT-directory>` uses the WIM-staged `Boot\PCAT\fat16_mbr.bin`,
+`fat_mbr.bin` or `ntfs_mbr.bin` for the selected volume filesystem. The
+selected file must be present, have the exact expected size, a native VBR
+jump/signature and a zeroed formatter-owned BPB. No fallback occurs when
+an explicit source is invalid. Use only trusted, matching RC95-OS images;
+these structural checks do not authenticate executable boot code.
 
 ## On-disk contract
 

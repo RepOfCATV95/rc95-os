@@ -30,7 +30,8 @@ typedef enum _BOOTSECT_RESULT
     BootsectReadFailed,
     BootsectChangedVolume,
     BootsectRestored,
-    BootsectRestoreFailed
+    BootsectRestoreFailed,
+    BootsectInvalidImage
 } BOOTSECT_RESULT;
 
 typedef struct _BOOTSECT_LAYOUT
@@ -63,5 +64,17 @@ BootsectUpdate(
     const BOOTSECT_IO *Io,
     const BOOTSECT_LAYOUT *Layout,
     const uint8_t *Primary,
+    int CheckOnly,
+    int *Changed);
+
+/* A staged PCAT image has the same formatter-owned zero BPB and exact size
+ * as the embedded image. No raw writes occur if that contract is invalid. */
+BOOTSECT_RESULT
+BootsectUpdateWithImage(
+    const BOOTSECT_IO *Io,
+    const BOOTSECT_LAYOUT *Layout,
+    const uint8_t *Primary,
+    const uint8_t *Image,
+    unsigned ImageBytes,
     int CheckOnly,
     int *Changed);
