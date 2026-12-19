@@ -19,7 +19,7 @@ CNAME(Rc95LdrBiosI386Entry):
     mov edx, cr0
     test edx, 1
     jz .Lbad_environment
-    test edx, 0x08000000
+    test edx, 0x80000000
     jnz .Lbad_environment
     mov dx, cs
     cmp dx, 0x08
@@ -66,5 +66,5 @@ CNAME(Rc95LdrBiosEntrySavedStack):
 .section .bss
 .balign 16
 CNAME(Rc95LdrBiosEntryStack):
-    .skip 16384
+    .skip 524288
 CNAME(Rc95LdrBiosEntryStackTop):

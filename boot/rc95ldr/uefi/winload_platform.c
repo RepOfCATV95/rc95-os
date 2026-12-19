@@ -12,12 +12,7 @@
 #include <BlockIo.h>
 #include "include/rc95ldruefiservices.h"
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__i386__) || defined(__x86_64__)
-#include <cpuid.h>
-#include <x86intrin.h>
-#endif
+#include "rc95ldrx86intrin.h"
 
 #define UEFI_PAGE_SIZE 4096u
 #define UEFI_MAP_RETRIES 4u
@@ -41,30 +36,21 @@ static RC95LDR_STATUS PlatformQueryMonotonicMilliseconds(void *Opaque,uint64_t *
     RC95LDR_UEFI_WINLOAD_PLATFORM_STATE *S=PlatformState(Opaque);
 #if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
     uint64_t A,B,Elapsed;
-    unsigned int Max,Features;
+    uint32_t X, Y, Z, Features;
     if(!S||!Ms)return Rc95LdrInvalidParameter;
     if(!S->ClockTicksPerMillisecond){
-#if defined(_MSC_VER)
-        int Reg[4];
-        __cpuid(Reg,(int)0x80000000u); Max=(unsigned int)Reg[0];
-        if(Max<0x80000007u)return Rc95LdrUnsupported;
-        __cpuid(Reg,(int)0x80000007u); Features=(unsigned int)Reg[3];
-#else
-        unsigned int X,Y,Z;
-        Max=__get_cpuid_max(0x80000000u,0);
-        if(Max<0x80000007u)return Rc95LdrUnsupported;
-        __cpuid(0x80000007u,X,Y,Z,Features);
-#endif
+        if (!Rc95LdrCpuidQuery(0x80000007u, 0, &X, &Y, &Z, &Features))
+            return Rc95LdrUnsupported;
         if(!(Features&(1u<<8))||!S->Image->BootServices||
            !S->Image->BootServices->Stall)return Rc95LdrUnsupported;
-        A=__rdtsc();
+        A=Rc95LdrReadTsc();
         if(EFI_ERROR(S->Image->BootServices->Stall(10000)))return Rc95LdrUnsupported;
-        B=__rdtsc();
+        B=Rc95LdrReadTsc();
         if(B<=A||B-A<10)return Rc95LdrUnsupported;
         S->ClockTicksPerMillisecond=(B-A)/10;
         S->ClockStartTsc=B;
     }
-    B=__rdtsc();
+    B=Rc95LdrReadTsc();
     Elapsed=B>=S->ClockStartTsc?(B-S->ClockStartTsc)/S->ClockTicksPerMillisecond:0;
     if(Elapsed<S->ClockLastMilliseconds)Elapsed=S->ClockLastMilliseconds;
     S->ClockLastMilliseconds=Elapsed; *Ms=Elapsed;

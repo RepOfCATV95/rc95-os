@@ -18,7 +18,7 @@
 #include "include/rc95ldrbiosamd64stage1.h"
 #define RC95LDR_BIOS_STAGE1_STACK_SIZE RC95LDR_BIOS_AMD64_S1_STACK_SIZE
 #else
-#define RC95LDR_BIOS_STAGE1_STACK_SIZE 0x4000u
+#define RC95LDR_BIOS_STAGE1_STACK_SIZE 0x80000u
 #endif
 #define RC95LDR_BIOS_STAGE1_PAGE_SIZE 0x1000u
 
@@ -534,4 +534,5 @@ Rc95LdrBiosStageMain(uint8_t BootDrive,
 {
     return Rc95LdrBiosStageMainInternal(BootDrive, Startup, Provider, 0, NULL);
 }
+
 

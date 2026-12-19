@@ -504,6 +504,18 @@ static RC95LDR_STATUS PrepareNativeLoaderBlockInternal(
             return Rc95LdrUnsupported;
         }
     }
+    /* IA-32 also uses the HAL ACPI BIOS node when ACPI is available.
+       Unlike AMD64, non-ACPI IA-32 machines remain admitted. */
+    if (request->BaseInput->Architecture == Rc95LdrNtArchI386 &&
+        request->Profile->OsFamily == Rc95LdrOsRc95 &&
+        request->Profile->Firmware == Rc95LdrFirmwareBios &&
+        result->PlatformInventory.Topology.AcpiPresent) {
+        status = Rc95LdrAppendI386AcpiBiosNode(&result->PlatformInventory,
+            request->FirmwareMemoryRanges, request->FirmwareMemoryRangeCount);
+        if (status != Rc95LdrSuccess)
+            return ReportNativePrepareFailure(request, result,
+                "building the native IA-32 ACPI BIOS resource node", status);
+    }
     /* HALMPS.DLL requires Intel MP Specification 1.4. Do not let an
        incompatible firmware revision reach kernel/HAL initialization. */
     if(request->BaseInput->Architecture==Rc95LdrNtArchI386 &&
@@ -1088,4 +1100,5 @@ void Rc95LdrReleaseNativePrepareResult(RC95LDR_NATIVE_PREPARE_RESULT *result)
     result->LoaderBlockSize=0;
     memset(result->DriverRegistryPaths,0,sizeof(result->DriverRegistryPaths));
 }
+
 

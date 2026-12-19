@@ -1,10 +1,6 @@
 #include "rc95ldrwinload.h"
 #include "rc95ldrresume.h"
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__i386__) || defined(__x86_64__)
-#include <cpuid.h>
-#endif
+#include "rc95ldrx86intrin.h"
 
 #ifdef RC95LDR_RESUME_SYNTHETIC
 extern int Rc95LdrTestCpuid(uint32_t,uint32_t,uint32_t*,uint32_t*);
@@ -16,18 +12,9 @@ static int ResumeCpuid(uint32_t Leaf, uint32_t Subleaf, uint32_t *C, uint32_t *D
 {
 #if defined(RC95LDR_RESUME_SYNTHETIC)
     return Rc95LdrTestCpuid(Leaf,Subleaf,C,D);
-#elif defined(_MSC_VER)
-    int R[4];
-    __cpuid(R, (int)(Leaf & 0x80000000u));
-    if ((uint32_t)R[0] < Leaf) return 0;
-    __cpuidex(R, (int)Leaf, (int)Subleaf);
-    *C=(uint32_t)R[2]; *D=(uint32_t)R[3];
-    return 1;
-#elif defined(__i386__) || defined(__x86_64__)
-    unsigned A,B;
-    if (__get_cpuid_max(Leaf & 0x80000000u, 0) < Leaf) return 0;
-    __cpuid_count(Leaf,Subleaf,A,B,*C,*D);
-    return 1;
+#elif RC95LDR_BUILD_X86
+    uint32_t A, B;
+    return Rc95LdrCpuidQuery(Leaf, Subleaf, &A, &B, C, D);
 #else
     (void)Leaf; (void)Subleaf; (void)C; (void)D;
     return 0;

@@ -173,7 +173,7 @@ typedef struct _RC95LDR_WINLOAD_PLATFORM {
     /* Optional pre-exit monotonic elapsed milliseconds, independent of RTC. */
     RC95LDR_STATUS (*QueryMonotonicMilliseconds)(void *, uint64_t *);
     void *MonotonicClockContext;
-    /* Native RC95 AMD64 BIOS: image relocation VA = bias + physical base.
+    /* Native RC95 x86/AMD64 BIOS: image relocation VA = bias + physical base.
        Firmware writes and allocator ownership remain physical. */
     uint64_t KernelVirtualBias;
     /* Optional caller-owned, writable, naturally aligned, non-overlapping
@@ -290,6 +290,10 @@ RC95LDR_STATUS Rc95LdrWinloadLoadPeModule(
 RC95LDR_STATUS Rc95LdrWinloadProbeBootDriver(
     const RC95LDR_WINLOAD_PLATFORM *Platform, const uint16_t *FilePath,
     const char *StableModulePath, struct _RC95LDR_LOADED_MODULE *Module);
+RC95LDR_STATUS Rc95LdrWinloadProbeBootDriverForMachine(
+    const RC95LDR_WINLOAD_PLATFORM *Platform, const uint16_t *FilePath,
+    const char *StableModulePath, uint16_t Machine,
+    struct _RC95LDR_LOADED_MODULE *Module);
 void Rc95LdrWinloadReleasePeModule(
     const RC95LDR_WINLOAD_PLATFORM *Platform,
     struct _RC95LDR_LOADED_MODULE *Module);
@@ -330,4 +334,5 @@ RC95LDR_STATUS Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
 }
 #endif
 #endif
+
 

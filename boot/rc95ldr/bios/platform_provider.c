@@ -619,6 +619,10 @@ Rc95LdrBiosBindNativePreparation(
 #if defined(RC95LDR_BIOS_NATIVE_AMD64)
     Startup->Platform.KernelVirtualBias = Input->BuildPageTables ? 0 :
         RC95LDR_RC95_AMD64_BOOT_BASE;
+#elif defined(RC95LDR_BIOS_NATIVE_I386)
+    Startup->Platform.KernelVirtualBias =
+        (Input->BuildPageTables || Input->QueryCpu || Input->PaeWindow.VirtualBase ||
+         Input->PaeWindow.Length) ? 0 : RC95LDR_RC95_I386_BOOT_BASE;
 #endif
     Input->FirmwareRanges = Startup->FirmwareMemoryRanges;
     Input->FirmwareRangeCount = Startup->FirmwareMemoryCount;
@@ -690,4 +694,5 @@ Rc95LdrBiosEnumerateArcDisks(const RC95LDR_BIOS_SERVICES *Services,
     *Count = Found;
     return Rc95LdrSuccess;
 }
+
 

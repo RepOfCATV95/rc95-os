@@ -481,7 +481,7 @@ CheckStackInSegment:
 #ifdef RC95LDR_STAGE1_LONG_MODE
     sub ecx, RC95LDR_BIOS_AMD64_S1_STACK_SIZE
 #else
-    sub ecx, 0x4000
+    sub ecx, 0x80000
 #endif
     jc Stage1Failure
     cmp ecx, DWORD PTR [SegmentBase]

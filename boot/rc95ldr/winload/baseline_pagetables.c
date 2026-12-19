@@ -16,6 +16,10 @@
 /* NT AMD64 PTE_BASE is 0xfffff68000000000; the corresponding PML4
    entry is recursive. KUSER_SHARED_DATA must be writable by the kernel
    before its memory manager starts (and must not be user-accessible here). */
+#define PT_I386_SELF_INDEX 768u /* PTE_BASE = 0xc0000000 */
+#define PT_I386_HYPER_INDEX 769u /* HYPER_SPACE = 0xc0400000 */
+#define PT_I386_HAL_INDEX 1023u /* 0xffc00000..0xffffffff */
+#define PT_I386_SHARED_DATA UINT64_C(0xffdf0000)
 #define PT_AMD64_SELF_INDEX 0x1edu
 #define PT_AMD64_SHARED_DATA UINT64_C(0xfffff78000000000)
 
@@ -26,6 +30,7 @@ typedef struct _PT_BUILD {
     uint32_t PhysicalBits;
     uint32_t NxEnabled;
     uint32_t HigherHalf;
+    uint64_t BootBias, BootLimit;
     uint64_t PhysicalLimit;
     uint64_t VirtualLimit;
 } PT_BUILD;
@@ -108,6 +113,19 @@ static RC95LDR_STATUS PtPrepareAmd64HalWindow(PT_BUILD *b, uint64_t *root)
         for (j = 0; j < 512; ++j)
             if (pt[j] != 0) return Rc95LdrInvalidImage;
     }
+    return Rc95LdrSuccess;
+}
+
+/* Install a non-PAE page table without populating any leaf. */
+static RC95LDR_STATUS PtReserveI386Table(PT_BUILD *b, uint32_t *pd, unsigned index)
+{
+    uint64_t *table, pa;
+    RC95LDR_STATUS st;
+    if (pd[index]) return Rc95LdrInvalidImage;
+    st = PtAllocate(b, &table, &pa);
+    if (st != Rc95LdrSuccess) return st;
+    if (pa > UINT32_MAX) return Rc95LdrOutOfBounds;
+    pd[index] = (uint32_t)pa | 3u;
     return Rc95LdrSuccess;
 }
 
@@ -368,6 +386,11 @@ static RC95LDR_STATUS PtMapAvailableRange(PT_BUILD *b, uint64_t base,
 {
     uint64_t end, cursor, limit = b->PhysicalLimit;
     if (b->VirtualLimit && limit > b->VirtualLimit) limit = b->VirtualLimit;
+    /* Do not identity-map RAM over the IA-32 system VA range. It is used
+       for the boot image aliases, recursive PTEs, hyperspace and HAL. */
+    if (b->Mode == RC95LDR_CPU_PAGING_I386_NONPAE &&
+        limit > RC95LDR_RC95_I386_BOOT_BASE)
+        limit = RC95LDR_RC95_I386_BOOT_BASE;
     if (!length || !PtAdd(base, length, &end)) return Rc95LdrCorruptData;
     if (base >= limit) return Rc95LdrSuccess;
     if (end > limit) end = limit;
@@ -488,21 +511,23 @@ Rc95LdrBuildBaselinePageTables(
         (b.VirtualLimit && storageEnd > b.VirtualLimit))
         return Rc95LdrOutOfBounds;
 
-    if (b.Mode == RC95LDR_CPU_PAGING_AMD64) {
+    if (b.Mode == RC95LDR_CPU_PAGING_AMD64 ||
+        b.Mode == RC95LDR_CPU_PAGING_I386_NONPAE) {
+        b.BootBias = b.Mode == RC95LDR_CPU_PAGING_AMD64 ?
+            RC95LDR_RC95_AMD64_BOOT_BASE : RC95LDR_RC95_I386_BOOT_BASE;
+        b.BootLimit = b.Mode == RC95LDR_CPU_PAGING_AMD64 ?
+            RC95LDR_RC95_AMD64_BOOT_LIMIT : RC95LDR_RC95_I386_BOOT_LIMIT;
         for (i = 0; i < ModuleCount; ++i) {
             if ((Modules[i].Flags & RC95LDR_MODULE_KERNEL) &&
-                Modules[i].PhysicalBase < RC95LDR_RC95_AMD64_BOOT_LIMIT &&
-                Modules[i].ImageBase == RC95LDR_RC95_AMD64_BOOT_BASE +
-                    Modules[i].PhysicalBase)
+                Modules[i].PhysicalBase < b.BootLimit &&
+                Modules[i].ImageBase == b.BootBias + Modules[i].PhysicalBase)
                 b.HigherHalf = 1;
         }
         if (b.HigherHalf) {
             for (i = 0; i < ModuleCount; ++i) {
-                if (Modules[i].PhysicalBase >= RC95LDR_RC95_AMD64_BOOT_LIMIT ||
-                    Modules[i].PhysicalSize > RC95LDR_RC95_AMD64_BOOT_LIMIT -
-                        Modules[i].PhysicalBase ||
-                    Modules[i].ImageBase != RC95LDR_RC95_AMD64_BOOT_BASE +
-                        Modules[i].PhysicalBase)
+                if (Modules[i].PhysicalBase >= b.BootLimit ||
+                    Modules[i].PhysicalSize > b.BootLimit - Modules[i].PhysicalBase ||
+                    Modules[i].ImageBase != b.BootBias + Modules[i].PhysicalBase)
                     return Rc95LdrInvalidImage;
             }
         }
@@ -582,8 +607,10 @@ Rc95LdrBuildBaselinePageTables(
                 last &= ~(PT_PAGE - 1u);
                 /* A writable, non-executable PE section requires NX. If the
                    active paging mode cannot safely enforce NX, fail closed
-                   rather than publish an accidental RWX data mapping. */
-                if (!b.NxEnabled &&
+                   rather than publish an accidental RWX data mapping.
+                   Non-PAE is an explicit IA-32 OS policy: hardware has no
+                   execute-disable bit, but read-only sections stay RO. */
+                if (!b.NxEnabled && b.Mode != RC95LDR_CPU_PAGING_I386_NONPAE &&
                     (section->Characteristics & PT_SECTION_WRITE) &&
                     !(section->Characteristics & RC95LDR_PE_SCN_MEM_EXECUTE))
                     { st = Rc95LdrUnsupported; goto Rollback; }
@@ -604,6 +631,8 @@ Rc95LdrBuildBaselinePageTables(
             (Allocations[i].Length & (PT_PAGE - 1u)) ||
             !PtAdd(Allocations[i].PhysicalBase, Allocations[i].Length, &end) ||
             end > b.PhysicalLimit ||
+            (b.Mode == RC95LDR_CPU_PAGING_I386_NONPAE &&
+             end > RC95LDR_RC95_I386_BOOT_BASE) ||
             (b.VirtualLimit && end > b.VirtualLimit))
             { st = Rc95LdrOutOfBounds; goto Rollback; }
         st = PtMapRange(&b, Allocations[i].PhysicalBase,
@@ -618,10 +647,10 @@ Rc95LdrBuildBaselinePageTables(
            NT's initial PFN walk expects ordinary 4-KiB PTEs. */
         if (b.HigherHalf && Allocations[i].Kind != RC95LDR_ALLOC_PAGE_TABLES &&
             Allocations[i].Kind != RC95LDR_ALLOC_RAMDISK) {
-            if (end > RC95LDR_RC95_AMD64_BOOT_LIMIT) {
+            if (end > b.BootLimit) {
                 st = Rc95LdrOutOfBounds; goto Rollback;
             }
-            st = PtMapRange(&b, RC95LDR_RC95_AMD64_BOOT_BASE +
+            st = PtMapRange(&b, b.BootBias +
                 Allocations[i].PhysicalBase, Allocations[i].PhysicalBase,
                 Allocations[i].Length, 1, 0);
             if (st != Rc95LdrSuccess) goto Rollback;
@@ -642,6 +671,24 @@ Rc95LdrBuildBaselinePageTables(
                                  FirmwareRanges[i].Length, Modules, ModuleCount,
                                  Allocations, AllocationCount, PaeWindow);
         if (st != Rc95LdrSuccess) { st = st; goto Rollback; }
+    }
+
+    if (b.Mode == RC95LDR_CPU_PAGING_I386_NONPAE) {
+        uint32_t *pd = (uint32_t *)root;
+        uint64_t *sharedPage, sharedPa;
+        if (pd[PT_I386_SELF_INDEX] != 0) {
+            st = Rc95LdrInvalidImage;
+            goto Rollback;
+        }
+        st = PtReserveI386Table(&b, pd, PT_I386_HYPER_INDEX);
+        if (st != Rc95LdrSuccess) goto Rollback;
+        st = PtReserveI386Table(&b, pd, PT_I386_HAL_INDEX);
+        if (st != Rc95LdrSuccess) goto Rollback;
+        st = PtAllocate(&b, &sharedPage, &sharedPa);
+        if (st != Rc95LdrSuccess) goto Rollback;
+        st = PtMap4K(&b, PT_I386_SHARED_DATA, sharedPa, 1, 0);
+        if (st != Rc95LdrSuccess) goto Rollback;
+        pd[PT_I386_SELF_INDEX] = (uint32_t)rootPa | 3u;
     }
 
     if (b.Mode == RC95LDR_CPU_PAGING_AMD64) {
@@ -678,4 +725,5 @@ Rollback:
     *RootPhysicalAddress = 0;
     return st;
 }
+
 

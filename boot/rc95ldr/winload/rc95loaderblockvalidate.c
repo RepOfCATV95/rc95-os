@@ -312,13 +312,27 @@ Rc95ValidateArcDiskInformation(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block)
 }
 
 static uint64_t
+Rc95BootBias(void)
+{
+    return sizeof(void *) == 4u ? RC95LDR_RC95_I386_BOOT_BASE :
+                                  RC95LDR_RC95_AMD64_BOOT_BASE;
+}
+
+static uint64_t
+Rc95BootLimit(void)
+{
+    return sizeof(void *) == 4u ? RC95LDR_RC95_I386_BOOT_LIMIT :
+                                  RC95LDR_RC95_AMD64_BOOT_LIMIT;
+}
+
+static uint64_t
 Rc95BlockPhysical(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block, uintptr_t Address)
 {
     if (Block->Flags & RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF) {
-        if (Address < RC95LDR_RC95_AMD64_BOOT_BASE ||
-            Address - RC95LDR_RC95_AMD64_BOOT_BASE >= RC95LDR_RC95_AMD64_BOOT_LIMIT)
+        if (Address < Rc95BootBias() ||
+            Address - Rc95BootBias() >= Rc95BootLimit())
             return 0;
-        return Address - RC95LDR_RC95_AMD64_BOOT_BASE;
+        return Address - Rc95BootBias();
     }
     return (uint64_t)Address;
 }
@@ -352,9 +366,9 @@ Rc95ValidateModule(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
                                 &Module->BaseImageName, 1))
         return 0;
     if ((Block->Flags & RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF) &&
-        (Module->PhysicalBase >= RC95LDR_RC95_AMD64_BOOT_LIMIT ||
-         Module->PhysicalSize > RC95LDR_RC95_AMD64_BOOT_LIMIT - Module->PhysicalBase ||
-         Module->ImageBase != RC95LDR_RC95_AMD64_BOOT_BASE + Module->PhysicalBase))
+        (Module->PhysicalBase >= Rc95BootLimit() ||
+         Module->PhysicalSize > Rc95BootLimit() - Module->PhysicalBase ||
+         Module->ImageBase != Rc95BootBias() + Module->PhysicalBase))
         return 0;
     ImageEnd = (uint64_t)Module->PhysicalBase +
                (uint64_t)Module->PhysicalSize;
@@ -523,9 +537,9 @@ Rc95LdrValidateRc95NativeLoaderBlockDetail(const void *Buffer,
         (Block->Architecture == 2u && Block->MachineType != 0x8664u))
         return RC95LDR_RC95_VALIDATION_MACHINE;
     if ((Block->Flags & RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF) &&
-        (Block->Architecture != 2u || Block->FirmwareIsUefi ||
+        (Block->FirmwareIsUefi ||
          !Rc95BlockPhysical(Block, (uintptr_t)Block) ||
-         Block->Size > RC95LDR_RC95_AMD64_BOOT_LIMIT -
+         Block->Size > Rc95BootLimit() -
                        Rc95BlockPhysical(Block, (uintptr_t)Block)))
         return RC95LDR_RC95_VALIDATION_ALIAS;
     if (Block->FirmwareIsUefi > 1u)
@@ -713,7 +727,7 @@ Rc95LdrValidateRc95NativeLoaderBlock(const void *Buffer,
 static RC95LDR_RC95_PTR
 Rc95HighPointer(uint64_t Address)
 {
-    return Address ? (RC95LDR_RC95_PTR)(RC95LDR_RC95_AMD64_BOOT_BASE + Address) : 0;
+    return Address ? (RC95LDR_RC95_PTR)(Rc95BootBias() + Address) : 0;
 }
 
 static void
@@ -726,13 +740,13 @@ Rc95HighList(RC95LDR_RC95_LIST_ENTRY *List)
 static int
 Rc95LowExtent(uint64_t Base, uint64_t Size)
 {
-    return Base && Size && Base < RC95LDR_RC95_AMD64_BOOT_LIMIT &&
-           Size <= RC95LDR_RC95_AMD64_BOOT_LIMIT - Base;
+    return Base && Size && Base < Rc95BootLimit() &&
+           Size <= Rc95BootLimit() - Base;
 }
 
-int
-Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
-                                    uint64_t *KernelAlias)
+static int
+Rc95TranslateBiosLoaderBlock(void *Buffer, size_t AvailableSize,
+                            uint32_t Architecture, uint64_t *KernelAlias)
 {
     RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block = Buffer;
     const void *ValidatedKernel;
@@ -744,9 +758,10 @@ Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
 
     if (!KernelAlias) return 0;
     *KernelAlias = 0;
-    if (sizeof(void *) != 8u || !Rc95LowExtent((uintptr_t)Buffer, AvailableSize) ||
+    if ((sizeof(void *) == 4u ? Architecture != 1u : Architecture != 2u) ||
+        !Rc95LowExtent((uintptr_t)Buffer, AvailableSize) ||
         !Rc95LdrValidateRc95NativeLoaderBlock(Buffer, AvailableSize, &ValidatedKernel) ||
-        Block->Flags || Block->Architecture != 2u || Block->FirmwareIsUefi ||
+        Block->Flags || Block->Architecture != Architecture || Block->FirmwareIsUefi ||
         !Rc95LowExtent(Block->SystemHive, Block->SystemHiveAllocationSize) ||
         !Rc95LowExtent(Block->ConfigurationRootBase, Block->ConfigurationRootSize) ||
         !Rc95LowExtent(Block->NlsData, Block->NlsDataSize) ||
@@ -764,7 +779,7 @@ Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
         const RC95LDR_RC95_MODULE_ENTRY *M = (const void *)Rc95OuterModules[i];
         const RC95LDR_RC95_KERNEL_LDR_ENTRY *K = (const void *)Rc95KernelModules[i];
         if (!Rc95LowExtent(M->PhysicalBase, M->PhysicalSize) ||
-            M->ImageBase != RC95LDR_RC95_AMD64_BOOT_BASE + M->PhysicalBase ||
+            M->ImageBase != Rc95BootBias() + M->PhysicalBase ||
             K->InMemoryOrderLinks.Flink != (uintptr_t)&K->InMemoryOrderLinks ||
             K->InMemoryOrderLinks.Blink != (uintptr_t)&K->InMemoryOrderLinks ||
             K->InInitializationOrderLinks.Flink != (uintptr_t)&K->InInitializationOrderLinks ||
@@ -840,4 +855,19 @@ Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
     Block->Flags = RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF;
     *KernelAlias = Rc95HighPointer((uintptr_t)Block);
     return 1;
+}
+
+
+int
+Rc95LdrTranslateRc95I386LoaderBlock(void *Buffer, size_t AvailableSize,
+                                  uint64_t *KernelAlias)
+{
+    return Rc95TranslateBiosLoaderBlock(Buffer, AvailableSize, 1u, KernelAlias);
+}
+
+int
+Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
+                                   uint64_t *KernelAlias)
+{
+    return Rc95TranslateBiosLoaderBlock(Buffer, AvailableSize, 2u, KernelAlias);
 }

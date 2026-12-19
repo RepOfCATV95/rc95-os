@@ -79,7 +79,7 @@ def flatten(image, mapping, base, arch="i386"):
     entry = symbols["ENTRY"]
     require(entry == base+u32(opt+16) and
             any(a <= entry < b for a,b in executable), "invalid entry")
-    stack_size = 0x80000 if arch == "amd64" else 0x4000
+    stack_size = 0x80000
     for key in ("STARTUP", "PROVIDER", "STACK_BASE"):
         addr = symbols[key]
         length = stack_size if key == "STACK_BASE" else 1

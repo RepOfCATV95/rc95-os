@@ -13,6 +13,9 @@
 #define RC95LDR_RC95_LOADER_BLOCK_SIGNATURE 0x4c393552u
 #define RC95LDR_RC95_LOADER_BLOCK_VERSION 3u
 /* BIOS AMD64 uses the kernel boot-loaded KSEG0 aperture, not user VA. */
+/* IA-32 BIOS cold boot uses the kernel system range below the PTE window. */
+#define RC95LDR_RC95_I386_BOOT_BASE UINT64_C(0x80000000)
+#define RC95LDR_RC95_I386_BOOT_LIMIT UINT64_C(0x40000000)
 #define RC95LDR_RC95_AMD64_BOOT_BASE UINT64_C(0xfffff80000000000)
 #define RC95LDR_RC95_AMD64_BOOT_LIMIT UINT64_C(0x100000000)
 #define RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF 1u
@@ -279,8 +282,11 @@ int Rc95LdrValidateRc95NativeLoaderBlock(const void *Buffer,
 
 /* Validate a low BIOS block and rewrite the complete retained pointer graph
  * to its kernel alias. This is a one-way, pre-CR3 transfer operation. */
+int Rc95LdrTranslateRc95I386LoaderBlock(void *Buffer, size_t AvailableSize,
+                                        uint64_t *KernelAlias);
 int Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
                                         uint64_t *KernelAlias);
 
 #endif
+
 

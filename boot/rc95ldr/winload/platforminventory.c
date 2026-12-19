@@ -670,9 +670,9 @@ RC95LDR_STATUS Rc95LdrBuildPlatformInventory(const RC95LDR_PLATFORM_INVENTORY_IN
  * Use target-width wire offsets, not the build host's pointer size or ABI.
  * Keep the variable-length payload in result-owned storage until loaderstate
  * copies the tree into retained physical memory. */
-RC95LDR_STATUS Rc95LdrAppendAmd64AcpiBiosNode(
+static RC95LDR_STATUS AppendAcpiBiosNode(
     RC95LDR_PLATFORM_INVENTORY_RESULT *r,
-    const RC95LDR_FIRMWARE_MEMORY_RANGE *ranges, size_t count)
+    const RC95LDR_FIRMWARE_MEMORY_RANGE *ranges, size_t count, uint32_t headerSize)
 {
     RC95LDR_CONFIG_COMPONENT_INPUT *component;
     uint8_t *data, *node, *entry;
@@ -706,7 +706,7 @@ RC95LDR_STATUS Rc95LdrAppendAmd64AcpiBiosNode(
     memcpy(data + 4, &one, 4);              /* Count */
     data[8] = 5;                           /* CmResourceTypeDeviceSpecific */
     memcpy(data + 12, &payloadSize, 4);      /* DeviceSpecificData.DataSize */
-    node = data + RC95LDR_AMD64_ACPI_RESOURCE_HEADER_SIZE;
+    node = data + headerSize;
     memcpy(node, &r->AcpiRootPhysicalAddress, 8);
     count64 = count;
     memcpy(node + 8, &count64, 8);
@@ -735,9 +735,25 @@ RC95LDR_STATUS Rc95LdrAppendAmd64AcpiBiosNode(
     component->Identifier = r->Identifiers[n];
     component->ConfigurationData = data;
     component->ConfigurationDataLength =
-        RC95LDR_AMD64_ACPI_RESOURCE_HEADER_SIZE + payloadSize;
+        headerSize + payloadSize;
     r->ComponentCount++;
     return Rc95LdrSuccess;
+}
+
+RC95LDR_STATUS Rc95LdrAppendI386AcpiBiosNode(
+    RC95LDR_PLATFORM_INVENTORY_RESULT *r,
+    const RC95LDR_FIRMWARE_MEMORY_RANGE *ranges, size_t count)
+{
+    return AppendAcpiBiosNode(r, ranges, count,
+                             RC95LDR_I386_ACPI_RESOURCE_HEADER_SIZE);
+}
+
+RC95LDR_STATUS Rc95LdrAppendAmd64AcpiBiosNode(
+    RC95LDR_PLATFORM_INVENTORY_RESULT *r,
+    const RC95LDR_FIRMWARE_MEMORY_RANGE *ranges, size_t count)
+{
+    return AppendAcpiBiosNode(r, ranges, count,
+                             RC95LDR_AMD64_ACPI_RESOURCE_HEADER_SIZE);
 }
 
 RC95LDR_STATUS Rc95LdrAppendBootDisplay(RC95LDR_PLATFORM_INVENTORY_RESULT *r,
@@ -789,4 +805,5 @@ RC95LDR_STATUS Rc95LdrAppendBootDisplay(RC95LDR_PLATFORM_INVENTORY_RESULT *r,
     r->Components[parent+1].Revision=2;
     return Rc95LdrSuccess;
 }
+
 

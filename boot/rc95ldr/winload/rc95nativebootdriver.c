@@ -384,7 +384,8 @@ DriverResolveImportDepth(void *Opaque, const char *ModuleName,
         Platform->ResolveKernelImport)
         return Platform->ResolveKernelImport(Platform->Context, ModuleName,
             SymbolName, Ordinal, ByOrdinal, ResolvedAddress);
-    if (Result->BaseInput.Architecture != Rc95LdrNtArchAmd64 ||
+    if ((Result->BaseInput.Architecture != Rc95LdrNtArchAmd64 &&
+         Result->BaseInput.Architecture != Rc95LdrNtArchI386) ||
         Result->BaseInput.ModuleCount > RC95LDR_MODULE_MAX ||
         (Result->BaseInput.ModuleCount && !Result->BaseInput.Modules) ||
         Result->BootDriverCount > RC95LDR_MODULE_MAX)
@@ -427,7 +428,8 @@ Rc95LdrRc95NativeBindKernelImports(
     if (!Result || !Result->WinloadPlatform || !ImageBase || !ImageSize ||
         ImageBase > UINTPTR_MAX || ImageSize > SIZE_MAX ||
         ImageSize - 1u > UINTPTR_MAX - ImageBase ||
-        Result->BaseInput.Architecture != Rc95LdrNtArchAmd64 ||
+        (Result->BaseInput.Architecture != Rc95LdrNtArchAmd64 &&
+         Result->BaseInput.Architecture != Rc95LdrNtArchI386) ||
         !Result->BaseInput.Modules ||
         Result->BaseInput.ModuleCount > RC95LDR_MODULE_MAX)
         return Rc95LdrInvalidParameter;
@@ -524,6 +526,7 @@ DriverBuildAdapterPlatform(RC95LDR_RC95_NATIVE_PROVIDER_RESULT *Result,
     Adapter->QueryAllocationGeneration = DriverQueryAllocationGeneration;
     Adapter->ReleaseAllocationGeneration = DriverReleaseAllocationGeneration;
     if (Result->BaseInput.Architecture == Rc95LdrNtArchAmd64 ||
+        Result->BaseInput.Architecture == Rc95LdrNtArchI386 ||
         (Result->WinloadPlatform->StructureSize >=
             offsetof(RC95LDR_WINLOAD_PLATFORM, ResolveKernelImport) +
             sizeof(Result->WinloadPlatform->ResolveKernelImport) &&
@@ -816,7 +819,9 @@ Rc95LdrRc95NativeLoadKernelSupport(
             return Rc95LdrInvalidImage;
         Module = &Result->SupportModules[Result->SupportModuleCount];
         Status = Rc95LdrWinloadLoadPeModule(&Adapter, ProviderPath,
-            RC95LDR_PE_MACHINE_AMD64, RC95LDR_MODULE_DEPENDENCY, Paths[I],
+            (Result->BaseInput.Architecture == Rc95LdrNtArchI386 ?
+                RC95LDR_PE_MACHINE_I386 : RC95LDR_PE_MACHINE_AMD64),
+            RC95LDR_MODULE_DEPENDENCY, Paths[I],
             DriverResolveImport, Result, Module);
         if (Status != Rc95LdrSuccess) return Status;
         ++Result->SupportModuleCount;
@@ -862,7 +867,10 @@ static RC95LDR_STATUS ScanBootSupport(void *Opaque,
             sizeof(ProviderPath), Path, RC95LDR_ARRAY_COUNT(Path),
             StablePath, sizeof(StablePath))) return Rc95LdrInvalidImage;
     DriverBuildAdapterPlatform(Result, &Adapter);
-    Status = Rc95LdrWinloadProbeBootDriver(&Adapter, Path, StablePath, &Probe);
+    uint16_t Machine = Result->BaseInput.Architecture == Rc95LdrNtArchI386 ?
+        RC95LDR_PE_MACHINE_I386 : RC95LDR_PE_MACHINE_AMD64;
+    Status = Rc95LdrWinloadProbeBootDriverForMachine(&Adapter, Path, StablePath,
+        Machine, &Probe);
     if (Status != Rc95LdrSuccess) return Status;
     for (I = 0; I < RC95LDR_ARRAY_COUNT(BootSupport); ++I) {
         int Present;
@@ -884,7 +892,7 @@ static RC95LDR_STATUS ScanBootSupport(void *Opaque,
         if (!DriverBuildStableHalPath(Result->InputInstallation, Alias, Path,
                 StablePath, sizeof(StablePath))) {Status=Rc95LdrInvalidImage;break;}
         Module=&Result->SupportModules[Result->SupportModuleCount];
-        Status=Rc95LdrWinloadLoadPeModule(&Adapter, Path, RC95LDR_PE_MACHINE_AMD64,
+        Status=Rc95LdrWinloadLoadPeModule(&Adapter, Path, Machine,
             RC95LDR_MODULE_DEPENDENCY, BootSupport[I].Path, DriverResolveImport,
             Result, Module);
         if (Status != Rc95LdrSuccess) break;
@@ -1158,5 +1166,6 @@ Fail:
     Rc95LdrReleaseAcquiredBootMetadata(Input->PhysicalMemory, Storage);
     return Status;
 }
+
 
 

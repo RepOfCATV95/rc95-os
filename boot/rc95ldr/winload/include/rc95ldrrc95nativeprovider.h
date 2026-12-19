@@ -141,6 +141,9 @@ typedef struct _RC95LDR_RC95_ARCH_STATE {
     uint64_t StackBase, StackSize, StackPointer;
     uint32_t PhysicalAddressBits, FeatureFlags;
     uint32_t PagingMode, VirtualAddressBits;
+    /* Optional IA-32 bootstrap table workspace in the retained heap. */
+    uint64_t I386BootTables, I386BootTablesVirtual;
+    uint32_t I386BootTablesSize, ReservedI386;
 } RC95LDR_RC95_ARCH_STATE;
 
 typedef struct _RC95LDR_RC95_CPU_STATE {
@@ -342,4 +345,5 @@ RC95LDR_STATUS Rc95LdrAttachRc95NativeProvider(
 }
 #endif
 #endif
+
 

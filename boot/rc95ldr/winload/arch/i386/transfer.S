@@ -36,6 +36,7 @@ _Rc95LdrI386TransferValidated PROC
     mov ebp, [esp + 4]
     mov esi, [esp + 8]
     mov edi, [esp + 12]
+    mov ebx, [esp + 16] /* retained boot descriptor workspace */
 
     mov eax, cr4
     cmp edi, I386_PAGING_PAE
@@ -51,6 +52,12 @@ I386TransferSetCr4:
     or eax, CR0_PG_WP
     mov cr0, eax
 
+    /* Cached CS/SS remain flat while the new tables become accessible. */
+    lgdt fword ptr [ebx]
+    lidt fword ptr [ebx + 6]
+    mov ax, HEX(28)
+    ltr ax
+
     mov ax, word ptr [ebp + I386_FRAME_DS]
     mov ds, ax
     mov ax, word ptr [ebp + I386_FRAME_ES]
@@ -64,6 +71,10 @@ I386TransferSetCr4:
     mov ax, word ptr [ebp + I386_FRAME_SS]
     mov ss, ax
     mov esp, edx
+    /* NTAPI KiSystemStartup(LoaderBlock): a real stack argument and a
+       non-returning sentinel, in addition to the RC95 EAX convention. */
+    push dword ptr [ebp + I386_FRAME_EAX]
+    push OFFSET _Rc95LdrI386TransferHalt
     push dword ptr [ebp + I386_FRAME_EIP]
 
     mov eax, [ebp + I386_FRAME_EFLAGS]

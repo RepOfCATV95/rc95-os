@@ -507,6 +507,45 @@ static void AddExport(uint8_t *File,const char *Name)
     strcpy((char *)File+0x280,Name);
 }
 
+static void TestI386NativePair(void)
+{
+    uint8_t KernelFile[FILE_BYTES], HalFile[FILE_BYTES];
+    uint8_t Kernel[0x2000], Hal[0x2000];
+    RC95LDR_PE_INFO Info;
+    LINK_CONTEXT HalLink = {"hal.dll", Hal, 0x600000};
+    LINK_CONTEXT KernelLink = {"ntoskrnl.exe", Kernel, 0x400000};
+    MakePeWithImport(KernelFile, 0);
+    AddExport(KernelFile, "KeExample");
+    W32(KernelFile + NT_OFF + 24 + 96, 0x1040);
+    W32(KernelFile + NT_OFF + 24 + 100, 0x80);
+    W32(KernelFile + NT_OFF + 24 + 112, 0);
+    W32(KernelFile + NT_OFF + 24 + 116, 0);
+    MakePeWithImport(HalFile, 0);
+    AddExport(HalFile, "HalQuerySystemInformation");
+    W32(HalFile + NT_OFF + 24 + 96, 0x1040);
+    W32(HalFile + NT_OFF + 24 + 100, 0x80);
+    W32(HalFile + NT_OFF + 24 + 112, 0);
+    W32(HalFile + NT_OFF + 24 + 116, 0);
+    W32(HalFile + NT_OFF + 24 + 28, 0x600000);
+    memset(HalFile + 0x340, 0, 32);
+    strcpy((char *)HalFile + 0x340, "ntoskrnl.exe");
+    memset(HalFile + 0x3a2, 0, 32);
+    strcpy((char *)HalFile + 0x3a2, "KeExample");
+    assert(Rc95LdrPeValidate(KernelFile, sizeof(KernelFile),
+        RC95LDR_PE_MACHINE_I386, &Info) == Rc95LdrSuccess);
+    assert(Rc95LdrPeMapDeferredImports(KernelFile, sizeof(KernelFile), &Info,
+        Kernel, sizeof(Kernel), 0x400000) == Rc95LdrSuccess);
+    assert(Rc95LdrReadU32(Kernel + 0x1180) == 0);
+    assert(Rc95LdrPeValidate(HalFile, sizeof(HalFile),
+        RC95LDR_PE_MACHINE_I386, &Info) == Rc95LdrSuccess);
+    assert(Rc95LdrPeMapEx(HalFile, sizeof(HalFile), &Info, Hal, sizeof(Hal),
+        0x600000, ResolveLinkedExport, &KernelLink) == Rc95LdrSuccess);
+    assert(Rc95LdrReadU32(Hal + 0x1180) == 0x401000u);
+    assert(Rc95LdrPeResolveMappedImports(Kernel, sizeof(Kernel),
+        ResolveLinkedExport, &HalLink) == Rc95LdrSuccess);
+    assert(Rc95LdrReadU32(Kernel + 0x1180) == 0x601000u);
+}
+
 static void TestAmd64NativePair(void)
 {
     uint8_t KernelFile[FILE_BYTES], HalFile[FILE_BYTES];
@@ -703,10 +742,11 @@ int main(void)
     TestResourceOnlyImage(0); TestResourceOnlyImage(1);
     TestImportBinding(0); TestImportBinding(1); TestOrdinalImport();
     TestImportFailures();
-    TestAmd64NativePair(); TestAmd64HighBaseRelocation();
+    TestI386NativePair(); TestAmd64NativePair(); TestAmd64HighBaseRelocation();
     TestAmd64SupportLibrary(); TestAmd64EmptyRelocations();
     TestKernelLoadIntegration();
     puts("RC95LDR PE tests passed");
     return 0;
 }
+
 

@@ -21,6 +21,7 @@ add_library(rc95ldr_winload_policy STATIC
     baseline_pagetables.c
     paewindow.c
     cpuprobe.c
+    i386boot.c
     nativeprepare.c
     dependency.c
     serviceorder.c

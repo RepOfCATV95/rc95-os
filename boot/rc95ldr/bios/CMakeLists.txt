@@ -547,7 +547,7 @@ if((ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64") AND NOT MSVC AND CMAKE_LINKER
     if(ARCH STREQUAL "amd64")
         set(RC95LDR_BIOS_PAYLOAD_STACK_SIZE 0x80000)
     else()
-        set(RC95LDR_BIOS_PAYLOAD_STACK_SIZE 0x4000)
+        set(RC95LDR_BIOS_PAYLOAD_STACK_SIZE 0x80000)
     endif()
 
     add_library(rc95ldr_bios_image_config OBJECT image_config.c)

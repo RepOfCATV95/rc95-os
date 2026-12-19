@@ -14,7 +14,7 @@ register protocol is deliberately small and independent of FreeLoader:
 
 The entry requires 32-bit protected mode (`CR0.PE=1`, `CR0.PG=0`), A20 on,
 identity-mapped image/data, `CS=0x08`, and a flat writable data selector at
-`0x10`. It disables interrupts, establishes RC95LDR's private 16 KiB startup
+`0x10`. It disables interrupts, establishes RC95LDR's private 512 KiB startup
 stack, and calls `Rc95LdrBiosEntryMain`; that bridge calls
 `Rc95LdrPrepareNativePlatform`. The original stack is restored and
 the `RC95LDR_STATUS` is returned in EAX if the coordinator returns. The
@@ -680,7 +680,7 @@ coincide or overlap. Ordinary low-memory mappings do not change page permissions
 Packaging: `rc95ldr_bios_disk_image`/`rc95ldr_bios_cd_image` are available for
 AMD64 through the linked native payload and explicit-payload cache variables.
 The AMD64 image packer (`--arch amd64`) requires a zero-filled 512 KiB stack;
-i386 retains the 16 KiB stack.
+i386 now requires the same zero-filled 512 KiB stack.
 
 ## rc95ldr.sys image configuration
 
@@ -689,7 +689,7 @@ or AMD64). `image_config.c` supplies the storage and static wiring that no
 library can own, mirroring `uefi/image_config.c`: the `RC95LDR_BIOS_STARTUP`
 descriptor, the version-2 platform provider, the provider state (E820 range
 storage, typed `RC95LDR_BIOS_NATIVE_STARTUP_CONFIG`, request path buffers), the
-architecture-specific stack (16 KiB on i386, 512 KiB on AMD64), and
+architecture-specific stack (512 KiB on both i386 and AMD64), and
 RC95-OS boot-request construction for the
 `sources\boot.wim` route. Everything is statically initialized because the
 payload is entered at `Rc95LdrBiosStage1Main` with no C runtime.

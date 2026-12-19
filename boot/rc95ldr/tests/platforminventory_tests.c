@@ -138,6 +138,22 @@ static void TestAcpiMadt(void)
             assert(v == expected[j % 7u]);
         }
         assert(Rc95LdrAppendAmd64AcpiBiosNode(&out, ranges, 1) == Rc95LdrInvalidParameter);
+        out.ComponentCount = n;
+        assert(Rc95LdrAppendI386AcpiBiosNode(&out, ranges, 2) == Rc95LdrSuccess);
+        component = &out.Components[n];
+        data = component->ConfigurationData;
+        assert(component->ConfigurationDataLength == 24u + 16u + 48u);
+        memcpy(&count32, data + 12, 4);
+        assert(count32 == 64u);
+        memcpy(&v, data + 24, 8);
+        assert(v == 0x2000);
+        memcpy(&v, data + 32, 8);
+        assert(v == 2u);
+        memcpy(&v, data + 40, 8);
+        assert(v == ranges[0].Base);
+        memcpy(&v, data + 64, 8);
+        assert(v == ranges[1].Base);
+        assert(Rc95LdrAppendI386AcpiBiosNode(&out, ranges, 1) == Rc95LdrInvalidParameter);
     }
 }
 static void TestMps(void)
@@ -271,4 +287,5 @@ int main(void)
     TestMcfgPciAndSmbios();
     return 0;
 }
+
 

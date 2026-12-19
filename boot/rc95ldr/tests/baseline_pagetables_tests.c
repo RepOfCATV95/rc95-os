@@ -1,3 +1,8 @@
+#if defined(__linux__) && defined(__x86_64__)
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#endif
+#include "rc95ldri386boot.h"
 #include "rc95ldrrc95nativeprovider.h"
 #include "rc95ldrphysmem.h"
 #include <assert.h>
@@ -260,10 +265,134 @@ static void TestRejectsEmptyAndWrongMode(void)
         &used, &root) == Rc95LdrInvalidParameter);
 }
 
+static uint32_t Get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+        (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void TestI386BootTables(void)
+{
+    uint8_t *buffer = malloc(RC95LDR_I386_BOOT_TABLES_BYTES);
+    const uint32_t base = 0x81000000u, stack = 0x82000000u;
+    const uint32_t trap = 0x101234u, root = 0x300000u;
+    const uint8_t *gdt, *idt, *tss;
+    unsigned i;
+    assert(buffer);
+    memset(buffer, 0xaa, RC95LDR_I386_BOOT_TABLES_BYTES);
+    assert(Rc95LdrBuildI386BootTables(buffer, RC95LDR_I386_BOOT_TABLES_BYTES - 1,
+        base, stack, root, trap) == Rc95LdrInvalidParameter);
+    assert(buffer[0] == 0xaa);
+    assert(Rc95LdrBuildI386BootTables(buffer, RC95LDR_I386_BOOT_TABLES_BYTES,
+        base, stack, root, trap) == Rc95LdrSuccess);
+    assert(buffer[0] == 95 && buffer[1] == 0 &&
+        Get32(buffer + 2) == base + RC95LDR_I386_BOOT_GDT_OFFSET);
+    assert(buffer[6] == 255 && buffer[7] == 7 &&
+        Get32(buffer + 8) == base + RC95LDR_I386_BOOT_IDT_OFFSET);
+    gdt = buffer + RC95LDR_I386_BOOT_GDT_OFFSET;
+    assert(gdt[0x0d] == 0x9a && gdt[0x15] == 0x92);
+    assert(gdt[0x2d] == 0x89 && gdt[0x35] == 0x92);
+    assert((Get32(gdt + 0x2a) & 0xffffffu) == ((base + RC95LDR_I386_BOOT_TSS_OFFSET) & 0xffffffu));
+    assert(gdt[0x2f] == (base >> 24));
+    assert((Get32(gdt + 0x32) & 0xffffffu) == ((base + RC95LDR_I386_BOOT_PCR_OFFSET) & 0xffffffu));
+    assert(gdt[0x37] == (base >> 24));
+    idt = buffer + RC95LDR_I386_BOOT_IDT_OFFSET;
+    for (i = 0; i < 256; ++i) {
+        const uint8_t *gate = idt + i * 8u;
+        assert((Get32(gate) & 0xffffu) == (trap & 0xffffu));
+        assert((Get32(gate) >> 16) == 8u);
+        assert(Get32(gate + 4) == ((trap & 0xffff0000u) | 0x8e00u));
+    }
+    tss = buffer + RC95LDR_I386_BOOT_TSS_OFFSET;
+    assert(Get32(tss + 4) == stack && Get32(tss + 8) == 0x10u);
+    assert(Get32(tss + 28) == root);
+    assert((Get32(tss + 100) >> 16) == RC95LDR_I386_BOOT_TSS_BYTES);
+    assert(tss[104] == 0xff && tss[RC95LDR_I386_BOOT_TSS_BYTES - 1] == 0xff);
+    free(buffer);
+}
+
+/* The baseline builder requires physical == writable virtual storage.
+   On Linux/x64 MAP_32BIT gives us a real, low, page-aligned test arena. */
+#if defined(__linux__) && defined(__x86_64__) && defined(MAP_32BIT)
+static void TestI386Baseline(void)
+{
+    RC95LDR_PHYSMEM_ALLOCATION storage = {0};
+    RC95LDR_RC95_CPU_INFO cpu = {0};
+    RC95LDR_LOADED_MODULE mod = {0};
+    RC95LDR_PE_SECTION_INFO sections[2] = {0};
+    RC95LDR_FIRMWARE_MEMORY_RANGE ranges[2] = {0};
+    RC95LDR_NATIVE_ALLOCATION retained = {0};
+    const size_t bytes = 2u * 1024u * 1024u;
+    uint8_t *arena = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    uint32_t *pd, *pt;
+    uint64_t root = 0;
+    size_t used = 0;
+    unsigned i, shared = (0xffdf0000u >> 12) & 1023u;
+    assert(arena != MAP_FAILED);
+    storage.PhysicalBase = (uintptr_t)arena;
+    storage.PageCount = bytes / 4096u;
+    storage.AllocationToken = arena;
+    storage.WritableMapping = arena;
+    storage.MappingLength = bytes;
+    storage.MappingFlags = RC95LDR_PHYSMEM_MAP_WRITABLE;
+    storage.State = 3;
+    cpu.StructureSize = sizeof(cpu);
+    cpu.Version = RC95LDR_RC95_CPU_INFO_VERSION;
+    cpu.PagingMode = RC95LDR_CPU_PAGING_I386_NONPAE;
+    cpu.PhysicalAddressBits = cpu.VirtualAddressBits = 32u;
+    mod.Flags = RC95LDR_MODULE_KERNEL;
+    mod.PhysicalBase = 0x300000u;
+    mod.ImageBase = RC95LDR_RC95_I386_BOOT_BASE + mod.PhysicalBase;
+    mod.PhysicalSize = mod.ImageSize = 0x4000u;
+    mod.PeSizeOfHeaders = 0x400;
+    mod.PeSections = sections;
+    mod.PeSectionCount = 2;
+    sections[0].VirtualAddress = 0x1000;
+    sections[0].VirtualSize = sections[0].MappedSize = 0x1000;
+    sections[0].Characteristics = RC95LDR_PE_SCN_MEM_READ | RC95LDR_PE_SCN_MEM_EXECUTE;
+    sections[1] = sections[0];
+    sections[1].VirtualAddress = 0x2000;
+    sections[1].Characteristics = RC95LDR_PE_SCN_MEM_READ | RC95LDR_PE_SCN_MEM_WRITE;
+    ranges[0].Base = 0x100000u;
+    ranges[0].Length = 0x1000000u;
+    ranges[0].Kind = Rc95LdrFirmwareMemoryAvailable;
+    ranges[1].Base = 0xc0000000u;
+    ranges[1].Length = 0x1000000u;
+    ranges[1].Kind = Rc95LdrFirmwareMemoryAvailable;
+    retained.Kind = RC95LDR_ALLOC_LOADER_BLOCK;
+    retained.PhysicalBase = 0x800000u;
+    retained.Length = 0x2000u;
+    assert(Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchI386,
+        &cpu, NULL, &storage, &mod, 1, &retained, 1, ranges, 2,
+        &used, &root) == Rc95LdrSuccess);
+    pd = (uint32_t *)arena;
+    assert(pd[768] == ((uint32_t)root | 3u));
+    pt = (uint32_t *)TableAt(&storage, pd[512] & 0xfffff000u);
+    assert(pt[0x301] == 0x301001u && pt[0x302] == 0x302003u);
+    assert(pt[0x303] == 0);
+    pt = (uint32_t *)TableAt(&storage, pd[514] & 0xfffff000u);
+    assert(pt[0] == 0x800003u && pt[1] == 0x801003u && pt[2] == 0);
+    pt = (uint32_t *)TableAt(&storage, pd[769] & 0xfffff000u);
+    for (i = 0; i < 1024; ++i) assert(pt[i] == 0);
+    assert(!pd[770]);
+    pt = (uint32_t *)TableAt(&storage, pd[1023] & 0xfffff000u);
+    for (i = 0; i < 1024; ++i)
+        if (i == shared) assert((pt[i] & 7u) == 3u);
+        else assert(pt[i] == 0);
+    assert(munmap(arena, bytes) == 0);
+}
+#endif
+
 int main(void)
 {
+    TestI386BootTables();
+#if defined(__linux__) && defined(__x86_64__) && defined(MAP_32BIT)
+    TestI386Baseline();
+#endif
     TestBuildsAmd64Baseline();
     TestRejectsEmptyAndWrongMode();
     return 0;
 }
+
 

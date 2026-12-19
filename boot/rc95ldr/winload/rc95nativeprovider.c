@@ -7,6 +7,7 @@
 
 #include "include/rc95ldrrc95nativeprovider.h"
 #include "include/rc95ldrkernelswitches.h"
+#include "include/rc95ldri386boot.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -216,7 +217,7 @@ ProviderFindModule(const RC95LDR_NATIVE_LOADER_INPUT *Input, uint32_t Flag)
  * Rebuild the inactive BIOS root after admission so late driver pages get
  * their PE protections and the retained ramdisk is explicitly mapped. */
 static RC95LDR_STATUS
-ProviderFinalizeBiosAmd64PageTables(void *Context,
+ProviderFinalizeBiosPageTables(void *Context,
     const RC95LDR_NATIVE_PREPARE_REQUEST *Request,
     const RC95LDR_LOADED_MODULE *Modules, uint32_t ModuleCount,
     uint64_t ConfigurationBase, uint64_t ConfigurationLength)
@@ -254,7 +255,7 @@ ProviderFinalizeBiosAmd64PageTables(void *Context,
     FinalAllocations.Entries[FinalAllocations.Count].MemoryType = LoaderMemoryData;
     FinalAllocations.Entries[FinalAllocations.Count].PhysicalBase = ConfigurationBase;
     FinalAllocations.Entries[FinalAllocations.Count++].Length = ConfigurationLength;
-    Status = Rc95LdrBuildBaselinePageTables(NULL, Rc95LdrNtArchAmd64,
+    Status = Rc95LdrBuildBaselinePageTables(NULL, Result->BaseInput.Architecture,
         &Result->CpuInformation, NULL, Arena, Modules, ModuleCount,
         FinalAllocations.Entries, FinalAllocations.Count,
         Request->FirmwareMemoryRanges, Request->FirmwareMemoryRangeCount,
@@ -367,6 +368,7 @@ Rc95LdrPrepareRc95NativeInput(
     RC95LDR_PHYSMEM_ALLOCATION *BiosStateAllocation = NULL;
     RC95LDR_RC95_CPU_INFO Cpu;
     RC95LDR_RC95_CPU_STATE *CpuState;
+    void *I386Tables = NULL;
     RC95LDR_RC95_ARCH_STATE *ArchState;
     RC95LDR_RC95_PERCPU_STATE *PerCpu;
     RC95LDR_RC95_SCHEDULER_STATE *Scheduler;
@@ -590,6 +592,14 @@ Rc95LdrPrepareRc95NativeInput(
         Rc95LdrQueryX86Cpu(NULL, BaseInput.Architecture, &Cpu);
     if (Status != Rc95LdrSuccess)
         return Status;
+    if (BaseInput.Architecture == Rc95LdrNtArchI386 &&
+        Input->Profile->Firmware == Rc95LdrFirmwareBios && !Input->QueryCpu &&
+        !Input->PaeWindow.VirtualBase && !Input->PaeWindow.Length) {
+        /* The shipped IA-32 kernel uses two-level PTEs. A CPU advertising
+           PAE is not evidence that this OS image was built for PAE. */
+        Cpu.PagingMode = RC95LDR_CPU_PAGING_I386_NONPAE;
+        Cpu.PhysicalAddressBits = Cpu.VirtualAddressBits = 32u;
+    }
     if (Cpu.StructureSize < sizeof(Cpu) ||
         Cpu.Version != RC95LDR_RC95_CPU_INFO_VERSION ||
         !(Cpu.FeatureFlags & RC95LDR_CPU_FEATURE_CPUID) ||
@@ -700,6 +710,14 @@ Rc95LdrPrepareRc95NativeInput(
         goto Failure;
     }
 
+    if (BaseInput.Architecture == Rc95LdrNtArchI386) {
+        I386Tables = ProviderHeapTake(Heap, HeapAllocation->MappingLength,
+            &HeapOffset, RC95LDR_I386_BOOT_TABLES_BYTES, RC95LDR_PHYSMEM_PAGE_SIZE);
+        if (!I386Tables) {
+            Status = Rc95LdrBufferTooSmall;
+            goto Failure;
+        }
+    }
     Result->StackBase = (uint64_t)(uintptr_t)StackAllocation->WritableMapping;
     Result->StackSize = StackAllocation->MappingLength;
     Result->StackPointer = (Result->StackBase + Result->StackSize) & ~15ULL;
@@ -827,6 +845,15 @@ Rc95LdrPrepareRc95NativeInput(
     ArchState->FeatureFlags = Cpu.FeatureFlags;
     ArchState->PagingMode = Cpu.PagingMode;
     ArchState->VirtualAddressBits = Cpu.VirtualAddressBits;
+    if (I386Tables) {
+        ArchState->I386BootTables = (uint64_t)(uintptr_t)I386Tables;
+        ArchState->I386BootTablesVirtual = ArchState->I386BootTables;
+        ArchState->I386BootTablesSize = RC95LDR_I386_BOOT_TABLES_BYTES;
+        if (Cpu.PagingMode == RC95LDR_CPU_PAGING_I386_NONPAE &&
+            Kernel->PhysicalBase < RC95LDR_RC95_I386_BOOT_LIMIT &&
+            Kernel->ImageBase == RC95LDR_RC95_I386_BOOT_BASE + Kernel->PhysicalBase)
+            ArchState->I386BootTablesVirtual += RC95LDR_RC95_I386_BOOT_BASE;
+    }
 
     PerCpu->SchedulerState = (uint64_t)(uintptr_t)Scheduler;
     PerCpu->CpuState = (uint64_t)(uintptr_t)CpuState;
@@ -905,10 +932,11 @@ Rc95LdrPrepareRc95NativeInput(
         Request->CheckAmd64CpuSupport = ProviderCheckAmd64Cpu;
         Request->CpuFeatureContext = &Result->CpuInformation;
     }
-    if (BaseInput.Architecture == Rc95LdrNtArchAmd64 &&
+    if ((BaseInput.Architecture == Rc95LdrNtArchAmd64 ||
+         Cpu.PagingMode == RC95LDR_CPU_PAGING_I386_NONPAE) &&
         Input->Profile->Firmware == Rc95LdrFirmwareBios &&
         !Input->BuildPageTables) {
-        Request->FinalizePageTables = ProviderFinalizeBiosAmd64PageTables;
+        Request->FinalizePageTables = ProviderFinalizeBiosPageTables;
         Request->FinalizePageTablesContext = Result;
     }
     Request->BaseInput = &Result->BaseInput;
@@ -1291,7 +1319,8 @@ Rc95LdrRc95NativeBuildPreparation(
            tables or handing any module to the operating system. */
         HalLoadContext->BaseInput = BaseInput;
         HalLoadContext->WinloadPlatform = ProviderInput.WinloadPlatform;
-        if (BaseInput.Architecture != Rc95LdrNtArchAmd64 ||
+        if ((BaseInput.Architecture != Rc95LdrNtArchAmd64 &&
+             BaseInput.Architecture != Rc95LdrNtArchI386) ||
             !ProviderInput.WinloadPlatform ||
             !ProviderInput.WinloadPlatform->ValidateAllocationExtent ||
             ProviderInput.WinloadPlatform->ValidateAllocationExtent(
@@ -1341,7 +1370,8 @@ Rc95LdrRc95NativeBuildPreparation(
     }
     if (WinloadRequest->BootGraphicsProgress)
         WinloadRequest->BootGraphicsProgress(WinloadRequest->BootGraphicsProgressContext);
-    if (BaseInput.Architecture == Rc95LdrNtArchAmd64 &&
+    if ((BaseInput.Architecture == Rc95LdrNtArchAmd64 ||
+         BaseInput.Architecture == Rc95LdrNtArchI386) &&
         ProviderInput.BootFileProvider && ProviderInput.SystemHive) {
         HalLoadContext->BaseInput = BaseInput;
         Status = Rc95LdrRc95NativeLoadBootSupport(HalLoadContext, BaseModules,
@@ -1480,5 +1510,6 @@ Rc95LdrAttachRc95NativeProvider(
     Platform->NativePreparationContext = Context;
     return Rc95LdrSuccess;
 }
+
 
 

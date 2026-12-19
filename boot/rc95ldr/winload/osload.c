@@ -191,13 +191,19 @@ static uint64_t
 WinloadImageVirtualBase(const RC95LDR_WINLOAD_PLATFORM *Platform,
                         uint16_t Machine, uint64_t Physical, uint64_t Bytes)
 {
-    if (Machine != RC95LDR_PE_MACHINE_AMD64 ||
-        Platform->StructureSize < offsetof(RC95LDR_WINLOAD_PLATFORM, KernelVirtualBias) +
+    uint64_t Bias, Limit;
+    if (Platform->StructureSize < offsetof(RC95LDR_WINLOAD_PLATFORM, KernelVirtualBias) +
             sizeof(Platform->KernelVirtualBias) || !Platform->KernelVirtualBias)
         return Physical;
-    if (Platform->KernelVirtualBias != RC95LDR_RC95_AMD64_BOOT_BASE ||
-        Physical >= RC95LDR_RC95_AMD64_BOOT_LIMIT ||
-        Bytes > RC95LDR_RC95_AMD64_BOOT_LIMIT - Physical)
+    if (Machine == RC95LDR_PE_MACHINE_I386) {
+        Bias = RC95LDR_RC95_I386_BOOT_BASE;
+        Limit = RC95LDR_RC95_I386_BOOT_LIMIT;
+    } else if (Machine == RC95LDR_PE_MACHINE_AMD64) {
+        Bias = RC95LDR_RC95_AMD64_BOOT_BASE;
+        Limit = RC95LDR_RC95_AMD64_BOOT_LIMIT;
+    } else return 0;
+    if (Platform->KernelVirtualBias != Bias || Physical >= Limit ||
+        Bytes > Limit - Physical)
         return 0;
     return Platform->KernelVirtualBias + Physical;
 }
@@ -378,12 +384,21 @@ Rc95LdrWinloadLoadPeModule(
 }
 
 RC95LDR_STATUS
+Rc95LdrWinloadProbeBootDriverForMachine(const RC95LDR_WINLOAD_PLATFORM *Platform,
+    const uint16_t *FilePath, const char *StableModulePath,
+    uint16_t Machine, RC95LDR_LOADED_MODULE *Module)
+{
+    return WinloadLoadPeModuleInternal(Platform, FilePath, Machine,
+        RC95LDR_MODULE_BOOT_DRIVER, StableModulePath, NULL, NULL, Module, 1);
+}
+
+RC95LDR_STATUS
 Rc95LdrWinloadProbeBootDriver(const RC95LDR_WINLOAD_PLATFORM *Platform,
     const uint16_t *FilePath, const char *StableModulePath,
     RC95LDR_LOADED_MODULE *Module)
 {
-    return WinloadLoadPeModuleInternal(Platform, FilePath, RC95LDR_PE_MACHINE_AMD64,
-        RC95LDR_MODULE_BOOT_DRIVER, StableModulePath, NULL, NULL, Module, 1);
+    return Rc95LdrWinloadProbeBootDriverForMachine(Platform, FilePath,
+        StableModulePath, RC95LDR_PE_MACHINE_AMD64, Module);
 }
 
 void
@@ -723,10 +738,9 @@ Rc95LdrWinloadLoadKernel(RC95LDR_BOOT_CONTEXT *BootContext,
             offsetof(RC95LDR_WINLOAD_PLATFORM, ResolveKernelImport) +
             sizeof(Platform->ResolveKernelImport))
             importResolver = Platform->ResolveKernelImport;
-        /* Only the linked RC95 AMD64 native builder understands staged
+        /* Only the linked RC95 native builder understands staged
            imports. The HAL and kernel may import from one another. */
         if (!importResolver && Pe.ImportSize &&
-            Pe.Machine==RC95LDR_PE_MACHINE_AMD64 &&
             Request->OsFamily==Rc95LdrOsRc95 &&
             Platform->StructureSize>=offsetof(RC95LDR_WINLOAD_PLATFORM,
                 BuildNativePreparation)+sizeof(Platform->BuildNativePreparation) &&
@@ -1426,7 +1440,8 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
                in the firmware's compact native-dispatch diagnostic. */
             if (prepareResult->Handoff.OsFamily == Rc95LdrOsRc95 &&
                 prepareResult->Handoff.Firmware == Rc95LdrFirmwareBios &&
-                prepareResult->Handoff.Architecture == Rc95LdrNtArchAmd64) {
+                (prepareResult->Handoff.Architecture == Rc95LdrNtArchAmd64 ||
+                 prepareResult->Handoff.Architecture == Rc95LdrNtArchI386)) {
                 const void *KernelBlock;
                 NativeDetail = Rc95LdrValidateRc95NativeLoaderBlockDetail(
                     prepareResult->LoaderBlock,
@@ -1547,5 +1562,6 @@ NativePrepareFailed:
         return Status;
     }
 }
+
 
 

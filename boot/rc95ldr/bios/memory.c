@@ -95,6 +95,9 @@ Rc95LdrBiosAllocatePages(void *Context, uint64_t Size, uint64_t Alignment,
             int Conflict = 0;
             if (!AddU64(Candidate, Rounded, &End) ||
                 End > RangeEnd || End > 0x100000000ull ||
+#if defined(RC95LDR_BIOS_NATIVE_I386)
+                End > RC95LDR_RC95_I386_BOOT_LIMIT ||
+#endif
                 Candidate > UINTPTR_MAX)
                 break;
 
@@ -232,6 +235,10 @@ Rc95LdrBiosValidateAllocationExtent(void *Context, uint64_t VirtualBase,
          && !(PhysicalBase < RC95LDR_RC95_AMD64_BOOT_LIMIT &&
               VirtualBase == RC95LDR_RC95_AMD64_BOOT_BASE + PhysicalBase &&
               AllocationSize <= RC95LDR_RC95_AMD64_BOOT_LIMIT - PhysicalBase)
+#elif defined(RC95LDR_BIOS_NATIVE_I386)
+         && !(PhysicalBase < RC95LDR_RC95_I386_BOOT_LIMIT &&
+              VirtualBase == RC95LDR_RC95_I386_BOOT_BASE + PhysicalBase &&
+              AllocationSize <= RC95LDR_RC95_I386_BOOT_LIMIT - PhysicalBase)
 #endif
         ) ||
         AllocationSize > UINT64_MAX - (RC95LDR_BIOS_PAGE_SIZE - 1u))
@@ -589,4 +596,5 @@ Rc95LdrBiosWimReleaseAll(RC95LDR_BIOS_WIM_ALLOCATOR_CONTEXT *C)
         }
     }
 }
+
 
