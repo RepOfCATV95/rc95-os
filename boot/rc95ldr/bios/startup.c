@@ -776,6 +776,7 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
                              RC95LDR_WINLOAD_RESULT *Result)
 {
     RC95LDR_STATUS Status;
+    uint32_t BlockDetail = 0;
     RC95LDR_WINLOAD_STARTUP WinloadStartup;
 
     if (!Startup || !Result ||
@@ -862,6 +863,7 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
        no-emulation boot. Emulated El Torito media remain visible through the
        ordinary EDD disk path; non-CD hard-disk boots are unchanged. */
     Rc95LdrSetStage(&Startup->BootContext, Rc95LdrStageBlockIo);
+    BlockDetail = 0x301u; /* El Torito query/probe/ISO mount */
     Status = Rc95LdrBiosMountElToritoIso(
         Startup->BiosServices, Startup->BiosServices->BootDrive,
         &Startup->ElTorito, &Startup->Disk, &Startup->BlockContext,
@@ -872,10 +874,12 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
              (Status == Rc95LdrUnsupported &&
               Startup->ElTorito.MediaType != 0))
     {
+        BlockDetail = 0x302u; /* EDD probe */
         Status = Rc95LdrBiosProbeDisk(
             Startup->BiosServices, Startup->BiosServices->BootDrive,
             &Startup->Disk);
         if (Status != Rc95LdrSuccess) goto Cleanup;
+        BlockDetail = 0x303u; /* block device initialization */
         Status = Rc95LdrBiosInitializeBlockDevice(
             Startup->BiosServices, &Startup->Disk,
             &Startup->BlockContext, &Startup->BlockDevice);
@@ -886,6 +890,7 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
         if (Startup->Disk.BytesPerSector ==
             RC95LDR_ISO9660_LOGICAL_BLOCK_SIZE)
         {
+            BlockDetail = 0x304u; /* ISO PVD read */
             Status = Rc95LdrIso9660Mount(
                 &Startup->IsoVolume, &Startup->BlockDevice);
             if (Status == Rc95LdrSuccess)
@@ -898,6 +903,7 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
     else
         goto Cleanup;
 
+    BlockDetail = 0;
     Rc95LdrSetStage(&Startup->BootContext, Rc95LdrStagePlatform);
     Status = Rc95LdrBiosInitializeTextUi(
         Startup->BiosServices, &Startup->TextContext,
@@ -932,11 +938,13 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
 
 #if defined(RC95LDR_BIOS_NATIVE_I386) || defined(RC95LDR_BIOS_NATIVE_AMD64)
     Rc95LdrSetStage(&Startup->BootContext, Rc95LdrStageBlockIo);
-    Status = Rc95LdrBiosEnumerateArcDisks(Startup->BiosServices,
-        Startup->ArcDisks, Startup->ArcDiskNames, RC95LDR_ARC_DISK_MAX,
+    BlockDetail = 0x305u; /* ARC disk identity enumeration */
+    Status = Rc95LdrBiosEnumerateArcDisksForBoot(Startup->BiosServices,
+        Startup->IsoMounted, Startup->ArcDisks, Startup->ArcDiskNames, RC95LDR_ARC_DISK_MAX,
         Startup->ArcDiskScratch, sizeof(Startup->ArcDiskScratch),
         &Startup->ArcDiskCount);
     if (Status != Rc95LdrSuccess) goto Cleanup;
+    BlockDetail = 0;
 #endif
 
     /* Bind the RC95-OS provider into WINLOAD before copying the startup
@@ -1062,6 +1070,9 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
     }
 
 Cleanup:
+    if (Status != Rc95LdrSuccess && BlockDetail &&
+        Startup->BootContext.LastError.Status == Rc95LdrSuccess)
+        Rc95LdrFail(&Startup->BootContext, Status, BlockDetail);
     /*
      * Unwind in reverse acquisition order. The provider scope may still own
      * file handles when WINLOAD fails; close it before unmounting its volume.
@@ -1100,3 +1111,4 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
     return Rc95LdrUnsupported;
 }
 #endif
+

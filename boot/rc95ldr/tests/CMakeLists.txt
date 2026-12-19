@@ -390,6 +390,17 @@ set_target_properties(rc95ldr_bios_tests PROPERTIES
     C_STANDARD 99 C_STANDARD_REQUIRED ON)
 add_test(NAME rc95ldr_bios_tests COMMAND rc95ldr_bios_tests)
 
+add_executable(rc95ldr_bios_disk_recovery_tests bios_disk_recovery_tests.c)
+target_link_libraries(rc95ldr_bios_disk_recovery_tests PRIVATE
+    rc95ldr_bios_stage rc95ldr_bios_platform rc95ldr_winload_bios_entry)
+target_include_directories(rc95ldr_bios_disk_recovery_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../bios/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../winload/include)
+set_target_properties(rc95ldr_bios_disk_recovery_tests PROPERTIES
+    C_STANDARD 99 C_STANDARD_REQUIRED ON)
+add_test(NAME rc95ldr_bios_disk_recovery_tests COMMAND rc95ldr_bios_disk_recovery_tests)
+
 if(NOT MSVC)
     # image_config.c is GNU-only (flat link); the host test builds it directly.
     add_executable(rc95ldr_bios_image_config_tests
@@ -1015,3 +1026,4 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_CURRENT_SOURCE_DIR}/./../bios)
     set_tests_properties(rc95ldr_amd64_paging_switch_sync_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
+

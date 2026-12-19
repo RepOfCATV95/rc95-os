@@ -86,6 +86,13 @@ RC95LDR_STATUS Rc95LdrBiosEnumerateArcDisks(
     RC95LDR_ARC_DISK_INPUT *Disks, char (*Names)[48], size_t Capacity,
     void *Scratch, size_t ScratchSize, uint32_t *Count);
 
+/* Optical boot must not require an MBR read from its own CD or from
+ * unavailable secondary media. Hard-disk boot keeps the strict policy. */
+RC95LDR_STATUS Rc95LdrBiosEnumerateArcDisksForBoot(
+    const RC95LDR_BIOS_SERVICES *Services, int BootIsOptical,
+    RC95LDR_ARC_DISK_INPUT *Disks, char (*Names)[48], size_t Capacity,
+    void *Scratch, size_t ScratchSize, uint32_t *Count);
+
 /* Capture raw physical 0..0x4ff through the BIOS mapping gateway. */
 RC95LDR_STATUS Rc95LdrBiosCaptureNativeFirmwareState(
     RC95LDR_BIOS_STARTUP *Startup,
@@ -117,3 +124,4 @@ void Rc95LdrBiosInitializePlatformProvider(
 }
 #endif
 #endif
+

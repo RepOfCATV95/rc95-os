@@ -24,6 +24,7 @@ typedef struct _BIOS_DISK_ADDRESS_PACKET {
 
 #define BIOS_E820_FINISHED 0xFFFFFFFFu
 #define BIOS_EDD_DATA_OFFSET 32u
+#define BIOS_EDD_READ_ATTEMPTS 3u
 
 static int AddU64(uint64_t A, uint64_t B, uint64_t *Out)
 {
@@ -144,6 +145,18 @@ Rc95LdrBiosCollectMemoryMap(const RC95LDR_BIOS_SERVICES *Services,
     return Rc95LdrCollectBiosE820(&Ops, Ranges, Capacity, Count);
 }
 
+/* Reset the selected drive between firmware-reported failures. A BIOS may
+ * not implement reset for optical media; a returned carry there does not
+ * prevent retrying the original request. A bridge failure is different:
+ * propagate it instead of pretending that firmware ran successfully. */
+static RC95LDR_STATUS BiosResetDisk(const RC95LDR_BIOS_SERVICES *S, uint8_t Drive)
+{
+    RC95LDR_BIOS_REGISTERS R;
+    memset(&R, 0, sizeof(R));
+    R.Edx = Drive;
+    return S->InvokeInterrupt(S->Context, 0x13, &R);
+}
+
 RC95LDR_STATUS
 Rc95LdrBiosProbeDisk(const RC95LDR_BIOS_SERVICES *S, uint8_t Drive,
     RC95LDR_BIOS_DISK *Disk)
@@ -172,17 +185,27 @@ Rc95LdrBiosProbeDisk(const RC95LDR_BIOS_SERVICES *S, uint8_t Drive,
                              sizeof(*P), &Mapping);
     if (Status != Rc95LdrSuccess) return Status;
     if (!Mapping) return Rc95LdrInvalidParameter;
-    memset(Mapping, 0, sizeof(*P));
     P = (BIOS_EDD_PARAMS *)Mapping;
-    P->Size = sizeof(*P);
-    memset(&R, 0, sizeof(R));
-    R.Eax = 0x4800u;
-    R.Edx = Drive;
-    R.Ds = (uint16_t)(S->ScratchPhysical >> 4);
-    R.Esi = S->ScratchPhysical & 0xFu;
-    Status = S->InvokeInterrupt(S->Context, 0x13, &R);
-    if (Status == Rc95LdrSuccess && BiosCarry(&R))
-        Status = Rc95LdrIoError;
+    {
+        unsigned Attempt;
+        for (Attempt = 0; Attempt < BIOS_EDD_READ_ATTEMPTS; ++Attempt) {
+            memset(P, 0, sizeof(*P));
+            P->Size = sizeof(*P);
+            memset(&R, 0, sizeof(R));
+            R.Eax = 0x4800u;
+            R.Edx = Drive;
+            R.Ds = (uint16_t)(S->ScratchPhysical >> 4);
+            R.Esi = S->ScratchPhysical & 0xFu;
+            Status = S->InvokeInterrupt(S->Context, 0x13, &R);
+            if (Status != Rc95LdrSuccess || !BiosCarry(&R))
+                break;
+            Status = Rc95LdrIoError;
+            if (Attempt + 1u < BIOS_EDD_READ_ATTEMPTS) {
+                Status = BiosResetDisk(S, Drive);
+                if (Status != Rc95LdrSuccess) break;
+            }
+        }
+    }
     if (Status == Rc95LdrSuccess &&
         (P->Size < 26u || P->BytesPerSector < 512u ||
          P->BytesPerSector > 4096u ||
@@ -215,7 +238,7 @@ Rc95LdrBiosReadDisk(const RC95LDR_BIOS_SERVICES *S,
         return Rc95LdrInvalidParameter;
     Status = Rc95LdrBiosValidateServices(S);
     if (Status != Rc95LdrSuccess) return Status;
-    if (S->ScratchLength <= BIOS_EDD_DATA_OFFSET + Disk->BytesPerSector)
+    if (S->ScratchLength < BIOS_EDD_DATA_OFFSET + Disk->BytesPerSector)
         return Rc95LdrBufferTooSmall;
 
     while (Done < TotalBytes) {
@@ -240,24 +263,34 @@ Rc95LdrBiosReadDisk(const RC95LDR_BIOS_SERVICES *S,
                                  ChunkBytes + BIOS_EDD_DATA_OFFSET, &Mapping);
         if (Status != Rc95LdrSuccess) return Status;
         if (!Mapping) return Rc95LdrInvalidParameter;
-        memset(Mapping, 0, sizeof(*Dap));
         Dap = (BIOS_DISK_ADDRESS_PACKET *)Mapping;
-        Dap->Size = sizeof(*Dap);
-        Dap->BlockCount = (uint16_t)ChunkBlocks;
-        Dap->BufferOffset = (uint16_t)(DataPhysical & 0xFu);
-        Dap->BufferSegment = (uint16_t)(DataPhysical >> 4);
-        Dap->Lba = Lba + Done / Disk->BytesPerSector;
-
         {
-            RC95LDR_BIOS_REGISTERS R;
-            memset(&R, 0, sizeof(R));
-            R.Eax = 0x4200u;
-            R.Edx = Disk->Drive;
-            R.Ds = (uint16_t)(Physical >> 4);
-            R.Esi = Physical & 0xFu;
-            Status = S->InvokeInterrupt(S->Context, 0x13, &R);
-            if (Status == Rc95LdrSuccess && BiosCarry(&R))
+            unsigned Attempt;
+            for (Attempt = 0; Attempt < BIOS_EDD_READ_ATTEMPTS; ++Attempt) {
+                RC95LDR_BIOS_REGISTERS R;
+                /* Firmware can overwrite the transfer count on failure. */
+                memset(Dap, 0, sizeof(*Dap));
+                Dap->Size = sizeof(*Dap);
+                Dap->BlockCount = (uint16_t)ChunkBlocks;
+                Dap->BufferOffset = (uint16_t)(DataPhysical & 0xFu);
+                Dap->BufferSegment = (uint16_t)(DataPhysical >> 4);
+                Dap->Lba = Lba + Done / Disk->BytesPerSector;
+                memset(&R, 0, sizeof(R));
+                R.Eax = 0x4200u;
+                R.Edx = Disk->Drive;
+                R.Ds = (uint16_t)(Physical >> 4);
+                R.Esi = Physical & 0xFu;
+                Status = S->InvokeInterrupt(S->Context, 0x13, &R);
+                if (Status != Rc95LdrSuccess)
+                    break;
+                if (!BiosCarry(&R) && Dap->BlockCount == ChunkBlocks)
+                    break;
                 Status = Rc95LdrIoError;
+                if (Attempt + 1u < BIOS_EDD_READ_ATTEMPTS) {
+                    Status = BiosResetDisk(S, Disk->Drive);
+                    if (Status != Rc95LdrSuccess) break;
+                }
+            }
         }
         if (Status == Rc95LdrSuccess)
             memcpy(Out + Done, (uint8_t *)Mapping + BIOS_EDD_DATA_OFFSET,
@@ -285,7 +318,7 @@ Rc95LdrBiosWriteDisk(const RC95LDR_BIOS_SERVICES *S,
        EndLba>Disk->BlockCount)return Rc95LdrInvalidParameter;
     Status=Rc95LdrBiosValidateServices(S);
     if(Status!=Rc95LdrSuccess)return Status;
-    if(S->ScratchLength<=BIOS_EDD_DATA_OFFSET+Disk->BytesPerSector)
+    if(S->ScratchLength<BIOS_EDD_DATA_OFFSET+Disk->BytesPerSector)
         return Rc95LdrBufferTooSmall;
     while(Done<TotalBytes){
         uint32_t Physical=S->ScratchPhysical;
@@ -369,6 +402,7 @@ Rc95LdrBiosInitializeBlockDevice(const RC95LDR_BIOS_SERVICES *Services,
     Device->BlockSize = Disk->BytesPerSector;
     Device->Read = Rc95LdrBiosReadBlocks;
     Device->Write = Rc95LdrBiosWriteBlocks;
+    Device->Flush = NULL;
     return Rc95LdrSuccess;
 }
 
@@ -515,3 +549,4 @@ Rc95LdrBiosShowErrorScreen(RC95LDR_BIOS_TEXT *Context,
     RestoreStatus = Rc95LdrBiosSetTextBackground(Context, 0x07u);
     return Status == Rc95LdrSuccess ? RestoreStatus : Status;
 }
+

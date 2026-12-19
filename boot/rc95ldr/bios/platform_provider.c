@@ -642,7 +642,8 @@ Rc95LdrBiosBindNativePreparation(
 /* Enumerate BIOS hard disks independently of the selected boot volume.
  * Names and records are caller-owned; publish count only on success. */
 RC95LDR_STATUS
-Rc95LdrBiosEnumerateArcDisks(const RC95LDR_BIOS_SERVICES *Services,
+Rc95LdrBiosEnumerateArcDisksForBoot(const RC95LDR_BIOS_SERVICES *Services,
+    int BootIsOptical,
     RC95LDR_ARC_DISK_INPUT *Disks, char (*Names)[48], size_t Capacity,
     void *Scratch, size_t ScratchSize, uint32_t *Count)
 {
@@ -659,6 +660,10 @@ Rc95LdrBiosEnumerateArcDisks(const RC95LDR_BIOS_SERVICES *Services,
         unsigned Number = Drive - 0x80u;
         char *P;
         static const char Prefix[] = "multi(0)disk(0)rdisk(";
+        /* The mounted El Torito/ISO volume is not an ARC MBR/GPT disk.
+           Some BIOSes expose its EDD geometry but reject reads of LBA 0. */
+        if (BootIsOptical && Drive == Services->BootDrive)
+            continue;
         memset(&Disk, 0, sizeof(Disk));
         Status = Rc95LdrBiosProbeDisk(Services, (uint8_t)Drive, &Disk);
         if (Status != Rc95LdrSuccess) continue;
@@ -675,7 +680,13 @@ Rc95LdrBiosEnumerateArcDisks(const RC95LDR_BIOS_SERVICES *Services,
         *P++ = ')'; *P = 0;
         Status = Rc95LdrAcquireArcDiskIdentity(&Block, Names[Found],
             Disk.EddSupported, Scratch, ScratchSize, &Disks[Found]);
-        if (Status != Rc95LdrSuccess) return Status;
+        if (Status != Rc95LdrSuccess) {
+            /* Optical/WIM boot does not depend on a secondary disk's MBR.
+               Do not publish a fabricated identity or change rdisk ordinals. */
+            if (BootIsOptical && Status == Rc95LdrIoError)
+                continue;
+            return Status;
+        }
         /* Reject duplicate physical identities before exposing the inventory. */
         if (Disks[Found].ValidPartitionTable) {
             uint32_t I;
@@ -695,4 +706,11 @@ Rc95LdrBiosEnumerateArcDisks(const RC95LDR_BIOS_SERVICES *Services,
     return Rc95LdrSuccess;
 }
 
-
+RC95LDR_STATUS
+Rc95LdrBiosEnumerateArcDisks(const RC95LDR_BIOS_SERVICES *Services,
+    RC95LDR_ARC_DISK_INPUT *Disks, char (*Names)[48], size_t Capacity,
+    void *Scratch, size_t ScratchSize, uint32_t *Count)
+{
+    return Rc95LdrBiosEnumerateArcDisksForBoot(Services, 0, Disks, Names,
+        Capacity, Scratch, ScratchSize, Count);
+}
