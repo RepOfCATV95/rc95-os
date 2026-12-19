@@ -278,9 +278,9 @@ ShowTimeZoneList(HWND hwnd)
 
 
 static VOID
-SetLocalTimeZone(HWND hwnd)
+SetLocalTimeZone(HWND hwnd, BOOL AutoDaylight)
 {
-    TIME_ZONE_INFORMATION TimeZoneInformation;
+    DYNAMIC_TIME_ZONE_INFORMATION TimeZoneInformation;
     PTIMEZONE_ENTRY Entry;
 
     Entry = GetSelectedTimeZoneEntry(hwnd);
@@ -291,10 +291,13 @@ SetLocalTimeZone(HWND hwnd)
            Entry->StandardName);
     wcscpy(TimeZoneInformation.DaylightName,
            Entry->DaylightName);
+    wcscpy(TimeZoneInformation.TimeZoneKeyName,
+           Entry->TimeZoneKeyName);
 
     TimeZoneInformation.Bias = Entry->TimezoneInfo.Bias;
     TimeZoneInformation.StandardBias = Entry->TimezoneInfo.StandardBias;
     TimeZoneInformation.DaylightBias = Entry->TimezoneInfo.DaylightBias;
+    TimeZoneInformation.DynamicDaylightTimeDisabled = !AutoDaylight;
 
     memcpy(&TimeZoneInformation.StandardDate,
            &Entry->TimezoneInfo.StandardDate,
@@ -304,11 +307,11 @@ SetLocalTimeZone(HWND hwnd)
            sizeof(SYSTEMTIME));
 
     /* Set time zone information */
-    SetTimeZoneInformation(&TimeZoneInformation);
+    SetDynamicTimeZoneInformation(&TimeZoneInformation);
 }
 
 static VOID
-ApplyTimeZoneToLocalTime(TIME_ZONE_INFORMATION* NewTZI)
+ApplyTimeZoneToLocalTime(DYNAMIC_TIME_ZONE_INFORMATION* NewTZI)
 {
     SYSTEMTIME st = {0};
     SYSTEMTIME Time = {0};
@@ -316,7 +319,7 @@ ApplyTimeZoneToLocalTime(TIME_ZONE_INFORMATION* NewTZI)
     GetSystemTime(&st);
     if (!NewTZI)
         return;
-    SystemTimeToTzSpecificLocalTime(NewTZI,&st,&Time);
+    SystemTimeToTzSpecificLocalTimeEx(NewTZI,&st,&Time);
     if (!NewTZI)
     {
         GetLocalTime(&Time);
@@ -406,9 +409,7 @@ TimeZonePageProc(HWND hwndDlg,
             {
                 case PSN_APPLY:
                 {
-                    SetAutoDaylight(SendDlgItemMessage(hwndDlg, IDC_AUTODAYLIGHT,
-                                                       BM_GETCHECK, 0, 0) != BST_UNCHECKED);
-                    SetLocalTimeZone(GetDlgItem(hwndDlg, IDC_TIMEZONELIST));
+                    SetLocalTimeZone(GetDlgItem(hwndDlg, IDC_TIMEZONELIST), SendDlgItemMessage(hwndDlg, IDC_AUTODAYLIGHT, BM_GETCHECK, 0, 0) != BST_UNCHECKED);
                     SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, PSNRET_NOERROR);
                     return TRUE;
                 }
