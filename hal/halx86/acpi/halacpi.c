@@ -15,10 +15,21 @@
 #undef HalSetWakeEnable
 #undef HalSetWakeAlarm
 
+/* The RC95LDR native AMD64 configuration-tree serializer uses these wire
+ * offsets independently of the compiler it was built with. */
+#ifdef _M_AMD64
+C_ASSERT(sizeof(CM_PARTIAL_RESOURCE_LIST) == 28);
+C_ASSERT(FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST, PartialDescriptors) == 8);
+C_ASSERT(FIELD_OFFSET(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.DeviceSpecificData.DataSize) == 4);
+C_ASSERT(FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry) == 16);
+C_ASSERT(sizeof(ACPI_E820_ENTRY) == 24);
+#endif
+
 /* GLOBALS ********************************************************************/
 
 LIST_ENTRY HalpAcpiTableCacheList;
 FAST_MUTEX HalpAcpiTableCacheLock;
+static BOOLEAN HalpAcpiTableCacheInitialized;
 
 BOOLEAN HalpProcessedACPIPhase0;
 BOOLEAN HalpPhysicalMemoryMayAppearAbove4GB;
@@ -676,8 +687,9 @@ HalpAcpiTableCacheInit(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PRSDT Rsdt;
     PLOADER_PARAMETER_EXTENSION LoaderExtension;
 
-    /* Only initialize once */
-    if (HalpAcpiTableCacheList.Flink) return Status;
+    /* An initialized list head is not evidence of a cached root table.
+       A failed phase-zero discovery must not be reported as success. */
+    if (HalpAcpiTableCacheInitialized) return Status;
 
     /* Setup the lock and table */
     ExInitializeFastMutex(&HalpAcpiTableCacheLock);
@@ -755,7 +767,11 @@ HalpAcpiTableCacheInit(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     if (!Rsdt)
     {
         /* Fail, no memory */
-        DPRINT1("HAL: Couldn't remap RSDT\n");
+        DPRINT1("HAL: Couldn't copy RSDT\n");
+        if (LoaderBlock)
+            HalpUnmapVirtualAddress(MappedAddress, TableLength);
+        else
+            MmUnmapIoSpace(MappedAddress, TableLength << PAGE_SHIFT);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -777,6 +793,7 @@ HalpAcpiTableCacheInit(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Cache the RSDT */
     HalpAcpiCacheTable(&Rsdt->Header);
+    HalpAcpiTableCacheInitialized = TRUE;
 
     /* Check for compatible loader block extension */
     if (LoaderExtension && (LoaderExtension->Size >= 0x58))
@@ -1180,3 +1197,4 @@ HalReportResourceUsage(VOID)
 }
 
 /* EOF */
+

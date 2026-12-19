@@ -14,6 +14,9 @@
 
 /* Share with Mm headers? */
 #define MM_HAL_HEAP_START   (PVOID)(MM_HAL_VA_START + (1024 * 1024))
+#ifdef _M_AMD64
+#define MM_HAL_HEAP_END     0xfffffffffffe0000ULL /* exclusive: APIC aperture */
+#endif
 
 /* GLOBALS *******************************************************************/
 
@@ -104,6 +107,7 @@ HalpAllocPhysicalMemory(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
             FreeBlock = &HalpAllocationDescriptorArray[UsedDescriptors];
             FreeBlock->PageCount = MdBlock->PageCount - Alignment - (ULONG)PageCount;
             FreeBlock->BasePage = MdBlock->BasePage + Alignment + (ULONG)PageCount;
+            FreeBlock->MemoryType = MdBlock->MemoryType;
 
             /* One more */
             HalpUsedAllocDescriptors++;
@@ -161,6 +165,8 @@ HalpMapPhysicalMemory64Vista(IN PHYSICAL_ADDRESS PhysicalAddress,
     PFN_NUMBER UsedPages = 0;
     PVOID VirtualAddress, BaseAddress;
 
+    if (!PageCount) return NULL;
+
     /* Start at the current HAL heap base */
     BaseAddress = HalpHeapStart;
     VirtualAddress = BaseAddress;
@@ -170,6 +176,11 @@ HalpMapPhysicalMemory64Vista(IN PHYSICAL_ADDRESS PhysicalAddress,
     {
         /* If this overflows past the HAL heap, it means there's no space */
         if (VirtualAddress == NULL) return NULL;
+#ifdef _M_AMD64
+        /* The fixed local/I/O APIC mappings occupy the top 128 KiB.
+           Do not allocate over them even before their PTEs are installed. */
+        if ((ULONG_PTR)VirtualAddress >= MM_HAL_HEAP_END) return NULL;
+#endif
 
         /* Get the PTE for this address */
         PointerPte = HalAddressToPte(VirtualAddress);
@@ -206,9 +217,14 @@ HalpMapPhysicalMemory64Vista(IN PHYSICAL_ADDRESS PhysicalAddress,
     {
         /* Fill out the PTE */
         PointerPte = HalAddressToPte(BaseAddress);
+#ifdef _M_AMD64
+        *(volatile ULONG64 *)PointerPte =
+            ((ULONG64)PhysicalAddress.QuadPart & 0x000ffffffffff000ULL) | 3ULL;
+#else
         PointerPte->PageFrameNumber = (PFN_NUMBER)(PhysicalAddress.QuadPart >> PAGE_SHIFT);
         PointerPte->Valid = 1;
         PointerPte->Write = 1;
+#endif
 
         /* Move to the next address */
         PhysicalAddress.QuadPart += PAGE_SIZE;
@@ -231,17 +247,29 @@ HalpUnmapVirtualAddressVista(IN PVOID VirtualAddress,
     PHARDWARE_PTE PointerPte;
     ULONG i;
 
-    /* Only accept valid addresses */
-    if (VirtualAddress < (PVOID)MM_HAL_VA_START) return;
+    /* Only accept valid addresses and nonempty ranges */
+    if (!PageCount || VirtualAddress < (PVOID)MM_HAL_VA_START) return;
 
     /* Align it down to page size */
     VirtualAddress = (PVOID)((ULONG_PTR)VirtualAddress & ~(PAGE_SIZE - 1));
+
+#ifdef _M_AMD64
+    /* Do not unmap fixed APIC pages or the reserved area below the heap. */
+    if (VirtualAddress < MM_HAL_HEAP_START ||
+        (ULONG_PTR)VirtualAddress >= MM_HAL_HEAP_END ||
+        PageCount > (MM_HAL_HEAP_END - (ULONG_PTR)VirtualAddress) / PAGE_SIZE)
+        return;
+#endif
 
     /* Loop PTEs */
     PointerPte = HalAddressToPte(VirtualAddress);
     for (i = 0; i < PageCount; i++)
     {
+#ifdef _M_AMD64
+        *(volatile ULONG64 *)PointerPte = 0;
+#else
         *(PULONG)PointerPte = 0;
+#endif
         PointerPte++;
     }
 
@@ -252,4 +280,5 @@ HalpUnmapVirtualAddressVista(IN PVOID VirtualAddress,
     /* Put the heap back */
     if (HalpHeapStart > VirtualAddress) HalpHeapStart = VirtualAddress;
 }
+
 
