@@ -552,6 +552,7 @@ MiAddDescriptorToDatabase(
     PMMPFN Pfn;
 
     ASSERT(!MiIsMemoryTypeInvisible(MemoryType));
+    if (!PageCount) return;
 
     /* Check if the memory is free */
     if (MiIsMemoryTypeFree(MemoryType))
@@ -691,6 +692,51 @@ MiBuildPfnDatabase(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     MiReleasePfnLock(OldIrql);
 }
 
+/* The old native transition stack is already abandoned. MM considers
+ * LoaderOsloaderStack free; it must not retain writable aliases to these
+ * pages when they enter the free list. */
+static CODE_SEG("INIT")
+VOID
+MiReleaseRc95TransitionStacks(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    PLIST_ENTRY Entry;
+    BOOLEAN Changed = FALSE;
+
+    if (!KiRc95HasHighHalfBlock(LoaderBlock)) return;
+    for (Entry = LoaderBlock->MemoryDescriptorListHead.Flink;
+         Entry != &LoaderBlock->MemoryDescriptorListHead;
+         Entry = Entry->Flink)
+    {
+        PMEMORY_ALLOCATION_DESCRIPTOR Descriptor =
+            CONTAINING_RECORD(Entry, MEMORY_ALLOCATION_DESCRIPTOR, ListEntry);
+        PFN_NUMBER Pfn, End;
+        if (Descriptor->MemoryType != LoaderOsloaderStack ||
+            Descriptor->BasePage >= LoaderBlock->Extension->LoaderPagesSpanned ||
+            Descriptor->PageCount > LoaderBlock->Extension->LoaderPagesSpanned -
+                                    Descriptor->BasePage)
+            continue;
+        End = Descriptor->BasePage + Descriptor->PageCount;
+        for (Pfn = Descriptor->BasePage; Pfn < End; ++Pfn)
+        {
+            PVOID Va = (PVOID)(KSEG0_BASE + ((ULONG_PTR)Pfn << PAGE_SHIFT));
+            PMMPTE Pte;
+            if (!MiAddressToPxe(Va)->u.Hard.Valid ||
+                !MiAddressToPpe(Va)->u.Hard.Valid ||
+                MiAddressToPpe(Va)->u.Hard.LargePage ||
+                !MiAddressToPde(Va)->u.Hard.Valid ||
+                MiAddressToPde(Va)->u.Hard.LargePage)
+                continue;
+            Pte = MiAddressToPte(Va);
+            if (Pte->u.Hard.Valid && PFN_FROM_PTE(Pte) == Pfn)
+            {
+                Pte->u.Long = 0;
+                Changed = TRUE;
+            }
+        }
+    }
+    if (Changed) KeFlushCurrentTb();
+}
+
 CODE_SEG("INIT")
 NTSTATUS
 NTAPI
@@ -715,11 +761,19 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 //    PrototypePte.u.ProtoAddress
     PrototypePte.u.Soft.PageFileHigh = MI_PTE_LOOKUP_NEEDED;
 
+    KiRc95BootTrace("RC95: MM phase zero; initializing kernel page tables");
     MiInitializePageTable();
+    MiReleaseRc95TransitionStacks(LoaderBlock);
 
+    KiRc95BootTrace("RC95: MM phase zero; building nonpaged pool and system PTEs");
     MiBuildNonPagedPool();
 
     MiBuildSystemPteSpace();
+
+    /* Remove the temporary debug leaf before PFN accounting captures the
+     * page table share counts. The executive will remap it using MM later. */
+    KiRc95BootTrace("RC95: MM phase zero; constructing PFN database");
+    KiRc95ReleaseBootVgaMapping();
 
     /* Map the PFN database pages */
     MiBuildPfnDatabase(LoaderBlock);
@@ -774,3 +828,4 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     return STATUS_SUCCESS;
 }
+

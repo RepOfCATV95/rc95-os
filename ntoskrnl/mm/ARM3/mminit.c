@@ -466,6 +466,8 @@ MiScanMemoryDescriptors(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Save original values of the free descriptor, since it'll be
      * altered by early allocations */
+    if (!MxFreeDescriptor)
+        KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages, 0, 0, 0);
     MxOldFreeDescriptor = *MxFreeDescriptor;
 }
 
@@ -2304,7 +2306,8 @@ MmArmInitSystem(IN ULONG Phase,
         MxPfnAllocation++;
 
         /* Initialize the platform-specific parts */
-        MiInitMachineDependent(LoaderBlock);
+        if (!NT_SUCCESS(MiInitMachineDependent(LoaderBlock)))
+            return FALSE;
 
         //
         // x86 uses the loader-gap region
@@ -2579,3 +2582,4 @@ MmArmInitSystem(IN ULONG Phase,
 }
 
 /* EOF */
+

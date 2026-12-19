@@ -779,6 +779,24 @@ KiRc95ConsumeLoaderBlock(
     IN PVOID BootBlock
 );
 
+BOOLEAN NTAPI
+KiRc95QueryNlsSizes(
+    IN PLOADER_PARAMETER_BLOCK LoaderBlock,
+    OUT ULONG Sizes[3]
+);
+
+BOOLEAN NTAPI
+KiRc95HasHighHalfBlock(
+    IN PLOADER_PARAMETER_BLOCK LoaderBlock
+);
+
+#ifdef _M_AMD64
+VOID NTAPI KiRc95BootTrace(const CHAR *Message);
+VOID NTAPI KiRc95ReleaseBootVgaMapping(VOID);
+VOID NTAPI KiRc95ResumeBootTrace(VOID);
+VOID NTAPI KiRc95FinishBootTrace(VOID);
+#endif
+
 BOOLEAN
 NTAPI
 KiDeliverUserApc(PKTRAP_FRAME TrapFrame);
@@ -1159,3 +1177,4 @@ private:
 }
 
 #endif
+

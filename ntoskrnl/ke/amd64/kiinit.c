@@ -51,10 +51,8 @@ static DECLSPEC_ALIGN(16) ULONG64 KiRc95BootGdt[14] =
 static DECLSPEC_ALIGN(16) KTSS64 KiRc95BootTss;
 static BOOLEAN KiRc95BootTraceEnabled;
 static BOOLEAN KiRc95BootVgaMapped;
+static PVOID KiRc95RuntimeVga;
 extern ULONG KiRc95LoaderValidationDetail;
-
-VOID NTAPI KiRc95BootTrace(const CHAR *Message);
-VOID NTAPI KiRc95FinishBootTrace(VOID);
 
 /* No HAL, debugger, pool, or boot video calls are safe at the first C
  * instruction. Leave the progress line intact and write a separate row. */
@@ -65,7 +63,13 @@ KiRc95BootTrace(const CHAR *Message)
     volatile USHORT *Screen;
     ULONG i;
     if (!KiRc95BootTraceEnabled) return;
-    Screen = (volatile USHORT *)(ULONG_PTR)RC95LDR_RC95_AMD64_BOOT_VGA_VIRTUAL + 8 * 80;
+    if (KiRc95BootVgaMapped)
+        Screen = (volatile USHORT *)(ULONG_PTR)RC95LDR_RC95_AMD64_BOOT_VGA_VIRTUAL;
+    else if (KiRc95RuntimeVga)
+        Screen = KiRc95RuntimeVga;
+    else
+        return;
+    Screen += 8 * 80;
     for (i = 0; i < 80 && *Message; ++i)
         Screen[i] = (USHORT)(0x0F00 | (UCHAR)*Message++);
     for (; i < 80; ++i)
@@ -76,7 +80,7 @@ KiRc95BootTrace(const CHAR *Message)
  * The native bootstrap installs the recursive four-level PTE mapping. */
 CODE_SEG("INIT")
 VOID NTAPI
-KiRc95FinishBootTrace(VOID)
+KiRc95ReleaseBootVgaMapping(VOID)
 {
     if (KiRc95BootVgaMapped)
     {
@@ -87,7 +91,30 @@ KiRc95FinishBootTrace(VOID)
         __invlpg((PVOID)(ULONG_PTR)Va);
         KiRc95BootVgaMapped = FALSE;
     }
+}
+
+CODE_SEG("INIT")
+VOID NTAPI
+KiRc95ResumeBootTrace(VOID)
+{
+    PHYSICAL_ADDRESS PhysicalAddress;
+    if (!KiRc95BootTraceEnabled || KiRc95BootVgaMapped || KiRc95RuntimeVga)
+        return;
+    PhysicalAddress.QuadPart = RC95LDR_RC95_AMD64_BOOT_VGA_PHYSICAL;
+    KiRc95RuntimeVga = MmMapIoSpace(PhysicalAddress, PAGE_SIZE, MmNonCached);
+}
+
+CODE_SEG("INIT")
+VOID NTAPI
+KiRc95FinishBootTrace(VOID)
+{
+    KiRc95ReleaseBootVgaMapping();
     KiRc95BootTraceEnabled = FALSE;
+    if (KiRc95RuntimeVga)
+    {
+        MmUnmapIoSpace(KiRc95RuntimeVga, PAGE_SIZE);
+        KiRc95RuntimeVga = NULL;
+    }
 }
 
 VOID NTAPI KiRc95LoadBootSegments(VOID);
@@ -731,6 +758,7 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     if (Cpu == 0) KiRc95BootTrace("RC95: CPU state ready; switching to resident kernel stack");
     KiSwitchToBootStack(InitialStack);
 }
+
 
 
 
