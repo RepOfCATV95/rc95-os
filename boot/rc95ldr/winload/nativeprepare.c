@@ -487,6 +487,14 @@ static RC95LDR_STATUS PrepareNativeLoaderBlockInternal(
                 request->ReportBootError(request->BootErrorContext, result->ErrorMessage);
             return Rc95LdrUnsupported;
         }
+        if (request->Profile->OsFamily == Rc95LdrOsRc95 &&
+            request->Profile->Firmware == Rc95LdrFirmwareBios) {
+            status = Rc95LdrAppendAmd64AcpiBiosNode(&result->PlatformInventory,
+                request->FirmwareMemoryRanges, request->FirmwareMemoryRangeCount);
+            if (status != Rc95LdrSuccess)
+                return ReportNativePrepareFailure(request, result,
+                    "building the native AMD64 ACPI BIOS resource node", status);
+        }
         if (!request->CheckAmd64CpuSupport ||
             request->CheckAmd64CpuSupport(request->CpuFeatureContext) != Rc95LdrSuccess) {
             (void)snprintf(result->ErrorMessage, sizeof(result->ErrorMessage),

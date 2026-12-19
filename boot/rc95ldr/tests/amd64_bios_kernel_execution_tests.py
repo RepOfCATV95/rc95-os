@@ -6,8 +6,10 @@
 """Check actual AMD64 BIOS-to-kernel execution from a built installation ISO.
 
 Requires the matching MSVC rc95ldr map, QEMU and GDB. A successful test stops
-at the dynamic kernel entry, after the real CR3 change and stack switch;
-it does not claim a complete kernel or Setup boot.
+at the dynamic kernel entry, after the real CR3 change and stack switch.
+With --kernel-map it also stops at KiSystemStartupBootStack, after the
+kernel has consumed the loader block, initialized the CPU and HAL, and
+switched to its own boot stack. It does not claim a complete Setup boot.
 """
 import argparse
 import pathlib
@@ -32,6 +34,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=pathlib.Path)
     parser.add_argument("--map", type=pathlib.Path, required=True)
+    parser.add_argument("--kernel-map", type=pathlib.Path,
+                        help="matching ntoskrnl.map; verify kernel/HAL startup")
     parser.add_argument("--memory", type=int, default=512)
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
@@ -42,6 +46,10 @@ def main():
         return 77
     transfer = symbol(args.map, "Rc95LdrAmd64TransferValidated")
     halt = symbol(args.map, "Rc95LdrAmd64HaltForever")
+    boot_stack_delta = None
+    if args.kernel_map:
+        boot_stack_delta = (symbol(args.kernel_map, "KiSystemStartupBootStack")
+                            - symbol(args.kernel_map, "KiSystemStartup"))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -67,7 +75,15 @@ def main():
                 'printf "TRANSFER=%llx ENTRY=%llx BLOCK=%llx TOP=%llx ROOT=%llx\\n", $pc,$entry,$block,$top,$root',
                 "delete breakpoints", "hbreak *$entry", "continue",
                 'printf "KERNEL=%llx ARG=%llx SP=%llx CR3=%llx RET=%llx\\n", $pc,$rcx,$rsp,$cr3,*(unsigned long long*)$rsp',
+                # HAL's two PTs must be readable via the recursive mapping.
+                'printf "HALFIRST=%llx HALLAST=%llx\\n", *(unsigned long long*)0xfffff6ffffffe000,*(unsigned long long*)0xfffff6fffffffff8',
             ]
+            if boot_stack_delta is not None:
+                commands.extend([
+                    f"set $bootstack = $entry + ({boot_stack_delta})",
+                    "delete breakpoints", "hbreak *$bootstack", "continue",
+                    'printf "BOOTSTACK=%llx LAPICPTE=%llx\\n", $pc,*(unsigned long long*)0xfffff6ffffffff00',
+                ])
             cmd = [gdb, "-nx", "-batch"]
             for command in commands:
                 cmd.extend(["-ex", command])
@@ -85,7 +101,12 @@ def main():
             after = re.search(
                 r"KERNEL=([0-9a-f]+) ARG=([0-9a-f]+) SP=([0-9a-f]+) CR3=([0-9a-f]+) RET=([0-9a-f]+)",
                 result.stdout, re.I)
-            if result.returncode or not before or not after:
+            hal_window = re.search(r"HALFIRST=([0-9a-f]+) HALLAST=([0-9a-f]+)",
+                                   result.stdout, re.I)
+            if result.returncode or not before or not after or not hal_window:
+                return 1
+            if any(int(v, 16) != 0 for v in hal_window.groups()):
+                print("FAIL: HAL aperture leaf PTEs must initially be empty")
                 return 1
             pc, entry, block, top, root = (int(x, 16) for x in before.groups())
             kernel, arg, sp, cr3, ret = (int(x, 16) for x in after.groups())
@@ -98,6 +119,18 @@ def main():
                 print("FAIL: kernel entry register/stack/CR3 contract violated")
                 return 1
             print("PASS: actual higher-half BIOS-to-AMD64 kernel entry")
+            if boot_stack_delta is not None:
+                boot = re.search(r"BOOTSTACK=([0-9a-f]+) LAPICPTE=([0-9a-f]+)",
+                                 result.stdout, re.I)
+                if not boot:
+                    print("FAIL: did not reach kernel boot stack after HAL initialization")
+                    return 1
+                boot_pc, pte = (int(v, 16) for v in boot.groups())
+                if (boot_pc != entry + boot_stack_delta or (pte & 0x1f) != 0x1b
+                        or not pte & 0x000ffffffffff000):
+                    print("FAIL: boot stack or LAPIC MMIO mapping contract violated")
+                    return 1
+                print("PASS: kernel consumed loader block and completed early HAL initialization")
             return 0
         finally:
             if process.poll() is None:

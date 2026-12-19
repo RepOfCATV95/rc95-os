@@ -1360,6 +1360,11 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
             prepareRequest.BootFramebuffer=&Animation.F;
         prepareRequest.BootGraphicsProgress=WinloadAnimationUpdate;
         prepareRequest.BootGraphicsProgressContext=&Animation;
+        if (TextUi && !Animation.F.Base &&
+            Request->Firmware == Rc95LdrFirmwareBios &&
+            Request->OsFamily == Rc95LdrOsRc95)
+            (void)Rc95LdrTextUiUpdateProgress(TextUi,
+                "Preparing RC95-OS boot drivers and loader state", 50);
         WinloadAnimationUpdate(&Animation);
         NativeDetail = 0x209u; /* loader block preparation */
         Status=Rc95LdrPrepareNativeLoaderBlock(&prepareRequest,prepareResult);
@@ -1431,6 +1436,11 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
                     goto NativePrepareCleanup;
                 }
             }
+            if (TextUi && !Animation.F.Base &&
+                prepareResult->Handoff.Firmware == Rc95LdrFirmwareBios &&
+                prepareResult->Handoff.OsFamily == Rc95LdrOsRc95)
+                (void)Rc95LdrTextUiUpdateProgress(TextUi,
+                    "Loader ready; transferring control to the kernel", 100);
             WinloadAnimationUpdate(&Animation);
             Animation.Active=0;
             memset(&Animation.Cache,0,sizeof(Animation.Cache));

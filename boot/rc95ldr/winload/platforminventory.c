@@ -587,6 +587,7 @@ RC95LDR_STATUS Rc95LdrBuildPlatformInventory(const RC95LDR_PLATFORM_INVENTORY_IN
         else if(memcmp(h->Signature,"RSDT",4)==0)entrySize=4;
         else return Rc95LdrInvalidImage;
         if((h->Length-sizeof(*h))%entrySize)return Rc95LdrInvalidImage;
+        r->AcpiRootPhysicalAddress=root;
         count=(h->Length-(uint32_t)sizeof(*h))/entrySize;
         if(count>RC95LDR_ACPI_TABLE_MAX)return Rc95LdrBufferTooSmall;
         for(j=0;j<count;j++){
@@ -665,6 +666,80 @@ RC95LDR_STATUS Rc95LdrBuildPlatformInventory(const RC95LDR_PLATFORM_INVENTORY_IN
 
 /* ARC CM_PARTIAL_RESOURCE_LIST v1.2, with target-width resource descriptors.
  * The physical aperture is on an Internal bus, not a PCI-relative BAR. */
+/* Publish the same native resource ABI consumed by HalpAcpiFindRsdtPhase0.
+ * Use target-width wire offsets, not the build host's pointer size or ABI.
+ * Keep the variable-length payload in result-owned storage until loaderstate
+ * copies the tree into retained physical memory. */
+RC95LDR_STATUS Rc95LdrAppendAmd64AcpiBiosNode(
+    RC95LDR_PLATFORM_INVENTORY_RESULT *r,
+    const RC95LDR_FIRMWARE_MEMORY_RANGE *ranges, size_t count)
+{
+    RC95LDR_CONFIG_COMPONENT_INPUT *component;
+    uint8_t *data, *node, *entry;
+    uint32_t n, payloadSize, one = 1;
+    uint16_t version = 1;
+    uint64_t count64;
+    size_t j;
+
+    if (!r || !ranges || !count || !r->AcpiRootPhysicalAddress ||
+        !r->Topology.AcpiPresent || !r->ComponentCount)
+        return Rc95LdrInvalidParameter;
+    if (count > RC95LDR_MEMORYMAP_MAX_RAW ||
+        r->ComponentCount >= RC95LDR_PLATFORM_COMPONENT_MAX)
+        return Rc95LdrBufferTooSmall;
+    for (j = 0; j < r->ComponentCount; ++j)
+        if (r->Components[j].Identifier &&
+            strcmp(r->Components[j].Identifier, "ACPI BIOS") == 0)
+            return Rc95LdrInvalidParameter;
+    for (j = 0; j < count; ++j)
+        if (!ranges[j].Length || ranges[j].Base > UINT64_MAX - ranges[j].Length ||
+            ranges[j].Kind < Rc95LdrFirmwareMemoryAvailable ||
+            ranges[j].Kind > Rc95LdrFirmwareMemoryLoaderTemporary)
+            return Rc95LdrInvalidParameter;
+
+    data = r->AcpiBiosResource;
+    memset(data, 0, sizeof(r->AcpiBiosResource));
+    payloadSize = RC95LDR_ACPI_BIOS_NODE_HEADER_SIZE +
+        (uint32_t)count * RC95LDR_ACPI_BIOS_E820_ENTRY_SIZE;
+    memcpy(data, &version, 2);              /* Version */
+    memcpy(data + 2, &version, 2);          /* Revision */
+    memcpy(data + 4, &one, 4);              /* Count */
+    data[8] = 5;                           /* CmResourceTypeDeviceSpecific */
+    memcpy(data + 12, &payloadSize, 4);      /* DeviceSpecificData.DataSize */
+    node = data + RC95LDR_AMD64_ACPI_RESOURCE_HEADER_SIZE;
+    memcpy(node, &r->AcpiRootPhysicalAddress, 8);
+    count64 = count;
+    memcpy(node + 8, &count64, 8);
+    entry = node + RC95LDR_ACPI_BIOS_NODE_HEADER_SIZE;
+    for (j = 0; j < count; ++j, entry += RC95LDR_ACPI_BIOS_E820_ENTRY_SIZE) {
+        uint64_t type;
+        switch (ranges[j].Kind) {
+        case Rc95LdrFirmwareMemoryAvailable: type = 1; break;
+        case Rc95LdrFirmwareMemoryAcpiReclaim: type = 3; break;
+        case Rc95LdrFirmwareMemoryAcpiNvs: type = 4; break;
+        case Rc95LdrFirmwareMemoryUnusable: type = 5; break;
+        default: type = 2; break;            /* reserved/runtime/loader */
+        }
+        memcpy(entry, &ranges[j].Base, 8);
+        memcpy(entry + 8, &ranges[j].Length, 8);
+        memcpy(entry + 16, &type, 8);
+    }
+
+    n = r->ComponentCount;
+    component = &r->Components[n];
+    memset(component, 0, sizeof(*component));
+    component->Class = AdapterClass;
+    component->Type = MultiFunctionAdapter;
+    component->ParentIndex = 0;
+    memcpy(r->Identifiers[n], "ACPI BIOS", sizeof("ACPI BIOS"));
+    component->Identifier = r->Identifiers[n];
+    component->ConfigurationData = data;
+    component->ConfigurationDataLength =
+        RC95LDR_AMD64_ACPI_RESOURCE_HEADER_SIZE + payloadSize;
+    r->ComponentCount++;
+    return Rc95LdrSuccess;
+}
+
 RC95LDR_STATUS Rc95LdrAppendBootDisplay(RC95LDR_PLATFORM_INVENTORY_RESULT *r,
     const RC95LDR_BGFX_FRAMEBUFFER *f,int Amd64)
 {

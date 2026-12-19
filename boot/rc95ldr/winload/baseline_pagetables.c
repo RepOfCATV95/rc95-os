@@ -89,6 +89,28 @@ static RC95LDR_STATUS PtChild(PT_BUILD *b, uint64_t *parent,
     return Rc95LdrSuccess;
 }
 
+/* The AMD64 HAL edits PTEs through the recursive mapping before MmInit.
+   Reserve the entire 4 MiB HAL aperture, but do not map arbitrary RAM or
+   MMIO into it: the HAL owns the leaf PTEs. */
+static RC95LDR_STATUS PtPrepareAmd64HalWindow(PT_BUILD *b, uint64_t *root)
+{
+    uint64_t *pdpt, *pd, *pt;
+    unsigned i, j;
+    RC95LDR_STATUS st;
+    st = PtChild(b, &root[511], &pdpt);
+    if (st != Rc95LdrSuccess) return st;
+    st = PtChild(b, &pdpt[511], &pd);
+    if (st != Rc95LdrSuccess) return st;
+    /* 0xffffffffffc00000 through 0xffffffffffffffff. */
+    for (i = 510; i < 512; ++i) {
+        st = PtChild(b, &pd[i], &pt);
+        if (st != Rc95LdrSuccess) return st;
+        for (j = 0; j < 512; ++j)
+            if (pt[j] != 0) return Rc95LdrInvalidImage;
+    }
+    return Rc95LdrSuccess;
+}
+
 static RC95LDR_STATUS PtMap4K(PT_BUILD *b, uint64_t va, uint64_t pa, int writable, int executable)
 {
     uint64_t *l4 = NULL, *l3 = NULL, *l2 = NULL, *l1 = NULL;
@@ -635,6 +657,10 @@ Rc95LdrBuildBaselinePageTables(
         if (st != Rc95LdrSuccess) goto Rollback;
         st = PtMap4K(&b, PT_AMD64_SHARED_DATA, sharedPa, 1, 0);
         if (st != Rc95LdrSuccess) goto Rollback;
+        if (b.HigherHalf) {
+            st = PtPrepareAmd64HalWindow(&b, root);
+            if (st != Rc95LdrSuccess) goto Rollback;
+        }
         root[PT_AMD64_SELF_INDEX] = rootPa | PT_PRESENT | PT_WRITE;
     }
 

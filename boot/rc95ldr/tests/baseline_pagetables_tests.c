@@ -215,6 +215,25 @@ static void TestBuildsAmd64Baseline(void)
         assert((pt[0] & 0x000ffffffffff000ULL)==0x00400000u);
         assert((pt[0] & 3u)==3u && (pt[0] & (1ULL<<63)));
         assert(!(pt[2] & 1u) && !(pt[256] & 1u));
+
+        /* HAL accesses its PTEs by the recursive virtual mapping. All
+           parent entries exist; the leaf entries are intentionally empty. */
+        assert((pml4[511] & 0x87u) == 3u);
+        pdpt = TableAt(&storage, pml4[511] & 0x000ffffffffff000ULL);
+        assert((pdpt[511] & 0x87u) == 3u);
+        pd = TableAt(&storage, pdpt[511] & 0x000ffffffffff000ULL);
+        for (size_t n = 510u; n < 512u; ++n) {
+            assert((pd[n] & 0x87u) == 3u);
+            pt = TableAt(&storage, pd[n] & 0x000ffffffffff000ULL);
+            for (size_t j = 0; j < 512u; ++j)
+                assert(pt[j] == 0);
+        }
+        /* An early HAL-installed LAPIC mapping can now be translated
+           without allocating another paging structure. */
+        va = UINT64_C(0xfffffffffffe0000);
+        pt[(va >> 12) & 511u] = UINT64_C(0x80000000fee0001b);
+        assert((pt[(va >> 12) & 511u] & 0x000ffffffffff000ULL) == 0xfee00000u);
+        assert(pt[((va >> 12) & 511u) + 1u] == 0);
     }
 
     free(raw);

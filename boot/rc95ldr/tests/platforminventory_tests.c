@@ -92,6 +92,53 @@ static void TestAcpiMadt(void)
     assert(out.Topology.ProcessorCount==1&&out.Topology.Processors[0].ApicId==2);
     assert(out.Topology.IoControllerCount==1&&out.Topology.IoControllers[0].Address==0xfec00000u);
     assert(out.Topology.IrqOverrideCount==1&&out.Topology.IrqOverrides[0].GlobalSystemInterrupt==2);
+    {
+        RC95LDR_FIRMWARE_MEMORY_RANGE ranges[RC95LDR_MEMORYMAP_MAX_RAW];
+        const RC95LDR_CONFIG_COMPONENT_INPUT *component;
+        const uint8_t *data;
+        uint32_t n = out.ComponentCount, count32;
+        uint64_t v;
+        const uint64_t expected[7] = {1,2,5,3,4,2,2};
+        size_t j;
+        assert(out.AcpiRootPhysicalAddress == 0x2000);
+        memset(ranges, 0, sizeof(ranges));
+        for (j = 0; j < RC95LDR_MEMORYMAP_MAX_RAW; ++j) {
+            ranges[j].Base = UINT64_C(0x100000000) + j * 4096u;
+            ranges[j].Length = 4096u;
+            ranges[j].Kind = (uint32_t)(j % 7u + 1u);
+        }
+        assert(Rc95LdrAppendAmd64AcpiBiosNode(&out, ranges, 0) == Rc95LdrInvalidParameter);
+        assert(Rc95LdrAppendAmd64AcpiBiosNode(&out, ranges,
+            RC95LDR_MEMORYMAP_MAX_RAW + 1u) == Rc95LdrBufferTooSmall);
+        assert(out.ComponentCount == n);
+        assert(Rc95LdrAppendAmd64AcpiBiosNode(&out, ranges,
+            RC95LDR_MEMORYMAP_MAX_RAW) == Rc95LdrSuccess);
+        component = &out.Components[n];
+        assert(out.ComponentCount == n + 1u);
+        assert(component->Class == AdapterClass && component->Type == MultiFunctionAdapter);
+        assert(component->ParentIndex == 0 && component->Key == 0);
+        assert(strcmp(component->Identifier, "ACPI BIOS") == 0);
+        assert(component->ConfigurationDataLength == 28u + 16u + 24u * RC95LDR_MEMORYMAP_MAX_RAW);
+        data = component->ConfigurationData;
+        assert(data == out.AcpiBiosResource && data[8] == 5u);
+        memcpy(&count32, data + 4, 4);
+        assert(count32 == 1);
+        memcpy(&count32, data + 12, 4);
+        assert(count32 == 16u + 24u * RC95LDR_MEMORYMAP_MAX_RAW);
+        memcpy(&v, data + 28, 8);
+        assert(v == 0x2000);
+        memcpy(&v, data + 36, 8);
+        assert(v == RC95LDR_MEMORYMAP_MAX_RAW);
+        for (j = 0; j < RC95LDR_MEMORYMAP_MAX_RAW; ++j) {
+            memcpy(&v, data + 44 + j * 24u, 8);
+            assert(v == ranges[j].Base);
+            memcpy(&v, data + 52 + j * 24u, 8);
+            assert(v == ranges[j].Length);
+            memcpy(&v, data + 60 + j * 24u, 8);
+            assert(v == expected[j % 7u]);
+        }
+        assert(Rc95LdrAppendAmd64AcpiBiosNode(&out, ranges, 1) == Rc95LdrInvalidParameter);
+    }
 }
 static void TestMps(void)
 {
