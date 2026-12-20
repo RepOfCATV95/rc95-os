@@ -107,8 +107,8 @@ If you need to use Safe Mode to remove or disable components, restart
 your computer, press F8 to select Advanced Startup Options, and then
 select Safe Mode.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0x0
@@ -367,8 +367,8 @@ to use Safe Mode to remove or disable components, restart your
 computer, press F8 to select Advanced Startup Options, and then
 select Safe Mode.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0x1F
@@ -413,8 +413,8 @@ or backup utilities. Check your hard drive configuration,
 and check for any updated drivers. Run CHKDSK /F to check
 for hard drive corruption, and then restart your computer.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0x24
@@ -512,8 +512,8 @@ to use Safe Mode to remove or disable components, restart your
 computer, press F8 to select Advanced Startup Options, and then
 select Safe Mode.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0x2F
@@ -624,8 +624,8 @@ If you need to use Safe Mode to remove or disable components,
 restart your computer, press F8 to select Advanced Startup
 Options, and then select Safe Mode.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0x40
@@ -1087,8 +1087,8 @@ to make sure it is properly configured and terminated.
 Run CHKDSK /F to check for hard drive corruption, and then
 restart your computer.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0x7C
@@ -1129,8 +1129,8 @@ remove any newly installed software. If you need to use Safe Mode to
 remove or disable components, restart your computer, press F8 to select
 Advanced Startup Options, and then select Safe Mode.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0x80
@@ -1226,8 +1226,8 @@ If this is the first time you have seen this error screen, read
 
 If problems continue, remove all nonfree software from your computer.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0x9F
@@ -1383,8 +1383,8 @@ If you need to use Safe Mode to remove or disable components,
 restart your computer, press F8 to select Advanced Startup Options,
 and then select Safe Mode.
 
-Refer to Republic of CATV 95 Discord server for more information
-on how to troubleshoot Stop errors.
+Refer to Republic of CATV 95 Discord server for more information on 
+how to troubleshoot Stop errors.
 .
 
 MessageId=0xC6
