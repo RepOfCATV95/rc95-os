@@ -62,6 +62,8 @@ VfatFormat(
     HANDLE FileHandle;
     PARTITION_INFORMATION_EX PartitionInfo;
     FORMAT_CONTEXT Context;
+    static const GUID EspType = {0xc12a7328, 0xf81f, 0x11d2, {0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b}};
+    static const GUID MsrType = {0xe3c9e316, 0x0b5c, 0x4db8, {0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae}};
     FAT_TYPE FatType = FAT_UNKNOWN;
     NTSTATUS Status, LockStatus;
 
@@ -235,7 +237,16 @@ VfatFormat(
     }
     else if (PartitionInfo.PartitionStyle == PARTITION_STYLE_GPT)
     {
-        if (PartitionInfo.PartitionLength.QuadPart < (4200LL * 1024LL))
+        if (RtlCompareMemory(&PartitionInfo.Gpt.PartitionType, &MsrType, sizeof(GUID)) == sizeof(GUID))
+        {
+            NtClose(FileHandle);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (RtlCompareMemory(&PartitionInfo.Gpt.PartitionType, &EspType, sizeof(GUID)) == sizeof(GUID))
+        {
+            FatType = FAT_32;
+        }
+        else if (PartitionInfo.PartitionLength.QuadPart < (4200LL * 1024LL))
         {
             /* FAT12 CHS partition (disk is smaller than 4.1MB) */
             FatType = FAT_12;

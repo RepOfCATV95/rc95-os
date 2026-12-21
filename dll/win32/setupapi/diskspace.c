@@ -54,8 +54,18 @@ HDSKSPC WINAPI SetupCreateDiskSpaceListW(PVOID Reserved1, DWORD Reserved2, UINT 
 
     if (rc == 0)
         return NULL;
+    if (rc >= sizeof(drives) / sizeof(drives[0]))
+    {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return NULL;
+    }
 
-    list = HeapAlloc(GetProcessHeap(),0,sizeof(DISKSPACELIST));
+    list = HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(DISKSPACELIST));
+    if (!list)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
 
     list->dwDriveCount = 0;
 
@@ -71,9 +81,9 @@ HDSKSPC WINAPI SetupCreateDiskSpaceListW(PVOID Reserved1, DWORD Reserved2, UINT 
             DWORD bytes;
             DWORD total;
             lstrcpyW(list->Drives[list->dwDriveCount].lpzName,ptr);
-            GetDiskFreeSpaceW(ptr,&sectors,&bytes,&clusters,&total);
-            list->Drives[list->dwDriveCount].dwFreeSpace = clusters * sectors *
-                                                           bytes;
+            if (!(Flags & SPDSL_IGNORE_DISK) &&
+                GetDiskFreeSpaceW(ptr,&sectors,&bytes,&clusters,&total))
+                list->Drives[list->dwDriveCount].dwFreeSpace = (LONGLONG)clusters * sectors * bytes;
             list->Drives[list->dwDriveCount].dwWantedSpace = 0;
             list->dwDriveCount++;
         }
@@ -160,7 +170,7 @@ BOOL WINAPI SetupQuerySpaceRequiredOnDriveW(HDSKSPC DiskSpace,
         return FALSE;
     }
 
-    if (!DriveSpec)
+    if (!DriveSpec || !SpaceRequired)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -181,7 +191,7 @@ BOOL WINAPI SetupQuerySpaceRequiredOnDriveW(HDSKSPC DiskSpace,
     for (i = 0; i < list->dwDriveCount; i++)
     {
         TRACE("checking drive %s\n",debugstr_w(list->Drives[i].lpzName));
-        if (lstrcmpW(driveW,list->Drives[i].lpzName)==0)
+        if (lstrcmpiW(driveW,list->Drives[i].lpzName)==0)
         {
             rc = TRUE;
             *SpaceRequired = list->Drives[i].dwWantedSpace;

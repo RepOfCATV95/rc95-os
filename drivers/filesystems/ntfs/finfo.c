@@ -933,6 +933,10 @@ NtfsSetEndOfFile(PNTFS_FCB Fcb,
     ReleaseAttributeContext(DataContext);
     ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, FileRecord);
 
+    if (NT_SUCCESS(Status) && NewFileSize->QuadPart < CurrentFileSize.QuadPart &&
+        !(IrpFlags & IRP_PAGING_IO))
+        NtfsTryClearFullyBackedSparse(Fcb);
+
     return Status;
 }
 

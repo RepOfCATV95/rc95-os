@@ -366,7 +366,7 @@ IopDeviceFsIoControl(IN HANDLE DeviceHandle,
         PFAST_IO_DISPATCH FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
 
         /* Check whether FSD is FastIO aware and provide an appropriate routine */
-        if (FastIoDispatch != NULL && FastIoDispatch->FastIoDeviceControl != NULL)
+        if (IopFastIoRoutineAvailable(FastIoDispatch, FastIoDeviceControl))
         {
             IO_STATUS_BLOCK KernelIosb;
 
@@ -841,19 +841,20 @@ IopGetBasicInformationFile(IN PFILE_OBJECT FileObject,
 {
     ULONG ReturnedLength;
     PDEVICE_OBJECT DeviceObject;
+    PFAST_IO_DISPATCH FastIoDispatch;
     IO_STATUS_BLOCK IoStatusBlock;
 
     PAGED_CODE();
 
     /* Try to do it the fast way if possible */
     DeviceObject = IoGetRelatedDeviceObject(FileObject);
-    if (DeviceObject->DriverObject->FastIoDispatch != NULL &&
-        DeviceObject->DriverObject->FastIoDispatch->FastIoQueryBasicInfo != NULL &&
-        DeviceObject->DriverObject->FastIoDispatch->FastIoQueryBasicInfo(FileObject,
-                                                                         ((FileObject->Flags & FO_SYNCHRONOUS_IO) != 0),
-                                                                         BasicInfo,
-                                                                         &IoStatusBlock,
-                                                                         DeviceObject))
+    FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
+    if (IopFastIoRoutineAvailable(FastIoDispatch, FastIoQueryBasicInfo) &&
+        FastIoDispatch->FastIoQueryBasicInfo(FileObject,
+                                             ((FileObject->Flags & FO_SYNCHRONOUS_IO) != 0),
+                                             BasicInfo,
+                                             &IoStatusBlock,
+                                             DeviceObject))
     {
         return IoStatusBlock.Status;
     }
@@ -1861,7 +1862,7 @@ NtLockFile(IN HANDLE FileHandle,
 
     /* Try to do it the FastIO way if possible */
     FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
-    if (FastIoDispatch != NULL && FastIoDispatch->FastIoLock != NULL)
+    if (IopFastIoRoutineAvailable(FastIoDispatch, FastIoLock))
     {
         IO_STATUS_BLOCK KernelIosb;
 
@@ -2435,9 +2436,10 @@ NtQueryInformationFile(IN HANDLE FileHandle,
 
     /* Check if FastIO is possible for the two available information classes */
     FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
-    if (FastIoDispatch != NULL &&
-        ((FileInformationClass == FileBasicInformation && FastIoDispatch->FastIoQueryBasicInfo != NULL) ||
-         (FileInformationClass == FileStandardInformation && FastIoDispatch->FastIoQueryStandardInfo != NULL)))
+    if ((FileInformationClass == FileBasicInformation &&
+         IopFastIoRoutineAvailable(FastIoDispatch, FastIoQueryBasicInfo)) ||
+        (FileInformationClass == FileStandardInformation &&
+         IopFastIoRoutineAvailable(FastIoDispatch, FastIoQueryStandardInfo)))
     {
         BOOLEAN Success = FALSE;
 
@@ -2876,13 +2878,13 @@ NtReadFile(IN HANDLE FileHandle,
             CapturedByteOffset = FileObject->CurrentByteOffset;
         }
 
-        /* If the file is cached, try fast I/O */
-        if (FileObject->PrivateCacheMap)
+        /* A cache map alone does not guarantee a Fast I/O callback.
+         * If the filesystem does not provide it, use the normal IRP
+         * path below with the synchronous file-object lock still held. */
+        FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
+        if (FileObject->PrivateCacheMap &&
+            IopFastIoRoutineAvailable(FastIoDispatch, FastIoRead))
         {
-            /* Perform fast read */
-            FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
-            ASSERT(FastIoDispatch != NULL && FastIoDispatch->FastIoRead != NULL);
-
             Success = FastIoDispatch->FastIoRead(FileObject,
                                                  &CapturedByteOffset,
                                                  Length,
@@ -3629,7 +3631,7 @@ NtUnlockFile(IN HANDLE FileHandle,
 
     /* Try to do it the FastIO way if possible */
     FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
-    if (FastIoDispatch != NULL && FastIoDispatch->FastIoUnlockSingle != NULL)
+    if (IopFastIoRoutineAvailable(FastIoDispatch, FastIoUnlockSingle))
     {
         if (FastIoDispatch->FastIoUnlockSingle(FileObject,
                                                &CapturedByteOffset,
@@ -3949,13 +3951,13 @@ NtWriteFile(IN HANDLE FileHandle,
             CapturedByteOffset = FileObject->CurrentByteOffset;
         }
 
-        /* If the file is cached, try fast I/O */
-        if (FileObject->PrivateCacheMap)
+        /* A cache map alone does not guarantee a Fast I/O callback.
+         * If the filesystem does not provide it, use the normal IRP
+         * path below with the synchronous file-object lock still held. */
+        FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
+        if (FileObject->PrivateCacheMap &&
+            IopFastIoRoutineAvailable(FastIoDispatch, FastIoWrite))
         {
-            /* Perform fast write */
-            FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
-            ASSERT(FastIoDispatch != NULL && FastIoDispatch->FastIoWrite != NULL);
-
             Success = FastIoDispatch->FastIoWrite(FileObject,
                                                   &CapturedByteOffset,
                                                   Length,

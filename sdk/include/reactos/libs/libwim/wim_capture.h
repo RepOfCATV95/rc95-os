@@ -27,6 +27,7 @@ typedef struct _WIM_CAPTURE_OPTIONS {
     uint32_t StructureSize;
     const char *ImageName;
     const char *Description;
+    uint32_t BootIndex; /* Zero for install images, one for boot images. */
     uint64_t MaximumTotalBytes; /* Zero selects the 1 GiB default. */
 } WIM_CAPTURE_OPTIONS;
 

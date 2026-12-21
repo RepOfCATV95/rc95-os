@@ -337,18 +337,28 @@ IopDisplayLoadingMessage(
 {
     extern BOOLEAN SosEnabled; // See ex/init.c
     static const UNICODE_STRING DotSys = RTL_CONSTANT_STRING(L".SYS");
-    CHAR TextBuffer[256];
+    CHAR TextBuffer[512];
+    PCSTR BootPath;
+    SIZE_T BootPathLength;
 
-    if (!SosEnabled) return;
-    if (!KeLoaderBlock) return;
-    RtlStringCbPrintfA(TextBuffer, sizeof(TextBuffer),
-                       "%s%sSystem32\\Drivers\\%wZ%s\r\n",
+    if (!SosEnabled || !KeLoaderBlock ||
+        !KeLoaderBlock->ArcBootDeviceName || !KeLoaderBlock->NtBootPathName)
+        return;
+
+    BootPath = KeLoaderBlock->NtBootPathName;
+    BootPathLength = strlen(BootPath);
+    if (NT_SUCCESS(RtlStringCbPrintfA(TextBuffer, sizeof(TextBuffer),
+                       "%s%s%sSystem32\\Drivers\\%wZ%s\r\n",
                        KeLoaderBlock->ArcBootDeviceName,
-                       KeLoaderBlock->NtBootPathName,
+                       BootPath,
+                       BootPathLength && BootPath[BootPathLength - 1] == '\\'
+                           ? "" : "\\",
                        ServiceName,
                        IopSuffixUnicodeString(&DotSys, ServiceName, TRUE)
-                           ? "" : ".SYS");
-    HalDisplayString(TextBuffer);
+                           ? "" : ".SYS")))
+    {
+        InbvDisplayString(TextBuffer);
+    }
 }
 #endif
 
@@ -828,9 +838,7 @@ IopInitializeBuiltinDriver(IN PLDR_DATA_TABLE_ENTRY BootLdrEntry)
     BOOLEAN Success;
 
 #if DBG
-    /*
-     * Display 'Loading XXX...' message
-     */
+    /* Display driver names in SOS mode in checked builds. */
     IopDisplayLoadingMessage(ModuleName);
 #endif
     InbvIndicateProgress();

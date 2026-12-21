@@ -1712,8 +1712,8 @@ error2:
 	AcpiRemoveNotifyHandler(ACPI_ROOT_OBJECT,
 		ACPI_SYSTEM_NOTIFY, acpi_bus_notify);
 error1:
-	AcpiTerminate();
-	return_VALUE(AE_NOT_FOUND);
+	/* Bus_StartFdo owns the ACPICA subsystem and terminates it once. */
+	return_VALUE(ACPI_FAILURE(status) ? status : AE_ERROR);
 }
 
 static void
@@ -1764,6 +1764,8 @@ acpi_init (void)
 	ExInitializeFastMutex(&acpi_bus_drivers_lock);
 
 	result = acpi_bus_init();
+	if (result)
+		return result;
 
 	//if (!result) {
 		//pci_mmcfg_late_init();

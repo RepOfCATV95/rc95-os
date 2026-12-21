@@ -6,7 +6,31 @@
 #include <internal/x86x64/mm.h>
 
 #ifdef _X86PAE_
-#define _MI_PAGING_LEVELS 3
+#include <intrin.h>
+/* Four permanently resident directories; ARM3 manages the two
+ * pageable levels through the contiguous recursive aliases. */
+#define _MI_PAGING_LEVELS 2
+#define MI_PAE_PDPT_VA 0xC09FF000
+#define MI_PAE_LOW_PFN_LIMIT (1UL << (32 - PAGE_SHIFT))
+/* Current PTE format carries a 26-bit PFN. CPUID may report less. */
+#define MI_PAE_MAX_PHYSICAL_BITS 38
+
+FORCEINLINE
+ULONGLONG
+MiPaeGetPhysicalAddressLimit(VOID)
+{
+    INT Registers[4];
+    ULONG Bits = 36;
+    __cpuid(Registers, (INT)0x80000000);
+    if ((ULONG)Registers[0] >= 0x80000008)
+    {
+        __cpuid(Registers, (INT)0x80000008);
+        Bits = (ULONG)Registers[0] & 0xFF;
+    }
+    if (Bits < 32) Bits = 32;
+    if (Bits > MI_PAE_MAX_PHYSICAL_BITS) Bits = MI_PAE_MAX_PHYSICAL_BITS;
+    return 1ULL << Bits;
+}
 #define _MI_HAS_NO_EXECUTE 1
 #else
 #define _MI_PAGING_LEVELS 2
@@ -137,8 +161,7 @@
 #define PD_COUNT (1 << 2) /* The two most significant bits in the VA */
 #endif
 
-/* PAE not yet implemented. */
-C_ASSERT(PD_COUNT == 1);
+
 
 /* The number of PTEs on one page of the PT */
 #define PTE_PER_PAGE (PAGE_SIZE / sizeof(MMPTE))
@@ -150,7 +173,7 @@ C_ASSERT(PD_COUNT == 1);
 #define PDE_PER_SYSTEM (PD_COUNT * PDE_PER_PAGE)
 
 /* TODO: It seems this constant is not needed for x86 */
-#define PPE_PER_PAGE 1
+#define PPE_PER_PAGE PD_COUNT
 
 /* Maximum number of pages for 4 GB of virtual space */
 #define MI_MAX_PAGES ((1ull << 32) / PAGE_SIZE)
@@ -189,8 +212,13 @@ C_ASSERT(PD_COUNT == 1);
 #define MiGetPdeOffset MiAddressToPdeOffset
 
 /* Convert a PTE/PDE into a corresponding address */
+#ifdef _X86PAE_
+#define MiPteToAddress(_Pte) ((PVOID)((ULONG)(_Pte) << 9))
+#define MiPdeToAddress(_Pde) ((PVOID)((ULONG)(_Pde) << 18))
+#else
 #define MiPteToAddress(_Pte) ((PVOID)((ULONG)(_Pte) << 10))
 #define MiPdeToAddress(_Pde) ((PVOID)((ULONG)(_Pde) << 20))
+#endif
 
 /* Translate between P*Es */
 #define MiPdeToPte(_Pde) ((PMMPTE)MiPteToAddress(_Pde))
@@ -203,6 +231,10 @@ C_ASSERT(PD_COUNT == 1);
 //
 // Decodes a Prototype PTE into the underlying PTE
 //
+#ifdef _X86PAE_
+#define MiProtoPteToPte(x) ((PMMPTE)(ULONG_PTR)((x)->u.Proto.ProtoAddress))
+#define MiSubsectionPteToSubsection(x) ((PMMPTE)(ULONG_PTR)((x)->u.Subsect.SubsectionAddress))
+#else
 #define MiProtoPteToPte(x)                  \
     (PMMPTE)((ULONG_PTR)MmPagedPoolStart +  \
              (((x)->u.Proto.ProtoAddressHigh << 9) | (x)->u.Proto.ProtoAddressLow << 2))
@@ -218,3 +250,4 @@ C_ASSERT(PD_COUNT == 1);
         (PMMPTE)((ULONG_PTR)MmNonPagedPoolEnd -                     \
                 (((x)->u.Subsect.SubsectionAddressHigh << 7) |      \
                   (x)->u.Subsect.SubsectionAddressLow << 3))
+#endif /* _X86PAE_ */

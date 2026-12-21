@@ -20,6 +20,33 @@ extern KSPIN_LOCK KiReverseStallIpiLock;
 
 #ifndef _M_AMD64
 
+#if defined(_M_IX86) && defined(CONFIG_SMP)
+/* Serialized generic-call rendezvous. The initiator owns this storage until
+ * every target has returned from its callback. No allocation at IPI_LEVEL. */
+static struct {
+    PKIPI_BROADCAST_WORKER Function;
+    ULONG_PTR Argument;
+    KAFFINITY Targets;
+    volatile LONG Arrived;
+    volatile LONG Release;
+    volatile LONG Completed;
+} KiGenericRendezvous;
+
+static BOOLEAN
+KiServiceGenericRendezvous(PKPRCB Prcb)
+{
+    if (!(KiGenericRendezvous.Targets & Prcb->SetMember))
+        return FALSE;
+    InterlockedIncrement(&KiGenericRendezvous.Arrived);
+    while (!InterlockedCompareExchange(&KiGenericRendezvous.Release,0,0))
+        YieldProcessor();
+    KiGenericRendezvous.Function(KiGenericRendezvous.Argument);
+    InterlockedIncrement(&KiGenericRendezvous.Completed);
+    return TRUE;
+}
+#endif
+
+
 VOID
 NTAPI
 KiIpiGenericCallTarget(IN PKIPI_CONTEXT PacketContext,
@@ -204,6 +231,10 @@ KiIpiServiceRoutine(IN PKTRAP_FRAME TrapFrame,
 
     if (InterlockedBitTestAndReset((PLONG)&Prcb->IpiFrozen, IPI_SYNCH_REQUEST))
     {
+#if defined(_M_IX86)
+        if (KiServiceGenericRendezvous(Prcb))
+            return TRUE;
+#endif
 #if defined(_M_ARM) || defined(_M_AMD64)
         DbgBreakPoint();
 #else
@@ -235,75 +266,64 @@ KeIpiGenericCall(IN PKIPI_BROADCAST_WORKER Function,
 {
     ULONG_PTR Status;
     KIRQL OldIrql, OldIrql2;
-#ifdef CONFIG_SMP
+#if defined(_M_IX86) && defined(CONFIG_SMP)
     KAFFINITY Affinity;
-    ULONG Count;
-    PKPRCB Prcb = KeGetCurrentPrcb();
+    ULONG Index;
+    LONG Count=0;
+    PKPRCB Prcb;
 #endif
-
-    /* Raise to DPC level if required */
+#if defined(_X86PAE_) || (defined(_M_IX86) && defined(CONFIG_SMP))
+    /* Memory manager shootdowns may originate under the PFN lock at
+       SYNCH_LEVEL. Never lower IRQL just to acquire the rendezvous lock. */
     OldIrql = KeGetCurrentIrql();
-    if (OldIrql < DISPATCH_LEVEL) KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
-
-#ifdef CONFIG_SMP
-    /* Get current processor count and affinity */
-    Count = KeNumberProcessors;
-    Affinity = KeActiveProcessors;
-
-    /* Exclude ourselves */
-    Affinity &= ~Prcb->SetMember;
+    ASSERT(OldIrql <= SYNCH_LEVEL);
+    if (OldIrql < DISPATCH_LEVEL)
+        KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
+#else
+    ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
 #endif
-
-    /* Acquire the IPI lock */
     KeAcquireSpinLockAtDpcLevel(&KiReverseStallIpiLock);
-
-#ifdef CONFIG_SMP
-    /* Make sure this is MP */
-    if (Affinity)
+#if defined(_M_IX86) && defined(CONFIG_SMP)
+    Prcb=KeGetCurrentPrcb();
+    Affinity=KeActiveProcessors & ~Prcb->SetMember;
+    KiGenericRendezvous.Function=Function;
+    KiGenericRendezvous.Argument=Argument;
+    KiGenericRendezvous.Targets=Affinity;
+    KiGenericRendezvous.Arrived=0;
+    KiGenericRendezvous.Release=0;
+    KiGenericRendezvous.Completed=0;
+    KeMemoryBarrier();
+    for(Index=0;Index<KeNumberProcessors;++Index)
     {
-        /* Send an IPI */
-        KiIpiSendPacket(Affinity,
-                        KiIpiGenericCallTarget,
-                        Function,
-                        Argument,
-                        &Count);
-
-        /* Spin until the other processors are ready */
-        while (Count != 1)
+        PKPRCB Target=KiProcessorBlock[Index];
+        if(Target && (Affinity & Target->SetMember))
         {
-            YieldProcessor();
-            KeMemoryBarrierWithoutFence();
+            ++Count;
+            InterlockedBitTestAndSet((PLONG)&Target->IpiFrozen,IPI_SYNCH_REQUEST);
         }
     }
-#endif
-
-    /* Raise to IPI level */
-    KeRaiseIrql(IPI_LEVEL, &OldIrql2);
-
-#ifdef CONFIG_SMP
-    /* Let the other processors know it is time */
-    Count = 0;
-#endif
-
-    /* Call the function */
-    Status = Function(Argument);
-
-#ifdef CONFIG_SMP
-    /* If this is MP, wait for the other processors to finish */
-    if (Affinity)
+    if(Affinity)
     {
-        /* Sanity check */
-        ASSERT(Prcb == KeGetCurrentPrcb());
-
-        /* FIXME: TODO */
-        ASSERTMSG("Not yet implemented\n", FALSE);
+        KeMemoryBarrier();
+        HalRequestIpi(Affinity);
+        while(InterlockedCompareExchange(&KiGenericRendezvous.Arrived,0,0)!=Count)
+            YieldProcessor();
     }
 #endif
-
-    /* Release the lock */
+    KeRaiseIrql(IPI_LEVEL,&OldIrql2);
+#if defined(_M_IX86) && defined(CONFIG_SMP)
+    InterlockedExchange(&KiGenericRendezvous.Release,1);
+#endif
+    Status=Function(Argument);
+#if defined(_M_IX86) && defined(CONFIG_SMP)
+    while(InterlockedCompareExchange(&KiGenericRendezvous.Completed,0,0)!=Count)
+        YieldProcessor();
+    KiGenericRendezvous.Targets=0;
+    KeMemoryBarrier();
+#endif
+    KeLowerIrql(OldIrql2);
     KeReleaseSpinLockFromDpcLevel(&KiReverseStallIpiLock);
-
-    /* Lower IRQL back */
     KeLowerIrql(OldIrql);
     return Status;
 }

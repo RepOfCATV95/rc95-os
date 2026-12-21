@@ -15,6 +15,9 @@
 
 #define MODULE_INVOLVED_IN_ARM3
 #include <mm/ARM3/miarm.h>
+#ifdef _M_AMD64
+#include <reactos/rc95ldr/loaderblock.h>
+#endif
 
 /* GLOBALS ********************************************************************/
 
@@ -32,6 +35,23 @@ PVOID MmLastUnloadedDrivers;
 
 BOOLEAN MmMakeLowMemory;
 BOOLEAN MmEnforceWriteProtection = TRUE;
+#ifdef _M_AMD64
+/* RC95LDR establishes these mappings outside the system PTE allocator. */
+static BOOLEAN MiRc95BootImagesResident;
+
+static BOOLEAN
+MiIsRc95ResidentBootImage(PLDR_DATA_TABLE_ENTRY Entry)
+{
+    ULONG_PTR Base = (ULONG_PTR)Entry->DllBase;
+    return MiRc95BootImagesResident &&
+           !(Entry->Flags & LDRP_SYSTEM_MAPPED) &&
+           Base >= RC95LDR_RC95_AMD64_BOOT_BASE &&
+           Base - RC95LDR_RC95_AMD64_BOOT_BASE < RC95LDR_RC95_AMD64_BOOT_LIMIT &&
+           Entry->SizeOfImage &&
+           Entry->SizeOfImage <= RC95LDR_RC95_AMD64_BOOT_LIMIT -
+                                (Base - RC95LDR_RC95_AMD64_BOOT_BASE);
+}
+#endif
 
 PMMPTE MiKernelResourceStartPte, MiKernelResourceEndPte;
 ULONG_PTR ExPoolCodeStart, ExPoolCodeEnd, MmPoolCodeStart, MmPoolCodeEnd;
@@ -565,8 +585,7 @@ MiDereferenceImports(IN PLOAD_IMPORTS ImportList)
 
     /* Check if there's no imports or if we're a boot driver */
     if ((ImportList == MM_SYSLDR_NO_IMPORTS) ||
-        (ImportList == MM_SYSLDR_BOOT_LOADED) ||
-        (ImportList->Count == 0))
+        (ImportList == MM_SYSLDR_BOOT_LOADED))
     {
         /* Then there's nothing to do */
         return STATUS_SUCCESS;
@@ -593,6 +612,11 @@ MiDereferenceImports(IN PLOAD_IMPORTS ImportList)
         /* Skip boot loaded images */
         if (LdrEntry->LoadedImports == MM_SYSLDR_BOOT_LOADED) continue;
 
+#ifdef _M_AMD64
+        /* Hold the native boot mapping's baseline reference. */
+        if (MiIsRc95ResidentBootImage(LdrEntry) && LdrEntry->LoadCount <= 1)
+            continue;
+#endif
         /* Dereference the entry */
         ASSERT(LdrEntry->LoadCount >= 1);
         if (!--LdrEntry->LoadCount)
@@ -991,6 +1015,14 @@ MmUnloadSystemImage(IN PVOID ImageHandle)
 
     /* Check if this driver was loaded at boot and didn't get imports parsed */
     if (LdrEntry->LoadedImports == MM_SYSLDR_BOOT_LOADED) goto Done;
+
+#ifdef _M_AMD64
+    /* Keep the original native mapping and its dependency record resident.
+     * It was never reserved from SystemPteSpace and cannot be returned to
+     * that allocator. Ordinary dynamically loaded drivers remain unloadable. */
+    if (MiIsRc95ResidentBootImage(LdrEntry) && LdrEntry->LoadCount <= 1)
+        goto Done;
+#endif
 
     /* We should still be alive */
     ASSERT(LdrEntry->LoadCount != 0);
@@ -1786,6 +1818,29 @@ MiReloadBootLoadedDrivers(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PMMPFN Pfn1;
     MMPTE TempPte, OldPte;
 
+#ifdef _M_AMD64
+    if (KiRc95HasHighHalfBlock(LoaderBlock))
+    {
+        /* Native RC95LDR has already applied relocations and bound the IAT
+         * at final virtual addresses, with PE section write/NX permissions.
+         * Legacy reload writes the original read-only header and IAT and
+         * creates duplicate aliases without transferring PFN ownership.
+         * Adopt the already mapped modules instead of relocating them twice. */
+        MiRc95BootImagesResident = TRUE;
+        for (NextEntry = LoaderBlock->LoadOrderListHead.Flink;
+             NextEntry != &LoaderBlock->LoadOrderListHead;
+             NextEntry = NextEntry->Flink)
+        {
+            LdrEntry = CONTAINING_RECORD(NextEntry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+            LdrEntry->Flags &= ~LDRP_SYSTEM_MAPPED;
+            if (!MiIsRc95ResidentBootImage(LdrEntry))
+                KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A6,
+                             (ULONG_PTR)LdrEntry->DllBase, LdrEntry->SizeOfImage, 0);
+        }
+        return;
+    }
+#endif
+
     /* Loop driver list */
     for (NextEntry = LoaderBlock->LoadOrderListHead.Flink;
          NextEntry != &LoaderBlock->LoadOrderListHead;
@@ -2018,6 +2073,10 @@ MiBuildImportsForBootDrivers(VOID)
             LdrEntry->LoadCount = 1;
         }
 
+#ifdef _M_AMD64
+        if (MiIsRc95ResidentBootImage(LdrEntry) && !LdrEntry->LoadCount)
+            LdrEntry->LoadCount = 1;
+#endif
         /* Remember this came from the loader */
         LdrEntry->LoadedImports = MM_SYSLDR_BOOT_LOADED;
 
@@ -2178,7 +2237,11 @@ MiBuildImportsForBootDrivers(VOID)
             LoadedImports = ExAllocatePoolWithTag(PagedPool,
                                                   LoadedImportsSize,
                                                   TAG_LDR_IMPORTS);
-            ASSERT(LoadedImports);
+            if (!LoadedImports)
+            {
+                ExFreePoolWithTag(EntryArray, TAG_LDR_IMPORTS);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
 
             /* Save the count */
             LoadedImports->Count = ImportSize;
@@ -2362,7 +2425,10 @@ MiInitializeLoadedModuleList(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     }
 
     /* Build the import lists for the boot drivers */
-    MiBuildImportsForBootDrivers();
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: MM phase zero; resolving boot module dependency records");
+#endif
+    if (!NT_SUCCESS(MiBuildImportsForBootDrivers())) return FALSE;
 
     /* We're done */
     return TRUE;

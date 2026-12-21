@@ -1,10 +1,10 @@
 /*
- * PROJECT:     ReactOS Kernel
+ * PROJECT:     CATV 95 Kernel
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Boot Theme & Animation - Standard Bitmap Resources
- * COPYRIGHT:   Copyright 2010 Alex Ionescu (alex.ionescu@reactos.org)
+ * COPYRIGHT:   Copyright 2010 Alex Ionescu <alex.ionescu@reactos.org>
  *              Copyright 2015-2026 Hermès Bélusca-Maïto
- *              Copyright 1997-2028 Republic of CATV 95
+ *              Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #pragma once

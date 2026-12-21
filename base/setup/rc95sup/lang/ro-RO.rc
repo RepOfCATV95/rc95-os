@@ -115,8 +115,8 @@ BEGIN
     LTEXT "Alegeți &directorul unde vreți să instalați ReactOS:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Bootloader", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Selectați locația unde ar trebui\ninstalat bootloader-ul FreeLoader.\n\nÎn mod implicit, este instalat pe partiția de sistem a discului de pornire (și fie în Master, fie în Volume Boot Record pentru computerele bazate pe BIOS).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Selectați locația unde ar trebui\ninstalat bootloader-ul Republic of CATV 95 OS Loader.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Revocare", IDCANCEL, 248, 113, 50, 14
 END
@@ -224,10 +224,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "Nicio instalare"
-    IDS_BOOTLOADER_REMOVABLE "Suport media amovibil"
     IDS_BOOTLOADER_SYSTEM "Partiție de sistem (Implicită)"
-    IDS_BOOTLOADER_MBRVBR "MBR și VBR (Implicit)"
+    IDS_BOOTLOADER_MBRVBR "MBR și VBR"
     IDS_BOOTLOADER_VBRONLY "Numai VBR"
 END
 
@@ -319,4 +317,30 @@ programul de instalare nu poate instala ReactOS.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "În prezent, Instalatorul nu a reușit să instaleze codul de pornire pe computerul pe care îl folosiți.\
 \nApăsați pe OK pentru a continua oricum."
     IDS_ERROR_BOOTLDR_FAILED "Instalatorul nu a putut instala bootloader-ul (Statutul 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Se verifică jurnalele de recuperare ale instalărilor anterioare..."
+    IDS_ERROR_RECOVERY_STARTUP "Recuperarea instalării anterioare a eșuat (0x%08lx). Instalarea nu poate continua în siguranță. Nu au fost aplicate modificări partițiilor."
+    IDS_ERROR_RECOVERY_PARTITIONS "Recuperarea pornirii a eșuat (0x%08lx). Modificarea și formatarea partițiilor au fost blocate. Păstrați jurnalul de recuperare."
+    IDS_ERROR_RECOVERY_CLEANUP "Unele operații de restaurare a fișierelor sau de curățare a copiilor de rezervă au eșuat. Pe disc pot rămâne copii de rezervă."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Instalarea nu s-a finalizat. Modificările partițiilor, inclusiv formatarea, sunt ireversibile. Programul de instalare nu poate restaura structura anterioară sau datele șterse."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Această instalare nu poate fi actualizată. Este necesară o instalare curată. Faceți o copie de rezervă a fișierelor personale înainte de a efectua o instalare curată. Programul de instalare va fi oprit acum."
+    IDS_LEGACY_WIM_TITLE "Arhivă de instalare abandonată"
+    IDS_LEGACY_WIM_PROMPT "Volumul de instalare selectat conține un folder rc95wim.dir fără jurnal. Ștergeți definitiv folderul și orice fișier install.wim din acesta? Selectați Da numai dacă știți că fișierele aparțin unei instalări abandonate."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Programul de instalare nu poate elimina în siguranță folderul WIM temporar anterior (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inițializare disc GPT"
+    IDS_GPT_CONFIRM "Inițializați discul %lu și formatați noile partiții EFI FAT32 și NTFS? Modificările sunt ireversibile."
+    IDS_GPT_PREPARE_FAILED "Pregătirea automată GPT a eșuat (0x%08lx)."
+    IDS_GPT_SUMMARY "Disc %lu - structură GPT nouă"
 END

@@ -31,6 +31,7 @@ HandleReadIrp(
     IN PDEVICE_OBJECT DeviceObject,
     IN PREAD_DATA ReadData,
     IN PIRP Irp OPTIONAL);
+static VOID CancelPendingReads(PREAD_DATA ReadData, PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject, BOOLEAN Removing);
 
 static VOID NTAPI
 DriverUnload(IN PDRIVER_OBJECT DriverObject)
@@ -77,12 +78,24 @@ ClassCleanup(
     IN PDEVICE_OBJECT DeviceObject,
     IN PIRP Irp)
 {
-    TRACE_(CLASS_NAME, "IRP_MJ_CLEANUP\n");
+    PCOMMON_DEVICE_EXTENSION Common = DeviceObject->DeviceExtension;
+    PCLASS_DEVICE_EXTENSION Class;
+    PFILE_OBJECT FileObject = IoGetCurrentIrpStackLocation(Irp)->FileObject;
 
-    if (!((PCOMMON_DEVICE_EXTENSION)DeviceObject->DeviceExtension)->IsClassDO)
+    if (Common->IsClassDO)
+        Class = DeviceObject->DeviceExtension;
+    else
+    {
+        PPORT_DEVICE_EXTENSION Port = DeviceObject->DeviceExtension;
+        Class = Port->PnpState != dsRemoved && Port->ClassDO ? Port->ClassDO->DeviceExtension : NULL;
+    }
+
+    if (Class)
+        CancelPendingReads(Class->ReadData, DeviceObject, FileObject, FALSE);
+
+    if (!Common->IsClassDO)
         return ForwardIrpAndForget(DeviceObject, Irp);
 
-    /* FIXME: cleanup all associated Port devices */
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -115,7 +128,16 @@ ClassRead(
     else
     {
         PPORT_DEVICE_EXTENSION Port = (PPORT_DEVICE_EXTENSION)DeviceExtension;
-        PCLASS_DEVICE_EXTENSION Class = (PCLASS_DEVICE_EXTENSION)Port->ClassDO->DeviceExtension;
+        PCLASS_DEVICE_EXTENSION Class;
+
+        if (Port->PnpState == dsRemoved || Port->PnpState == dsSurpriseRemoved || !Port->ClassDO)
+        {
+            Irp->IoStatus.Status = STATUS_DEVICE_REMOVED;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_DEVICE_REMOVED;
+        }
+        Class = Port->ClassDO->DeviceExtension;
         ReadData = Class->ReadData;
     }
 
@@ -147,10 +169,14 @@ ClassDeviceControl(
                 {
                     /* We have at least one device */
                     PPORT_DEVICE_EXTENSION DevExt = CONTAINING_RECORD(Head->Flink, PORT_DEVICE_EXTENSION, ListEntry);
-                    DeviceObject = DevExt->DeviceObject;
+                    DeviceObject = DevExt->LowerDevice;
                 }
                 else
                     DeviceObject = NULL;
+            }
+            else
+            {
+                DeviceObject = ((PPORT_DEVICE_EXTENSION)DeviceObject->DeviceExtension)->LowerDevice;
             }
             if (DeviceObject)
             {
@@ -193,7 +219,8 @@ ClassDeviceControl(
             else
             {
                 PPORT_DEVICE_EXTENSION DeviceExtension = DeviceObject->DeviceExtension;
-                IoSkipCurrentIrpStackLocation(Irp);
+                IoCopyCurrentIrpStackLocationToNext(Irp);
+                IoGetNextIrpStackLocation(Irp)->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
                 return IoCallDriver(DeviceExtension->LowerDevice, Irp);
             }
             break;
@@ -232,7 +259,6 @@ ClassDeviceControl(
         default:
             WARN_(CLASS_NAME, "IRP_MJ_DEVICE_CONTROL / unknown I/O control code 0x%lx\n",
                 IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.IoControlCode);
-            ASSERT(FALSE);
             break;
     }
 
@@ -241,6 +267,45 @@ ClassDeviceControl(
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 
     return Status;
+}
+
+/* Register the input stack with the Power Manager without permitting idle
+ * suspension.  Actual hardware D-state transitions belong to the port/HID
+ * driver, which must be able to reinitialize the device on resume. */
+static VOID
+ClassRegisterPowerDevice(IN PPORT_DEVICE_EXTENSION Extension)
+{
+    POWER_STATE State;
+
+    if (!Extension->PowerIdleCounter)
+    {
+        Extension->PowerIdleCounter = PoRegisterDeviceForIdleDetection(
+            Extension->DeviceObject, MAXULONG, MAXULONG, PowerDeviceD3);
+    }
+
+    State.DeviceState = PowerDeviceD0;
+    PoSetPowerState(Extension->DeviceObject, DevicePowerState, State);
+}
+
+/* Publish the device state only after the lower stack accepts the transition. */
+static NTSTATUS NTAPI
+ClassPowerCompletion(
+    IN PDEVICE_OBJECT DeviceObject,
+    IN PIRP Irp,
+    IN PVOID Context)
+{
+    POWER_STATE State;
+
+    if (NT_SUCCESS(Irp->IoStatus.Status))
+    {
+        State.DeviceState = (DEVICE_POWER_STATE)(ULONG_PTR)Context;
+        PoSetPowerState(DeviceObject, DevicePowerState, State);
+    }
+
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
+
+    return STATUS_CONTINUE_COMPLETION;
 }
 
 static NTSTATUS NTAPI
@@ -254,6 +319,24 @@ ClassPower(
     DeviceExtension = DeviceObject->DeviceExtension;
     if (!DeviceExtension->Common.IsClassDO)
     {
+        PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+
+        if (Stack->MinorFunction == IRP_MN_SET_POWER &&
+            Stack->Parameters.Power.Type == DevicePowerState)
+        {
+            DEVICE_POWER_STATE State = Stack->Parameters.Power.State.DeviceState;
+
+            if (State >= PowerDeviceD0 && State <= PowerDeviceD3)
+            {
+                PoStartNextPowerIrp(Irp);
+                IoCopyCurrentIrpStackLocationToNext(Irp);
+                IoSetCompletionRoutine(Irp, ClassPowerCompletion,
+                                       (PVOID)(ULONG_PTR)State,
+                                       TRUE, TRUE, TRUE);
+                return PoCallDriver(DeviceExtension->LowerDevice, Irp);
+            }
+        }
+
         /* Forward port DO IRPs to lower device */
         PoStartNextPowerIrp(Irp);
         IoSkipCurrentIrpStackLocation(Irp);
@@ -273,6 +356,54 @@ ClassPower(
     return Status;
 }
 
+/* Never let a registry value of an unexpected type overwrite a driver
+ * extension through RTL_QUERY_REGISTRY_DIRECT. */
+static NTSTATUS NTAPI
+QueryClassDword(
+    PWSTR ValueName, ULONG ValueType, PVOID ValueData, ULONG ValueLength,
+    PVOID Context, PVOID EntryContext)
+{
+    UNREFERENCED_PARAMETER(ValueName);
+    UNREFERENCED_PARAMETER(Context);
+    if (ValueType == REG_DWORD && ValueData && ValueLength == sizeof(ULONG))
+        RtlCopyMemory(EntryContext, ValueData, sizeof(ULONG));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI
+QueryClassName(
+    PWSTR ValueName, ULONG ValueType, PVOID ValueData, ULONG ValueLength,
+    PVOID Context, PVOID EntryContext)
+{
+    PUNICODE_STRING Name = EntryContext;
+    UNICODE_STRING Replacement;
+    PWSTR Data = ValueData;
+    ULONG Index;
+
+    UNREFERENCED_PARAMETER(ValueName);
+    UNREFERENCED_PARAMETER(Context);
+    /* Restrict the value to a single device-name component. */
+    if (ValueType != REG_SZ || !Data || ValueLength < 2 * sizeof(WCHAR) ||
+        ValueLength > 128 * sizeof(WCHAR) ||
+        ValueLength % sizeof(WCHAR) ||
+        Data[ValueLength / sizeof(WCHAR) - 1] != UNICODE_NULL)
+        return STATUS_SUCCESS;
+
+    for (Index = 0; Index < ValueLength / sizeof(WCHAR) - 1; Index++)
+    {
+        if (Data[Index] == UNICODE_NULL || Data[Index] == L'\\' ||
+            Data[Index] == L'/' || Data[Index] < L' ')
+            return STATUS_SUCCESS;
+    }
+
+    if (!RtlCreateUnicodeString(&Replacement, Data))
+        return STATUS_NO_MEMORY;
+
+    RtlFreeUnicodeString(Name);
+    *Name = Replacement;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 ReadRegistryEntries(
     IN PUNICODE_STRING RegistryPath,
@@ -285,6 +416,16 @@ ReadRegistryEntries(
     ULONG DefaultConnectMultiplePorts = 1;
     ULONG DefaultDataQueueSize = 0x64;
     PCWSTR DefaultDeviceBaseName = L"KeyboardClass";
+
+    /* Defaults also cover absent keys and rejected/malformed values. */
+    DriverExtension->ConnectMultiplePorts = DefaultConnectMultiplePorts;
+    DriverExtension->DataQueueSize = DefaultDataQueueSize;
+    if (!RtlCreateUnicodeString(&DriverExtension->DeviceBaseName, DefaultDeviceBaseName))
+        return STATUS_NO_MEMORY;
+
+    if (!RegistryPath || RegistryPath->Length >
+        MAXUSHORT - sizeof(L"\\Parameters") - sizeof(UNICODE_NULL))
+        return STATUS_INVALID_PARAMETER;
 
     ParametersRegistryKey.Length = 0;
     ParametersRegistryKey.MaximumLength = RegistryPath->Length + sizeof(L"\\Parameters") + sizeof(UNICODE_NULL);
@@ -300,21 +441,24 @@ ReadRegistryEntries(
 
     RtlZeroMemory(Parameters, sizeof(Parameters));
 
-    Parameters[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    Parameters[0].Flags = RTL_QUERY_REGISTRY_NOEXPAND;
+    Parameters[0].QueryRoutine = QueryClassDword;
     Parameters[0].Name = L"ConnectMultiplePorts";
     Parameters[0].EntryContext = &DriverExtension->ConnectMultiplePorts;
     Parameters[0].DefaultType = REG_DWORD;
     Parameters[0].DefaultData = &DefaultConnectMultiplePorts;
     Parameters[0].DefaultLength = sizeof(ULONG);
 
-    Parameters[1].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    Parameters[1].Flags = RTL_QUERY_REGISTRY_NOEXPAND;
+    Parameters[1].QueryRoutine = QueryClassDword;
     Parameters[1].Name = L"KeyboardDataQueueSize";
     Parameters[1].EntryContext = &DriverExtension->DataQueueSize;
     Parameters[1].DefaultType = REG_DWORD;
     Parameters[1].DefaultData = &DefaultDataQueueSize;
     Parameters[1].DefaultLength = sizeof(ULONG);
 
-    Parameters[2].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    Parameters[2].Flags = RTL_QUERY_REGISTRY_NOEXPAND;
+    Parameters[2].QueryRoutine = QueryClassName;
     Parameters[2].Name = L"KeyboardDeviceBaseName";
     Parameters[2].EntryContext = &DriverExtension->DeviceBaseName;
     Parameters[2].DefaultType = REG_SZ;
@@ -327,6 +471,9 @@ ReadRegistryEntries(
         Parameters,
         NULL,
         NULL);
+
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND)
+        Status = STATUS_SUCCESS;
 
     if (NT_SUCCESS(Status))
     {
@@ -342,16 +489,6 @@ ReadRegistryEntries(
             /* Prevent a 32-bit allocation-size multiplication from wrapping. */
             DriverExtension->DataQueueSize = DefaultDataQueueSize;
         }
-    }
-    else if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
-    {
-        /* Registry path doesn't exist. Set defaults */
-        DriverExtension->ConnectMultiplePorts = DefaultConnectMultiplePorts;
-        DriverExtension->DataQueueSize = DefaultDataQueueSize;
-        if (RtlCreateUnicodeString(&DriverExtension->DeviceBaseName, DefaultDeviceBaseName))
-            Status = STATUS_SUCCESS;
-        else
-            Status = STATUS_NO_MEMORY;
     }
 
     ExFreePoolWithTag(ParametersRegistryKey.Buffer, CLASS_TAG);
@@ -437,79 +574,38 @@ cleanup:
     DeviceExtension->DriverExtension = DriverExtension;
     InitializeListHead(&DeviceExtension->ListHead);
     KeInitializeSpinLock(&DeviceExtension->ListSpinLock);
-    DeviceExtension->ReadData = ExAllocatePoolZero(NonPagedPool, sizeof(READ_DATA), CLASS_TAG);
-    if (!DeviceExtension->ReadData)
-    {
-        ExFreePoolWithTag(DeviceNameU.Buffer, CLASS_TAG);
-        return STATUS_NO_MEMORY;
-    }
+    DeviceExtension->ReadData = &DeviceExtension->ReadStorage;
+    InitializeListHead(&DeviceExtension->ReadData->PendingReads);
     KeInitializeSpinLock(&DeviceExtension->ReadData->SpinLock);
     DeviceExtension->ReadData->PortData = ExAllocatePoolWithTag(NonPagedPool, (SIZE_T)DeviceExtension->DriverExtension->DataQueueSize * sizeof(KEYBOARD_INPUT_DATA), CLASS_TAG);
     if (!DeviceExtension->ReadData->PortData)
     {
         ExFreePoolWithTag(DeviceNameU.Buffer, CLASS_TAG);
-        ExFreePoolWithTag(DeviceExtension->ReadData, CLASS_TAG);
+        IoDeleteDevice(Fdo);
         return STATUS_NO_MEMORY;
     }
     DeviceExtension->DeviceName = DeviceNameU.Buffer;
     Fdo->Flags |= DO_POWER_PAGABLE;
     Fdo->Flags |= DO_BUFFERED_IO; /* FIXME: Why is it needed for 1st stage setup? */
+    if (ClassDO)
+        *ClassDO = Fdo;
     Fdo->Flags &= ~DO_DEVICE_INITIALIZING;
 
-    /* Add entry entry to HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\[DeviceBaseName] */
-    RtlWriteRegistryValue(
+    /* Add entry to HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\[DeviceBaseName] */
+    Status = RtlWriteRegistryValue(
         RTL_REGISTRY_DEVICEMAP,
         DriverExtension->DeviceBaseName.Buffer,
         DeviceExtension->DeviceName,
         REG_SZ,
         DriverExtension->RegistryPath.Buffer,
-        DriverExtension->RegistryPath.MaximumLength);
-
-    if (ClassDO)
-        *ClassDO = Fdo;
+        DriverExtension->RegistryPath.Length + sizeof(UNICODE_NULL));
+    if (!NT_SUCCESS(Status))
+        WARN_(CLASS_NAME, "Device map publication failed: 0x%08lx\n", Status);
 
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-FillEntries(
-    IN PDEVICE_OBJECT ClassDeviceObject,
-    IN PKEYBOARD_INPUT_DATA Source,
-    OUT PKEYBOARD_INPUT_DATA Destination,
-    IN SIZE_T NumberOfEntries)
-{
-    NTSTATUS Status = STATUS_SUCCESS;
-
-    if (!Destination)
-        return STATUS_UNSUCCESSFUL;
-
-    if (ClassDeviceObject->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO))
-    {
-        RtlCopyMemory(
-            Destination,
-            Source,
-            NumberOfEntries * sizeof(KEYBOARD_INPUT_DATA));
-    }
-    else
-    {
-        _SEH2_TRY
-        {
-            RtlCopyMemory(
-                Destination,
-                Source,
-                NumberOfEntries * sizeof(KEYBOARD_INPUT_DATA));
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            Status = _SEH2_GetExceptionCode();
-        }
-        _SEH2_END;
-    }
-
-    return Status;
-}
-
-static BOOLEAN NTAPI
+static VOID NTAPI
 ClassCallback(
     IN PDEVICE_OBJECT ClassDeviceObject,
     IN OUT PKEYBOARD_INPUT_DATA DataStart,
@@ -518,8 +614,12 @@ ClassCallback(
 {
     PCLASS_DEVICE_EXTENSION ClassDeviceExtension = ClassDeviceObject->DeviceExtension;
     KIRQL OldIrql;
-    SIZE_T InputCount = DataEnd - DataStart;
+    SIZE_T InputCount;
     SIZE_T ReadSize;
+
+    if (DataEnd <= DataStart)
+        return;
+    InputCount = DataEnd - DataStart;
 
     TRACE_(CLASS_NAME, "ClassCallback()\n");
 
@@ -534,7 +634,8 @@ ClassCallback(
          * that would underflow SIZE_T and turn a full queue into an oversized
          * copy.
          */
-        if (ClassDeviceExtension->ReadData->InputCount >=
+        if (ClassDeviceExtension->ReadData->Removing ||
+            ClassDeviceExtension->ReadData->InputCount >=
             ClassDeviceExtension->DriverExtension->DataQueueSize)
         {
             ReadSize = 0;
@@ -572,7 +673,7 @@ ClassCallback(
     }
 
     TRACE_(CLASS_NAME, "Leaving ClassCallback()\n");
-    return TRUE;
+    return;
 }
 
 /* Send IOCTL_INTERNAL_*_CONNECT to port */
@@ -585,6 +686,7 @@ ConnectPortDriver(
     PIRP Irp;
     IO_STATUS_BLOCK IoStatus;
     CONNECT_DATA ConnectData;
+    PDEVICE_OBJECT LowerDevice = ((PPORT_DEVICE_EXTENSION)PortDO->DeviceExtension)->LowerDevice;
     NTSTATUS Status;
 
     TRACE_(CLASS_NAME, "Connecting PortDO %p to ClassDO %p\n", PortDO, ClassDO);
@@ -596,14 +698,14 @@ ConnectPortDriver(
 
     Irp = IoBuildDeviceIoControlRequest(
         IOCTL_INTERNAL_KEYBOARD_CONNECT,
-        PortDO,
+        LowerDevice,
         &ConnectData, sizeof(CONNECT_DATA),
         NULL, 0,
         TRUE, &Event, &IoStatus);
     if (!Irp)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    Status = IoCallDriver(PortDO, Irp);
+    Status = IoCallDriver(LowerDevice, Irp);
 
     if (Status == STATUS_PENDING)
         KeWaitForSingleObject(&Event, Suspended, KernelMode, FALSE, NULL);
@@ -612,6 +714,7 @@ ConnectPortDriver(
 
     if (NT_SUCCESS(IoStatus.Status))
     {
+        ((PPORT_DEVICE_EXTENSION)PortDO->DeviceExtension)->Connected = TRUE;
         ObReferenceObject(PortDO);
         ExInterlockedInsertTailList(
             &((PCLASS_DEVICE_EXTENSION)ClassDO->DeviceExtension)->ListHead,
@@ -629,63 +732,52 @@ ConnectPortDriver(
     return IoStatus.Status;
 }
 
-/* Send IOCTL_INTERNAL_*_DISCONNECT to port + destroy the Port DO */
+/* Release a port after removal, or unwind a failed AddDevice. */
 static VOID
 DestroyPortDriver(
     IN PDEVICE_OBJECT PortDO)
 {
-    PPORT_DEVICE_EXTENSION DeviceExtension;
-    PCLASS_DEVICE_EXTENSION ClassDeviceExtension;
-    PCLASS_DRIVER_EXTENSION DriverExtension;
-    KEVENT Event;
-    PIRP Irp;
-    IO_STATUS_BLOCK IoStatus;
+    PPORT_DEVICE_EXTENSION DeviceExtension = PortDO->DeviceExtension;
+    PCLASS_DRIVER_EXTENSION DriverExtension =
+        IoGetDriverObjectExtension(PortDO->DriverObject, PortDO->DriverObject);
+    PCLASS_DEVICE_EXTENSION ClassDeviceExtension = NULL;
     KIRQL OldIrql;
-    NTSTATUS Status;
 
-    TRACE_(CLASS_NAME, "Destroying PortDO %p\n", PortDO);
+    /* AddDevice may fail before attaching or creating a class object. */
+    if (DeviceExtension->ClassDO)
+        ClassDeviceExtension = DeviceExtension->ClassDO->DeviceExtension;
 
-    DeviceExtension = (PPORT_DEVICE_EXTENSION)PortDO->DeviceExtension;
-    ClassDeviceExtension = DeviceExtension->ClassDO->DeviceExtension;
-    DriverExtension = IoGetDriverObjectExtension(PortDO->DriverObject, PortDO->DriverObject);
-
-    /* Send IOCTL_INTERNAL_*_DISCONNECT */
-    KeInitializeEvent(&Event, NotificationEvent, FALSE);
-    Irp = IoBuildDeviceIoControlRequest(
-        IOCTL_INTERNAL_KEYBOARD_DISCONNECT,
-        PortDO,
-        NULL, 0,
-        NULL, 0,
-        TRUE, &Event, &IoStatus);
-    if (Irp)
+    if (DeviceExtension->Connected)
     {
-        Status = IoCallDriver(PortDO, Irp);
-        if (Status == STATUS_PENDING)
-            KeWaitForSingleObject(&Event, Suspended, KernelMode, FALSE, NULL);
+        KeAcquireSpinLock(&ClassDeviceExtension->ListSpinLock, &OldIrql);
+        RemoveEntryList(&DeviceExtension->ListEntry);
+        KeReleaseSpinLock(&ClassDeviceExtension->ListSpinLock, OldIrql);
+        DeviceExtension->Connected = FALSE;
+        ObDereferenceObject(PortDO);
     }
 
-    /* Remove from ClassDeviceExtension->ListHead list */
-    KeAcquireSpinLock(&ClassDeviceExtension->ListSpinLock, &OldIrql);
-    RemoveEntryList(&DeviceExtension->ListEntry);
-    KeReleaseSpinLock(&ClassDeviceExtension->ListSpinLock, OldIrql);
+    if (ClassDeviceExtension)
+    {
+        CancelPendingReads(ClassDeviceExtension->ReadData, PortDO, NULL, FALSE);
+        if (!DriverExtension->ConnectMultiplePorts)
+        {
+            CancelPendingReads(ClassDeviceExtension->ReadData, NULL, NULL, TRUE);
+            RtlDeleteRegistryValue(RTL_REGISTRY_DEVICEMAP,
+                                   DriverExtension->DeviceBaseName.Buffer,
+                                   ClassDeviceExtension->DeviceName);
+            ExFreePoolWithTag(ClassDeviceExtension->ReadData->PortData, CLASS_TAG);
+            ClassDeviceExtension->ReadData->PortData = NULL;
+            ExFreePoolWithTag((PVOID)ClassDeviceExtension->DeviceName, CLASS_TAG);
+            IoDeleteDevice(DeviceExtension->ClassDO);
+        }
+        DeviceExtension->ClassDO = NULL;
+    }
 
-    /* Remove entry from HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\[DeviceBaseName] */
-    RtlDeleteRegistryValue(
-        RTL_REGISTRY_DEVICEMAP,
-        DriverExtension->DeviceBaseName.Buffer,
-        ClassDeviceExtension->DeviceName);
+    if (DeviceExtension->InterfaceName.Buffer)
+        RtlFreeUnicodeString(&DeviceExtension->InterfaceName);
 
     if (DeviceExtension->LowerDevice)
         IoDetachDevice(DeviceExtension->LowerDevice);
-    ObDereferenceObject(PortDO);
-
-    if (!DriverExtension->ConnectMultiplePorts && DeviceExtension->ClassDO)
-    {
-        ExFreePoolWithTag(ClassDeviceExtension->ReadData->PortData, CLASS_TAG);
-        ExFreePoolWithTag(ClassDeviceExtension->ReadData, CLASS_TAG);
-        ExFreePoolWithTag((PVOID)ClassDeviceExtension->DeviceName, CLASS_TAG);
-        IoDeleteDevice(DeviceExtension->ClassDO);
-    }
 
     IoDeleteDevice(PortDO);
 }
@@ -737,10 +829,9 @@ ClassAddDevice(
     }
     if (DeviceExtension->LowerDevice->Flags & DO_POWER_PAGABLE)
         Fdo->Flags |= DO_POWER_PAGABLE;
-    if (DeviceExtension->LowerDevice->Flags & DO_BUFFERED_IO)
-        Fdo->Flags |= DO_BUFFERED_IO;
-    if (DeviceExtension->LowerDevice->Flags & DO_DIRECT_IO)
-        Fdo->Flags |= DO_DIRECT_IO;
+    /* ClassRead completes asynchronously from a port DPC. Never retain
+     * a user-mode virtual address supplied by a neither-I/O device. */
+    Fdo->Flags |= DO_BUFFERED_IO;
 
     if (DriverExtension->ConnectMultiplePorts)
         DeviceExtension->ClassDO = DriverExtension->MainClassDeviceObject;
@@ -762,8 +853,6 @@ ClassAddDevice(
         WARN_(CLASS_NAME, "ConnectPortDriver() failed with status 0x%08lx\n", Status);
         goto cleanup;
     }
-    Fdo->Flags &= ~DO_DEVICE_INITIALIZING;
-
     /* Register interface ; ignore the error (if any) as having
      * a registered interface is not so important... */
     Status = IoRegisterDeviceInterface(
@@ -772,8 +861,12 @@ ClassAddDevice(
         NULL,
         &DeviceExtension->InterfaceName);
     if (!NT_SUCCESS(Status))
-        DeviceExtension->InterfaceName.Length = 0;
+    {
+        WARN_(CLASS_NAME, "Device interface registration failed: 0x%08lx\n", Status);
+        RtlFreeUnicodeString(&DeviceExtension->InterfaceName);
+    }
 
+    Fdo->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 
 cleanup:
@@ -782,49 +875,67 @@ cleanup:
     return Status;
 }
 
+/* PendingReads and cancel routine ownership are serialized by the
+ * cancel spin lock. The data lock is always acquired second. */
 static VOID NTAPI
 ClassCancelRoutine(
     IN PDEVICE_OBJECT DeviceObject,
     IN PIRP Irp)
 {
-    PCOMMON_DEVICE_EXTENSION DeviceExtension = DeviceObject->DeviceExtension;
-    PREAD_DATA ReadData;
-    KIRQL OldIrql;
-    BOOLEAN wasQueued = FALSE;
+    UNREFERENCED_PARAMETER(DeviceObject);
 
-    TRACE_(CLASS_NAME, "ClassCancelRoutine(DeviceObject %p, Irp %p)\n", DeviceObject, Irp);
-
-    if (DeviceExtension->IsClassDO)
-    {
-        ReadData = ((PCLASS_DEVICE_EXTENSION)DeviceExtension)->ReadData;
-    }
-    else
-    {
-        PPORT_DEVICE_EXTENSION Port = (PPORT_DEVICE_EXTENSION)DeviceExtension;
-        PCLASS_DEVICE_EXTENSION Class = (PCLASS_DEVICE_EXTENSION)Port->ClassDO->DeviceExtension;
-        ReadData = Class->ReadData;
-    }
-
+    RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
     IoReleaseCancelSpinLock(Irp->CancelIrql);
+    Irp->IoStatus.Status = STATUS_CANCELLED;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+}
 
-    KeAcquireSpinLock(&ReadData->SpinLock, &OldIrql);
+static VOID
+CancelPendingReads(
+    PREAD_DATA ReadData,
+    PDEVICE_OBJECT DeviceObject,
+    PFILE_OBJECT FileObject,
+    BOOLEAN Removing)
+{
+    LIST_ENTRY Cancelled;
+    PLIST_ENTRY Entry, Next;
+    PIRP Irp;
+    KIRQL OldIrql;
 
-    if (ReadData->PendingIrp == Irp)
+    InitializeListHead(&Cancelled);
+    IoAcquireCancelSpinLock(&OldIrql);
+    if (Removing)
     {
-        ReadData->PendingIrp = NULL;
-        wasQueued = TRUE;
+        KeAcquireSpinLockAtDpcLevel(&ReadData->SpinLock);
+        ReadData->Removing = TRUE;
+        KeReleaseSpinLockFromDpcLevel(&ReadData->SpinLock);
     }
-    KeReleaseSpinLock(&ReadData->SpinLock, OldIrql);
 
-    if (wasQueued)
+    for (Entry = ReadData->PendingReads.Flink;
+         Entry != &ReadData->PendingReads; Entry = Next)
     {
-        Irp->IoStatus.Status = STATUS_CANCELLED;
+        Next = Entry->Flink;
+        Irp = CONTAINING_RECORD(Entry, IRP, Tail.Overlay.ListEntry);
+        if ((Removing || Irp->Tail.Overlay.DriverContext[0] == DeviceObject) &&
+            (!FileObject || IoGetCurrentIrpStackLocation(Irp)->FileObject == FileObject))
+        {
+            if (IoSetCancelRoutine(Irp, NULL))
+            {
+                RemoveEntryList(Entry);
+                InsertTailList(&Cancelled, Entry);
+            }
+        }
+    }
+    IoReleaseCancelSpinLock(OldIrql);
+
+    while (!IsListEmpty(&Cancelled))
+    {
+        Entry = RemoveHeadList(&Cancelled);
+        Irp = CONTAINING_RECORD(Entry, IRP, Tail.Overlay.ListEntry);
+        Irp->IoStatus.Status = Removing ? STATUS_DEVICE_REMOVED : STATUS_CANCELLED;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    }
-    else
-    {
-        DPRINT1("Cancelled IRP is not pending. Race condition?\n");
     }
 }
 
@@ -834,80 +945,70 @@ HandleReadIrp(
     IN PREAD_DATA ReadData,
     IN PIRP Irp OPTIONAL)
 {
-    NTSTATUS Status;
     KIRQL OldIrql;
-
-    TRACE_(CLASS_NAME, "HandleReadIrp(DeviceObject %p, ReadData %p, Irp %p)\n", DeviceObject, ReadData, Irp);
-
-    if (!Irp)
-        Irp = ReadData->PendingIrp;
-    if (!Irp)
-        return STATUS_SUCCESS;
-
-    if (ReadData->InputCount > 0)
-    {
-        SIZE_T NumberOfEntries;
-        PKEYBOARD_INPUT_DATA Destination;
-
-        if (DeviceObject->Flags & DO_BUFFERED_IO)
-            Destination = Irp->AssociatedIrp.SystemBuffer;
-        else if (DeviceObject->Flags & DO_DIRECT_IO)
-            Destination = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-        else
-            Destination = Irp->UserBuffer;
-
-        KeAcquireSpinLock(&ReadData->SpinLock, &OldIrql);
-        NumberOfEntries = MIN(
-            ReadData->InputCount,
-            IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length / sizeof(KEYBOARD_INPUT_DATA));
-
-        Status = FillEntries(
-            DeviceObject,
-            ReadData->PortData,
-            Destination,
-            NumberOfEntries);
-
-        if (NT_SUCCESS(Status))
-        {
-            if (ReadData->InputCount > NumberOfEntries)
-            {
-                RtlMoveMemory(
-                    &ReadData->PortData[0],
-                    &ReadData->PortData[NumberOfEntries],
-                    (ReadData->InputCount - NumberOfEntries) * sizeof(KEYBOARD_INPUT_DATA));
-            }
-
-            ReadData->InputCount -= NumberOfEntries;
-
-            Irp->IoStatus.Information = NumberOfEntries * sizeof(KEYBOARD_INPUT_DATA);
-        }
-
-        /* Go to next packet and complete this request */
-        Irp->IoStatus.Status = Status;
-
-        (VOID)IoSetCancelRoutine(Irp, NULL);
-        IoCompleteRequest(Irp, IO_KEYBOARD_INCREMENT);
-        ReadData->PendingIrp = NULL;
-        KeReleaseSpinLock(&ReadData->SpinLock, OldIrql);
-
-        return Status;
-    }
+    PIRP ReadIrp;
+    SIZE_T NumberOfEntries;
+    NTSTATUS Status;
 
     IoAcquireCancelSpinLock(&OldIrql);
-    if (Irp->Cancel)
+    if (Irp)
     {
-        ReadData->PendingIrp = NULL;
-        Status = STATUS_CANCELLED;
-    }
-    else
-    {
+        if (ReadData->Removing || Irp->Cancel || !Irp->AssociatedIrp.SystemBuffer)
+        {
+            Status = ReadData->Removing ? STATUS_DEVICE_REMOVED :
+                     Irp->Cancel ? STATUS_CANCELLED : STATUS_INVALID_USER_BUFFER;
+            IoReleaseCancelSpinLock(OldIrql);
+            Irp->IoStatus.Status = Status;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Status;
+        }
+
         IoMarkIrpPending(Irp);
-        ReadData->PendingIrp = Irp;
-        (VOID)IoSetCancelRoutine(Irp, ClassCancelRoutine);
-        Status = STATUS_PENDING;
+        Irp->Tail.Overlay.DriverContext[0] = DeviceObject;
+        IoSetCancelRoutine(Irp, ClassCancelRoutine);
+        InsertTailList(&ReadData->PendingReads, &Irp->Tail.Overlay.ListEntry);
+    }
+
+    while (!ReadData->Removing && !IsListEmpty(&ReadData->PendingReads))
+    {
+        KeAcquireSpinLockAtDpcLevel(&ReadData->SpinLock);
+        if (!ReadData->InputCount)
+        {
+            KeReleaseSpinLockFromDpcLevel(&ReadData->SpinLock);
+            break;
+        }
+
+        ReadIrp = CONTAINING_RECORD(ReadData->PendingReads.Flink,
+                                    IRP, Tail.Overlay.ListEntry);
+        if (!IoSetCancelRoutine(ReadIrp, NULL))
+        {
+            KeReleaseSpinLockFromDpcLevel(&ReadData->SpinLock);
+            break;
+        }
+        RemoveEntryList(&ReadIrp->Tail.Overlay.ListEntry);
+        NumberOfEntries = MIN(ReadData->InputCount,
+            IoGetCurrentIrpStackLocation(ReadIrp)->Parameters.Read.Length / sizeof(KEYBOARD_INPUT_DATA));
+
+        RtlCopyMemory(ReadIrp->AssociatedIrp.SystemBuffer, ReadData->PortData,
+                      NumberOfEntries * sizeof(KEYBOARD_INPUT_DATA));
+        ReadData->InputCount -= NumberOfEntries;
+        if (ReadData->InputCount)
+            RtlMoveMemory(ReadData->PortData, ReadData->PortData + NumberOfEntries,
+                          ReadData->InputCount * sizeof(KEYBOARD_INPUT_DATA));
+
+        KeReleaseSpinLockFromDpcLevel(&ReadData->SpinLock);
+        IoReleaseCancelSpinLock(OldIrql);
+
+        ReadIrp->IoStatus.Status = STATUS_SUCCESS;
+        ReadIrp->IoStatus.Information = NumberOfEntries * sizeof(KEYBOARD_INPUT_DATA);
+        IoCompleteRequest(ReadIrp, IO_KEYBOARD_INCREMENT);
+
+        IoAcquireCancelSpinLock(&OldIrql);
     }
     IoReleaseCancelSpinLock(OldIrql);
-    return Status;
+
+    return Irp ? STATUS_PENDING : STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI
@@ -921,62 +1022,84 @@ ClassPnp(
     IO_STATUS_BLOCK Iosb;
     NTSTATUS Status;
 
+    if (DeviceExtension->Common.IsClassDO)
+    {
+        Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_NOT_SUPPORTED;
+    }
+
     switch (IrpSp->MinorFunction)
     {
         case IRP_MN_START_DEVICE:
             if (IoForwardIrpSynchronously(DeviceExtension->LowerDevice, Irp))
-            {
                 Status = Irp->IoStatus.Status;
-            }
             else
-            {
                 Status = STATUS_UNSUCCESSFUL;
-            }
 
             if (NT_SUCCESS(Status))
             {
-                InitializeObjectAttributes(&ObjectAttributes,
-                                           &DeviceExtension->InterfaceName,
-                                           OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                                           NULL,
-                                           NULL);
+                DeviceExtension->PnpState = dsStarted;
+                ClassRegisterPowerDevice(DeviceExtension);
 
-                Status = ZwOpenFile(&DeviceExtension->FileHandle,
-                                    FILE_READ_DATA,
-                                    &ObjectAttributes,
-                                    &Iosb,
-                                    0,
-                                    0);
-                if (!NT_SUCCESS(Status))
-                    DeviceExtension->FileHandle = NULL;
+                /* The interface is optional; the class connection is
+                 * already established. Enable it before opening it. */
+                if (DeviceExtension->InterfaceName.Length &&
+                    NT_SUCCESS(IoSetDeviceInterfaceState(&DeviceExtension->InterfaceName, TRUE)) &&
+                    !DeviceExtension->FileHandle)
+                {
+                    InitializeObjectAttributes(&ObjectAttributes,
+                                               &DeviceExtension->InterfaceName,
+                                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                               NULL, NULL);
+                    if (!NT_SUCCESS(ZwOpenFile(&DeviceExtension->FileHandle,
+                                              FILE_READ_DATA,
+                                              &ObjectAttributes, &Iosb,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE, 0)))
+                        DeviceExtension->FileHandle = NULL;
+                }
             }
-            else
-                DeviceExtension->FileHandle = NULL;
-            if (DeviceExtension->InterfaceName.Length != 0)
-                IoSetDeviceInterfaceState(&DeviceExtension->InterfaceName, TRUE);
             Irp->IoStatus.Status = Status;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return Status;
 
         case IRP_MN_STOP_DEVICE:
-            if (DeviceExtension->FileHandle)
-            {
-                ZwClose(DeviceExtension->FileHandle);
-                DeviceExtension->FileHandle = NULL;
-            }
-            Status = STATUS_SUCCESS;
-            break;
-
-        case IRP_MN_REMOVE_DEVICE:
-            if (DeviceExtension->InterfaceName.Length != 0)
+        case IRP_MN_SURPRISE_REMOVAL:
+            DeviceExtension->PnpState = IrpSp->MinorFunction == IRP_MN_STOP_DEVICE ?
+                                        dsStopped : dsSurpriseRemoved;
+            if (DeviceExtension->InterfaceName.Length)
                 IoSetDeviceInterfaceState(&DeviceExtension->InterfaceName, FALSE);
             if (DeviceExtension->FileHandle)
             {
                 ZwClose(DeviceExtension->FileHandle);
                 DeviceExtension->FileHandle = NULL;
             }
-            IoSkipCurrentIrpStackLocation(Irp);
-            Status = IoCallDriver(DeviceExtension->LowerDevice, Irp);
+            if (DeviceExtension->ClassDO)
+            {
+                PCLASS_DEVICE_EXTENSION Class = DeviceExtension->ClassDO->DeviceExtension;
+                CancelPendingReads(Class->ReadData, DeviceObject, NULL, FALSE);
+            }
+            Status = STATUS_SUCCESS;
+            break;
+
+        case IRP_MN_REMOVE_DEVICE:
+            DeviceExtension->PnpState = dsRemoved;
+            if (DeviceExtension->InterfaceName.Length)
+                IoSetDeviceInterfaceState(&DeviceExtension->InterfaceName, FALSE);
+            if (DeviceExtension->FileHandle)
+            {
+                ZwClose(DeviceExtension->FileHandle);
+                DeviceExtension->FileHandle = NULL;
+            }
+
+            /* Wait for the lower driver's remove to finish before deleting
+             * the attachment. Never send a disconnect to a removed PDO. */
+            if (IoForwardIrpSynchronously(DeviceExtension->LowerDevice, Irp))
+                Status = Irp->IoStatus.Status;
+            else
+                Status = STATUS_UNSUCCESSFUL;
+            Irp->IoStatus.Status = Status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
             DestroyPortDriver(DeviceObject);
             return Status;
 
@@ -1021,6 +1144,8 @@ SearchForLegacyDrivers(
     UNICODE_STRING DeviceMapKeyU = RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP");
     PCLASS_DRIVER_EXTENSION DriverExtension;
     UNICODE_STRING PortBaseName = { 0, 0, NULL };
+    UNICODE_STRING ClassSuffix = RTL_CONSTANT_STRING(L"Class");
+    UNICODE_STRING Suffix;
     PKEY_VALUE_BASIC_INFORMATION KeyValueInformation = NULL;
     OBJECT_ATTRIBUTES ObjectAttributes;
     HANDLE hDeviceMapKey = (HANDLE)-1;
@@ -1046,8 +1171,15 @@ SearchForLegacyDrivers(
         WARN_(CLASS_NAME, "DuplicateUnicodeString() failed with status 0x%08lx\n", Status);
         goto cleanup;
     }
-    PortBaseName.Length -= (sizeof(L"Class") - sizeof(UNICODE_NULL));
-    RtlAppendUnicodeToString(&PortBaseName, L"Port");
+    if (PortBaseName.Length < ClassSuffix.Length)
+        goto cleanup;
+    Suffix.Length = Suffix.MaximumLength = ClassSuffix.Length;
+    Suffix.Buffer = PortBaseName.Buffer + (PortBaseName.Length - ClassSuffix.Length) / sizeof(WCHAR);
+    if (!RtlEqualUnicodeString(&Suffix, &ClassSuffix, TRUE))
+        goto cleanup;
+    PortBaseName.Length -= ClassSuffix.Length;
+    if (!NT_SUCCESS(RtlAppendUnicodeToString(&PortBaseName, L"Port")))
+        goto cleanup;
 
     /* Allocate memory */
     Size = sizeof(KEY_VALUE_BASIC_INFORMATION) + MAX_PATH;
@@ -1108,6 +1240,14 @@ SearchForLegacyDrivers(
         }
         INFO_(CLASS_NAME, "Legacy driver found\n");
 
+        /* PnP may already have attached this class driver. Do not
+         * connect to our own filter or publish a second class device. */
+        if (PortDeviceObject->DriverObject == DriverObject)
+        {
+            ObDereferenceObject(FileObject);
+            continue;
+        }
+
         Status = ClassAddDevice(DriverObject, PortDeviceObject);
         if (!NT_SUCCESS(Status))
         {
@@ -1119,6 +1259,8 @@ SearchForLegacyDrivers(
     }
 
 cleanup:
+    if (PortBaseName.Buffer)
+        ExFreePoolWithTag(PortBaseName.Buffer, CLASS_TAG);
     if (KeyValueInformation != NULL)
         ExFreePoolWithTag(KeyValueInformation, CLASS_TAG);
     if (hDeviceMapKey != (HANDLE)-1)
@@ -1164,19 +1306,7 @@ DriverEntry(
     if (!NT_SUCCESS(Status))
     {
         WARN_(CLASS_NAME, "ReadRegistryEntries() failed with status 0x%08lx\n", Status);
-        return Status;
-    }
-
-    if (DriverExtension->ConnectMultiplePorts == 1)
-    {
-        Status = CreateClassDeviceObject(
-            DriverObject,
-            &DriverExtension->MainClassDeviceObject);
-        if (!NT_SUCCESS(Status))
-        {
-            WARN_(CLASS_NAME, "CreateClassDeviceObject() failed with status 0x%08lx\n", Status);
-            return Status;
-        }
+        goto failed;
     }
 
     DriverObject->DriverExtension->AddDevice = ClassAddDevice;
@@ -1192,6 +1322,18 @@ DriverEntry(
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = ForwardIrpAndForget;
     DriverObject->DriverStartIo                        = ClassStartIo;
 
+    if (DriverExtension->ConnectMultiplePorts == 1)
+    {
+        Status = CreateClassDeviceObject(
+            DriverObject,
+            &DriverExtension->MainClassDeviceObject);
+        if (!NT_SUCCESS(Status))
+        {
+            WARN_(CLASS_NAME, "CreateClassDeviceObject() failed with status 0x%08lx\n", Status);
+            goto failed;
+        }
+    }
+
     /* We will detect the legacy devices later */
     IoRegisterDriverReinitialization(
         DriverObject,
@@ -1199,4 +1341,10 @@ DriverEntry(
         DriverExtension);
 
     return STATUS_SUCCESS;
+
+failed:
+    RtlFreeUnicodeString(&DriverExtension->DeviceBaseName);
+    if (DriverExtension->RegistryPath.Buffer)
+        ExFreePoolWithTag(DriverExtension->RegistryPath.Buffer, CLASS_TAG);
+    return Status;
 }

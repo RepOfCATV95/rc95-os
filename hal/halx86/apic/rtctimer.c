@@ -137,7 +137,8 @@ HalpInitializeClock(VOID)
     KeSetTimeIncrement(HalpMaximumTimeIncrement, HalpMinimumTimeIncrement);
 
     /* Enable the timer interrupt */
-    HalEnableSystemInterrupt(APIC_CLOCK_VECTOR, CLOCK_LEVEL, Latched);
+    if (!HalEnableSystemInterrupt(APIC_CLOCK_VECTOR, CLOCK_LEVEL, Latched))
+        KeBugCheckEx(HAL_INITIALIZATION_FAILED, APIC_CLOCK_VECTOR, CLOCK_LEVEL, 0, 0);
 
     /* The pin is edge triggered */
     HalpAcquireCmosSpinLock();
@@ -258,3 +259,4 @@ HalSetTimeIncrement(IN ULONG Increment)
     /* Return the real increment */
     return RtcClockRateToPreciseIncrement(Rate) / 1000;
 }
+

@@ -1312,9 +1312,9 @@ PoRegisterDeviceForIdleDetection(_In_ PDEVICE_OBJECT DeviceObject,
         PerformanceIdleTime < IdleThreshold)
         IdleThreshold = PerformanceIdleTime;
 
-    /* Both policies disabled: there is no idle transition to register. */
-    if (IdleThreshold == MAXULONG)
-        return NULL;
+    /* MAXULONG for both policies registers a tracked, always-active device.
+     * Input stacks use this to report activity without risking loss of
+     * keyboard or mouse input through an unsupported idle D-state. */
 
     Registration = ExAllocatePoolWithTag(NonPagedPool,
                                          sizeof(*Registration),
@@ -1372,8 +1372,11 @@ PoRegisterDeviceForIdleDetection(_In_ PDEVICE_OBJECT DeviceObject,
      * worker rearms it after each scan, avoiding concurrent reuse of the
      * embedded work item.
      */
-    DueTime.QuadPart = -10000000LL;
-    KeSetTimerEx(&Registration->Timer, DueTime, 0, &Registration->Dpc);
+    if (IdleThreshold != MAXULONG)
+    {
+        DueTime.QuadPart = -10000000LL;
+        KeSetTimerEx(&Registration->Timer, DueTime, 0, &Registration->Dpc);
+    }
     KeReleaseSpinLock(&PopDeviceIdleLock, OldIrql);
 
     return (PULONG)&Registration->IdleCount;

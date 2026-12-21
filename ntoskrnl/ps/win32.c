@@ -49,7 +49,8 @@ PsConvertToGuiThread(VOID)
     ASSERT(PspW32ProcessCallout != NULL);
 
     /* Make sure win32k is here */
-    if (!PspW32ProcessCallout) return STATUS_ACCESS_DENIED;
+    if (!PspW32ProcessCallout || !PspW32ThreadCallout)
+        return STATUS_ACCESS_DENIED;
 
     /* Make sure it's not already win32 */
     if (Thread->Tcb.ServiceTable != KeServiceDescriptorTable)

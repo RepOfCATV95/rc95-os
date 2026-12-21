@@ -7,13 +7,20 @@
 
 #include <apitest.h>
 
-#define WIN32_NO_STATUS
 #include <stdio.h>
 #include <windef.h>
 #include <winbase.h>
 #include <winreg.h>
+#include <wingdi.h>
 #include <winuser.h>
 #include <setupapi.h>
+
+/* The exports are version-gated in setupapi.spec. Resolve them at runtime
+ * so this test can also be linked and run against older SetupAPI versions. */
+static BOOL (WINAPI *pSetupDiGetActualModelsSectionA)(
+    PINFCONTEXT, PSP_ALTPLATFORM_INFO, PSTR, DWORD, PDWORD, PVOID);
+static BOOL (WINAPI *pSetupDiGetActualModelsSectionW)(
+    PINFCONTEXT, PSP_ALTPLATFORM_INFO, PWSTR, DWORD, PDWORD, PVOID);
 
 static const char TestInfData[] =
     "[Version]\n"
@@ -81,34 +88,40 @@ static void test_SetupDiGetActualModelsSectionW(void)
     /* Find the manufacturer line */
     ret = SetupFindFirstLineW(hInf, L"Manufacturer", NULL, &ctx);
     ok(ret, "SetupFindFirstLineW failed: %lu\n", GetLastError());
+    if (!ret)
+    {
+        SetupCloseInfFile(hInf);
+        DeleteFileA(path);
+        return;
+    }
 
     /* NULL context must fail */
     SetLastError(0xdeadbeef);
-    ret = SetupDiGetActualModelsSectionW(NULL, NULL, Buffer, ARRAYSIZE(Buffer), &Required, NULL);
+    ret = pSetupDiGetActualModelsSectionW(NULL, NULL, Buffer, ARRAYSIZE(Buffer), &Required, NULL);
     ok(!ret, "Expected failure with NULL Context\n");
     ok(GetLastError() == ERROR_INVALID_PARAMETER,
        "Expected ERROR_INVALID_PARAMETER, got %lu\n", GetLastError());
 
     /* Query required size only */
     Required = 0;
-    ret = SetupDiGetActualModelsSectionW(&ctx, NULL, NULL, 0, &Required, NULL);
+    ret = pSetupDiGetActualModelsSectionW(&ctx, NULL, NULL, 0, &Required, NULL);
     ok(ret, "SetupDiGetActualModelsSectionW (size query) failed: %lu\n", GetLastError());
     ok(Required > 1, "Expected Required > 1, got %lu\n", Required);
 
     /* Actual call */
     ZeroMemory(Buffer, sizeof(Buffer));
     Required = 0;
-    ret = SetupDiGetActualModelsSectionW(&ctx, NULL, Buffer, ARRAYSIZE(Buffer), &Required, NULL);
+    ret = pSetupDiGetActualModelsSectionW(&ctx, NULL, Buffer, ARRAYSIZE(Buffer), &Required, NULL);
     ok(ret, "SetupDiGetActualModelsSectionW failed: %lu\n", GetLastError());
     ok(Buffer[0] != 0, "Expected non-empty section name\n");
     ok(Required == lstrlenW(Buffer) + 1,
-       "Required size mismatch: %lu vs %u\n", Required, lstrlenW(Buffer) + 1);
+       "Required size mismatch: %lu vs %d\n", Required, lstrlenW(Buffer) + 1);
 
     trace("Got Models section: %s\n", wine_dbgstr_w(Buffer));
 
     /* Too small buffer */
     SetLastError(0xdeadbeef);
-    ret = SetupDiGetActualModelsSectionW(&ctx, NULL, Buffer, 1, &Required, NULL);
+    ret = pSetupDiGetActualModelsSectionW(&ctx, NULL, Buffer, 1, &Required, NULL);
     ok(!ret, "Expected failure with tiny buffer\n");
     ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER,
        "Expected ERROR_INSUFFICIENT_BUFFER, got %lu\n", GetLastError());
@@ -140,16 +153,22 @@ static void test_SetupDiGetActualModelsSectionA(void)
 
     ret = SetupFindFirstLineA(hInf, "Manufacturer", NULL, &ctx);
     ok(ret, "SetupFindFirstLineA failed\n");
+    if (!ret)
+    {
+        SetupCloseInfFile(hInf);
+        DeleteFileA(path);
+        return;
+    }
 
     /* Size query */
     Required = 0;
-    ret = SetupDiGetActualModelsSectionA(&ctx, NULL, NULL, 0, &Required, NULL);
+    ret = pSetupDiGetActualModelsSectionA(&ctx, NULL, NULL, 0, &Required, NULL);
     ok(ret, "SetupDiGetActualModelsSectionA (size query) failed: %lu\n", GetLastError());
     ok(Required > 1, "Expected Required > 1\n");
 
     /* Actual call */
     ZeroMemory(Buffer, sizeof(Buffer));
-    ret = SetupDiGetActualModelsSectionA(&ctx, NULL, Buffer, sizeof(Buffer), &Required, NULL);
+    ret = pSetupDiGetActualModelsSectionA(&ctx, NULL, Buffer, sizeof(Buffer), &Required, NULL);
     ok(ret, "SetupDiGetActualModelsSectionA failed: %lu\n", GetLastError());
     ok(Buffer[0] != 0, "Expected non-empty section name\n");
 
@@ -161,6 +180,33 @@ static void test_SetupDiGetActualModelsSectionA(void)
 
 START_TEST(SetupDiGetActualModelsSection)
 {
-    test_SetupDiGetActualModelsSectionW();
-    test_SetupDiGetActualModelsSectionA();
+    HMODULE setupapi = GetModuleHandleW(L"setupapi.dll");
+    BOOL expect_exports = GetNTVersion() >= 0x502;
+
+#if defined(DLL_EXPORT_VERSION) && DLL_EXPORT_VERSION < 0x502
+    expect_exports = FALSE;
+#endif
+
+    ok(setupapi != NULL, "setupapi.dll is not loaded\n");
+    if (!setupapi)
+        return;
+
+    pSetupDiGetActualModelsSectionW = (void *)GetProcAddress(
+        setupapi, "SetupDiGetActualModelsSectionW");
+    pSetupDiGetActualModelsSectionA = (void *)GetProcAddress(
+        setupapi, "SetupDiGetActualModelsSectionA");
+
+    if (pSetupDiGetActualModelsSectionW)
+        test_SetupDiGetActualModelsSectionW();
+    else if (expect_exports)
+        ok(FALSE, "SetupDiGetActualModelsSectionW is missing on NT 5.2 or later\n");
+    else
+        win_skip("SetupDiGetActualModelsSectionW is not exported\n");
+
+    if (pSetupDiGetActualModelsSectionA)
+        test_SetupDiGetActualModelsSectionA();
+    else if (expect_exports)
+        ok(FALSE, "SetupDiGetActualModelsSectionA is missing on NT 5.2 or later\n");
+    else
+        win_skip("SetupDiGetActualModelsSectionA is not exported\n");
 }

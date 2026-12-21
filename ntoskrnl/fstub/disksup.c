@@ -14,6 +14,10 @@
 #include <ntoskrnl.h>
 #include <internal/hal.h>
 
+PVOID FstubBeginSectorUndo(PDEVICE_OBJECT Device);
+NTSTATUS FstubCaptureUndoSector(PDEVICE_OBJECT Device, ULONG Size, ULONGLONG Offset);
+NTSTATUS FstubEndSectorUndo(PVOID Cookie, NTSTATUS Status);
+
 #define NDEBUG
 #include <debug.h>
 
@@ -885,6 +889,52 @@ HalpEnableAutomaticDriveLetterAssignment(VOID)
     return;
 }
 
+/* The reserved WIM ramdisk intentionally has no MountMgr volume identity.
+ * Publish a global boot alias without taking over another disk's letter. */
+static NTSTATUS
+HalpAssignWimBootLetter(
+    _In_ PUNICODE_STRING DeviceName,
+    _Out_ PUCHAR DriveLetter)
+{
+    static const WCHAR Letters[] = L"XYZCDEFGHIJKLMNOPQRSTUVW";
+    WCHAR NameBuffer[] = L"\\GLOBAL??\\X:";
+    WCHAR TargetBuffer[256];
+    UNICODE_STRING Name, Target;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Handle;
+    NTSTATUS Status;
+    ULONG Index;
+
+    RtlInitUnicodeString(&Name, NameBuffer);
+    for (Index = 0; Letters[Index]; ++Index)
+    {
+        NameBuffer[(sizeof(NameBuffer) / sizeof(WCHAR)) - 3] = Letters[Index];
+        Status = IoCreateSymbolicLink(&Name, DeviceName);
+        if (!NT_SUCCESS(Status))
+        {
+            /* A previously assigned letter is usable only if it already
+             * targets this exact boot disk. Never remove another link. */
+            InitializeObjectAttributes(&Attributes, &Name,
+                                       OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                       NULL, NULL);
+            Status = ZwOpenSymbolicLinkObject(&Handle, SYMBOLIC_LINK_QUERY,
+                                              &Attributes);
+            if (!NT_SUCCESS(Status)) continue;
+            RtlInitEmptyUnicodeString(&Target, TargetBuffer, sizeof(TargetBuffer));
+            Status = ZwQuerySymbolicLinkObject(Handle, &Target, NULL);
+            ZwClose(Handle);
+            if (!NT_SUCCESS(Status) ||
+                !RtlEqualUnicodeString(&Target, DeviceName, TRUE))
+                continue;
+        }
+
+        *DriveLetter = (UCHAR)Letters[Index];
+        return STATUS_SUCCESS;
+    }
+
+    return STATUS_OBJECT_NAME_COLLISION;
+}
+
 VOID
 FASTCALL
 xHalIoAssignDriveLetters(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
@@ -895,8 +945,8 @@ xHalIoAssignDriveLetters(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     PULONG Devices;
     NTSTATUS Status;
     HANDLE FileHandle;
-    UCHAR DriveLetter;
-    BOOLEAN BootableFound;
+    UCHAR DriveLetter, WimLetter = 0;
+    BOOLEAN BootableFound, WimBoot;
     IO_STATUS_BLOCK StatusBlock;
     PARTITION_TYPE PartitionType;
     PSTR LoadOptions;
@@ -1022,11 +1072,27 @@ xHalIoAssignDriveLetters(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     else
         LoadOptions = NULL;
 
+    WimBoot = LoaderBlock->ArcBootDeviceName &&
+              !_stricmp(LoaderBlock->ArcBootDeviceName, "ramdisk(0)") &&
+              LoadOptions && strstr(LoadOptions, "RC95WIMINDEX=") != NULL;
+
+    if (WimBoot)
+    {
+        Status = RtlAnsiStringToUnicodeString(&DeviceName, NtDeviceName, TRUE);
+        if (!NT_SUCCESS(Status))
+            KeBugCheckEx(ASSIGN_DRIVE_LETTERS_FAILED, Status, 0, 0, 0);
+
+        Status = HalpAssignWimBootLetter(&DeviceName, &DriveLetter);
+        RtlFreeUnicodeString(&DeviceName);
+        if (!NT_SUCCESS(Status))
+            KeBugCheckEx(ASSIGN_DRIVE_LETTERS_FAILED, Status, 0, 0, 0);
+        *NtSystemPath = WimLetter = DriveLetter;
+    }
     /* If we boot with MININT option (system hive as volatile),
      * assign the X letter to the OS boot volume. */
-    if (LoadOptions != NULL &&
-        strstr(LoadOptions, "MININT") != NULL &&
-        NT_SUCCESS(RtlAnsiStringToUnicodeString(&DeviceName, NtDeviceName, TRUE)))
+    else if (LoadOptions != NULL &&
+             strstr(LoadOptions, "MININT") != NULL &&
+             NT_SUCCESS(RtlAnsiStringToUnicodeString(&DeviceName, NtDeviceName, TRUE)))
     {
         if (NT_SUCCESS(HalpSetMountLetter(&DeviceName, 'X')))
             *NtSystemPath = 'X';
@@ -1220,10 +1286,11 @@ xHalIoAssignDriveLetters(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     }
 
     /* If not remote boot, handle NtDeviceName */
-    if (!IoRemoteBootClient && NT_SUCCESS(RtlAnsiStringToUnicodeString(&DeviceName, NtDeviceName, TRUE)))
+    if (!WimBoot && !IoRemoteBootClient &&
+        NT_SUCCESS(RtlAnsiStringToUnicodeString(&DeviceName, NtDeviceName, TRUE)))
     {
         /* Assign it a drive letter */
-        DriveLetter = HalpNextDriveLetter(&DeviceName, NULL, NULL, TRUE);
+        DriveLetter = HalpNextDriveLetter(&DeviceName, NtDeviceName, NtSystemPath, TRUE);
         if (DriveLetter != 0)
         {
             if (DriveLetter != 0xFF)
@@ -1262,6 +1329,8 @@ xHalIoAssignDriveLetters(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
 
         RtlFreeUnicodeString(&DeviceName);
     }
+
+    if (WimBoot) *NtSystemPath = WimLetter;
 
     /* Enable auto assignment for MountMgr */
     HalpEnableAutomaticDriveLetterAssignment();
@@ -2268,7 +2337,7 @@ xHalIoSetPartitionInformation(IN PDEVICE_OBJECT DeviceObject,
 
 NTSTATUS
 FASTCALL
-xHalIoWritePartitionTable(IN PDEVICE_OBJECT DeviceObject,
+xHalIoWritePartitionTableInternal(IN PDEVICE_OBJECT DeviceObject,
                           IN ULONG SectorSize,
                           IN ULONG SectorsPerTrack,
                           IN ULONG NumberOfHeads,
@@ -2506,6 +2575,9 @@ xHalIoWritePartitionTable(IN PDEVICE_OBJECT DeviceObject,
             /* If we unbiased for EZ-Drive, rebias now */
             if (IsEzDrive && !Offset.QuadPart) Offset.QuadPart = 512;
 
+            Status = FstubCaptureUndoSector(DeviceObject, BufferSize, Offset.QuadPart);
+            if (!NT_SUCCESS(Status)) break;
+
             /* Build the write IRP */
             Irp = IoBuildSynchronousFsdRequest(IRP_MJ_WRITE,
                                                DeviceObject,
@@ -2553,6 +2625,22 @@ xHalIoWritePartitionTable(IN PDEVICE_OBJECT DeviceObject,
     /* If we had a buffer, free it, then return status */
     if (Buffer) ExFreePoolWithTag(Buffer, TAG_FILE_SYSTEM);
     return Status;
+}
+
+NTSTATUS FASTCALL
+xHalIoWritePartitionTable(IN PDEVICE_OBJECT DeviceObject,
+                          IN ULONG SectorSize,
+                          IN ULONG SectorsPerTrack,
+                          IN ULONG NumberOfHeads,
+                          IN PDRIVE_LAYOUT_INFORMATION PartitionBuffer)
+{
+    PVOID Cookie = FstubBeginSectorUndo(DeviceObject);
+    NTSTATUS Status;
+    if (Cookie == (PVOID)(ULONG_PTR)1) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = xHalIoWritePartitionTableInternal(DeviceObject, SectorSize,
+                                               SectorsPerTrack, NumberOfHeads,
+                                               PartitionBuffer);
+    return FstubEndSectorUndo(Cookie, Status);
 }
 
 /* PUBLIC FUNCTIONS **********************************************************/

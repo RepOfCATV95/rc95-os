@@ -10,6 +10,8 @@
 /* INCLUDES *****************************************************************/
 
 #include "precomp.h"
+#include <reactos/rc95unattend_win32.h>
+#include <strsafe.h>
 
 #define COBJMACROS
 
@@ -388,23 +390,32 @@ CreateTempDir(
         return;
     }
 
-    /* Get temp dir */
-    dwLength = sizeof(szBuffer);
-    if (RegQueryValueExW(hKey,
-                         VarName,
-                         NULL,
-                         NULL,
-                         (LPBYTE)szBuffer,
-                         &dwLength) != ERROR_SUCCESS)
+    /* Read and validate a terminated REG_SZ/REG_EXPAND_SZ value before
+     * passing it to the environment expander. */
     {
-        FatalError("Error: %lu\n", GetLastError());
-        goto cleanup;
+        DWORD Type = 0;
+        LONG Error;
+
+        dwLength = sizeof(szBuffer);
+        Error = RegQueryValueExW(hKey, VarName, NULL, &Type,
+                                 (LPBYTE)szBuffer, &dwLength);
+        if (Error != ERROR_SUCCESS ||
+            (Type != REG_SZ && Type != REG_EXPAND_SZ) ||
+            dwLength < sizeof(WCHAR) ||
+            dwLength > sizeof(szBuffer) ||
+            szBuffer[dwLength / sizeof(WCHAR) - 1] != L'\0')
+        {
+            FatalError("Invalid temporary directory environment variable\n");
+            goto cleanup;
+        }
     }
 
-    /* Expand it */
-    if (!ExpandEnvironmentStringsW(szBuffer, szTempDir, ARRAYSIZE(szTempDir)))
+    /* A nonzero return value may still mean the output was truncated. */
+    dwLength = ExpandEnvironmentStringsW(szBuffer, szTempDir,
+                                          ARRAYSIZE(szTempDir));
+    if (!dwLength || dwLength > ARRAYSIZE(szTempDir))
     {
-        FatalError("Error: %lu\n", GetLastError());
+        FatalError("Temporary directory path is too long or invalid\n");
         goto cleanup;
     }
 
@@ -999,26 +1010,6 @@ cleanup:
     return bConsoleBoot;
 }
 
-static VOID
-ProcessDetachedProgram(
-    _In_ PCWSTR pszInf)
-{
-    WCHAR szInfApp[MAX_PATH], szInfArg[MAX_PATH * 3];
-    WCHAR szCmd[_countof(szInfApp) + _countof(szInfArg)];
-    UINT cch;
-
-    if (!GetPrivateProfileStringW(L"GuiUnattended", L"DetachedProgram", L"", szInfApp, _countof(szInfApp), pszInf) || !*szInfApp)
-        return;
-    cch = ExpandEnvironmentStrings(szInfApp, szCmd, _countof(szCmd) - 1);
-    if (GetPrivateProfileStringW(L"GuiUnattended", L"Arguments", L"", szInfArg, _countof(szInfArg), pszInf) && cch)
-    {
-        szCmd[cch - 1] = L' ';
-        szCmd[cch] = UNICODE_NULL;
-        ExpandEnvironmentStrings(szInfArg, szCmd + cch, _countof(szCmd) - cch);
-    }
-    RunCommandAndWait(szCmd);
-}
-
 extern VOID
 EnableVisualTheme(
     _In_opt_ HWND hwndParent,
@@ -1036,44 +1027,25 @@ static VOID
 PreprocessUnattend(
     _In_ BOOL IsInstall)
 {
-    WCHAR szPath[MAX_PATH];
-    WCHAR szValue[MAX_PATH];
-    BOOL bDefaultThemesOff;
-
-    if (IsInstall)
+    WCHAR Path[MAX_PATH], Theme[MAX_PATH], Expanded[MAX_PATH];
+    RC95_ANSWER Answer;
+    UINT Length;
+    UINT WindowsLength;
+    PCWSTR Selected = NULL;
+    Length = IsInstall ? GetSystemDirectoryW(Path, ARRAYSIZE(Path)) :
+                         GetWindowsDirectoryW(Path, ARRAYSIZE(Path));
+    if (Length && Length < ARRAYSIZE(Path) &&
+        SUCCEEDED(StringCchCatW(Path, ARRAYSIZE(Path), L"\\unattend.xml")) &&
+        Rc95ReadAnswerW(Path, &Answer) && Answer.Enabled && Answer.ThemeFile[0])
     {
-        /* See also wizard.c!ProcessSetupInf()
-         * Retrieve the path of the setup INF */
-        GetSetupInfPath(szPath, _countof(szPath));
+        Rc95AnswerWide(Theme, ARRAYSIZE(Theme), Answer.ThemeFile);
+        WindowsLength = GetWindowsDirectoryW(Expanded, ARRAYSIZE(Expanded));
+        if (WindowsLength && WindowsLength < ARRAYSIZE(Expanded) &&
+            SUCCEEDED(StringCchCatW(Expanded, ARRAYSIZE(Expanded), L"\\Resources\\Themes\\")) &&
+            SUCCEEDED(StringCchCatW(Expanded, ARRAYSIZE(Expanded), Theme)))
+            Selected = Expanded;
     }
-    else
-    {
-        /* See also userinit/livecd.c!RunLiveCD() */
-        GetWindowsDirectoryW(szPath, _countof(szPath));
-        wcscat(szPath, L"\\unattend.inf");
-    }
-
-    /*
-     * Apply initial default theming
-     */
-
-    /* Check whether to use the classic theme (TRUE) instead of the default theme */
-    bDefaultThemesOff = FALSE;
-    if (GetPrivateProfileStringW(L"Shell", L"DefaultThemesOff", L"no", szValue, _countof(szValue), szPath) && *szValue)
-        bDefaultThemesOff = (_wcsicmp(szValue, L"yes") == 0);
-
-    if (!bDefaultThemesOff)
-    {
-        /* Retrieve the complete path to a .theme (or for ReactOS, a .msstyles) file */
-        if (!GetPrivateProfileStringW(L"Shell", L"CustomDefaultThemeFile", NULL, szValue, _countof(szValue), szPath) || !*szValue)
-            bDefaultThemesOff = TRUE; // None specified, fall back to the classic theme.
-    }
-
-    /* Enable the chosen theme, or use the classic theme */
-    EnableVisualTheme(NULL, bDefaultThemesOff ? NULL : szValue);
-
-    if (IsInstall)
-        ProcessDetachedProgram(szPath);
+    EnableVisualTheme(NULL, Selected);
 }
 
 static BOOL
@@ -1602,6 +1574,121 @@ SaveDefaultUserHive(VOID)
 }
 
 
+/* Update the boot manager integer, not the OS loader's options. */
+static LONG
+SetBcdTimeoutInHive(HKEY Hive)
+{
+    static const WCHAR KeyPath[] =
+        L"Objects\\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\\Elements";
+    const ULONGLONG Timeout = 30;
+    HKEY Elements, Element;
+    LONG Error;
+
+    Error = RegOpenKeyExW(Hive, KeyPath, 0, KEY_CREATE_SUB_KEY, &Elements);
+    if (Error != ERROR_SUCCESS)
+        return Error;
+    Error = RegCreateKeyExW(Elements, L"25000004", 0, NULL, 0,
+                           KEY_SET_VALUE, NULL, &Element, NULL);
+    if (Error == ERROR_SUCCESS)
+    {
+        Error = RegSetValueExW(Element, L"Element", 0, REG_BINARY,
+                               (const BYTE *)&Timeout, sizeof(Timeout));
+        if (Error == ERROR_SUCCESS)
+            Error = RegFlushKey(Element);
+        RegCloseKey(Element);
+    }
+    RegCloseKey(Elements);
+    return Error;
+}
+
+static LONG
+RestoreBootManagerTimeout(VOID)
+{
+    HKEY Hive, Setup;
+    LONG Error, Result = ERROR_FILE_NOT_FOUND;
+    WCHAR Device[MAX_PATH], Path[MAX_PATH * 2];
+    DWORD Size = sizeof(Device), Type, i;
+    static const PCWSTR Stores[] = {
+        L"\\Boot\\BCD", L"\\EFI\\catv95\\Boot\\BCD",
+        L"\\EFI\\Microsoft\\Boot\\BCD", L"\\EFI\\Boot\\BCD"
+    };
+    static const WCHAR Mount[] = L"RC95Stage2Bcd";
+    BOOL Found = FALSE;
+
+    Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"BCD00000000", 0,
+                          KEY_READ, &Hive);
+    if (Error == ERROR_SUCCESS)
+    {
+        Error = SetBcdTimeoutInHive(Hive);
+        RegCloseKey(Hive);
+        return Error;
+    }
+    if (Error != ERROR_FILE_NOT_FOUND && Error != ERROR_PATH_NOT_FOUND)
+        return Error;
+
+    /* Use the kernel-reported system partition, never the Windows drive. */
+    Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0,
+                          KEY_QUERY_VALUE, &Setup);
+    if (Error != ERROR_SUCCESS)
+        return Error;
+    Error = RegQueryValueExW(Setup, L"SystemPartition", NULL, &Type,
+                            (BYTE *)Device, &Size);
+    RegCloseKey(Setup);
+    if (Error != ERROR_SUCCESS)
+        return Error;
+    if (Type != REG_SZ || Size < sizeof(WCHAR) || Size % sizeof(WCHAR) ||
+        Size > sizeof(Device) || Device[Size / sizeof(WCHAR) - 1] ||
+        wcsncmp(Device, L"\\Device\\", 8) != 0)
+        return ERROR_INVALID_DATA;
+
+    if (!pSetupEnablePrivilege(SE_BACKUP_NAME, TRUE))
+        return GetLastError();
+    if (!pSetupEnablePrivilege(SE_RESTORE_NAME, TRUE))
+    {
+        Error = GetLastError();
+        pSetupEnablePrivilege(SE_BACKUP_NAME, FALSE);
+        return Error;
+    }
+
+    for (i = 0; i < ARRAYSIZE(Stores); ++i)
+    {
+        if (wcslen(Device) + wcslen(Stores[i]) + 15 >= ARRAYSIZE(Path))
+        {
+            Result = ERROR_BUFFER_OVERFLOW;
+            break;
+        }
+        wcscpy(Path, L"\\\\?\\GLOBALROOT");
+        wcscat(Path, Device);
+        wcscat(Path, Stores[i]);
+        Error = RegLoadKeyW(HKEY_LOCAL_MACHINE, Mount, Path);
+        if (Error == ERROR_FILE_NOT_FOUND || Error == ERROR_PATH_NOT_FOUND)
+            continue;
+        if (Error != ERROR_SUCCESS)
+        {
+            Result = Error;
+            break;
+        }
+        Found = TRUE;
+        Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, Mount, 0, KEY_READ, &Hive);
+        if (Error == ERROR_SUCCESS)
+        {
+            Error = SetBcdTimeoutInHive(Hive);
+            RegCloseKey(Hive);
+        }
+        {
+            LONG UnloadError = RegUnLoadKeyW(HKEY_LOCAL_MACHINE, Mount);
+            if (Error == ERROR_SUCCESS)
+                Error = UnloadError;
+        }
+        Result = Error;
+        if (Error != ERROR_SUCCESS)
+            break;
+    }
+    pSetupEnablePrivilege(SE_RESTORE_NAME, FALSE);
+    pSetupEnablePrivilege(SE_BACKUP_NAME, FALSE);
+    return Found ? Result : (Result == ERROR_SUCCESS ? ERROR_FILE_NOT_FOUND : Result);
+}
+
 static
 DWORD
 InstallReactOS(VOID)
@@ -1699,6 +1786,16 @@ InstallReactOS(VOID)
     SetAutoAdminLogon();
 
     SetupCloseInfFile(hSysSetupInf);
+
+    /* Restore the normal boot menu delay only at the end of second stage. */
+    {
+        LONG BcdError = RestoreBootManagerTimeout();
+        if (BcdError != ERROR_SUCCESS)
+        {
+            DPRINT1("Cannot restore BCD timeout: %ld\n", BcdError);
+            LogItem(NULL, L"Failed to restore BCD boot manager timeout");
+        }
+    }
     SetSetupType(0);
 
     /* Stop the hotkey thread */

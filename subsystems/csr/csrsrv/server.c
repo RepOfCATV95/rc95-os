@@ -30,7 +30,7 @@ PCSR_API_ROUTINE CsrServerApiDispatchTable[CsrpMaxApiNumber] =
     CsrSrvUnusedFunction, // <= WinNT4: CsrSrvThreadConnect
     CsrSrvUnusedFunction, // <= WinNT4: CsrSrvProfileControl
 #if (NTDDI_VERSION < NTDDI_WS03)
-    CsrSrvIdentifyAlertableThread
+    CsrSrvIdentifyAlertableThread,
     CsrSrvSetPriorityClass
 #else
     CsrSrvUnusedFunction, // <= WinXP : CsrSrvIdentifyAlertableThread
@@ -144,8 +144,11 @@ CsrLoadServerDll(IN PCHAR DllString,
     /* Check if it's already been loaded */
     if (CsrLoadedServerDll[ServerId]) return STATUS_INVALID_PARAMETER;
 
+    /* The shared heap must exist before loading any server. */
+    if (!DllString || !*DllString || !CsrSrvSharedStaticServerData)
+        return STATUS_INVALID_PARAMETER;
+
     /* Convert the name to Unicode */
-    ASSERT(DllString != NULL);
     RtlInitAnsiString(&DllName, DllString);
     Status = RtlAnsiStringToUnicodeString(&TempString, &DllName, TRUE);
     if (!NT_SUCCESS(Status)) return Status;
@@ -174,6 +177,10 @@ CsrLoadServerDll(IN PCHAR DllString,
         /* Get rid of the string */
         RtlFreeUnicodeString(&TempString);
         if (!NT_SUCCESS(Status)) return Status;
+    }
+    else
+    {
+        RtlFreeUnicodeString(&TempString);
     }
 
     /* Allocate a CSR DLL Object */
@@ -239,6 +246,15 @@ CsrLoadServerDll(IN PCHAR DllString,
 #endif
         }
         _SEH2_END;
+
+        if (NT_SUCCESS(Status) &&
+            (ServerDll->ServerId != ServerId ||
+             ServerDll->SizeOfProcessData >
+                 MAXULONG - sizeof(CSR_PROCESS) - CSR_SERVER_DLL_MAX * sizeof(PVOID) -
+                 CsrTotalPerProcessDataLength))
+        {
+            Status = STATUS_INVALID_PARAMETER;
+        }
 
         if (NT_SUCCESS(Status))
         {
@@ -368,7 +384,7 @@ CsrSrvCreateSharedSection(IN PCHAR ParameterValue)
     PPEB Peb = NtCurrentPeb();
 
     /* If there's no parameter, fail */
-    if (!ParameterValue) return STATUS_INVALID_PARAMETER;
+    if (!ParameterValue || CsrSrvSharedSection) return STATUS_INVALID_PARAMETER;
 
     /* Find the first comma, and null terminate */
     while (*SizeValue)
@@ -387,9 +403,21 @@ CsrSrvCreateSharedSection(IN PCHAR ParameterValue)
     /* Make sure it's valid */
     if (!*SizeValue) return STATUS_INVALID_PARAMETER;
 
-    /* Convert it to an integer */
-    Status = RtlCharToInteger(SizeValue, 0, &Size);
-    if (!NT_SUCCESS(Status)) return Status;
+    /* Parse the desktop heap size in KiB without wrapping. The third
+     * SharedSection field is optional and is not used by this heap. */
+    Size = 0;
+    if (*SizeValue < '0' || *SizeValue > '9')
+        return STATUS_INVALID_PARAMETER;
+    while (*SizeValue && *SizeValue != ',')
+    {
+        if (*SizeValue < '0' || *SizeValue > '9' ||
+            Size > (MAXULONG - (*SizeValue - '0')) / 10)
+            return STATUS_INVALID_PARAMETER;
+        Size = Size * 10 + (*SizeValue++ - '0');
+    }
+    if (!Size || !CsrNtSysInfo.PageSize ||
+        Size > (MAXULONG - (CsrNtSysInfo.PageSize - 1)) / 1024)
+        return STATUS_INVALID_PARAMETER;
 
     /* Multiply by 1024 entries and round to page size */
     CsrSrvSharedSectionSize = ROUND_UP(Size * 1024, CsrNtSysInfo.PageSize);
@@ -421,6 +449,8 @@ CsrSrvCreateSharedSection(IN PCHAR ParameterValue)
     {
         /* Fail */
         NtClose(CsrSrvSharedSection);
+        CsrSrvSharedSection = NULL;
+        CsrSrvSharedSectionBase = NULL;
         return Status;
     }
 
@@ -440,6 +470,9 @@ CsrSrvCreateSharedSection(IN PCHAR ParameterValue)
         /* Failure, unmap section and return */
         NtUnmapViewOfSection(NtCurrentProcess(), CsrSrvSharedSectionBase);
         NtClose(CsrSrvSharedSection);
+        CsrSrvSharedSection = NULL;
+        CsrSrvSharedSectionBase = NULL;
+        CsrSrvSharedSectionHeap = NULL;
         return STATUS_NO_MEMORY;
     }
 
@@ -447,7 +480,16 @@ CsrSrvCreateSharedSection(IN PCHAR ParameterValue)
     CsrSrvSharedStaticServerData = RtlAllocateHeap(CsrSrvSharedSectionHeap,
                                                    HEAP_ZERO_MEMORY,
                                                    CSR_SERVER_DLL_MAX * sizeof(PVOID));
-    if (!CsrSrvSharedStaticServerData) return STATUS_NO_MEMORY;
+    if (!CsrSrvSharedStaticServerData)
+    {
+        RtlDestroyHeap(CsrSrvSharedSectionHeap);
+        NtUnmapViewOfSection(NtCurrentProcess(), CsrSrvSharedSectionBase);
+        NtClose(CsrSrvSharedSection);
+        CsrSrvSharedSection = NULL;
+        CsrSrvSharedSectionBase = NULL;
+        CsrSrvSharedSectionHeap = NULL;
+        return STATUS_NO_MEMORY;
+    }
 
     /* Write the values to the PEB */
     Peb->ReadOnlySharedMemoryBase = CsrSrvSharedSectionBase;
@@ -486,6 +528,10 @@ CsrSrvAttachSharedSection(IN PCSR_PROCESS CsrProcess OPTIONAL,
 {
     NTSTATUS Status;
     SIZE_T ViewSize = 0;
+    PVOID ClientViewBase = CsrSrvSharedSectionBase;
+
+    if (!CsrSrvSharedSection || !ClientViewBase)
+        return STATUS_INVALID_PARAMETER;
 
     /* Check if we have a process */
     if (CsrProcess)
@@ -493,7 +539,7 @@ CsrSrvAttachSharedSection(IN PCSR_PROCESS CsrProcess OPTIONAL,
         /* Map the section into this process */
         Status = NtMapViewOfSection(CsrSrvSharedSection,
                                     CsrProcess->ProcessHandle,
-                                    &CsrSrvSharedSectionBase,
+                                    &ClientViewBase,
                                     0,
                                     0,
                                     NULL,
@@ -502,6 +548,11 @@ CsrSrvAttachSharedSection(IN PCSR_PROCESS CsrProcess OPTIONAL,
                                     SEC_NO_CHANGE,
                                     PAGE_EXECUTE_READ);
         if (!NT_SUCCESS(Status)) return Status;
+        if (ClientViewBase != CsrSrvSharedSectionBase)
+        {
+            NtUnmapViewOfSection(CsrProcess->ProcessHandle, ClientViewBase);
+            return STATUS_CONFLICTING_ADDRESSES;
+        }
     }
 
     /* Write the values in the Connection Info structure */

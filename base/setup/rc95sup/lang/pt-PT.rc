@@ -113,8 +113,8 @@ BEGIN
     LTEXT "&Seleccione a pasta onde pretende instalar o ReactOS:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Gestor de arranque", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Seleccione o local onde instalar o gestor\nde arranque FreeLoader.\n\nPor predefinição, será instalado na partição de sistema do disco de arranque (e no Master ou no Volume Boot Record para computadores baseados em BIOS).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Seleccione o local onde instalar o gestor\nde arranque Republic of CATV 95 OS Loader.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Cancelar", IDCANCEL, 248, 113, 50, 14
 END
@@ -222,10 +222,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "Não instalar"
-    IDS_BOOTLOADER_REMOVABLE "Meio removível"
     IDS_BOOTLOADER_SYSTEM "Partição de sistema (Predefinição)"
-    IDS_BOOTLOADER_MBRVBR "MBR e VBR (Predefinição)"
+    IDS_BOOTLOADER_MBRVBR "MBR e VBR"
     IDS_BOOTLOADER_VBRONLY "Apenas VBR"
 END
 
@@ -317,4 +315,30 @@ o programa de instalação não poderá instalar o ReactOS.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "O programa de instalação não suporta a instalação do programa de arranque no computador que está a utilizar.\
 \nClique em OK para continuar mesmo assim."
     IDS_ERROR_BOOTLDR_FAILED "A instalação não conseguiu instalar o programa de arranque (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "A verificar os registos de recuperação de instalações anteriores..."
+    IDS_ERROR_RECOVERY_STARTUP "Falha na recuperação da instalação anterior (0x%08lx). A instalação não pode continuar em segurança. Não foram aplicadas alterações às partições."
+    IDS_ERROR_RECOVERY_PARTITIONS "Falha na recuperação do arranque (0x%08lx). As alterações e a formatação das partições foram bloqueadas. Guarde o registo de recuperação."
+    IDS_ERROR_RECOVERY_CLEANUP "Falharam algumas operações de restauro de ficheiros ou limpeza de cópias de segurança. Podem permanecer cópias no disco."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "A instalação não foi concluída. As alterações às partições, incluindo a formatação, são irreversíveis. Não é possível restaurar a disposição anterior ou os dados apagados."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Não é possível atualizar esta instalação. É necessária uma instalação limpa. Faça uma cópia de segurança dos seus ficheiros pessoais antes de efetuar uma instalação limpa. O programa de instalação será agora interrompido."
+    IDS_LEGACY_WIM_TITLE "Arquivo de instalação abandonado"
+    IDS_LEGACY_WIM_PROMPT "O volume de instalação selecionado contém uma pasta rc95wim.dir sem diário. Eliminar permanentemente a pasta e qualquer ficheiro install.wim nela contido? Selecione Sim apenas se souber que estes ficheiros pertencem a uma instalação abandonada."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "O programa de instalação não consegue remover em segurança a pasta WIM temporária anterior (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inicializar disco GPT"
+    IDS_GPT_CONFIRM "Inicializar o disco %lu e formatar as novas partições EFI FAT32 e NTFS? Estas alterações são irreversíveis."
+    IDS_GPT_PREPARE_FAILED "Falha na preparação automática GPT (0x%08lx)."
+    IDS_GPT_SUMMARY "Disco %lu - novo esquema GPT"
 END

@@ -26,8 +26,7 @@ Wow64PrepareForException:
 
 PUBLIC LdrInitializeThunk
 .PROC LdrInitializeThunk
-    mov rbp, 0
-    .setframe rbp, 0
+    /* Tail-call the loader without modifying nonvolatile registers. */
     .endprolog
 
     /* First parameter is the APC context */
@@ -78,7 +77,9 @@ PUBLIC KiUserApcDispatcher
     mov dl, 1
     call NtContinue
 
-    nop
+    /* A successful NtContinue never returns. Propagate the real error. */
+    mov ecx, eax
+    call RtlRaiseStatus
     int 3
 .ENDP
 
@@ -253,23 +254,26 @@ Exit:
     )
  */
 .PROC KiUserExceptionDispatcherNested
-    /* Allocate space for the nested exception record */
-    sub rsp, EXCEPTION_RECORD_LENGTH
-    .ALLOCSTACK EXCEPTION_RECORD_LENGTH
+    /* Reserve separate AMD64 call home space. RtlRaiseException may spill
+       registers there; it must not overwrite the exception record. */
+    sub rsp, EXCEPTION_RECORD_LENGTH + 32
+    .ALLOCSTACK (EXCEPTION_RECORD_LENGTH + 32)
     .ENDPROLOG
 
     /* Set it up */
-    mov dword ptr [rsp + ErNumberParameters], 0
-    mov dword ptr [rsp + ErExceptionFlags], EXCEPTION_NONCONTINUABLE
-    mov [rsp + ErExceptionRecord], rcx
-    mov [rsp + ErExceptionCode], edx
+    mov dword ptr [rsp + 32 + ErNumberParameters], 0
+    mov dword ptr [rsp + 32 + ErExceptionFlags], EXCEPTION_NONCONTINUABLE
+    mov [rsp + 32 + ErExceptionRecord], rcx
+    mov [rsp + 32 + ErExceptionCode], edx
+    mov rax, [rsp + EXCEPTION_RECORD_LENGTH + 32]
+    mov [rsp + 32 + EXCEPTION_RECORD_ExceptionAddress], rax
 
     /* Raise the exception */
-    mov rcx, rsp
+    lea rcx, [rsp + 32]
     call RtlRaiseException
 
     /* Cleanup stack and return */
-    add rsp, EXCEPTION_RECORD_LENGTH
+    add rsp, EXCEPTION_RECORD_LENGTH + 32
     ret
 .ENDP
 

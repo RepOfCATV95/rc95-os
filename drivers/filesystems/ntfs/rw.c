@@ -853,6 +853,9 @@ NTSTATUS NtfsWriteFile(PDEVICE_EXTENSION DeviceExt,
         Status = STATUS_UNEXPECTED_IO_ERROR;
     }
 
+    if (NT_SUCCESS(Status) && !(IrpFlags & IRP_PAGING_IO))
+        NtfsTryClearFullyBackedSparse(Fcb);
+
     // A clamped paging write stored all the stream had room for, so as far as
     // Mm is concerned the whole page is done
     if (RequestedLength != 0 && NT_SUCCESS(Status))

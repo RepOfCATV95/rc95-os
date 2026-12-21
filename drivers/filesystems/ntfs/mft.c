@@ -976,6 +976,588 @@ SetFileRecordEnd(PFILE_RECORD_HEADER FileRecord,
 * AddRun() writes the file record for each run it adds, but the new AllocatedSize
 * only reaches the disk with the caller's next UpdateFileRecord().
 */
+/*
+ * Release a reservation that has never been published in a file record.
+ * Once an MFT write has been attempted, its outcome may be ambiguous and
+ * this helper must not be used.
+ */
+static NTSTATUS
+NtfsRollbackUnpublishedReservation(PDEVICE_EXTENSION Vcb,
+                                   ULONG FirstCluster,
+                                   ULONG Count)
+{
+    NTSTATUS Status;
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&Vcb->BitmapResource, TRUE);
+    if ((Vcb->Flags & VCB_BITMAP_WRITE_FAILED) ||
+        !Count || FirstCluster >= Vcb->ClusterBitmap.SizeOfBitMap ||
+        Count > Vcb->ClusterBitmap.SizeOfBitMap - FirstCluster ||
+        !RtlAreBitsSet(&Vcb->ClusterBitmap, FirstCluster, Count) ||
+        Vcb->FreeClusterCount > Vcb->NtfsInfo.ClusterCount ||
+        Count > Vcb->NtfsInfo.ClusterCount - Vcb->FreeClusterCount)
+    {
+        Status = STATUS_FILE_CORRUPT_ERROR;
+        goto Done;
+    }
+    RtlClearBits(&Vcb->ClusterBitmap, FirstCluster, Count);
+    Status = NtfsWriteVolumeBitmap(Vcb, FirstCluster, Count);
+    if (NT_SUCCESS(Status))
+        Vcb->FreeClusterCount += Count;
+    else
+    {
+        RtlSetBits(&Vcb->ClusterBitmap, FirstCluster, Count);
+        Vcb->Flags |= VCB_BITMAP_WRITE_FAILED;
+    }
+Done:
+    ExReleaseResourceLite(&Vcb->BitmapResource);
+    KeLeaveCriticalRegion();
+    return Status;
+}
+
+/*
+ * Replace one fully backed logical interval with freshly written clusters.
+ * Caller owns MainResource and PagingIoResource exclusively, has purged
+ * cached mappings, and must discard Context and FileRecord after this call
+ * (including on failure). No attribute-list extent relocation is supported.
+ * This is ordered copy-on-write, not a persistent $LogFile transaction.
+ */
+NTSTATUS
+NtfsReplacePhysicalRuns(PDEVICE_EXTENSION Vcb,
+                       PNTFS_ATTR_CONTEXT Context,
+                       PFILE_RECORD_HEADER FileRecord,
+                       ULONG AttrOffset,
+                       ULONGLONG FirstVcn,
+                       ULONG Count,
+                       ULONG BackedCount,
+                       const PUCHAR Data)
+{
+    PNTFS_ATTR_RECORD Attr, Target;
+    LARGE_MCB Prepared;
+    BOOLEAN Initialized = FALSE, Attempted = FALSE, Special;
+    typedef struct { ULONG First, Count; } RUN_RESERVATION;
+    RUN_RESERVATION *NewRuns = NULL, *OldRuns = NULL;
+    ULONG NewCount = 0, OldCount = 0, Backed = 0, OldBacked = 0, J;
+    ULONGLONG PhysicalBytes = 0, NewPhysicalBytes;
+    ULONG Cluster, FirstLcn = 0, Assigned = 0, Index, Used, Runs;
+    ULONGLONG Limit, End;
+    LONGLONG Vcn, Lcn, Length;
+    PUCHAR Encoded = NULL;
+    PFILE_RECORD_HEADER Snapshot = NULL;
+    NTSTATUS Status;
+    if (!Vcb || !Context || !Context->pRecord || !FileRecord || (!Data && BackedCount) || !Count || BackedCount > Count || Count > 4096)
+        return STATUS_INVALID_PARAMETER;
+    Attr = Context->pRecord;
+    Cluster = Vcb->NtfsInfo.BytesPerCluster;
+    if (!Cluster || Count > MAXULONG / Cluster ||
+        !Attr->IsNonResident || Attr->NonResident.LowestVCN != 0 ||
+        Attr->NonResident.HighestVCN >= MAXLONGLONG ||
+        (Attr->Flags & 0x4000) ||
+        FileRecord->BytesInUse > Vcb->NtfsInfo.BytesPerFileRecord ||
+        AttrOffset < FileRecord->AttributeOffset ||
+        AttrOffset > FileRecord->BytesInUse ||
+        Attr->Length > FileRecord->BytesInUse - AttrOffset ||
+        Attr->NonResident.MappingPairsOffset < FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident.CompressedSize) ||
+        Attr->NonResident.MappingPairsOffset >= Attr->Length)
+        return STATUS_NOT_SUPPORTED;
+    Special = !!(Attr->Flags & (NTFS_ATTR_COMPRESSION_MASK | NTFS_ATTR_SPARSE));
+    if (!Special && BackedCount != Count) return STATUS_INVALID_PARAMETER;
+    if (Special && (Attr->NonResident.MappingPairsOffset < sizeof(NTFS_ATTR_RECORD) ||
+                    Attr->NonResident.CompressedSize < 0))
+        return STATUS_FILE_CORRUPT_ERROR;
+    if (Attr->Flags & NTFS_ATTR_COMPRESSION_MASK)
+    {
+        ULONG Unit;
+        if ((Attr->Flags & NTFS_ATTR_COMPRESSION_MASK) != 1 ||
+            !Attr->NonResident.CompressionUnit || Attr->NonResident.CompressionUnit > 12)
+            return STATUS_NOT_SUPPORTED;
+        Unit = 1UL << Attr->NonResident.CompressionUnit;
+        if (Count != Unit || FirstVcn % Unit) return STATUS_INVALID_PARAMETER;
+    }
+    Limit = Attr->NonResident.HighestVCN + 1;
+    if (FirstVcn >= Limit || Count > Limit - FirstVcn)
+        return STATUS_INVALID_PARAMETER;
+    End = FirstVcn + Count;
+    Target = (PNTFS_ATTR_RECORD)((PUCHAR)FileRecord + AttrOffset);
+    if (Target->Length != Attr->Length || Target->Instance != Attr->Instance ||
+        Target->Type != AttributeData || Attr->Type != AttributeData ||
+        !Target->IsNonResident ||
+        RtlCompareMemory(Target, Attr, Attr->Length) != Attr->Length)
+        return STATUS_FILE_CORRUPT_ERROR;
+    NewRuns = ExAllocatePoolWithTag(NonPagedPool, Count * sizeof(*NewRuns), TAG_NTFS);
+    OldRuns = ExAllocatePoolWithTag(NonPagedPool, Count * sizeof(*OldRuns), TAG_NTFS);
+    Encoded = ExAllocatePoolWithTag(NonPagedPool, Attr->Length, TAG_NTFS);
+    Snapshot = ExAllocatePoolWithTag(NonPagedPool, Vcb->NtfsInfo.BytesPerFileRecord, TAG_NTFS);
+    if (!NewRuns || !OldRuns || !Encoded || !Snapshot)
+    { Status = STATUS_INSUFFICIENT_RESOURCES; goto Done; }
+    RtlCopyMemory(Snapshot, FileRecord, Vcb->NtfsInfo.BytesPerFileRecord);
+    while (Backed < BackedCount)
+    {
+        Status = NtfsAllocateClusters(Vcb, 0, BackedCount - Backed, &FirstLcn, &Assigned);
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (!Assigned || Assigned > BackedCount - Backed ||
+            (ULONGLONG)FirstLcn + Assigned > Vcb->NtfsInfo.ClusterCount ||
+            (ULONGLONG)FirstLcn + Assigned > (ULONGLONG)MAXLONGLONG / Cluster)
+        { Status = STATUS_FILE_CORRUPT_ERROR; goto Done; }
+        NewRuns[NewCount].First = FirstLcn;
+        NewRuns[NewCount++].Count = Assigned;
+        Backed += Assigned;
+    }
+    _SEH2_TRY
+    {
+        FsRtlInitializeLargeMcb(&Prepared, NonPagedPool);
+        Initialized = TRUE;
+        Runs = FsRtlNumberOfRunsInLargeMcb(&Context->DataRunsMCB);
+        for (Index = 0; Index < Runs; ++Index)
+        {
+            ULONGLONG RunEnd, Left, Right;
+            if (!FsRtlGetNextLargeMcbEntry(&Context->DataRunsMCB, Index, &Vcn, &Lcn, &Length) ||
+                Vcn < 0 || Lcn < -1 || Length <= 0 ||
+                (ULONGLONG)Vcn >= Limit || (ULONGLONG)Length > Limit - Vcn ||
+                (Lcn >= 0 && ((ULONGLONG)Lcn >= Vcb->NtfsInfo.ClusterCount ||
+                (ULONGLONG)Length > Vcb->NtfsInfo.ClusterCount - Lcn)))
+                ExRaiseStatus(STATUS_FILE_CORRUPT_ERROR);
+            RunEnd = Vcn + Length;
+            if (Lcn == -1)
+            {
+                if (!Special) ExRaiseStatus(STATUS_FILE_CORRUPT_ERROR);
+                continue;
+            }
+            if ((ULONGLONG)Length > (MAXLONGLONG - PhysicalBytes) / Cluster)
+                ExRaiseStatus(STATUS_INTEGER_OVERFLOW);
+            PhysicalBytes += (ULONGLONG)Length * Cluster;
+            for (J = 0; J < NewCount; ++J)
+                if ((ULONGLONG)Lcn < (ULONGLONG)NewRuns[J].First + NewRuns[J].Count &&
+                    NewRuns[J].First < (ULONGLONG)Lcn + Length)
+                    ExRaiseStatus(STATUS_FILE_CORRUPT_ERROR);
+            if ((ULONGLONG)Vcn < End && RunEnd > FirstVcn)
+            {
+                ULONGLONG Begin = max((ULONGLONG)Vcn, FirstVcn);
+                ULONG N = (ULONG)(min(RunEnd, End) - Begin);
+                ULONGLONG P = Lcn + Begin - Vcn;
+                if (P > MAXULONG || P + N > (ULONGLONG)MAXULONG + 1 ||
+                    N > Count - OldBacked || OldCount >= Count)
+                    ExRaiseStatus(STATUS_FILE_CORRUPT_ERROR);
+                OldRuns[OldCount].First = (ULONG)P;
+                OldRuns[OldCount++].Count = N;
+                OldBacked += N;
+            }
+            Left = min(RunEnd, FirstVcn);
+            Right = max((ULONGLONG)Vcn, End);
+            if (Left > (ULONGLONG)Vcn &&
+                !FsRtlAddLargeMcbEntry(&Prepared, Vcn, Lcn, Left - Vcn))
+                ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+            if (Right < RunEnd &&
+                !FsRtlAddLargeMcbEntry(&Prepared, Right, Lcn + (Right - Vcn), RunEnd - Right))
+                ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        Backed = 0;
+        for (J = 0; J < NewCount; ++J)
+        {
+            if (!FsRtlAddLargeMcbEntry(&Prepared, FirstVcn + Backed,
+                                       NewRuns[J].First, NewRuns[J].Count))
+                ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+            Backed += NewRuns[J].Count;
+        }
+        Status = STATUS_SUCCESS;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    { Status = _SEH2_GetExceptionCode(); }
+    _SEH2_END;
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = ConvertLargeMCBToDataRuns(&Prepared, Limit, Encoded,
+                Attr->Length - Attr->NonResident.MappingPairsOffset, &Used);
+    if (!NT_SUCCESS(Status)) goto Done;
+    if ((!Special && (OldBacked != Count || PhysicalBytes != Limit * Cluster)) ||
+        (Special && PhysicalBytes != (ULONGLONG)Attr->NonResident.CompressedSize) ||
+        PhysicalBytes < (ULONGLONG)OldBacked * Cluster ||
+        PhysicalBytes - (ULONGLONG)OldBacked * Cluster > MAXLONGLONG - (ULONGLONG)BackedCount * Cluster)
+    { Status = STATUS_FILE_CORRUPT_ERROR; goto Done; }
+    NewPhysicalBytes = PhysicalBytes - (ULONGLONG)OldBacked * Cluster + (ULONGLONG)BackedCount * Cluster;
+    Backed = 0;
+    for (J = 0; J < NewCount; ++J)
+    {
+        Status = NtfsWriteDisk(Vcb->StorageDevice, (LONGLONG)NewRuns[J].First * Cluster,
+                               NewRuns[J].Count * Cluster, Vcb->NtfsInfo.BytesPerSector,
+                               Data + Backed * Cluster);
+        if (!NT_SUCCESS(Status)) goto Done;
+        Backed += NewRuns[J].Count;
+    }
+    Status = NtfsFlushDevice(Vcb->StorageDevice);
+    if (!NT_SUCCESS(Status)) goto Done;
+    RtlZeroMemory((PUCHAR)Target + Target->NonResident.MappingPairsOffset,
+                  Target->Length - Target->NonResident.MappingPairsOffset);
+    RtlCopyMemory((PUCHAR)Target + Target->NonResident.MappingPairsOffset, Encoded, Used);
+    if (Special) Target->NonResident.CompressedSize = NewPhysicalBytes;
+    Attempted = TRUE;
+    Status = UpdateFileRecord(Vcb, Context->FileMFTIndex, FileRecord);
+    if (NT_SUCCESS(Status)) Status = NtfsFlushDevice(Vcb->StorageDevice);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlCopyMemory(FileRecord, Snapshot, Vcb->NtfsInfo.BytesPerFileRecord);
+        goto Done;
+    }
+    /* Old clusters are no longer referenced by the durable replacement. */
+    for (J = 0; J < OldCount; ++J)
+    {
+        Status = NtfsRollbackUnpublishedReservation(Vcb, OldRuns[J].First, OldRuns[J].Count);
+        if (!NT_SUCCESS(Status)) break;
+    }
+Done:
+    if (!Attempted)
+        for (J = 0; J < NewCount; ++J)
+            (VOID)NtfsRollbackUnpublishedReservation(Vcb, NewRuns[J].First, NewRuns[J].Count);
+    if (NewRuns) ExFreePoolWithTag(NewRuns, TAG_NTFS);
+    if (OldRuns) ExFreePoolWithTag(OldRuns, TAG_NTFS);
+    if (Initialized) FsRtlUninitializeLargeMcb(&Prepared);
+    if (Encoded) ExFreePoolWithTag(Encoded, TAG_NTFS);
+    if (Snapshot) ExFreePoolWithTag(Snapshot, TAG_NTFS);
+    return Status;
+}
+
+/*
+ * Encode a complete logical compression unit and publish it through the
+ * copy-on-write replacement primitive. Caller supplies initialized logical
+ * bytes (including zero padding beyond valid data) and owns both FCB locks.
+ */
+NTSTATUS
+NtfsWriteCompressionUnit(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                         PFILE_RECORD_HEADER Record, ULONG AttrOffset,
+                         ULONGLONG FirstVcn, const PUCHAR Data, ULONG DataLength)
+{
+    ULONG Cluster, Count, Size, Index, WorkspaceSize, FragmentSize, EncodedSize, Backed;
+    PUCHAR Encoded = NULL, Workspace = NULL;
+    NTSTATUS Status;
+    USHORT Format = COMPRESSION_FORMAT_LZNT1 | COMPRESSION_ENGINE_STANDARD;
+    if (!Vcb || !Context || !Context->pRecord || !Data || !Record)
+        return STATUS_INVALID_PARAMETER;
+    if (!Context->pRecord->IsNonResident ||
+        (Context->pRecord->Flags & NTFS_ATTR_COMPRESSION_MASK) != 1 ||
+        Context->pRecord->NonResident.CompressionUnit != 4)
+        return STATUS_NOT_SUPPORTED;
+    Cluster = Vcb->NtfsInfo.BytesPerCluster;
+    Count = 16;
+    if (!Cluster || Cluster > 4096 || (Cluster & (Cluster - 1)))
+        return STATUS_NOT_SUPPORTED;
+    Size = Count * Cluster;
+    if (DataLength != Size || FirstVcn % Count)
+        return STATUS_INVALID_PARAMETER;
+    for (Index = 0; Index < Size && !Data[Index]; ++Index) {}
+    if (Index == Size)
+        return NtfsReplacePhysicalRuns(Vcb, Context, Record, AttrOffset,
+                                       FirstVcn, Count, 0, NULL);
+    Status = RtlGetCompressionWorkSpaceSize(Format, &WorkspaceSize, &FragmentSize);
+    if (!NT_SUCCESS(Status)) return Status;
+    Workspace = ExAllocatePoolWithTag(NonPagedPool, WorkspaceSize, TAG_NTFS);
+    Encoded = ExAllocatePoolWithTag(NonPagedPool, Size, TAG_NTFS);
+    if (!Workspace || !Encoded) { Status = STATUS_INSUFFICIENT_RESOURCES; goto Done; }
+    RtlZeroMemory(Encoded, Size);
+    Status = RtlCompressBuffer(Format, Data, Size, Encoded, Size, 4096,
+                               &EncodedSize, Workspace);
+    if (Status == STATUS_BUFFER_TOO_SMALL)
+        Backed = Count;
+    else if (!NT_SUCCESS(Status))
+        goto Done;
+    else
+    {
+        if (!EncodedSize || EncodedSize > Size)
+        { Status = STATUS_DATA_ERROR; goto Done; }
+        Backed = (EncodedSize + Cluster - 1) / Cluster;
+        RtlZeroMemory(Encoded + EncodedSize, Size - EncodedSize);
+    }
+    Status = NtfsReplacePhysicalRuns(Vcb, Context, Record, AttrOffset,
+                                     FirstVcn, Count, Backed,
+                                     Backed == Count ? Data : Encoded);
+Done:
+    if (Workspace) ExFreePoolWithTag(Workspace, TAG_NTFS);
+    if (Encoded) ExFreePoolWithTag(Encoded, TAG_NTFS);
+    return Status;
+}
+
+/*
+ * Build a converted nonresident DATA attribute in a separate caller buffer.
+ * No disk mutation is performed here. Clearing sparse requires all VCNs
+ * already backed; callers must update file-wide attributes and indexes in
+ * the same metadata transaction before publishing this record.
+ */
+NTSTATUS
+NtfsBuildSparseAttribute(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                         BOOLEAN Sparse, PUCHAR Buffer, ULONG Capacity,
+                         PULONG ResultLength)
+{
+    PNTFS_ATTR_RECORD Source, Target;
+    ULONG Header, NameBytes, MappingOffset, Used, Total, Index, Runs;
+    ULONGLONG Limit, Physical = 0, Previous = 0;
+    LONGLONG Vcn, Lcn, Count;
+    NTSTATUS Status;
+    if (!Vcb || !Context || !Context->pRecord || !Buffer || !ResultLength)
+        return STATUS_INVALID_PARAMETER;
+    *ResultLength = 0;
+    Source = Context->pRecord;
+    if (!Source->IsNonResident || Source->Type != AttributeData ||
+        Source->NonResident.LowestVCN ||
+        (Source->Flags & (NTFS_ATTR_COMPRESSION_MASK | 0x4000)) ||
+        !Vcb->NtfsInfo.BytesPerCluster ||
+        Source->Length < FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident.CompressedSize))
+        return STATUS_NOT_SUPPORTED;
+    Limit = Source->NonResident.HighestVCN == (ULONGLONG)-1 ? 0 :
+            Source->NonResident.HighestVCN + 1;
+    if (Limit > MAXLONGLONG) return STATUS_FILE_CORRUPT_ERROR;
+    Header = Sparse ? sizeof(NTFS_ATTR_RECORD) :
+                      FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident.CompressedSize);
+    NameBytes = Source->NameLength * sizeof(WCHAR);
+    if (NameBytes && (Source->NameOffset > Source->Length ||
+        NameBytes > Source->Length - Source->NameOffset))
+        return STATUS_FILE_CORRUPT_ERROR;
+    MappingOffset = ALIGN_UP_BY(Header + NameBytes, ATTR_RECORD_ALIGNMENT);
+    if (Capacity <= MappingOffset) return STATUS_BUFFER_TOO_SMALL;
+    Runs = FsRtlNumberOfRunsInLargeMcb(&Context->DataRunsMCB);
+    for (Index = 0; Index < Runs; ++Index)
+    {
+        if (!FsRtlGetNextLargeMcbEntry(&Context->DataRunsMCB, Index, &Vcn, &Lcn, &Count) ||
+            Vcn < 0 || Lcn < -1 || Count <= 0 || (ULONGLONG)Vcn < Previous ||
+            (ULONGLONG)Vcn >= Limit || (ULONGLONG)Count > Limit - Vcn)
+            return STATUS_FILE_CORRUPT_ERROR;
+        Previous = Vcn + Count;
+        if (Lcn >= 0)
+        {
+            if ((ULONGLONG)Lcn >= Vcb->NtfsInfo.ClusterCount ||
+                (ULONGLONG)Count > Vcb->NtfsInfo.ClusterCount - Lcn)
+                return STATUS_FILE_CORRUPT_ERROR;
+            Physical += Count;
+        }
+    }
+    if (Physical > Limit || Physical > MAXLONGLONG / Vcb->NtfsInfo.BytesPerCluster)
+        return STATUS_FILE_CORRUPT_ERROR;
+    if (!Sparse && Physical != Limit) return STATUS_NOT_SUPPORTED;
+    RtlZeroMemory(Buffer, Capacity);
+    Target = (PNTFS_ATTR_RECORD)Buffer;
+    RtlCopyMemory(Target, Source, FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident.CompressedSize));
+    Target->NameOffset = Header;
+    Target->NonResident.MappingPairsOffset = MappingOffset;
+    Target->NonResident.CompressionUnit = 0;
+    if (Sparse)
+    {
+        Target->Flags |= NTFS_ATTR_SPARSE;
+        Target->NonResident.CompressedSize = Physical * Vcb->NtfsInfo.BytesPerCluster;
+    }
+    else Target->Flags &= ~NTFS_ATTR_SPARSE;
+    if (NameBytes)
+        RtlCopyMemory(Buffer + Header, (PUCHAR)Source + Source->NameOffset, NameBytes);
+    Status = ConvertLargeMCBToDataRuns(&Context->DataRunsMCB, Limit,
+                                       Buffer + MappingOffset, Capacity - MappingOffset, &Used);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Used > MAXULONG - MappingOffset - (ATTR_RECORD_ALIGNMENT - 1))
+        return STATUS_INTEGER_OVERFLOW;
+    Total = ALIGN_UP_BY(MappingOffset + Used, ATTR_RECORD_ALIGNMENT);
+    if (Total > Capacity) return STATUS_BUFFER_TOO_SMALL;
+    Target->Length = Total;
+    *ResultLength = Total;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Publish a staged sparse DATA header in one base MFT record. This helper
+ * deliberately does not publish file-wide flag changes: the caller must
+ * arrange directory-index synchronization before enabling it in FSCTL.
+ * Caller holds exclusive main/paging resources and has purged cache state.
+ * Reacquire all attribute contexts after any publication attempt.
+ */
+NTSTATUS
+NtfsPublishSparseHeader(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                        PFILE_RECORD_HEADER Record, ULONG AttrOffset,
+                        BOOLEAN Sparse)
+{
+    PFILE_RECORD_HEADER Staged = NULL;
+    PUCHAR Converted = NULL;
+    PNTFS_ATTR_RECORD Source, Entry;
+    ULONG Capacity, Used, OldLength, NewLength, Tail, Offset, End;
+    BOOLEAN Found = FALSE, EndFound = FALSE;
+    ULONG Names = 0, Streams = 0, Standards = 0;
+    PSTANDARD_INFORMATION Standard;
+    NTSTATUS Status;
+    if (!Vcb || !Context || !Context->pRecord || !Record)
+        return STATUS_INVALID_PARAMETER;
+    if (Vcb->Flags & (VCB_BITMAP_WRITE_FAILED | VCB_VOLUME_DISMOUNTED))
+        return STATUS_ACCESS_DENIED;
+    Capacity = Vcb->NtfsInfo.BytesPerFileRecord;
+    Used = Record->BytesInUse;
+    Source = Context->pRecord;
+    OldLength = Source->Length;
+    if (Used > Capacity || Record->AttributeOffset >= Used ||
+        AttrOffset < Record->AttributeOffset || AttrOffset >= Used ||
+        OldLength > Used - AttrOffset || OldLength < FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident.CompressedSize))
+        return STATUS_FILE_CORRUPT_ERROR;
+    /* Validate every attribute boundary, rejecting external extents. */
+    for (Offset = Record->AttributeOffset; Offset < Used; Offset += Entry->Length)
+    {
+        if (Used - Offset < sizeof(ULONG)) return STATUS_FILE_CORRUPT_ERROR;
+        Entry = (PNTFS_ATTR_RECORD)((PUCHAR)Record + Offset);
+        if (Entry->Type == AttributeEnd)
+        {
+            EndFound = TRUE;
+            break;
+        }
+        if (Used - Offset < FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) ||
+            Entry->Length < FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) ||
+            Entry->Length > Used - Offset ||
+            Entry->Length % ATTR_RECORD_ALIGNMENT)
+            return STATUS_FILE_CORRUPT_ERROR;
+        if (Entry->Type == AttributeAttributeList) return STATUS_NOT_SUPPORTED;
+        if (Entry->Type == AttributeFileName) ++Names;
+        if (Entry->Type == AttributeData) ++Streams;
+        if (Entry->Type == AttributeStandardInformation) ++Standards;
+        if (Entry->Type == AttributeFileName || Entry->Type == AttributeStandardInformation)
+        {
+            ULONG Minimum = Entry->Type == AttributeFileName ?
+                FIELD_OFFSET(FILENAME_ATTRIBUTE, Name) : sizeof(STANDARD_INFORMATION);
+            if (Entry->IsNonResident ||
+                Entry->Length < FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) + sizeof(ULONG) + sizeof(USHORT) ||
+                Entry->Resident.ValueOffset > Entry->Length ||
+                Entry->Resident.ValueLength > Entry->Length - Entry->Resident.ValueOffset ||
+                Entry->Resident.ValueLength < Minimum)
+                return STATUS_FILE_CORRUPT_ERROR;
+            if (Entry->Type == AttributeFileName)
+            {
+                PFILENAME_ATTRIBUTE Name = (PFILENAME_ATTRIBUTE)((PUCHAR)Entry + Entry->Resident.ValueOffset);
+                if (Name->NameLength * sizeof(WCHAR) > Entry->Resident.ValueLength - Minimum)
+                    return STATUS_FILE_CORRUPT_ERROR;
+            }
+        }
+        if (Offset == AttrOffset)
+        {
+            if (Entry->Type != AttributeData || Entry->Length != OldLength ||
+                RtlCompareMemory(Entry, Source, OldLength) != OldLength)
+                return STATUS_FILE_CORRUPT_ERROR;
+            Found = TRUE;
+        }
+    }
+    if (!Found || !EndFound) return STATUS_FILE_CORRUPT_ERROR;
+    /* Limit publication to a single unnamed stream and one directory name.
+     * Multi-link and multi-stream file-wide flags need a broader transaction. */
+    if (Names != 1 || Streams != 1 || Standards != 1 || Source->NameLength)
+        return STATUS_NOT_SUPPORTED;
+    Staged = ExAllocatePoolWithTag(NonPagedPool, Capacity, TAG_NTFS);
+    Converted = ExAllocatePoolWithTag(NonPagedPool, Capacity, TAG_NTFS);
+    if (!Staged || !Converted) { Status = STATUS_INSUFFICIENT_RESOURCES; goto Done; }
+    Status = NtfsBuildSparseAttribute(Vcb, Context, Sparse, Converted, Capacity, &NewLength);
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (NewLength > Capacity - (Used - OldLength))
+    { Status = STATUS_BUFFER_TOO_SMALL; goto Done; }
+    RtlCopyMemory(Staged, Record, Capacity);
+    End = AttrOffset + OldLength;
+    Tail = Used - End;
+    RtlMoveMemory((PUCHAR)Staged + AttrOffset + NewLength,
+                  (PUCHAR)Staged + End, Tail);
+    RtlCopyMemory((PUCHAR)Staged + AttrOffset, Converted, NewLength);
+    Staged->BytesInUse = Used - OldLength + NewLength;
+    if (Staged->BytesInUse < Used)
+        RtlZeroMemory((PUCHAR)Staged + Staged->BytesInUse, Used - Staged->BytesInUse);
+    Standard = GetStandardInformationFromRecord(Vcb, Staged);
+    if (!Standard) { Status = STATUS_FILE_CORRUPT_ERROR; goto Done; }
+    if (Sparse) Standard->FileAttribute |= FILE_ATTRIBUTE_SPARSE_FILE;
+    else Standard->FileAttribute &= ~FILE_ATTRIBUTE_SPARSE_FILE;
+    /* Persist existing data before publishing metadata. No bitmap changes. */
+    Status = NtfsFlushDevice(Vcb->StorageDevice);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = NtfsUpdateDuplicatedInformation(Vcb, Staged, Context->FileMFTIndex,
+                                             NTFS_FILENAME_UPDATE_ATTRS, TRUE);
+    if (NT_SUCCESS(Status)) Status = NtfsFlushDevice(Vcb->StorageDevice);
+    if (NT_SUCCESS(Status))
+    {
+        /* Read back a fixed-up record instead of copying a potentially
+         * USA-transformed write buffer into the caller's record. */
+        Status = ReadFileRecord(Vcb, Context->FileMFTIndex, Record);
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        /* Publication outcome is uncertain. Do not blindly rewrite the
+         * previous record or permit further allocation changes. */
+        Vcb->Flags |= VCB_BITMAP_WRITE_FAILED;
+    }
+Done:
+    if (Converted) ExFreePoolWithTag(Converted, TAG_NTFS);
+    if (Staged) ExFreePoolWithTag(Staged, TAG_NTFS);
+    return Status;
+}
+
+/*
+ * Best-effort policy conversion. Caller owns MainResource exclusively.
+ * Cache/section teardown is not forced here: cleanup and final close retry
+ * after the cache manager and memory manager have released their mappings.
+ */
+VOID
+NtfsTryClearFullyBackedSparse(PNTFS_FCB Fcb)
+{
+    PDEVICE_EXTENSION Vcb = Fcb->Vcb;
+    PFILE_RECORD_HEADER Record;
+    PNTFS_ATTR_CONTEXT Context = NULL;
+    ULONG Offset, Run, Runs;
+    ULONGLONG Next = 0, Limit;
+    NTSTATUS Status;
+    BOOLEAN Complete;
+    if (!(Fcb->Entry.FileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) ||
+        Fcb->Flags & (FCB_IS_VOLUME | FCB_IS_VOLUME_STREAM | FCB_DELETE_PENDING | FCB_DELETED) ||
+        Vcb->Flags & (VCB_VOLUME_DISMOUNTED | VCB_BITMAP_WRITE_FAILED) ||
+        Fcb->Stream[0] || Fcb->LinkCount != 1 || Fcb->OpenHandleCount > 1 ||
+        NtfsFCBIsDirectory(Fcb) ||
+        Fcb->SectionObjectPointers.DataSectionObject ||
+        Fcb->SectionObjectPointers.ImageSectionObject ||
+        Fcb->SectionObjectPointers.SharedCacheMap)
+        return;
+    Record = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
+    if (!Record) return;
+    ExAcquireResourceExclusiveLite(&Fcb->PagingIoResource, TRUE);
+    if (Fcb->SectionObjectPointers.DataSectionObject ||
+        Fcb->SectionObjectPointers.ImageSectionObject ||
+        Fcb->SectionObjectPointers.SharedCacheMap)
+        goto Done;
+    Status = ReadFileRecord(Vcb, Fcb->MFTIndex, Record);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = FindAttribute(Vcb, Record, AttributeData, L"", 0, &Context, &Offset);
+    if (!NT_SUCCESS(Status) || !Context || !Context->pRecord ||
+        !Context->pRecord->IsNonResident ||
+        !(Context->pRecord->Flags & NTFS_ATTR_SPARSE) ||
+        (Context->pRecord->Flags & (NTFS_ATTR_COMPRESSION_MASK | 0x4000)) ||
+        Context->pRecord->NonResident.LowestVCN)
+        goto Done;
+    Limit = Context->pRecord->NonResident.HighestVCN;
+    if (Limit == (ULONGLONG)-1) Limit = 0;
+    else if (Limit < MAXLONGLONG) ++Limit;
+    else goto Done;
+    Complete = TRUE;
+    Runs = FsRtlNumberOfRunsInLargeMcb(&Context->DataRunsMCB);
+    for (Run = 0; Run < Runs; ++Run)
+    {
+        LONGLONG Vcn, Lcn, Count;
+        if (!FsRtlGetNextLargeMcbEntry(&Context->DataRunsMCB, Run, &Vcn, &Lcn, &Count) ||
+            Vcn < 0 || Lcn < 0 || Count <= 0 || (ULONGLONG)Vcn != Next ||
+            Next > Limit || (ULONGLONG)Count > Limit - Next)
+        { Complete = FALSE; break; }
+        Next += Count;
+    }
+    if (Complete && Next == Limit)
+    {
+        Status = NtfsPublishSparseHeader(Vcb, Context, Record, Offset, FALSE);
+        if (NT_SUCCESS(Status))
+            Fcb->Entry.FileAttributes &= ~FILE_ATTRIBUTE_SPARSE_FILE;
+        else
+            DPRINT1("NTFS: deferred sparse-state retirement: %lx\n", Status);
+    }
+Done:
+    if (Context) ReleaseAttributeContext(Context);
+    ExReleaseResourceLite(&Fcb->PagingIoResource);
+    ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, Record);
+}
+
+NTSTATUS
+NtfsReplacePhysicalRun(PDEVICE_EXTENSION Vcb, PNTFS_ATTR_CONTEXT Context,
+                       PFILE_RECORD_HEADER FileRecord, ULONG AttrOffset,
+                       ULONGLONG FirstVcn, ULONG Count, const PUCHAR Data)
+{
+    return NtfsReplacePhysicalRuns(Vcb, Context, FileRecord, AttrOffset,
+                                   FirstVcn, Count, Count, Data);
+}
+
 NTSTATUS
 NtfsExtendAllocation(
     _In_ PDEVICE_EXTENSION Vcb,
@@ -994,6 +1576,7 @@ NtfsExtendAllocation(
     LONGLONG LastLbn;
     ULONG NextAssignedCluster;
     ULONG AssignedClusters;
+    BOOLEAN PublicationAttempted;
 
     ASSERT(AttrContext->pRecord->IsNonResident);
     ASSERT(AllocationSize % BytesPerCluster == 0);
@@ -1031,9 +1614,12 @@ NtfsExtendAllocation(
         }
 
         // now we need to add the clusters we allocated to the data run
-        Status = AddRun(Vcb, AttrContext, AttrOffset, FileRecord, NextAssignedCluster, AssignedClusters);
+        Status = NtfsAddRunTracked(Vcb, AttrContext, AttrOffset, FileRecord,
+                                   NextAssignedCluster, AssignedClusters, &PublicationAttempted);
         if (!NT_SUCCESS(Status))
         {
+            if (!PublicationAttempted)
+                NtfsRollbackUnpublishedReservation(Vcb, NextAssignedCluster, AssignedClusters);
             DPRINT1("Error: Unable to add data run!\n");
             return Status;
         }
@@ -2127,11 +2713,7 @@ NtfsAllocateSparseWriteRange(PDEVICE_EXTENSION Vcb,
             goto Cleanup;
         }
 
-        /*
-         * Zero the reservation before making it reachable through the MFT.
-         * A failure intentionally leaks the reservation rather than
-         * publishing a cluster containing stale data.
-         */
+        /* Zero the reservation before publishing it in the MFT. */
         for (ClusterIndex = 0; ClusterIndex < AssignedClusters; ++ClusterIndex)
         {
             ULONGLONG Lcn = (ULONGLONG)FirstAssignedCluster + ClusterIndex;
@@ -2141,7 +2723,7 @@ NtfsAllocateSparseWriteRange(PDEVICE_EXTENSION Vcb,
                 Lcn > (ULONGLONG)MAXLONGLONG / BytesPerCluster)
             {
                 Status = STATUS_FILE_CORRUPT_ERROR;
-                goto Cleanup;
+                goto RollbackReservation;
             }
 
             Lbo = Lcn * BytesPerCluster;
@@ -2151,7 +2733,7 @@ NtfsAllocateSparseWriteRange(PDEVICE_EXTENSION Vcb,
                                    Vcb->NtfsInfo.BytesPerSector,
                                    ZeroBuffer);
             if (!NT_SUCCESS(Status))
-                goto Cleanup;
+                goto RollbackReservation;
         }
 
         Status = NtfsAddSparseRun(Vcb, Context, AttributeOffset, FileRecord,
@@ -2167,6 +2749,16 @@ NtfsAllocateSparseWriteRange(PDEVICE_EXTENSION Vcb,
         }
 
         CurrentVcn += AssignedClusters;
+        continue;
+
+RollbackReservation:
+        {
+            NTSTATUS RollbackStatus = NtfsRollbackUnpublishedReservation(
+                Vcb, FirstAssignedCluster, AssignedClusters);
+            if (!NT_SUCCESS(RollbackStatus))
+                DPRINT1("NTFS: unpublished allocation rollback failed: %lx\n", RollbackStatus);
+        }
+        goto Cleanup;
     }
 
     Status = STATUS_SUCCESS;
@@ -3672,15 +4264,29 @@ AddFilenameToDirectoryWorker(PDEVICE_EXTENSION DeviceExt,
 
     // Convert B*Tree back to Index
 
-    // Updating the index allocation can change the size available for the index root,
-    // And if the index root is demoted, the index allocation will need to be updated again,
-    // which may change the size available for index root... etc.
-    // My solution is to decrease index root to the size it would be if it was demoted,
-    // then UpdateIndexAllocation will have an accurate representation of the maximum space
-    // it can use in the file record. There's still a chance that the act of allocating an
-    // index node after demoting the index root will increase the size of the file record beyond
-    // it's limit, but if that happens, an attribute-list will most definitely be needed.
-    // This a bit hacky, but it seems to be functional.
+    /*
+     * Decide on root demotion before writing any index allocation nodes.
+     * For a tree with children, reserve room for allocation/bitmap growth
+     * conservatively by using a minimal resident root.
+     */
+    NodeSize = GetSizeOfIndexEntries(NewTree->RootNode);
+    if (NodeSize > MaxIndexRootSize ||
+        (NewTree->RootNode->FirstKey && NewTree->RootNode->FirstKey->LesserChild != NULL &&
+         NodeSize > 0x18 && NodeSize <= I30IndexRoot->SizeOfEntry - 0x140))
+    {
+        if (NewTree->RootNode->KeyCount > 1)
+        {
+            Status = DemoteBTreeRoot(NewTree);
+            if (!NT_SUCCESS(Status))
+            {
+                DestroyBTree(NewTree);
+                ReleaseAttributeContext(IndexRootContext);
+                ExFreePoolWithTag(I30IndexRoot, TAG_NTFS);
+                ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, ParentFileRecord);
+                return Status;
+            }
+        }
+    }
 
     // Calculate the minimum size of the index root attribute, considering one dummy key and one VCN
     MinIndexRootSize.QuadPart = sizeof(INDEX_ROOT_ATTRIBUTE) // size of the index root headers
@@ -3689,11 +4295,10 @@ AddFilenameToDirectoryWorker(PDEVICE_EXTENSION DeviceExt,
 
     // Temporarily shrink the index root to it's minimal size
     AttributeLength = MinIndexRootSize.LowPart;
-    AttributeLength += sizeof(INDEX_ROOT_ATTRIBUTE);
 
 
-    // FIXME: IndexRoot will probably be invalid until we're finished. If we fail before we finish, the directory will probably be toast.
-    // The potential for catastrophic data-loss exists!!! :)
+
+    // The final root is published after the allocation update.
 
     // Update the length of the attribute in the file record of the parent directory
     Status = InternalSetResidentAttributeLength(DeviceExt,
@@ -3711,11 +4316,10 @@ AddFilenameToDirectoryWorker(PDEVICE_EXTENSION DeviceExt,
         return Status;
     }
 
-    // Update the index allocation
+    // Persist the final tree topology in a single allocation pass.
     Status = UpdateIndexAllocation(DeviceExt, NewTree, I30IndexRoot->SizeOfEntry, ParentFileRecord);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("ERROR: Failed to update index allocation from B-Tree!\n");
         DestroyBTree(NewTree);
         ReleaseAttributeContext(IndexRootContext);
         ExFreePoolWithTag(I30IndexRoot, TAG_NTFS);
@@ -3723,47 +4327,18 @@ AddFilenameToDirectoryWorker(PDEVICE_EXTENSION DeviceExt,
         return Status;
     }
 
-#ifndef NDEBUG
-    DPRINT1("Index Allocation updated\n");
-    DumpBTree(NewTree);
-#endif
-
-    // Find the maximum index root size given what the file record can hold
-    NewMaxIndexRootSize = GetMaxIndexRootSize(DeviceExt, ParentFileRecord, IndexRootOffset, IndexRootContext->pRecord);
-
-    // The index allocation and index bitmap may have grown, leaving less room for the index root,
-    // so now we need to double-check that index root isn't too large
-    NodeSize = GetSizeOfIndexEntries(NewTree->RootNode);
-    if (NodeSize > NewMaxIndexRootSize)
+    ReleaseAttributeContext(IndexRootContext);
+    Status = FindAttribute(DeviceExt, ParentFileRecord, AttributeIndexRoot,
+                           L"$I30", 4, &IndexRootContext, &IndexRootOffset);
+    if (!NT_SUCCESS(Status))
     {
-        DPRINT("Demoting index root.\nNodeSize: 0x%lx\nNewMaxIndexRootSize: 0x%lx\n", NodeSize, NewMaxIndexRootSize);
-
-        Status = DemoteBTreeRoot(NewTree);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("ERROR: Failed to demote index root!\n");
-            DestroyBTree(NewTree);
-            ReleaseAttributeContext(IndexRootContext);
-            ExFreePoolWithTag(I30IndexRoot, TAG_NTFS);
-            ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, ParentFileRecord);
-            return Status;
-        }
-
-        // We need to update the index allocation once more
-        Status = UpdateIndexAllocation(DeviceExt, NewTree, I30IndexRoot->SizeOfEntry, ParentFileRecord);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("ERROR: Failed to update index allocation from B-Tree!\n");
-            DestroyBTree(NewTree);
-            ReleaseAttributeContext(IndexRootContext);
-            ExFreePoolWithTag(I30IndexRoot, TAG_NTFS);
-            ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, ParentFileRecord);
-            return Status;
-        }
-
-        // re-recalculate max size of index root
-        NewMaxIndexRootSize = GetMaxIndexRootSize(DeviceExt, ParentFileRecord, IndexRootOffset, IndexRootContext->pRecord);
+        DestroyBTree(NewTree);
+        ExFreePoolWithTag(I30IndexRoot, TAG_NTFS);
+        ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, ParentFileRecord);
+        return Status;
     }
+    NewMaxIndexRootSize = GetMaxIndexRootSize(DeviceExt, ParentFileRecord,
+                                             IndexRootOffset, IndexRootContext->pRecord);
 
     // Create the Index Root from the B*Tree
     Status = CreateIndexRootFromBTree(DeviceExt, NewTree, NewMaxIndexRootSize, &NewIndexRoot, &BtreeIndexLength);
@@ -4899,8 +5474,7 @@ NtfsGetFixupRecordSize(PDEVICE_EXTENSION Vcb,
     ULONG SectorCount;
     ULONG UsaBytes;
 
-    if (Vcb == NULL || Record == NULL || RecordSize == NULL ||
-        Vcb->NtfsInfo.BytesPerSector < sizeof(USHORT))
+    if (Vcb == NULL || Record == NULL || RecordSize == NULL)
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -4912,10 +5486,10 @@ NtfsGetFixupRecordSize(PDEVICE_EXTENSION Vcb,
     else
         return STATUS_FILE_CORRUPT_ERROR;
 
-    if (Size == 0 || (Size % Vcb->NtfsInfo.BytesPerSector) != 0)
+    if (Size == 0 || (Size % 512u) != 0)
         return STATUS_FILE_CORRUPT_ERROR;
 
-    SectorCount = Size / Vcb->NtfsInfo.BytesPerSector;
+    SectorCount = Size / 512u;
     if (SectorCount == 0 || SectorCount >= 0xFFFF)
         return STATUS_FILE_CORRUPT_ERROR;
 
@@ -4926,8 +5500,8 @@ NtfsGetFixupRecordSize(PDEVICE_EXTENSION Vcb,
     }
 
     UsaBytes = (ULONG)Record->UsaCount * sizeof(USHORT);
-    if (Record->UsaOffset > Vcb->NtfsInfo.BytesPerSector - sizeof(USHORT) ||
-        UsaBytes > Vcb->NtfsInfo.BytesPerSector - sizeof(USHORT) -
+    if (Record->UsaOffset > 512u - sizeof(USHORT) ||
+        UsaBytes > 512u - sizeof(USHORT) -
                    Record->UsaOffset ||
         Record->UsaOffset > Size || UsaBytes > Size - Record->UsaOffset)
     {
@@ -4958,11 +5532,12 @@ AddFixupArray(PDEVICE_EXTENSION Vcb,
     SectorCount = Record->UsaCount - 1;
     Usa = (USHORT*)((PUCHAR)Record + Record->UsaOffset);
     UpdateSequenceNumber = (USHORT)(Usa[0] + 1);
+    if (!UpdateSequenceNumber) UpdateSequenceNumber = 1;
     Usa[0] = UpdateSequenceNumber;
 
     for (i = 0; i < SectorCount; i++)
     {
-        Offset = (i + 1) * Vcb->NtfsInfo.BytesPerSector - sizeof(USHORT);
+        Offset = (i + 1) * 512u - sizeof(USHORT);
         if (Offset > RecordSize - sizeof(USHORT))
             return STATUS_FILE_CORRUPT_ERROR;
 
@@ -4993,6 +5568,7 @@ FixupUpdateSequenceArray(PDEVICE_EXTENSION Vcb,
 
     Usa = (USHORT*)((PUCHAR)Record + Record->UsaOffset);
     UpdateSequenceNumber = Usa[0];
+    if (!UpdateSequenceNumber) return STATUS_FILE_CORRUPT_ERROR;
     SectorCount = Record->UsaCount - 1;
 
     /*
@@ -5001,7 +5577,7 @@ FixupUpdateSequenceArray(PDEVICE_EXTENSION Vcb,
      */
     for (i = 0; i < SectorCount; i++)
     {
-        Offset = (i + 1) * Vcb->NtfsInfo.BytesPerSector - sizeof(USHORT);
+        Offset = (i + 1) * 512u - sizeof(USHORT);
         if (Offset > RecordSize - sizeof(USHORT))
             return STATUS_FILE_CORRUPT_ERROR;
 
@@ -5016,7 +5592,7 @@ FixupUpdateSequenceArray(PDEVICE_EXTENSION Vcb,
 
     for (i = 0; i < SectorCount; i++)
     {
-        Offset = (i + 1) * Vcb->NtfsInfo.BytesPerSector - sizeof(USHORT);
+        Offset = (i + 1) * 512u - sizeof(USHORT);
         Block = (USHORT*)((PUCHAR)Record + Offset);
         *Block = Usa[i + 1];
     }

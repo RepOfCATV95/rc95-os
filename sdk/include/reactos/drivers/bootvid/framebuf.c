@@ -5,6 +5,7 @@
  * COPYRIGHT:   Copyright 2023-2026 Hermès Bélusca-Maïto <hermes.belusca-maito@reactos.org>
  */
 
+#include <debug.h>
 #include <arc/arc.h>   // For CONFIGURATION_COMPONENT*
 #include <ndk/kefuncs.h>
 #include <drivers/bootvid/framebuf.h>
@@ -223,6 +224,22 @@ GetFramebufferVideoData(
         PCM_PARTIAL_RESOURCE_DESCRIPTOR VideoRam, Descriptor;
 
         DPRINT_TRACE("**  FbBVid: New Config data found\n");
+        PCM_PARTIAL_RESOURCE_LIST List = (PCM_PARTIAL_RESOURCE_LIST)ConfigurationData;
+        ULONG Header = FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST, PartialDescriptors);
+        ULONG Remaining = ConfigurationDataLength - Header;
+        ULONG Index;
+        if (List->Count > Remaining / sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        Remaining -= List->Count * sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR);
+        for (Index = 0; Index < List->Count; ++Index)
+        {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR Item = &List->PartialDescriptors[Index];
+            if (Item->Type == CmResourceTypeDeviceSpecific &&
+                (Index != List->Count - 1 ||
+                 Item->u.DeviceSpecificData.DataSize > Remaining))
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        RtlZeroMemory(VideoConfigData, sizeof(*VideoConfigData));
         GetVideoData((PCM_PARTIAL_RESOURCE_LIST)ConfigurationData,
                      NULL, // Interrupt
                      NULL, // ControlPort

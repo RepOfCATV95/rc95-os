@@ -70,7 +70,23 @@ i8042ChangeMode(
         return FALSE;
     }
 
+    DeviceExtension->ControllerMode = Value;
     return TRUE;
+}
+
+/* Once interrupts are connected, read-mode responses can race input.
+ * Update the cached command byte instead, under the shared ISR lock. */
+static BOOLEAN
+i8042EnablePortInterrupt(PPORT_DEVICE_EXTENSION Port, UCHAR Disable, UCHAR Enable)
+{
+    KIRQL Irql = KeAcquireInterruptSpinLock(Port->HighestDIRQLInterrupt);
+    UCHAR Mode = (Port->ControllerMode & ~Disable) | Enable;
+    BOOLEAN Result = i8042Write(Port, Port->ControlPort, KBD_WRITE_MODE) &&
+                     i8042Write(Port, Port->DataPort, Mode);
+    if (Result)
+        Port->ControllerMode = Mode;
+    KeReleaseInterruptSpinLock(Port->HighestDIRQLInterrupt, Irql);
+    return Result;
 }
 
 static NTSTATUS
@@ -122,7 +138,7 @@ i8042BasicDetect(
         }
     }
 
-    return STATUS_SUCCESS;
+    return Value == KBD_SELF_TEST_OK ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
 }
 
 static VOID
@@ -139,7 +155,6 @@ i8042DetectKeyboard(
         if (!NT_SUCCESS(Status))
         {
             WARN_(I8042PRT, "Can't finish SET_LEDS (0x%08lx)\n", Status);
-            return;
         }
     }
     else
@@ -263,6 +278,20 @@ failure:
     INFO_(I8042PRT, "Mouse not detected\n");
 }
 
+static KIRQL
+i8042GetSynchronizeIrql(
+    IN PPORT_DEVICE_EXTENSION DeviceExtension)
+{
+    KIRQL Dirql = MAX(DeviceExtension->KeyboardInterrupt.Dirql,
+                      DeviceExtension->MouseInterrupt.Dirql);
+#ifdef _M_AMD64
+    /* The APIC allocates device vectors below CLOCK_LEVEL. Both ISRs
+     * share one controller lock, even when PnP starts them separately. */
+    Dirql = MAX(Dirql, CLOCK_LEVEL - 1);
+#endif
+    return Dirql;
+}
+
 static NTSTATUS
 i8042ConnectKeyboardInterrupt(
     IN PI8042_KEYBOARD_EXTENSION DeviceExtension)
@@ -275,12 +304,7 @@ i8042ConnectKeyboardInterrupt(
 
     PortDeviceExtension = DeviceExtension->Common.PortDeviceExtension;
 
-    // Enable keyboard clock line
-    i8042Write(PortDeviceExtension, PortDeviceExtension->ControlPort, KBD_CLK_ENABLE);
-
-    DirqlMax = MAX(
-        PortDeviceExtension->KeyboardInterrupt.Dirql,
-        PortDeviceExtension->MouseInterrupt.Dirql);
+    DirqlMax = i8042GetSynchronizeIrql(PortDeviceExtension);
 
     INFO_(I8042PRT, "KeyboardInterrupt.Vector         %lu\n",
         PortDeviceExtension->KeyboardInterrupt.Vector);
@@ -307,8 +331,17 @@ i8042ConnectKeyboardInterrupt(
         return Status;
     }
 
-    if (DirqlMax == PortDeviceExtension->KeyboardInterrupt.Dirql)
+    if (!PortDeviceExtension->HighestDIRQLInterrupt ||
+        PortDeviceExtension->KeyboardInterrupt.Dirql >=
+        PortDeviceExtension->MouseInterrupt.Dirql)
         PortDeviceExtension->HighestDIRQLInterrupt = PortDeviceExtension->KeyboardInterrupt.Object;
+    if (!i8042EnablePortInterrupt(PortDeviceExtension, CCB_KBD_DISAB, CCB_KBD_INT_ENAB))
+    {
+        IoDisconnectInterrupt(PortDeviceExtension->KeyboardInterrupt.Object);
+        PortDeviceExtension->KeyboardInterrupt.Object = NULL;
+        PortDeviceExtension->HighestDIRQLInterrupt = PortDeviceExtension->MouseInterrupt.Object;
+        return STATUS_IO_DEVICE_ERROR;
+    }
     PortDeviceExtension->Flags |= KEYBOARD_INITIALIZED;
     return STATUS_SUCCESS;
 }
@@ -323,14 +356,21 @@ i8042ConnectMouseInterrupt(
 
     TRACE_(I8042PRT, "i8042ConnectMouseInterrupt()\n");
 
-    Status = i8042MouInitialize(DeviceExtension);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
     PortDeviceExtension = DeviceExtension->Common.PortDeviceExtension;
-    DirqlMax = MAX(
-        PortDeviceExtension->KeyboardInterrupt.Dirql,
-        PortDeviceExtension->MouseInterrupt.Dirql);
+    /* The normal reset state machine enables reporting after negotiation.
+     * Only the hardware workaround uses the synchronous enable path. */
+    if (i8042HwFlags & FL_INITHACK)
+    {
+        Status = i8042MouInitialize(DeviceExtension);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        DeviceExtension->MouseState = MouseIdle;
+        DeviceExtension->MouseType = GenericPS2;
+        DeviceExtension->MouseAttributes.MouseIdentifier = MOUSE_I8042_HARDWARE;
+        DeviceExtension->MouseAttributes.NumberOfButtons = 2;
+        DeviceExtension->MouseAttributes.SampleRate = (USHORT)PortDeviceExtension->Settings.SampleRate;
+    }
+    DirqlMax = i8042GetSynchronizeIrql(PortDeviceExtension);
 
     INFO_(I8042PRT, "MouseInterrupt.Vector         %lu\n",
         PortDeviceExtension->MouseInterrupt.Vector);
@@ -357,9 +397,16 @@ i8042ConnectMouseInterrupt(
         goto cleanup;
     }
 
-    if (DirqlMax == PortDeviceExtension->MouseInterrupt.Dirql)
+    if (!PortDeviceExtension->HighestDIRQLInterrupt ||
+        PortDeviceExtension->MouseInterrupt.Dirql >=
+        PortDeviceExtension->KeyboardInterrupt.Dirql)
         PortDeviceExtension->HighestDIRQLInterrupt = PortDeviceExtension->MouseInterrupt.Object;
 
+    if (!i8042EnablePortInterrupt(PortDeviceExtension, CCB_MOUSE_DISAB, CCB_MOUSE_INT_ENAB))
+    {
+        Status = STATUS_IO_DEVICE_ERROR;
+        goto cleanup;
+    }
     PortDeviceExtension->Flags |= MOUSE_INITIALIZED;
     Status = STATUS_SUCCESS;
 
@@ -370,6 +417,7 @@ cleanup:
         if (PortDeviceExtension->MouseInterrupt.Object)
         {
             IoDisconnectInterrupt(PortDeviceExtension->MouseInterrupt.Object);
+            PortDeviceExtension->MouseInterrupt.Object = NULL;
             PortDeviceExtension->HighestDIRQLInterrupt = PortDeviceExtension->KeyboardInterrupt.Object;
         }
     }
@@ -377,123 +425,87 @@ cleanup:
 }
 
 static NTSTATUS
-EnableInterrupts(
-    IN PPORT_DEVICE_EXTENSION DeviceExtension,
-    IN UCHAR FlagsToDisable,
-    IN UCHAR FlagsToEnable)
-{
-    i8042Flush(DeviceExtension);
-
-    if (!i8042ChangeMode(DeviceExtension, FlagsToDisable, FlagsToEnable))
-        return STATUS_UNSUCCESSFUL;
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 StartProcedure(
-    IN PPORT_DEVICE_EXTENSION DeviceExtension)
+    IN PPORT_DEVICE_EXTENSION DeviceExtension,
+    IN I8042_DEVICE_TYPE StartingDevice)
 {
-    NTSTATUS Status = STATUS_UNSUCCESSFUL;
-    UCHAR FlagsToDisable = 0;
-    UCHAR FlagsToEnable = 0;
+    NTSTATUS Status;
+    NTSTATUS StartStatus = STATUS_SUCCESS;
     KIRQL Irql;
 
-    if (DeviceExtension->DataPort == 0)
+    if (!DeviceExtension->DataPort)
     {
-        /* Unable to do something at the moment */
-        return STATUS_SUCCESS;
+        /* An IRQ-only mouse PDO may precede the keyboard's I/O ranges. */
+        return StartingDevice == Mouse ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
     }
 
-    if (!(DeviceExtension->Flags & (KEYBOARD_PRESENT | MOUSE_PRESENT)))
+    if (!(DeviceExtension->Flags & CONTROLLER_DETECTED))
     {
-        /* Try to detect them */
-        TRACE_(I8042PRT, "Check if the controller is really a i8042\n");
         Status = i8042BasicDetect(DeviceExtension);
         if (!NT_SUCCESS(Status))
-        {
-            WARN_(I8042PRT, "i8042BasicDetect() failed with status 0x%08lx\n", Status);
-            return STATUS_UNSUCCESSFUL;
-        }
+            return Status;
 
-        /* First detect the mouse and then the keyboard!
-           If we do it the other way round, some systems throw away settings like the keyboard translation, when detecting the mouse. */
-        TRACE_(I8042PRT, "Detecting mouse\n");
         i8042DetectMouse(DeviceExtension);
-        TRACE_(I8042PRT, "Detecting keyboard\n");
         i8042DetectKeyboard(DeviceExtension);
+        i8042Flush(DeviceExtension);
 
-        INFO_(I8042PRT, "Keyboard present: %s\n", DeviceExtension->Flags & KEYBOARD_PRESENT ? "YES" : "NO");
-        INFO_(I8042PRT, "Mouse present   : %s\n", DeviceExtension->Flags & MOUSE_PRESENT ? "YES" : "NO");
-
-        TRACE_(I8042PRT, "Enabling i8042 interrupts\n");
-        if (DeviceExtension->Flags & KEYBOARD_PRESENT)
+        /* Keep both clocks and IRQs disabled until the corresponding
+         * handler is installed. Self-test/probing can change the byte. */
+        if (!i8042ChangeMode(DeviceExtension,
+                             CCB_KBD_INT_ENAB | CCB_MOUSE_INT_ENAB,
+                             CCB_KBD_DISAB | CCB_MOUSE_DISAB))
         {
-            FlagsToDisable |= CCB_KBD_DISAB;
-            FlagsToEnable |= CCB_KBD_INT_ENAB;
+            DeviceExtension->Flags &= ~(KEYBOARD_PRESENT | MOUSE_PRESENT);
+            return STATUS_IO_DEVICE_ERROR;
         }
-        if (DeviceExtension->Flags & MOUSE_PRESENT)
-        {
-            FlagsToDisable |= CCB_MOUSE_DISAB;
-            FlagsToEnable |= CCB_MOUSE_INT_ENAB;
-        }
+        DeviceExtension->Flags |= CONTROLLER_DETECTED;
+    }
 
-        Status = EnableInterrupts(DeviceExtension, FlagsToDisable, FlagsToEnable);
+    if ((DeviceExtension->Flags & (KEYBOARD_PRESENT | KEYBOARD_CONNECTED | KEYBOARD_STARTED | KEYBOARD_INITIALIZED)) ==
+        (KEYBOARD_PRESENT | KEYBOARD_CONNECTED | KEYBOARD_STARTED))
+    {
+        Status = i8042ConnectKeyboardInterrupt(DeviceExtension->KeyboardExtension);
         if (!NT_SUCCESS(Status))
         {
-            WARN_(I8042PRT, "EnableInterrupts failed: %lx\n", Status);
-            DeviceExtension->Flags &= ~(KEYBOARD_PRESENT | MOUSE_PRESENT);
-            return Status;
+            WARN_(I8042PRT, "Keyboard interrupt start failed: %lx\n", Status);
+            if (StartingDevice == Keyboard)
+                StartStatus = Status;
         }
     }
 
-    /* Connect interrupts */
-    if (DeviceExtension->Flags & KEYBOARD_PRESENT &&
-        DeviceExtension->Flags & KEYBOARD_CONNECTED &&
-        DeviceExtension->Flags & KEYBOARD_STARTED &&
-        !(DeviceExtension->Flags & KEYBOARD_INITIALIZED))
+    if ((DeviceExtension->Flags & (MOUSE_PRESENT | MOUSE_CONNECTED | MOUSE_STARTED | MOUSE_INITIALIZED)) ==
+        (MOUSE_PRESENT | MOUSE_CONNECTED | MOUSE_STARTED))
     {
-        /* Keyboard is ready to be initialized */
-        Status = i8042ConnectKeyboardInterrupt(DeviceExtension->KeyboardExtension);
-        if (NT_SUCCESS(Status))
-        {
-            DeviceExtension->Flags |= KEYBOARD_INITIALIZED;
-        }
-        else
-        {
-            WARN_(I8042PRT, "i8042ConnectKeyboardInterrupt failed: %lx\n", Status);
-        }
-    }
-
-    if (DeviceExtension->Flags & MOUSE_PRESENT &&
-        DeviceExtension->Flags & MOUSE_CONNECTED &&
-        DeviceExtension->Flags & MOUSE_STARTED &&
-        !(DeviceExtension->Flags & MOUSE_INITIALIZED))
-    {
-        /* Mouse is ready to be initialized */
         Status = i8042ConnectMouseInterrupt(DeviceExtension->MouseExtension);
-        if (NT_SUCCESS(Status))
+        if (NT_SUCCESS(Status) && !(i8042HwFlags & FL_INITHACK))
         {
-            DeviceExtension->Flags |= MOUSE_INITIALIZED;
+            Irql = KeAcquireInterruptSpinLock(DeviceExtension->HighestDIRQLInterrupt);
+            if (!i8042IsrWritePort(DeviceExtension, MOU_CMD_RESET, CTRL_WRITE_MOUSE))
+                Status = STATUS_IO_TIMEOUT;
+            KeReleaseInterruptSpinLock(DeviceExtension->HighestDIRQLInterrupt, Irql);
+            if (!NT_SUCCESS(Status))
+            {
+                i8042EnablePortInterrupt(DeviceExtension, CCB_MOUSE_INT_ENAB, CCB_MOUSE_DISAB);
+                IoDisconnectInterrupt(DeviceExtension->MouseInterrupt.Object);
+                DeviceExtension->MouseInterrupt.Object = NULL;
+                DeviceExtension->HighestDIRQLInterrupt = DeviceExtension->KeyboardInterrupt.Object;
+                DeviceExtension->Flags &= ~MOUSE_INITIALIZED;
+            }
         }
-        else
+        if (!NT_SUCCESS(Status))
         {
-            WARN_(I8042PRT, "i8042ConnectMouseInterrupt failed: %lx\n", Status);
+            WARN_(I8042PRT, "Mouse interrupt start failed: %lx\n", Status);
+            if (StartingDevice == Mouse)
+                StartStatus = Status;
         }
-
-        /* Start the mouse */
-        Irql = KeAcquireInterruptSpinLock(DeviceExtension->HighestDIRQLInterrupt);
-        /* HACK: the mouse has already been reset in i8042DetectMouse. This second
-           reset prevents some touchpads/mice from working (Dell D531, D600).
-           See CORE-6901 */
-        if (!(i8042HwFlags & FL_INITHACK))
-        {
-            i8042IsrWritePort(DeviceExtension, MOU_CMD_RESET, CTRL_WRITE_MOUSE);
-        }
-        KeReleaseInterruptSpinLock(DeviceExtension->HighestDIRQLInterrupt, Irql);
     }
 
-    return Status;
+    if (NT_SUCCESS(StartStatus) &&
+        ((StartingDevice == Keyboard && !(DeviceExtension->Flags & KEYBOARD_INITIALIZED)) ||
+         (StartingDevice == Mouse && !(DeviceExtension->Flags & MOUSE_INITIALIZED))))
+        StartStatus = STATUS_DEVICE_NOT_READY;
+
+    return StartStatus;
 }
 
 static NTSTATUS
@@ -520,12 +532,14 @@ i8042PnpStartDevice(
 
     ASSERT(DeviceExtension->PnpState == dsStopped);
 
-    if (!AllocatedResources)
+    if (!AllocatedResources || !AllocatedResourcesTranslated)
     {
         WARN_(I8042PRT, "No allocated resources sent to driver\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    if (AllocatedResources->Count != 1)
+    if (AllocatedResources->Count != 1 || AllocatedResourcesTranslated->Count != 1 ||
+        AllocatedResources->List[0].PartialResourceList.Count !=
+        AllocatedResourcesTranslated->List[0].PartialResourceList.Count)
     {
         WARN_(I8042PRT, "Wrong number of allocated resources sent to driver\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -552,21 +566,23 @@ i8042PnpStartDevice(
         {
             case CmResourceTypePort:
             {
-                if (ResourceDescriptor->u.Port.Length == 1)
+                if (ResourceDescriptor->u.Port.Length == 1 &&
+                    ResourceDescriptorTranslated->Type == CmResourceTypePort &&
+                    ResourceDescriptorTranslated->u.Port.Length == 1 &&
+                    (ResourceDescriptorTranslated->Flags & CM_RESOURCE_PORT_IO) &&
+                    ResourceDescriptorTranslated->u.Port.Start.QuadPart > 0 &&
+                    ResourceDescriptorTranslated->u.Port.Start.QuadPart <= 0xFFFF)
                 {
-                    /* We assume that the first resource will
-                     * be the control port and the second one
-                     * will be the data port...
-                     */
-                    if (!FoundDataPort)
+                    /* Conventional PS/2 ports can arrive in either order. */
+                    if (!FoundDataPort && ResourceDescriptorTranslated->u.Port.Start.QuadPart != 0x64)
                     {
-                        DataPort = ULongToPtr(ResourceDescriptor->u.Port.Start.u.LowPart);
+                        DataPort = ULongToPtr(ResourceDescriptorTranslated->u.Port.Start.u.LowPart);
                         INFO_(I8042PRT, "Found data port: %p\n", DataPort);
                         FoundDataPort = TRUE;
                     }
-                    else if (!FoundControlPort)
+                    else if (!FoundControlPort && ResourceDescriptorTranslated->u.Port.Start.QuadPart != 0x60)
                     {
-                        ControlPort = ULongToPtr(ResourceDescriptor->u.Port.Start.u.LowPart);
+                        ControlPort = ULongToPtr(ResourceDescriptorTranslated->u.Port.Start.u.LowPart);
                         INFO_(I8042PRT, "Found control port: %p\n", ControlPort);
                         FoundControlPort = TRUE;
                     }
@@ -582,7 +598,11 @@ i8042PnpStartDevice(
             }
             case CmResourceTypeInterrupt:
             {
-                if (FoundIrq)
+                if (FoundIrq || ResourceDescriptorTranslated->Type != CmResourceTypeInterrupt ||
+                    !ResourceDescriptorTranslated->u.Interrupt.Vector ||
+                    !ResourceDescriptorTranslated->u.Interrupt.Affinity ||
+                    ResourceDescriptorTranslated->u.Interrupt.Level <= DISPATCH_LEVEL ||
+                    ResourceDescriptorTranslated->u.Interrupt.Level > HIGH_LEVEL)
                     return STATUS_INVALID_PARAMETER;
                 InterruptData.Dirql = (KIRQL)ResourceDescriptorTranslated->u.Interrupt.Level;
                 InterruptData.Vector = ResourceDescriptorTranslated->u.Interrupt.Vector;
@@ -634,7 +654,7 @@ i8042PnpStartDevice(
                 &InterruptData,
                 sizeof(INTERRUPT_DATA));
             PortDeviceExtension->Flags |= KEYBOARD_STARTED;
-            Status = StartProcedure(PortDeviceExtension);
+            Status = StartProcedure(PortDeviceExtension, DeviceExtension->Type);
             break;
         }
         case Mouse:
@@ -644,7 +664,7 @@ i8042PnpStartDevice(
                 &InterruptData,
                 sizeof(INTERRUPT_DATA));
             PortDeviceExtension->Flags |= MOUSE_STARTED;
-            Status = StartProcedure(PortDeviceExtension);
+            Status = StartProcedure(PortDeviceExtension, DeviceExtension->Type);
             break;
         }
         default:
@@ -656,7 +676,19 @@ i8042PnpStartDevice(
     }
 
     if (NT_SUCCESS(Status))
+    {
+        POWER_STATE PowerState;
+
         DeviceExtension->PnpState = dsStarted;
+        InterlockedOr(&PortDeviceExtension->ActivePowerPorts,
+                      DeviceExtension->Type == Keyboard ? KEYBOARD_STARTED : MOUSE_STARTED);
+        PowerState.DeviceState = PowerDeviceD0;
+        PoSetPowerState(DeviceObject, DevicePowerState, PowerState);
+    }
+    else if (DeviceExtension->Type == Keyboard)
+        PortDeviceExtension->Flags &= ~KEYBOARD_STARTED;
+    else if (DeviceExtension->Type == Mouse)
+        PortDeviceExtension->Flags &= ~MOUSE_STARTED;
 
     return Status;
 }
@@ -675,6 +707,10 @@ i8042RemoveDevice(
     KeAcquireSpinLock(&DriverExtension->DeviceListLock, &OldIrql);
     RemoveEntryList(&DeviceExtension->ListEntry);
     KeReleaseSpinLock(&DriverExtension->DeviceListLock, OldIrql);
+
+    if (DeviceExtension->Type == Keyboard || DeviceExtension->Type == Mouse)
+        InterlockedAnd(&DeviceExtension->PortDeviceExtension->ActivePowerPorts,
+                       ~(LONG)(DeviceExtension->Type == Keyboard ? KEYBOARD_STARTED : MOUSE_STARTED));
 
     IoDetachDevice(DeviceExtension->LowerDevice);
 

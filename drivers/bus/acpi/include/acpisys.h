@@ -88,6 +88,9 @@ typedef struct _FDO_DEVICE_DATA
 #define RESTORE_PREVIOUS_PNP_STATE(_Data_)   \
         (_Data_).DevicePnPState =   (_Data_).PreviousPnPState;\
 
+/* osl.c */
+NTSTATUS AcpiOsSetInterruptResources(PCM_RESOURCE_LIST Resources);
+
 /* acpienum.c */
 
 NTSTATUS

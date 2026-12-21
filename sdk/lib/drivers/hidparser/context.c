@@ -105,6 +105,9 @@ HidParser_StoreCollection(
     // first copy the collection details
     //
     CopyFunction(TargetCollection, Collection, sizeof(HID_COLLECTION));
+    TargetCollection->Root = NULL;
+    TargetCollection->Nodes = NULL;
+    TargetCollection->Reports = NULL;
 
     //
     // calulcate collection size
@@ -271,6 +274,37 @@ HidParser_SearchReportInCollection(
     // not found
     //
     return NULL;
+}
+
+static PHID_REPORT
+HidParserSearchReportId(PHID_COLLECTION_CONTEXT Context, PHID_COLLECTION Collection,
+                        UCHAR Type, UCHAR Id)
+{
+    ULONG Index;
+    PHID_REPORT Report;
+    PHID_COLLECTION Child;
+    for (Index = 0; Index < Collection->ReportCount; ++Index)
+    {
+        Report = (PHID_REPORT)(Context->RawData + Collection->Offsets[Index]);
+        if (Report->Type == Type && Report->ReportID == Id)
+            return Report;
+    }
+    for (Index = 0; Index < Collection->NodeCount; ++Index)
+    {
+        Child = (PHID_COLLECTION)(Context->RawData + Collection->Offsets[Collection->ReportCount + Index]);
+        Report = HidParserSearchReportId(Context, Child, Type, Id);
+        if (Report)
+            return Report;
+    }
+    return NULL;
+}
+
+PHID_REPORT
+HidParser_GetReportById(PVOID Context, UCHAR Type, UCHAR Id)
+{
+    PHID_COLLECTION_CONTEXT CollectionContext = Context;
+    return HidParserSearchReportId(CollectionContext,
+                                    (PHID_COLLECTION)CollectionContext->RawData, Type, Id);
 }
 
 PHID_REPORT

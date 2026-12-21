@@ -45,6 +45,7 @@ typedef struct _PDEV
    ULONG BlueMask;
    BYTE PaletteShift;
    PVOID ScreenPtr;
+   PVOID VideoRamBase;
    HPALETTE DefaultPalette;
    PALETTEENTRY *PaletteEntries;
 

@@ -1,13 +1,17 @@
 /*
- * PROJECT:     ReactOS GUI first stage setup application
+ * PROJECT:     CATV 95 Setup
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Main file
  * COPYRIGHT:   Copyright 2008-2010 Matthias Kupfer <mkupfer@reactos.org>
  *              Copyright 2008-2009 Dmitry Chapyshev <dmitry@reactos.org>
  *              Copyright 2018-2026 Hermès Bélusca-Maïto <hermes.belusca-maito@reactos.org>
+ *              Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #include "rc95sup_header.h"
+#include "../lib/registry.h"
+#include "../lib/utils/wimoperator.h"
+#include "rc95sup_upgrade.h"
 #include <winnls.h> // For GetUserDefaultLCID()
 
 #define NTOS_MODE_USER
@@ -115,32 +119,35 @@ LoadAllocStringW(
     _In_opt_ HINSTANCE hInstance,
     _In_ UINT uID,
     _In_opt_ _Outptr_ PWSTR* pString,
-    _In_opt_ size_t cchBufferLen /*,
-    _In_opt_ PCWSTR pDefaultString*/)
+    _In_opt_ size_t cchBufferLen)
 {
     PCWSTR pStr;
+    PWSTR NewString;
     size_t Length;
 
-    /* Try to load the string from the resource */
-    Length = LoadStringW(hInstance, uID, (PWSTR)&pStr, 0);
-    if (Length == 0)
-    {
-        /* No resource string was found, return NULL */
-        *pString = NULL;
+    if (!pString)
         return 0;
-    }
 
-    /* If the caller gave a pointer to a buffer on input, verify whether it
-     * is large enough to contain the string. If not, allocate a new buffer. */
-    if (!*pString || (cchBufferLen < Length + 1))
+    /* A missing resource must not leave a caller's stack buffer uninitialized. */
+    if (*pString && cchBufferLen)
+        (*pString)[0] = L'\0';
+
+    /* LoadStringW returns the resource's address for a zero-length buffer. */
+    Length = LoadStringW(hInstance, uID, (PWSTR)&pStr, 0);
+    if (Length == 0 || Length >= ((size_t)-1 / sizeof(WCHAR)))
+        return 0;
+
+    if (!*pString || cchBufferLen <= Length)
     {
-        /* Allocate a new buffer, adding a NUL-terminator */
-        *pString = HeapAlloc(GetProcessHeap(), 0, (Length + 1) * sizeof(WCHAR));
-        if (!*pString)
+        NewString = HeapAlloc(GetProcessHeap(), 0,
+                              (Length + 1) * sizeof(WCHAR));
+        if (!NewString)
             return 0;
+        /* Callers may supply a stack or heap buffer. Never free or overwrite
+         * the old buffer unless its ownership is known. */
+        *pString = NewString;
     }
 
-    /* Copy the string, NUL-terminated */
     StringCchCopyNW(*pString, Length + 1, pStr, Length);
     return Length;
 }
@@ -152,22 +159,36 @@ FormatAllocStringWV(
     _In_ PCWSTR pszFormat,
     _In_ va_list args)
 {
+    int Required;
     size_t Length;
+    PWSTR NewString;
+    HRESULT Result;
 
-    /* Retrieve the message length. If it is too long, allocate
-     * an auxiliary buffer; otherwise use the caller's buffer. */
-    Length = _vscwprintf(pszFormat, args); // Doesn't count the NUL-terminator.
-    if (!*pString || (Length >= cchBufferLen))
+    if (!pString || !pszFormat)
+        return 0;
+
+    if (*pString && cchBufferLen)
+        (*pString)[0] = L'\0';
+
+    Required = _vscwprintf(pszFormat, args);
+    if (Required < 0)
+        return 0;
+    Length = (size_t)Required;
+    if (Length >= ((size_t)-1 / sizeof(WCHAR)))
+        return 0;
+
+    if (!*pString || cchBufferLen <= Length)
     {
-        /* Allocate a new buffer, adding a NUL-terminator */
-        *pString = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (Length + 1) * sizeof(WCHAR));
-        if (!*pString)
+        NewString = HeapAlloc(GetProcessHeap(), 0,
+                              (Length + 1) * sizeof(WCHAR));
+        if (!NewString)
             return 0;
+        *pString = NewString;
+        cchBufferLen = Length + 1;
     }
 
-    /* Do the printf */
-    StringCchVPrintfW(*pString, Length + 1, pszFormat, args);
-    return Length;
+    Result = StringCchVPrintfW(*pString, cchBufferLen, pszFormat, args);
+    return SUCCEEDED(Result) ? Length : 0;
 }
 
 INT
@@ -203,20 +224,27 @@ DisplayMessageV(
 
     if (Format)
     {
-        /* Format the message and retrieve its length. If it is too long,
-         * an auxiliary buffer is allocated; otherwise the static buffer
-         * is used. The string is built to be NUL-terminated. */
-        (void)FormatAllocStringWV(&Buffer, _countof(StaticBuffer), Format, args);
-        if (!Buffer)
-        {
-            /* Allocation failed, use the original format string verbatim */
+        PWSTR Formatted = Buffer;
+        size_t Length;
+
+        /* Preserve the allocated pointer even if formatting fails, so it
+         * can be released after the dialog without leaking memory. */
+        Length = FormatAllocStringWV(&Formatted, _countof(StaticBuffer),
+                                     Format, args);
+        if (Length || Format[0] == L'\0')
+            Buffer = Formatted;
+        else
             Buffer = Format;
+
+        if (Formatted != StaticBuffer && Formatted != Format &&
+            Formatted != Buffer)
+        {
+            HeapFree(GetProcessHeap(), 0, Formatted);
         }
     }
     else
     {
-        Format = (PWSTR)pszFormatMessage;
-        Buffer = Format;
+        Buffer = NULL;
     }
 
     /* Display the message */
@@ -290,8 +318,7 @@ SetWindowResTextW(
     PWSTR String = szText; // Use the static buffer by default.
 
     /* Try to load the string from the resource */
-    (void)LoadAllocStringW(hInstance, uID, &String, _countof(szText));
-    if (!String)
+    if (!LoadAllocStringW(hInstance, uID, &String, _countof(szText)))
         return;
     SetWindowTextW(hWnd, String);
     if (String != szText)
@@ -311,17 +338,16 @@ SetWindowResPrintfVW(
     PWSTR String = szText;
 
     /* Try to load the string from the resource */
-    (void)LoadAllocStringW(hInstance, uID, &ResFmt, _countof(ResBuffer));
-    if (!ResFmt)
+    if (!LoadAllocStringW(hInstance, uID, &ResFmt, _countof(ResBuffer)))
         return;
 
-    /* Format the string and retrieve its length. If it is too long,
-     * an auxiliary buffer is allocated; otherwise the static buffer
-     * is used. The string is built to be NUL-terminated. */
-    (void)FormatAllocStringWV(&String, _countof(szText), ResFmt, args);
-    if (!String)
+    /* Formatting may allocate an auxiliary buffer or fail. In the latter
+     * case, display the resource itself rather than uninitialized stack data. */
+    if (!FormatAllocStringWV(&String, _countof(szText), ResFmt, args) &&
+        ResFmt[0] != L'\0')
     {
-        /* Allocation failed, use the original format string verbatim */
+        if (String != szText && String != ResFmt)
+            HeapFree(GetProcessHeap(), 0, String);
         String = ResFmt;
     }
 
@@ -1192,6 +1218,7 @@ SummaryDlgProc(
                 case PSN_SETACTIVE:
                 {
                     WCHAR CurrentItemText[256];
+                    PGENERIC_LIST_ENTRY Computer = NULL, Keyboard = NULL;
 
                     ASSERT(InstallPartition);
 
@@ -1222,9 +1249,22 @@ SummaryDlgProc(
                     SetDlgItemTextW(hwndDlg, IDC_INSTALLSOURCE, L"n/a");
                     SetDlgItemTextW(hwndDlg, IDC_ARCHITECTURE, L"n/a");
 
-                    GetSettingDescription(GetCurrentListEntry(pSetupData->USetupData.ComputerList),
-                                          CurrentItemText,
-                                          ARRAYSIZE(CurrentItemText));
+                    if (pSetupData->RepairUpdateFlag)
+                    {
+                        /* Preview only: the worker re-reads after journal recovery.
+                         * Do not change live defaults when the user goes Back. */
+                        if (Rc95QueryUpgradeHardware(pSetupData, &Computer, &Keyboard) != ERROR_SUCCESS)
+                            Computer = Keyboard = NULL;
+                    }
+                    else
+                    {
+                        Computer = GetCurrentListEntry(pSetupData->USetupData.ComputerList);
+                        Keyboard = GetCurrentListEntry(pSetupData->USetupData.KeyboardList);
+                    }
+                    if (Computer)
+                        GetSettingDescription(Computer, CurrentItemText, ARRAYSIZE(CurrentItemText));
+                    else
+                        StringCchCopyW(CurrentItemText, ARRAYSIZE(CurrentItemText), L"-");
                     SetDlgItemTextW(hwndDlg, IDC_COMPUTER, CurrentItemText);
 
                     GetSettingDescription(GetCurrentListEntry(pSetupData->USetupData.DisplayList),
@@ -1232,12 +1272,18 @@ SummaryDlgProc(
                                           ARRAYSIZE(CurrentItemText));
                     SetDlgItemTextW(hwndDlg, IDC_DISPLAY, CurrentItemText);
 
-                    GetSettingDescription(GetCurrentListEntry(pSetupData->USetupData.KeyboardList),
-                                          CurrentItemText,
-                                          ARRAYSIZE(CurrentItemText));
+                    if (Keyboard)
+                        GetSettingDescription(Keyboard, CurrentItemText, ARRAYSIZE(CurrentItemText));
+                    else
+                        StringCchCopyW(CurrentItemText, ARRAYSIZE(CurrentItemText), L"-");
                     SetDlgItemTextW(hwndDlg, IDC_KEYBOARD, CurrentItemText);
 
-                    if (InstallVolume->Info.DriveLetter)
+                    if (pSetupData->AuthorizedRawDisk && !pSetupData->RepairUpdateFlag)
+                    {
+                        SetWindowResPrintfW(GetDlgItem(hwndDlg, IDC_DESTDRIVE), pSetupData->hInstance, IDS_GPT_SUMMARY, InstallPartition->DiskEntry->DiskNumber);
+                        GetDlgItemTextW(hwndDlg, IDC_DESTDRIVE, CurrentItemText, ARRAYSIZE(CurrentItemText));
+                    }
+                    else if (InstallVolume && InstallVolume->Info.DriveLetter)
                     {
 #if 0
                         StringCchPrintfW(CurrentItemText, ARRAYSIZE(CurrentItemText),
@@ -1635,6 +1681,9 @@ FsVolCallback(
         PVOL_CREATE_INFO VolCreate;
 
         ASSERT((FSVOL_OP)Param2 == FSVOL_FORMAT);
+        if (!FmtInfo->Volume || !FmtInfo->Volume->PartEntry ||
+            IsProtectedSourceDisk(&SetupData, FmtInfo->Volume->PartEntry->DiskEntry))
+            return FSVOL_ABORT;
 
         /* Find the volume info in the partition TreeList UI.
          * If none, don't format it. */
@@ -1647,6 +1696,11 @@ FsVolCallback(
         /* If there is no formatting information, skip it */
         if (!*VolCreate->FileSystemName)
             return FSVOL_SKIP;
+
+        if (SetupData.bUnattend &&
+            (!SetupData.USetupData.Answer.FormatPartition ||
+             !ValidateLiveAnswerTarget(&SetupData, FmtInfo->Volume->PartEntry)))
+            return FSVOL_ABORT;
 
         ASSERT(*FmtInfo->Volume->Info.DeviceName);
 
@@ -1757,12 +1811,183 @@ FsVolCallback(
 
 
 
+/* File-level undo records. Backups are created beside the original using
+ * exclusive creation; never overwrite a previous recovery backup. */
+typedef struct _SETUP_FILE_UNDO
+{
+    struct _SETUP_FILE_UNDO *Next;
+    BOOL Existed;
+    WCHAR Path[1024];
+    WCHAR Backup[1100];
+} SETUP_FILE_UNDO;
+
+static BOOL
+SnapshotSetupFile(SETUP_FILE_UNDO **Head, PCWSTR NativePath)
+{
+    SETUP_FILE_UNDO *Entry;
+    DWORD Attr, Error;
+    WCHAR Path[1024];
+    if (wcsncmp(NativePath, L"\\Device\\", 8) == 0)
+    {
+        if (FAILED(StringCchPrintfW(Path, _countof(Path), L"\\\\?\\GLOBALROOT%s", NativePath)))
+            return FALSE;
+    }
+    else if (FAILED(StringCchCopyW(Path, _countof(Path), NativePath)))
+        return FALSE;
+    for (Entry = *Head; Entry; Entry = Entry->Next)
+        if (!_wcsicmp(Entry->Path, Path)) return TRUE;
+    Entry = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Entry));
+    if (!Entry) return FALSE;
+    if (FAILED(StringCchCopyW(Entry->Path, _countof(Entry->Path), Path)) ||
+        FAILED(StringCchPrintfW(Entry->Backup, _countof(Entry->Backup),
+                                L"%s.rc95-rollback", Path)))
+        goto Fail;
+    Attr = GetFileAttributesW(Path);
+    if (Attr == INVALID_FILE_ATTRIBUTES)
+    {
+        Error = GetLastError();
+        if (Error != ERROR_FILE_NOT_FOUND && Error != ERROR_PATH_NOT_FOUND)
+            goto Fail;
+    }
+    else
+    {
+        if (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+            goto Fail;
+        if (!CopyFileW(Path, Entry->Backup, TRUE)) goto Fail;
+        Entry->Existed = TRUE;
+    }
+    Entry->Next = *Head;
+    *Head = Entry;
+    return TRUE;
+Fail:
+    HeapFree(GetProcessHeap(), 0, Entry);
+    return FALSE;
+}
+
+/* Boot assets (including veneer.exe) are installed read-only. Clear that
+ * bit before replacing/deleting the transaction's files; never follow a
+ * directory or reparse point that appeared since the snapshot. */
+static BOOL
+MakeSetupUndoFileWritable(PCWSTR Path)
+{
+    DWORD Attributes = GetFileAttributesW(Path);
+    if (Attributes == INVALID_FILE_ATTRIBUTES)
+    {
+        DWORD Error = GetLastError();
+        return Error == ERROR_FILE_NOT_FOUND || Error == ERROR_PATH_NOT_FOUND;
+    }
+    if (Attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+        return FALSE;
+    if (Attributes & FILE_ATTRIBUTE_READONLY)
+    {
+        DWORD WritableAttributes = Attributes & (FILE_ATTRIBUTE_ARCHIVE |
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+            FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE |
+            FILE_ATTRIBUTE_TEMPORARY);
+        return SetFileAttributesW(Path, WritableAttributes ?
+                                  WritableAttributes : FILE_ATTRIBUTE_NORMAL);
+    }
+    return TRUE;
+}
+
+static BOOL
+FinishSetupFiles(SETUP_FILE_UNDO *Entry, BOOL Rollback)
+{
+    BOOL Success = TRUE;
+    while (Entry)
+    {
+        SETUP_FILE_UNDO *Next = Entry->Next;
+        if (Rollback)
+        {
+            if (Entry->Existed)
+            {
+                if (!MakeSetupUndoFileWritable(Entry->Path) ||
+                    !CopyFileW(Entry->Backup, Entry->Path, FALSE))
+                {
+                    Success = FALSE;
+                    goto NextEntry; /* Preserve recovery backup. */
+                }
+            }
+            else if (!MakeSetupUndoFileWritable(Entry->Path) ||
+                     (!DeleteFileW(Entry->Path) &&
+                      GetLastError() != ERROR_FILE_NOT_FOUND &&
+                      GetLastError() != ERROR_PATH_NOT_FOUND))
+                Success = FALSE;
+        }
+        if (Entry->Existed &&
+            (!MakeSetupUndoFileWritable(Entry->Backup) || !DeleteFileW(Entry->Backup)))
+            Success = FALSE;
+NextEntry:
+        HeapFree(GetProcessHeap(), 0, Entry);
+        Entry = Next;
+    }
+    return Success;
+}
+
+static BOOL
+SnapshotSetupGroup(SETUP_FILE_UNDO **Head, PCWSTR Root,
+                   const PCWSTR *Names, SIZE_T Count)
+{
+    WCHAR Path[1024];
+    SIZE_T Index;
+    for (Index = 0; Index < Count; ++Index)
+    {
+        if (FAILED(StringCchPrintfW(Path, _countof(Path), L"%s\\%s", Root, Names[Index])) ||
+            !SnapshotSetupFile(Head, Path)) return FALSE;
+    }
+    return TRUE;
+}
+
 typedef struct _COPYCONTEXT
 {
     PSETUPDATA pSetupData;
     ULONG TotalOperations;
     ULONG CompletedOperations;
+    SETUP_FILE_UNDO **Undo;
 } COPYCONTEXT, *PCOPYCONTEXT;
+
+static BOOLEAN NTAPI
+UpgradeWimBackup(PCWSTR Path, PVOID Context)
+{
+    PCOPYCONTEXT CopyContext = Context;
+    return SnapshotSetupFile(CopyContext->Undo, Path);
+}
+
+static BOOLEAN NTAPI
+WimExtractionProgress(ULONG Percent, PVOID Context)
+{
+    WCHAR Text[16];
+    PCOPYCONTEXT CopyContext = Context;
+    if (WaitForSingleObject(CopyContext->pSetupData->hHaltInstallEvent, INFINITE) != WAIT_OBJECT_0 ||
+        CopyContext->pSetupData->bAbortInstall)
+        return FALSE;
+    StringCchPrintfW(Text, _countof(Text), L"%lu%%", Percent);
+    SetWindowTextW(UiContext.hWndItem, Text);
+    SendMessageW(UiContext.hWndProgress, PBM_SETPOS, Percent, 0);
+    return TRUE;
+}
+
+/* Reject aliases and ambiguous paths rather than bypass the WIM manifest. */
+static BOOL
+UpgradeQueuePathAllowed(PUSETUP_DATA Data, PCWSTR Path)
+{
+    PCWSTR Root = Data->DestinationRootPath.Buffer;
+    PCWSTR Directory = Data->InstallPath.Buffer;
+    SIZE_T Length;
+    if (!Path || !Root || !Directory) return FALSE;
+    if (!_wcsnicmp(Path, L"\\\\?\\GLOBALROOT", 14)) Path += 14;
+    Length = wcslen(Root);
+    while (Length && Root[Length-1] == L'\\') --Length;
+    if (_wcsnicmp(Path, Root, Length) || Path[Length] != L'\\') return FALSE;
+    Path += Length;
+    while (*Directory == L'\\') ++Directory;
+    if (wcschr(Path, L'/') || wcschr(Path, L':') || wcschr(Path, L'~') ||
+        wcsstr(Path, L"\\.") || wcsstr(Path, L".\\") ||
+        wcsstr(Path, L" \\") || wcsstr(Path, L"\\\\") ||
+        !*Path || Path[wcslen(Path)-1] == L'.' || Path[wcslen(Path)-1] == L' ')
+        return FALSE;
+    return !WimUpgradePreserve(Path, Directory);
+}
 
 static UINT
 CALLBACK
@@ -1775,8 +2000,8 @@ FileCopyCallback(PVOID Context,
     PFILEPATHS_W FilePathInfo;
     PCWSTR SrcFileName, DstFileName;
 
-    WaitForSingleObject(CopyContext->pSetupData->hHaltInstallEvent, INFINITE);
-    if (CopyContext->pSetupData->bAbortInstall)
+    if (WaitForSingleObject(CopyContext->pSetupData->hHaltInstallEvent, INFINITE) != WAIT_OBJECT_0 ||
+        CopyContext->pSetupData->bAbortInstall)
         return FILEOP_ABORT; // Stop committing files
 
     switch (Notification)
@@ -1785,6 +2010,8 @@ FileCopyCallback(PVOID Context,
         {
             CopyContext->TotalOperations = (ULONG)Param2;
             CopyContext->CompletedOperations = 0;
+            if (CopyContext->pSetupData->USetupData.UseInstallWim)
+                break; /* Keep completed WIM percentage during loose-file copy. */
 
             /* Set up the progress bar */
             SendMessageW(UiContext.hWndProgress,
@@ -1802,6 +2029,17 @@ FileCopyCallback(PVOID Context,
         case SPFILENOTIFY_STARTCOPY:
         {
             FilePathInfo = (PFILEPATHS_W)Param1;
+            if (CopyContext->pSetupData->RepairUpdateFlag &&
+                (!UpgradeQueuePathAllowed(&CopyContext->pSetupData->USetupData, FilePathInfo->Target) ||
+                 (Notification == SPFILENOTIFY_STARTRENAME &&
+                  !UpgradeQueuePathAllowed(&CopyContext->pSetupData->USetupData, FilePathInfo->Source))))
+                return FILEOP_SKIP;
+            if (!SnapshotSetupFile(CopyContext->Undo, FilePathInfo->Target) ||
+                (Notification == SPFILENOTIFY_STARTRENAME &&
+                 !SnapshotSetupFile(CopyContext->Undo, FilePathInfo->Source)))
+                return FILEOP_ABORT;
+            if (CopyContext->pSetupData->USetupData.UseInstallWim)
+                break;
 
             if (Notification == SPFILENOTIFY_STARTDELETE)
             {
@@ -1869,13 +2107,15 @@ FileCopyCallback(PVOID Context,
             break;
         }
 
+        case SPFILENOTIFY_DELETEERROR:
+        case SPFILENOTIFY_RENAMEERROR:
         case SPFILENOTIFY_COPYERROR:
         {
             FilePathInfo = (PFILEPATHS_W)Param1;
 
-            DPRINT1("An error happened while trying to copy file '%S' (error 0x%08lx), skipping it...\n",
+            DPRINT1("An error happened while processing file '%S' (error 0x%08lx), aborting installation...\n",
                     FilePathInfo->Target, FilePathInfo->Win32Error);
-            return FILEOP_SKIP;
+            return FILEOP_ABORT;
         }
 
         case SPFILENOTIFY_ENDDELETE:
@@ -1888,7 +2128,8 @@ FileCopyCallback(PVOID Context,
             if (CopyContext->TotalOperations >> 1 == CopyContext->CompletedOperations)
                 DPRINT1("CHECKPOINT:HALF_COPIED\n");
 
-            SendMessageW(UiContext.hWndProgress, PBM_STEPIT, 0, 0);
+            if (!CopyContext->pSetupData->USetupData.UseInstallWim)
+                SendMessageW(UiContext.hWndProgress, PBM_STEPIT, 0, 0);
             break;
         }
     }
@@ -1949,6 +2190,76 @@ PropSheet_SetCloseCancel(
 #define PM_INSTALL_START    (WM_APP + 1)
 #define PM_INSTALL_DONE     (WM_APP + 2)
 
+static NTSTATUS
+PrepareAutomaticGpt(IN PSETUPDATA Data)
+{
+    GUID DiskId, Ids[3];
+    PPARTLIST Fresh;
+    PPARTENTRY Esp, Msr, Install;
+    PDISKENTRY Disk = Data->AuthorizedRawDisk;
+    ULONG Source = ResolveSetupSourceDisk(Data);
+    NTSTATUS Status;
+    PLIST_ENTRY Link;
+
+    if (!Disk || !InstallPartition || InstallPartition->DiskEntry != Disk ||
+        Data->RepairUpdateFlag || Data->bUnattend ||
+        Data->USetupData.ArchType != ARCH_Efi || Source == MAXULONG ||
+        Source == Disk->DiskNumber || Disk->BytesPerSector != 512 ||
+        Disk->SectorCount.QuadPart < 262144)
+        return STATUS_ACCESS_DENIED;
+    /* Never discard other pending partition edits when replacing inventory. */
+    for (Link = Data->PartitionList->DiskListHead.Flink;
+         Link != &Data->PartitionList->DiskListHead; Link = Link->Flink)
+        if (CONTAINING_RECORD(Link, DISKENTRY, ListEntry)->Dirty)
+            return STATUS_INVALID_DEVICE_STATE;
+    if (!IsListEmpty(&Data->PartitionList->PendingUnmountVolumesList))
+        return STATUS_INVALID_DEVICE_STATE;
+
+    Status = GenerateGptInstallIds(&DiskId, Ids);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = InitializeSelectedGptDisk(Disk, Disk, TRUE, FALSE, TRUE, Source, &DiskId);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = WriteNewGptLayout(Disk, Disk, TRUE, FALSE, TRUE, Source, &DiskId, Ids);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = RediscoverGptInstallPartitions(&DiskId, Ids, &Fresh, &Esp, &Msr, &Install);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    Data->PreviousPartitionList = Data->PartitionList;
+    Data->PartitionList = Fresh;
+    Data->AuthorizedRawDisk = NULL;
+    InstallPartition = Install;
+    SystemPartition = Esp;
+    return FormatNewGptInstallVolumes(Fresh, Esp, Install, &DiskId, Ids,
+                                      TRUE, FALSE, TRUE, Source, FormatCallback);
+}
+
+enum
+{
+    InstallCancellable = 0,
+    InstallCancelPrompt,
+    InstallCancelled,
+    InstallFinalizing,
+    InstallCompleted
+};
+
+/* The prompt owns the gate until the user decides. No UI calls while waiting. */
+static BOOL
+EnterInstallFinalization(PSETUPDATA Data)
+{
+    LONG Phase;
+    for (;;)
+    {
+        Phase = InterlockedCompareExchange(&Data->InstallPhase,
+                                           InstallFinalizing, InstallCancellable);
+        if (Phase == InstallCancellable || Phase == InstallFinalizing)
+            return TRUE;
+        if (Phase != InstallCancelPrompt)
+            return FALSE;
+        if (WaitForSingleObject(Data->hHaltInstallEvent, INFINITE) != WAIT_OBJECT_0)
+            return FALSE;
+    }
+}
+
 static DWORD
 WINAPI
 PrepareAndDoCopyThread(
@@ -1964,6 +2275,14 @@ PrepareAndDoCopyThread(
     NTSTATUS Status;
     FSVOL_CONTEXT FsVolContext;
     COPYCONTEXT CopyContext;
+    SETUP_FILE_UNDO *Undo = NULL;
+    PVOID WimTransaction = NULL;
+    RC95_UPGRADE_CONTEXT Upgrade = {0};
+    DWORD UpgradeError;
+    BOOL PartitionOperationsStarted = FALSE;
+    BOOL AutomaticGpt = FALSE;
+    static const PCWSTR Hives[] = {L"system32\\config\\SYSTEM", L"system32\\config\\SOFTWARE", L"system32\\config\\SAM", L"system32\\config\\SECURITY", L"system32\\config\\DEFAULT", L"system32\\config\\SYSTEM.LOG", L"system32\\config\\SOFTWARE.LOG", L"system32\\config\\SAM.LOG", L"system32\\config\\SECURITY.LOG", L"system32\\config\\DEFAULT.LOG"};
+    static const PCWSTR BootFiles[] = {L"Boot\\BCD", L"Boot\\BCD.LOG", L"Boot\\BCD.LOG1", L"Boot\\BCD.LOG2", L"rc95ldr.sys", L"veneer.exe", L"winload.exe", L"freeldr.ini", L"EFI\\catv95\\Boot\\BCD", L"EFI\\catv95\\Boot\\BCD.LOG", L"EFI\\catv95\\Boot\\BCD.LOG1", L"EFI\\catv95\\Boot\\BCD.LOG2", L"EFI\\catv95\\Boot\\bootmgfw.efi", L"Boot\\BCD.BAK", L"Boot\\BCD.TMP", L"EFI\\catv95\\Boot\\BCD.BAK", L"EFI\\catv95\\Boot\\BCD.TMP", L"EFI\\Microsoft\\Boot\\BCD", L"EFI\\Microsoft\\Boot\\BCD.BAK", L"EFI\\Microsoft\\Boot\\BCD.TMP", L"EFI\\Boot\\BCD", L"EFI\\catv95\\Boot\\rc95ldr.efi", L"EFI\\rc95ldr\\rc95ldr.efi", L"EFI\\rc95ldr\\winload.efi", L"EFI\\rc95ldr\\veneer.efi", L"EFI\\rc95ldr\\mkbtrfs.efi", L"EFI\\Boot\\bootx64.efi", L"EFI\\Boot\\bootia32.efi"};
     WCHAR PathBuffer[RTL_NUMBER_OF_FIELD(PARTENTRY, DeviceName) + 1];
 
     /* Retrieve pointer to the global setup data */
@@ -1998,27 +2317,144 @@ PrepareAndDoCopyThread(
                       IDS_CONFIG_SYSTEM_PARTITION);
     SetDlgItemTextW(hwndDlg, IDC_ITEM, L"");
 
-    /* Find or set the active system partition before starting formatting */
-    Success = InitSystemPartition(pSetupData->PartitionList,
-                                  InstallPartition,
-                                  &SystemPartition,
-                                  FsVolCallback,
-                                  &FsVolContext);
-    // if (!Success)
-    //     return FsVolContext.NextPageOnAbort;
-    //
-    // FIXME?? If cannot use any system partition, install FreeLdr on floppy / removable media??
-    //
-    if (!Success)
+    /* Recover before any partition table writes or formatting. */
+    SetWindowResTextW(GetDlgItem(hwndDlg, IDC_ACTIVITY), pSetupData->hInstance, IDS_CHECK_RECOVERY);
+    Status = RecoverSetupBootJournals();
+    if (!NT_SUCCESS(Status))
     {
-        /* Display an error if an unexpected failure happened */
-        MessageBoxW(hWndParent, L"Failed to find or set the system partition!", NULL, MB_ICONERROR);
-
-        /* Re-enable the Close/Cancel buttons */
+        Success = FALSE;
+        DisplayError(hWndParent, IDS_CAPTION, IDS_ERROR_RECOVERY_PARTITIONS, Status);
         PropSheet_SetCloseCancel(hWndParent, TRUE);
         goto Quit;
     }
 
+    if (!ValidateLiveAnswerTarget(pSetupData, InstallPartition))
+    {
+        Success = FALSE;
+        DisplayMessage(hWndParent, MB_ICONERROR, NULL, L"Unattended disk identity changed before installation.");
+        PropSheet_SetCloseCancel(hWndParent, TRUE);
+        goto Quit;
+    }
+
+    if (pSetupData->RepairUpdateFlag)
+    {
+        UpgradeError = Rc95UpgradePrepare(pSetupData, InstallPartition, &Upgrade);
+        if (UpgradeError != ERROR_SUCCESS)
+        {
+            Success = FALSE;
+            if (UpgradeError == ERROR_NOT_SUPPORTED ||
+                UpgradeError == ERROR_BAD_FORMAT ||
+                UpgradeError == ERROR_BAD_EXE_FORMAT)
+            {
+                DisplayError(hWndParent, IDS_CAPTION, IDS_ERROR_CLEAN_INSTALL_REQUIRED);
+                /* Route completion directly to the Abort page, not the copy page. */
+                InterlockedOr8((PCHAR)&pSetupData->bStopInstall, SETUP_ABORT_INSTALL);
+            }
+            else
+            {
+                DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                               L"Upgrade validation failed (error %lu).", UpgradeError);
+            }
+            PropSheet_SetCloseCancel(hWndParent, TRUE);
+            goto Quit;
+        }
+    }
+
+    /* Recheck the destination and every pending disk mutation before writes. */
+    {
+        PLIST_ENTRY Link;
+        BOOLEAN Protected = !InstallPartition ||
+            IsProtectedSourceDisk(pSetupData, InstallPartition->DiskEntry);
+        for (Link = pSetupData->PartitionList->DiskListHead.Flink;
+             Link != &pSetupData->PartitionList->DiskListHead; Link = Link->Flink)
+        {
+            PDISKENTRY Disk = CONTAINING_RECORD(Link, DISKENTRY, ListEntry);
+            if (Disk->Dirty && (pSetupData->bUnattend || IsProtectedSourceDisk(pSetupData, Disk)))
+                Protected = TRUE;
+        }
+        if (Protected)
+        {
+            Success = FALSE;
+            DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                           L"The installation source disk is protected or its identity cannot be resolved.");
+            PropSheet_SetCloseCancel(hWndParent, TRUE);
+            goto Quit;
+        }
+    }
+
+    /* Validate the selected image before initializing or formatting any
+     * partition. Manual installs require the same preflight as XML installs. */
+    Status = QueryWimInstallImageAtSource(pSetupData->USetupData.SourceRootPath.Buffer,
+                                         pSetupData->USetupData.InstallationDirectory,
+                                         pSetupData->USetupData.Answer.Enabled ?
+                                             pSetupData->USetupData.Answer.ImageIndex : 1);
+    if (!NT_SUCCESS(Status))
+    {
+        Success = FALSE;
+        DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                       L"Installation WIM validation failed (0x%08lx).", Status);
+        PropSheet_SetCloseCancel(hWndParent, TRUE);
+        goto Quit;
+    }
+
+    if (pSetupData->AuthorizedRawDisk && !pSetupData->RepairUpdateFlag)
+    {
+        PartitionOperationsStarted = TRUE;
+        Status = PrepareAutomaticGpt(pSetupData);
+        if (!NT_SUCCESS(Status))
+        {
+            Success = FALSE;
+            DisplayError(hWndParent, IDS_CAPTION, IDS_GPT_PREPARE_FAILED, Status);
+            PropSheet_SetCloseCancel(hWndParent, TRUE);
+            goto Quit;
+        }
+        AutomaticGpt = TRUE;
+    }
+
+    /* Reject the source disk before selecting or changing an active flag. */
+    if (!InstallPartition || !InstallPartition->Volume ||
+        IsProtectedSourceDisk(pSetupData, InstallPartition->DiskEntry))
+    {
+        Success = FALSE;
+        DisplayError(hWndParent, IDS_CAPTION, IDS_ERROR_SYSTEM_PARTITION);
+        goto Quit;
+    }
+
+    /* Find or set the active system partition before starting formatting. */
+    PartitionOperationsStarted = TRUE;
+    if (pSetupData->USetupData.ArchType == ARCH_Efi)
+    {
+        static const GUID EspType = {0xc12a7328,0xf81f,0x11d2,{0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b}};
+        PLIST_ENTRY Head = &InstallPartition->DiskEntry->GptPartListHead, Link;
+        SystemPartition = NULL;
+        for (Link = Head->Flink; Link != Head; Link = Link->Flink)
+        {
+            PPARTENTRY Part = CONTAINING_RECORD(Link, PARTENTRY, ListEntry);
+            if (Part->IsGptPartition && Part->IsPartitioned && !Part->New && Part->Volume &&
+                RtlCompareMemory(&Part->GptPartitionType, &EspType, sizeof(GUID)) == sizeof(GUID))
+            {
+                if (SystemPartition) { SystemPartition = NULL; break; }
+                SystemPartition = Part;
+            }
+        }
+        Success = (SystemPartition && SystemPartition != InstallPartition &&
+                   SystemPartition->Volume->FormatState == Formatted &&
+                   (!_wcsicmp(SystemPartition->Volume->Info.FileSystem, L"FAT") ||
+                    !_wcsicmp(SystemPartition->Volume->Info.FileSystem, L"FAT32")));
+    }
+    else
+    {
+        Success = InitSystemPartitionOnInstallDisk(pSetupData->PartitionList,
+                                                  InstallPartition,
+                                                  &SystemPartition);
+    }
+
+    if (!Success)
+    {
+        DisplayError(hWndParent, IDS_CAPTION, IDS_ERROR_SYSTEM_PARTITION);
+        PropSheet_SetCloseCancel(hWndParent, TRUE);
+        goto Quit;
+    }
 
     /* Set status text */
     SetWindowResTextW(GetDlgItem(hwndDlg, IDC_ACTIVITY),
@@ -2026,8 +2462,37 @@ PrepareAndDoCopyThread(
                       IDS_PREPARE_PARTITIONS);
     SetDlgItemTextW(hwndDlg, IDC_ITEM, L"");
 
+    if (!SystemPartition || !SystemPartition->Volume ||
+        SystemPartition->DiskEntry != InstallPartition->DiskEntry ||
+        (SystemPartition != InstallPartition &&
+         (SystemPartition->New || SystemPartition->Volume->FormatState != Formatted)) ||
+        IsProtectedSourceDisk(pSetupData, SystemPartition->DiskEntry))
+    {
+        Success = FALSE;
+        DisplayError(hWndParent, IDS_CAPTION, IDS_ERROR_SYSTEM_PARTITION);
+        PropSheet_SetCloseCancel(hWndParent, TRUE);
+        goto Quit;
+    }
+
+    if (pSetupData->bUnattend)
+    {
+        PLIST_ENTRY Link;
+        for (Link = pSetupData->PartitionList->DiskListHead.Flink;
+             Link != &pSetupData->PartitionList->DiskListHead; Link = Link->Flink)
+        {
+            PDISKENTRY Disk = CONTAINING_RECORD(Link, DISKENTRY, ListEntry);
+            if (Disk->Dirty && Disk != InstallPartition->DiskEntry)
+            {
+                Success = FALSE;
+                DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                               L"Unattended Setup cannot alter another disk's active partition.");
+                goto Quit;
+            }
+        }
+    }
+
     /* Apply all pending operations on partitions: formatting and checking */
-    Success = FsVolCommitOpsQueue(pSetupData->PartitionList,
+    Success = AutomaticGpt || FsVolCommitOpsQueue(pSetupData->PartitionList,
                                   SystemVolume,
                                   InstallVolume,
                                   FsVolCallback,
@@ -2060,6 +2525,31 @@ PrepareAndDoCopyThread(
     }
 
 
+    /* Old Setup builds left an unjournaled directory. Only ask about
+     * the selected target, and do not silently remove it in unattended mode. */
+    {
+        BOOLEAN LegacyStage = FALSE;
+        Status = CheckLegacySetupWimStage(pSetupData->USetupData.DestinationRootPath.Buffer,
+                                          FALSE, &LegacyStage);
+        if (NT_SUCCESS(Status) && LegacyStage)
+        {
+            if (pSetupData->bUnattend ||
+                DisplayMessage(hWndParent, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2,
+                               MAKEINTRESOURCEW(IDS_LEGACY_WIM_TITLE),
+                               MAKEINTRESOURCEW(IDS_LEGACY_WIM_PROMPT)) != IDYES)
+                Status = STATUS_CANCELLED;
+            else
+                Status = CheckLegacySetupWimStage(pSetupData->USetupData.DestinationRootPath.Buffer,
+                                                  TRUE, &LegacyStage);
+        }
+        if (!NT_SUCCESS(Status))
+        {
+            Success = FALSE;
+            DisplayError(hWndParent, IDS_CAPTION, IDS_ERROR_LEGACY_WIM_CLEANUP, Status);
+            goto Quit;
+        }
+    }
+
     /*
      * Preparation of the list of files to be copied
      */
@@ -2086,7 +2576,9 @@ PrepareAndDoCopyThread(
     {
         /* Display an error only if an unexpected failure happened, and not because the user cancelled the installation */
         if (!pSetupData->bAbortInstall)
-            MessageBoxW(hWndParent, L"Failed to prepare the list of files!", NULL, MB_ICONERROR);
+            DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                           L"Failed to prepare installation files (NTSTATUS 0x%08lx, Win32 error %lu).",
+                           pSetupData->USetupData.FileCopyStatus, pSetupData->USetupData.FileCopyWin32Error);
         goto Quit;
     }
 
@@ -2105,31 +2597,72 @@ PrepareAndDoCopyThread(
     CopyContext.pSetupData = pSetupData;
     CopyContext.TotalOperations = 0;
     CopyContext.CompletedOperations = 0;
+    CopyContext.Undo = &Undo;
+
+    /* WIM extraction polls the same pause/abort state as loose-file copy. */
+    if (pSetupData->USetupData.UseInstallWim)
+    {
+        PropSheet_SetCloseCancel(hWndParent, TRUE);
+        SendMessageW(hWndProgress, PBM_SETRANGE32, 0, 100);
+        WimExtractionProgress(0, &CopyContext);
+    }
 
     /* Do the file copying - The callback handles whether or not we should stop file copying */
-    Success = DoFileCopy(&pSetupData->USetupData, FileCopyCallback, &CopyContext);
+    pSetupData->USetupData.UpgradeWimBackup = pSetupData->RepairUpdateFlag ? UpgradeWimBackup : NULL;
+    Success = DoFileCopyTransactional(&pSetupData->USetupData, FileCopyCallback, &CopyContext,
+                           WimExtractionProgress, &WimTransaction);
+    if (pSetupData->USetupData.UseInstallWim)
+    {
+        SendMessageW(hWndProgress, PBM_SETMARQUEE, FALSE, 0);
+        SetWindowLongPtrW(hWndProgress, GWL_STYLE, dwStyle);
+        PropSheet_SetCloseCancel(hWndParent, TRUE);
+    }
     if (!Success)
     {
         /* Display an error only if an unexpected failure happened, and not because the user cancelled the installation */
         if (!pSetupData->bAbortInstall)
-            MessageBoxW(hWndParent, L"Failed to copy the files!", NULL, MB_ICONERROR);
+            DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                           L"Installation file deployment failed (NTSTATUS 0x%08lx, Win32 error %lu).",
+                           pSetupData->USetupData.FileCopyStatus, pSetupData->USetupData.FileCopyWin32Error);
         goto Quit;
     }
 
-    // /* Set status text */
-    // SetWindowResTextW(GetDlgItem(hwndDlg, IDC_ACTIVITY),
-    //                   pSetupData->hInstance,
-    //                   IDS_INSTALL_FINALIZE);
-    // SetDlgItemTextW(hwndDlg, IDC_ITEM, L"");
-
-    /* Create the $winnt$.inf file */
-    InstallSetupInfFile(&pSetupData->USetupData);
-
-
-    /* Disable the Close/Cancel buttons for the remaining non-cancellable operations */
-    // TODO: Consider, alternatively, to just show an info-box saying
-    // that the installation process cannot be canceled at this stage?
+    /* Linearization point: cancellation or finalization wins, never both. */
+    if (!EnterInstallFinalization(pSetupData))
+    {
+        Success = FALSE;
+        goto Quit;
+    }
     PropSheet_SetCloseCancel(hWndParent, FALSE);
+
+    if (pSetupData->RepairUpdateFlag)
+    {
+        UpgradeError = Rc95UpgradeMarkFilesDeployed(pSetupData, &Upgrade);
+        if (UpgradeError != ERROR_SUCCESS)
+        {
+            DPRINT1("Upgrade hardware payload verification failed: %lu\n", UpgradeError);
+            DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                           L"Upgrade HAL/kernel verification failed (error %lu).", UpgradeError);
+            Success = FALSE;
+            goto Quit;
+        }
+    }
+
+    /* Preserve deployment metadata and the validated XML with the transaction. */
+    if (!pSetupData->RepairUpdateFlag)
+    {
+        static const PCWSTR Metadata[] = {L"system32\\$winnt$.inf", L"system32\\unattend.xml"};
+        if (!SnapshotSetupGroup(&Undo, pSetupData->USetupData.DestinationPath.Buffer,
+                                Metadata, _countof(Metadata)) ||
+            !NT_SUCCESS(InstallSetupInfFile(&pSetupData->USetupData)))
+        {
+            Success = FALSE;
+            goto Quit;
+        }
+    }
+
+
+    /* Cancellation is already sealed before deployment metadata is changed. */
 
     /*
      * Create or update the registry hives
@@ -2151,14 +2684,29 @@ PrepareAndDoCopyThread(
     SendMessageW(hWndProgress,
                  PBM_SETPOS, 0, 0);
 
-    ErrorNumber = UpdateRegistry(&pSetupData->USetupData,
+    if (!SnapshotSetupGroup(&Undo, pSetupData->USetupData.DestinationPath.Buffer,
+                            Hives, _countof(Hives)))
+    {
+        Success = FALSE;
+        goto Quit;
+    }
+    if (pSetupData->RepairUpdateFlag)
+        ErrorNumber = Rc95UpgradeMigrateRegistry(pSetupData, &Upgrade,
+                                                InstallVolume->Info.DriveLetter,
+                                                RegistryStatus);
+    else
+        ErrorNumber = UpdateRegistry(&pSetupData->USetupData,
                                  pSetupData->RepairUpdateFlag,
                                  pSetupData->PartitionList,
                                  InstallVolume->Info.DriveLetter,
                                  pSetupData->SelectedLanguageId,
                                  RegistryStatus,
                                  NULL /* SubstSettings */);
-    DBG_UNREFERENCED_PARAMETER(ErrorNumber);
+    if (ErrorNumber != NOT_AN_ERROR)
+    {
+        Success = FALSE;
+        goto Quit;
+    }
     SendMessageW(UiContext.hWndProgress, PBM_SETPOS, 100, 0);
 
     /*
@@ -2172,87 +2720,67 @@ PrepareAndDoCopyThread(
     SetDlgItemTextW(hwndDlg, IDC_ITEM, L"");
 
     RtlFreeUnicodeString(&pSetupData->USetupData.SystemRootPath);
-    StringCchPrintfW(PathBuffer, _countof(PathBuffer),
-                     L"%s\\", SystemPartition->DeviceName);
-    RtlCreateUnicodeString(&pSetupData->USetupData.SystemRootPath, PathBuffer);
+    if (!SystemPartition || !SystemPartition->DeviceName[0] ||
+        FAILED(StringCchPrintfW(PathBuffer, _countof(PathBuffer),
+                                L"%s\\", SystemPartition->DeviceName)) ||
+        !RtlCreateUnicodeString(&pSetupData->USetupData.SystemRootPath, PathBuffer))
+    {
+        DPRINT1("Cannot construct system partition root path\n");
+        Success = FALSE;
+        goto Quit;
+    }
     DPRINT1("SystemRootPath: %wZ\n", &pSetupData->USetupData.SystemRootPath);
 
     switch (pSetupData->USetupData.BootLoaderLocation)
     {
-        /* Install on removable disk */
-        case 1:
+        case GUI_BOOT_SYSTEM:
+        case GUI_BOOT_MBRVBR:
+        case GUI_BOOT_VBRONLY:
         {
-            // TODO: So far SETUP only supports the 1st floppy.
-            // Use a simple UI like comdlg32's DlgDirList* to show
-            // a list of drives that the user could select.
-            static const UNICODE_STRING FloppyDrive = RTL_CONSTANT_STRING(L"\\Device\\Floppy0\\");
-            static const WCHAR DriveLetter = L'A';
-
-            INT nRet;
-        RetryCancel:
-            nRet = DisplayMessage(hWndParent,
-                                  MB_ICONINFORMATION | MB_OKCANCEL,
-                                  L"Bootloader installation",
-                                  L"Please insert a blank floppy disk in drive %c: .\n"
-                                  L"All data in the floppy disk will be erased!\n"
-                                  L"\nClick on OK to continue."
-                                  L"\nClick on CANCEL to skip bootloader installation.",
-                                  DriveLetter);
-            if (nRet != IDOK)
-                break; /* Skip installation */
-
-        Retry:
-            Status = InstallBootcodeToRemovable(pSetupData->USetupData.ArchType,
-                                                &FloppyDrive,
-                                                &pSetupData->USetupData.SourceRootPath,
-                                                &pSetupData->USetupData.DestinationArcPath);
-            if (Status == STATUS_SUCCESS)
-                break; /* Successful installation */
-
-            if (Status == STATUS_DEVICE_NOT_READY)
+            /* Re-resolve the source immediately before bootloader writes. */
+            if (!SystemPartition || !InstallPartition ||
+                !ValidateLiveAnswerTarget(pSetupData, InstallPartition) ||
+                SystemPartition->DiskEntry != InstallPartition->DiskEntry ||
+                IsProtectedSourceDisk(pSetupData, SystemPartition->DiskEntry) ||
+                IsProtectedSourceDisk(pSetupData, InstallPartition->DiskEntry))
             {
-                // ERROR_NO_FLOPPY
-                nRet = DisplayMessage(hWndParent,
-                                      MB_ICONWARNING | MB_RETRYCANCEL,
-                                      NULL, // Default to "Error"
-                                      L"No disk detected in drive %c: .",
-                                      DriveLetter);
-                if (nRet == IDRETRY)
-                    goto Retry;
+                Success = FALSE;
+                DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                               L"Bootloader installation blocked by source disk protection.");
+                goto Quit;
             }
-            else if ((Status == ERROR_WRITE_BOOT) ||
-                     (Status == ERROR_INSTALL_BOOTCODE))
+            if (!SnapshotSetupGroup(&Undo, pSetupData->USetupData.SystemRootPath.Buffer,
+                                    BootFiles, _countof(BootFiles)))
             {
-                /* Error when writing the boot code */
-                DisplayError(hWndParent,
-                             0, // Default to "Error"
-                             IDS_ERROR_INSTALL_BOOTCODE_REMOVABLE);
+                Success = FALSE;
+                goto Quit;
             }
-            else if (!NT_SUCCESS(Status))
+            /* Install the Republic of CATV 95 OS Loader and save boot entries. */
+            if (pSetupData->USetupData.ArchType == ARCH_Efi)
             {
-                /* Any other NTSTATUS failure code */
-                DPRINT1("InstallBootcodeToRemovable() failed: Status 0x%lx\n", Status);
-                DisplayError(hWndParent,
-                             0, // Default to "Error"
-                             IDS_ERROR_BOOTLDR_FAILED,
-                             Status);
+                static const PCWSTR EfiOsFiles[] = {L"system32\\winload.efi"};
+                if (!SnapshotSetupGroup(&Undo, pSetupData->USetupData.DestinationPath.Buffer,
+                                        EfiOsFiles, _countof(EfiOsFiles)))
+                { Success = FALSE; goto Quit; }
+                Status = InstallEfiBootEntries(&pSetupData->USetupData.SystemRootPath,
+                    &pSetupData->USetupData.DestinationRootPath,
+                    &pSetupData->USetupData.DestinationPath,
+                    &pSetupData->USetupData.SourceRootPath,
+                    InstallPartition->DiskEntry->DiskNumber, pSetupData->RepairUpdateFlag);
             }
-            goto RetryCancel;
-        }
-
-        /* Install on hard-disk */
-        case 2: // System partition / MBR and VBR (on BIOS-based PC)
-        case 3: // VBR only (on BIOS-based PC)
-        {
-            /* Copy FreeLoader to the disk and save the boot entries */
-            Status = InstallBootManagerAndBootEntries(
+            else
+            Status = InstallBootManagerAndBootEntriesEx(
                         pSetupData->USetupData.ArchType,
                         &pSetupData->USetupData.SystemRootPath,
                         &pSetupData->USetupData.SourceRootPath,
                         &pSetupData->USetupData.DestinationArcPath,
-                        (pSetupData->USetupData.BootLoaderLocation == 2)
+                        ((pSetupData->USetupData.BootLoaderLocation != GUI_BOOT_VBRONLY)
                            ? 1 /* Install MBR and VBR */
-                           : 0 /* Install VBR only */);
+                           : 0 /* Install VBR only */) |
+                        (pSetupData->RepairUpdateFlag ? BOOT_INSTALL_UPGRADE : 0),
+                        &pSetupData->USetupData.DestinationRootPath,
+                        &pSetupData->USetupData.DestinationPath,
+                        InstallPartition->DiskEntry->DiskNumber);
             if (Status == STATUS_SUCCESS)
                 break; /* Successful installation */
 
@@ -2291,13 +2819,66 @@ PrepareAndDoCopyThread(
             goto Quit;
         }
 
-        /* Skip installation */
-        case 0:
         default:
-            break;
+            Success = FALSE;
+            goto Quit;
+    }
+
+    /* Remember the actual computer/HAL and physical keyboard choices for
+     * future upgrades. Include this file in the deployment undo, too. */
+    {
+        static const PCWSTR HardwareFiles[] = {RC95_HARDWARE_RECORD};
+        if (!SnapshotSetupGroup(&Undo, pSetupData->USetupData.DestinationPath.Buffer,
+                                HardwareFiles, _countof(HardwareFiles)))
+        {
+            Success = FALSE;
+            goto Quit;
+        }
+        UpgradeError = Rc95SaveHardwareSelection(pSetupData);
+        if (UpgradeError != ERROR_SUCCESS)
+        {
+            DPRINT1("Saving setup hardware selections failed: %lu\n", UpgradeError);
+            DisplayMessage(hWndParent, MB_ICONERROR, NULL,
+                           L"Saving setup hardware selections failed (error %lu).", UpgradeError);
+            Success = FALSE;
+            goto Quit;
+        }
+    }
+
+    /* Handoff is committed last, after registry and boot installation. */
+    Status = SetOfflineSetupProgress(&pSetupData->USetupData.DestinationPath,
+                                     !!pSetupData->RepairUpdateFlag);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("SetOfflineSetupProgress failed: 0x%08lx\n", Status);
+        Success = FALSE;
     }
 
 Quit:
+    /* Also seal failure cleanup; an outstanding confirmation must resolve first. */
+    if (!EnterInstallFinalization(pSetupData))
+        Success = FALSE;
+    PropSheet_SetCloseCancel(hWndParent, FALSE);
+    /* Keep the original rollback decision for both independent cleanup paths. */
+    {
+        BOOLEAN Rollback = !Success;
+        if (!FinishSetupFiles(Undo, Rollback))
+        {
+            DisplayError(hWndParent, IDS_CAPTION, IDS_ERROR_RECOVERY_CLEANUP);
+            Success = FALSE;
+        }
+        Status = FinishSetupWimTransaction(WimTransaction, Rollback);
+        if (!NT_SUCCESS(Status))
+        {
+            DPRINT1("WIM transaction finalization failed: 0x%08lx\n", Status);
+            DisplayError(hWndParent, IDS_CAPTION, IDS_ERROR_RECOVERY_CLEANUP);
+            Success = FALSE;
+        }
+    }
+    if (!Success && PartitionOperationsStarted)
+        DisplayError(hWndParent, IDS_CAPTION, IDS_WARN_IRREVERSIBLE_PARTITIONS);
+    if (pSetupData->RepairUpdateFlag)
+        Rc95UpgradeFinish(&Upgrade, Success);
     /* Signal the wizard page that we have succeeded or failed */
     PostMessage(hwndDlg, PM_INSTALL_DONE, Success, 0); // Status
     return Success;
@@ -2429,6 +3010,15 @@ ProcessDlgProc(
                         DBG_UNREFERENCED_PARAMETER(dwExitCode);
                     }
 #endif
+                    /* Never release worker-owned state unless termination is confirmed. */
+                    if (dwStatus != WAIT_OBJECT_0)
+                    {
+                        InterlockedAnd8((PCHAR)&pSetupData->bStopInstall,
+                                        (CHAR)~SETUP_PAGE_SWITCHING);
+                        SetWindowLongPtrW(hwndDlg, DWLP_MSGRESULT, TRUE);
+                        return TRUE;
+                    }
+
                     /* Cleanup; we can now change the page */
                     CloseHandle(pSetupData->hInstallThread);
                     pSetupData->hInstallThread = NULL;
@@ -2439,46 +3029,47 @@ ProcessDlgProc(
 
                 case PSN_QUERYCANCEL:
                 {
-                    INT nRet;
+                    LONG Phase;
 
-                    if (pSetupData->bStopInstall)
+                    /* Reset before publishing the prompt so the worker can wait. */
+                    if (pSetupData->hHaltInstallEvent &&
+                        InterlockedCompareExchange(&pSetupData->InstallPhase,
+                                                   InstallCancellable,
+                                                   InstallCancellable) == InstallCancellable &&
+                        ResetEvent(pSetupData->hHaltInstallEvent))
                     {
-                        /* The installation is terminating (either successfully,
-                         * or cancelled by the user or due to an error), ignore all
-                         * new requests since this is now too late to change bets. */
-                        nRet = IDYES;
-                    }
-                    else
-                    {
-                        /* Halt the on-going file copy */
-                        ResetEvent(pSetupData->hHaltInstallEvent);
-
-                        nRet = DisplayMessage(GetParent(hwndDlg),
-                                              MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2,
-                                              MAKEINTRESOURCEW(IDS_ABORTSETUP2),
-                                              MAKEINTRESOURCEW(IDS_ABORTSETUP));
-                        if (nRet == IDYES)
+                        Phase = InterlockedCompareExchange(&pSetupData->InstallPhase,
+                                                           InstallCancelPrompt,
+                                                           InstallCancellable);
+                        if (Phase == InstallCancellable)
                         {
-                            /* Signal the file copy thread to stop */
-                            InterlockedOr8((PCHAR)&pSetupData->bStopInstall, SETUP_ABORT_INSTALL);
+                            INT Answer = DisplayMessage(GetParent(hwndDlg),
+                                                        MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2,
+                                                        MAKEINTRESOURCEW(IDS_ABORTSETUP2),
+                                                        MAKEINTRESOURCEW(IDS_ABORTSETUP));
+                            if (Answer == IDYES)
+                            {
+                                InterlockedOr8((PCHAR)&pSetupData->bStopInstall,
+                                               SETUP_ABORT_INSTALL);
+                                InterlockedExchange(&pSetupData->InstallPhase, InstallCancelled);
+                            }
+                            else
+                            {
+                                InterlockedExchange(&pSetupData->InstallPhase, InstallCancellable);
+                            }
                         }
-                        /* else, we don't stop installation, resume file copy */
                         SetEvent(pSetupData->hHaltInstallEvent);
                     }
-
-                    /* If we are not already in the process of cancelling
-                     * the installation or switching to a page, do it now. */
-                    if ((nRet == IDYES) && !pSetupData->bPageSwitching &&
-                        !InterlockedFlagsTestAndSet8(&pSetupData->bStopInstall,
-                                                     SETUP_IS_CANCELLING))
+                    else if (InterlockedCompareExchange(&pSetupData->InstallPhase,
+                                                        InstallCompleted,
+                                                        InstallCompleted) == InstallCompleted &&
+                             pSetupData->bAbortInstall &&
+                             !pSetupData->bPageSwitching &&
+                             !InterlockedFlagsTestAndSet8(&pSetupData->bStopInstall,
+                                                          SETUP_IS_CANCELLING))
                     {
-                        /* Go to the Abort page */
-#ifdef TERMINATE_USE_PRESSBUTTON
-                        PropSheet_SetCloseCancel(GetParent(hwndDlg), FALSE);
-                        PropSheet_SetCurSelByID(GetParent(hwndDlg), IDD_ABORTPAGE);
-#else
+                        /* Only a completed worker may be dismissed after failure. */
                         PostMessageW(hwndDlg, PM_INSTALL_DONE, FALSE, 0);
-#endif
                     }
 
                     /* Do not close the wizard too soon */
@@ -2513,7 +3104,10 @@ ProcessDlgProc(
         {
             HWND hWndParent = GetParent(hwndDlg);
 
-            ASSERT(pSetupData->hInstallThread == NULL);
+            /* Repeated page activation can queue multiple start messages. */
+            if (pSetupData->hInstallThread || pSetupData->hHaltInstallEvent ||
+                pSetupData->bStopInstall)
+                break;
 
             /* Force repainting first to make sure the wizard is visible */
             InvalidateRect(hWndParent, NULL, FALSE);
@@ -2529,6 +3123,7 @@ ProcessDlgProc(
             }
             /* Start the installation thread */
             pSetupData->bStopInstall = FALSE;
+            InterlockedExchange(&pSetupData->InstallPhase, InstallCancellable);
             pSetupData->hInstallThread = CreateThread(NULL, 0,
                                                       PrepareAndDoCopyThread,
                                                       (PVOID)hwndDlg,
@@ -2558,12 +3153,14 @@ ProcessDlgProc(
             BOOL Success = !!wParam;
             BOOL AutoSwitchPage = TRUE;
 
+            InterlockedExchange(&pSetupData->InstallPhase, InstallCompleted);
+
             /* If an unexpected error happened, stay on the copy page to allow
              * the user to view the current state, and keep the Close/Cancel
              * buttons to allow going to the Abort page.
              * Otherwise, we have been manually cancelled by the user and we
              * will directly switch to the Abort page. */
-            if (!Success && !pSetupData->bStopInstall)
+            if (!Success && !pSetupData->bStopInstall && !pSetupData->bUnattend)
             {
                 PropSheet_SetCloseCancel(hWndParent, TRUE);
                 AutoSwitchPage = FALSE;
@@ -2725,8 +3322,8 @@ FinishDlgProc(
              * other user-interactive windows opened, we pause in WM_ACTIVATE
              * the inevitable reboot countdown when the wizard is deactivated,
              * and restart it when the wizard is reactivated. */
-            pSetupData->bMustReboot = SetupData.bUnattend;
-            pSetupData->bMustReboot |= !IsShellActive();
+            pSetupData->bMustReboot = !pSetupData->bAbortInstall &&
+                                     (pSetupData->bUnattend || !IsShellActive());
 
             /* If we must reboot, display the countdown gauge. In any
              * case, let the user restart now or postpone it to later. */
@@ -2826,7 +3423,7 @@ FinishDlgProc(
                                       IDS_RESTARTBTN);
 
                     /* Skip the Finish page in unattended setup */
-                    if (pSetupData->bUnattend /*&& !pSetupData->bStopInstall*/)
+                    if (pSetupData->bUnattend && !pSetupData->bAbortInstall)
                     {
                         // FIXME: The macro should use PostMessageW, but our
                         // prsht.h is wrong and uses SendMessageW instead...
@@ -2919,11 +3516,43 @@ FinishDlgProc(
 BOOL LoadSetupData(
     IN OUT PSETUPDATA pSetupData)
 {
+    NTSTATUS RecoveryStatus;
+
+    /* Recover before exposing the partition inventory to the wizard. */
+    RecoveryStatus = RecoverSetupBootJournals();
+    if (!NT_SUCCESS(RecoveryStatus))
+    {
+        DisplayError(NULL, IDS_CAPTION, IDS_ERROR_RECOVERY_STARTUP, RecoveryStatus);
+        return FALSE;
+    }
+
     pSetupData->PartitionList = CreatePartitionList();
     if (!pSetupData->PartitionList)
     {
         DPRINT1("Could not enumerate available disks; failing installation\n");
         return FALSE;
+    }
+
+    if (pSetupData->bUnattend)
+    {
+        PPARTENTRY Target = ResolveAnswerTarget(pSetupData->PartitionList, &pSetupData->USetupData.Answer);
+        if (!ValidateLiveAnswerTarget(pSetupData, Target) ||
+            !IsValidLocale(pSetupData->USetupData.Answer.LocaleID, LCID_SUPPORTED) ||
+            (pSetupData->USetupData.ArchType == ARCH_Efi) != Target->IsGptPartition)
+        {
+            MessageBoxW(NULL, L"Unattended disk, partition identity or locale is invalid or incompatible.",
+                        NULL, MB_ICONERROR);
+            return FALSE;
+        }
+        RecoveryStatus = QueryWimInstallImageAtSource(pSetupData->USetupData.SourceRootPath.Buffer,
+                            pSetupData->USetupData.InstallationDirectory,
+                            pSetupData->USetupData.Answer.ImageIndex);
+        if (!NT_SUCCESS(RecoveryStatus))
+        {
+            MessageBoxW(NULL, L"The requested installation WIM image or system directory is invalid.",
+                        NULL, MB_ICONERROR);
+            return FALSE;
+        }
     }
 
     pSetupData->NtOsInstallsList = CreateNTOSInstallationsList(pSetupData->PartitionList);
@@ -2970,6 +3599,10 @@ BOOL LoadSetupData(
         /* If the call fails, keep the default already stored in the buffer */
         GetKeyboardLayoutNameW(pSetupData->DefaultKBLayout);
     }
+
+    if (pSetupData->bUnattend && (!pSetupData->USetupData.LanguageList ||
+        !pSetupData->USetupData.LayoutList))
+        return FALSE;
 
     /* Change the default entries in the language and keyboard layout lists */
     {
@@ -3337,10 +3970,17 @@ HotkeyThread(LPVOID Parameter)
     DPRINT("HotkeyThread start\n");
 
     hotkey = GlobalAddAtomW(L"Setup Shift+F10 Hotkey");
+    if (!hotkey)
+        return GetLastError();
     if (!RegisterHotKey(NULL, hotkey, MOD_SHIFT, VK_F10))
-        DPRINT1("RegisterHotKey failed with %lu\n", GetLastError());
+    {
+        DWORD Error = GetLastError();
+        DPRINT1("RegisterHotKey failed with %lu\n", Error);
+        GlobalDeleteAtom(hotkey);
+        return Error;
+    }
 
-    while (GetMessageW(&msg, NULL, 0, 0))
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
     {
         if (msg.hwnd == NULL && msg.message == WM_HOTKEY && msg.wParam == hotkey)
         {
@@ -3793,7 +4433,7 @@ _tWinMain(HINSTANCE hInst,
         if (Error == ERROR_NO_SOURCE_DRIVE)
             MessageBoxW(NULL, L"GetSourcePaths failed!", NULL, MB_ICONERROR);
         else if (Error == ERROR_LOAD_TXTSETUPSIF)
-            DisplayError(NULL, IDS_CAPTION, IDS_NO_TXTSETUP_SIF);
+            MessageBoxW(NULL, L"Cannot load internal setupdata.inf.", NULL, MB_ICONERROR);
         else // FIXME!!
             MessageBoxW(NULL, L"Unknown error!", NULL, MB_ICONERROR);
 
@@ -3802,13 +4442,69 @@ _tWinMain(HINSTANCE hInst,
 
     /* Retrieve any supplemental options from the unattend file */
     SetupData.bUnattend = CheckUnattendedSetup(&SetupData.USetupData);
+    if (!NT_SUCCESS(SetupData.USetupData.AnswerStatus))
+    {
+        MessageBoxW(NULL, L"Invalid or unreadable sources\\unattend.xml. Setup will stop.",
+                    NULL, MB_ICONERROR);
+        goto Quit;
+    }
+
+    /* Use the actual boot firmware, not the target partition style, to pick
+     * the RC95LDR installation path. Older systems may lack GetFirmwareType. */
+    {
+        typedef BOOL (WINAPI *PGET_FIRMWARE_TYPE)(DWORD *);
+        PGET_FIRMWARE_TYPE QueryFirmware = (PGET_FIRMWARE_TYPE)
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetFirmwareType");
+        DWORD Firmware = 0;
+        if (QueryFirmware && QueryFirmware(&Firmware))
+        {
+            if (Firmware == 2) SetupData.USetupData.ArchType = ARCH_Efi;
+            else if (Firmware == 1) SetupData.USetupData.ArchType = ARCH_PcAT;
+        }
+        /* GetFirmwareType is unavailable on older API versions; the documented
+         * firmware-variable probe distinguishes legacy BIOS from EFI. */
+        if (Firmware != 1 && Firmware != 2)
+        {
+            typedef DWORD (WINAPI *PGET_FIRMWARE_VARIABLE)(LPCWSTR, LPCWSTR, PVOID, DWORD);
+            PGET_FIRMWARE_VARIABLE Probe = (PGET_FIRMWARE_VARIABLE)
+                GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetFirmwareEnvironmentVariableW");
+            BYTE Dummy;
+            if (Probe)
+            {
+                SetLastError(ERROR_SUCCESS);
+                if (!Probe(L"", L"{00000000-0000-0000-0000-000000000000}", &Dummy, sizeof(Dummy)))
+                {
+                    DWORD Err = GetLastError();
+                    if (Err == ERROR_INVALID_FUNCTION) Firmware = 1;
+                    else if (Err == ERROR_NOACCESS || Err == ERROR_ENVVAR_NOT_FOUND ||
+                             Err == ERROR_PRIVILEGE_NOT_HELD) Firmware = 2;
+                }
+            }
+            if (Firmware == 1) SetupData.USetupData.ArchType = ARCH_PcAT;
+            else if (Firmware == 2) SetupData.USetupData.ArchType = ARCH_Efi;
+        }
+        if (SetupData.bUnattend && Firmware != 1 && Firmware != 2)
+        {
+            MessageBoxW(NULL, L"Cannot verify boot firmware for unattended installation.", NULL, MB_ICONERROR);
+            goto Quit;
+        }
+    }
+
+    /* System partition is the GUI default, regardless of firmware. */
+    SetupData.USetupData.BootLoaderLocation = GUI_BOOT_SYSTEM;
 
     /* Load extra setup data (HW lists etc...) */
     if (!LoadSetupData(&SetupData))
         goto Quit;
 
     /* Start the hotkey thread */
-    CloseHandle(CreateThread(NULL, 0, HotkeyThread, NULL, 0, &dwHotkeyThreadId));
+    {
+        HANDLE hHotkeyThread = CreateThread(NULL, 0, HotkeyThread, NULL, 0, &dwHotkeyThreadId);
+        if (hHotkeyThread)
+            CloseHandle(hHotkeyThread);
+        else
+            DPRINT1("Cannot create hotkey thread: %lu\n", GetLastError());
+    }
 
     /* Whenever any of the common controls are used in your app,
      * you must call InitCommonControlsEx() to register the classes
@@ -3849,7 +4545,16 @@ _tWinMain(HINSTANCE hInst,
         psp.pfnDlgProc = WizardPages[i].pfnDlgProc;
         psp.pszHeaderTitle = WizardPages[i].pszHeaderTitle;
         psp.pszHeaderSubTitle = WizardPages[i].pszHeaderSubTitle;
-        ahpsp[nPages++] = CreatePropertySheetPage(&psp);
+        ahpsp[nPages] = CreatePropertySheetPage(&psp);
+        if (!ahpsp[nPages])
+        {
+            SetupData.bStopInstall = SETUP_ABORT_INSTALL;
+            DPRINT1("Cannot create Setup wizard page %u: %lu\n", i, GetLastError());
+            while (nPages)
+                DestroyPropertySheetPage(ahpsp[--nPages]);
+            goto WizardCleanup;
+        }
+        ++nPages;
     }
 
     /* Create the property sheet */
@@ -3866,8 +4571,13 @@ _tWinMain(HINSTANCE hInst,
     psh.pszbmHeader = MAKEINTRESOURCEW(IDB_HEADER);
 
     /* Display the wizard */
-    PropertySheetW(&psh);
+    if (PropertySheetW(&psh) == -1)
+    {
+        SetupData.bStopInstall = SETUP_ABORT_INSTALL;
+        DPRINT1("Cannot display Setup wizard: %lu\n", GetLastError());
+    }
 
+WizardCleanup:
     if (SetupData.hBoldFont)
         DeleteFont(SetupData.hBoldFont);
     if (SetupData.hTitleFont)
@@ -3882,6 +4592,13 @@ _tWinMain(HINSTANCE hInst,
         PostThreadMessageW(dwHotkeyThreadId, WM_QUIT, 0, 0);
 
 Quit:
+    if (SetupData.PreviousPartitionList && !SetupData.hInstallThread)
+    {
+        SetupData.CurrentInstallation = NULL;
+        SetupData.AuthorizedRawDisk = NULL;
+        DestroyPartitionList(SetupData.PreviousPartitionList);
+        SetupData.PreviousPartitionList = NULL;
+    }
     /* Setup has finished */
     FinishSetup(&SetupData.USetupData);
 
@@ -3889,7 +4606,8 @@ Quit:
     FreeNtToWin32PathMappingList(&SetupData.MappingList);
 
     /* Force reboot if there are no other user-interactive windows opened */
-    SetupData.bMustReboot |= !AreThereInteractiveWindows(NULL);
+    if (!SetupData.bAbortInstall)
+        SetupData.bMustReboot |= !AreThereInteractiveWindows(NULL);
 
     /* System rebooting will be done by Winlogon if necessary */
     if (SetupData.bMustReboot)
@@ -3906,3 +4624,4 @@ Quit:
 }
 
 /* EOF */
+

@@ -527,7 +527,11 @@ MiSessionInitializeWorkingSetList(VOID)
         MI_WRITE_VALID_PDE(PointerPde, TempPde);
 
         /* Add this into the list */
+#ifdef _X86PAE_
+        Index = MiAddressToPde(WorkingSetList) - MiAddressToPde(MmSessionBase);
+#else
         Index = ((ULONG_PTR)WorkingSetList - (ULONG_PTR)MmSessionBase) >> 22;
+#endif
 #ifndef _M_AMD64
         MmSessionSpace->PageTables[Index] = TempPde;
 #endif

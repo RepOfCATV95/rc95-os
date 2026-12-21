@@ -35,23 +35,6 @@ static void WimWriterPut64(uint8_t *P,uint64_t V)
     WimWriterPut32(P+4,(uint32_t)(V>>32));
 }
 
-static uint32_t WimWriterCrc32(const uint8_t *D,size_t N)
-{
-    uint32_t C = 0xFFFFFFFFu;
-    size_t I;
-    unsigned B;
-
-    for (I=0;I<N;I++)
-    {
-        C ^= D[I];
-        for (B=0;B<8;B++)
-        {
-            C = (C>>1)^(0xEDB88320u&(0u-(C&1u)));
-        }
-    }
-    return ~C;
-}
-
 static int WimWriterBufferAppend(WIM_WRITER_BUFFER *B,const void *P,size_t N)
 {
     size_t Need,Cap;
@@ -137,13 +120,13 @@ WimWriterEncodeXpress(const uint8_t *Data,size_t Size,uint32_t ChunkSize,
         WIM_CODEC_INSTANCE *Codec=NULL;
         WIM_CODEC_STATUS Cs;
         if(InSize>ChunkSize)InSize=ChunkSize;
-        Bound=WimCodecMaximumCompressedSize(WIM_CODEC_XPRESS,InSize,ChunkSize);
+        Bound=WimCodecMaximumCompressedSize(WIM_CODEC_XPRESS_HUFFMAN,InSize,ChunkSize);
         if(!Bound){free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);return WIM_WRITER_UNSUPPORTED;}
         Compressed=(uint8_t*)malloc(Bound);
         if(!Compressed){free(Encoded->Data);memset(Encoded,0,sizeof(*Encoded));free(Payload.Data);return WIM_WRITER_OUT_OF_MEMORY;}
         memset(&Opt,0,sizeof(Opt));Opt.StructureSize=sizeof(Opt);Opt.ChunkSize=ChunkSize;
         Opt.MaximumOutputSize=Bound;Opt.Allocator.Allocate=WimWriterAlloc;Opt.Allocator.Free=WimWriterFree;
-        Cs=WimCodecOpen(&Codec,WIM_CODEC_XPRESS,WIM_CODEC_ENCODE,&Opt);
+        Cs=WimCodecOpen(&Codec,WIM_CODEC_XPRESS_HUFFMAN,WIM_CODEC_ENCODE,&Opt);
         if(Cs==WIM_CODEC_STATUS_OK)
         {
             Cs=WimCodecProcess(Codec,Data+Offset,InSize,&UsedIn,Compressed,Bound,&UsedOut,WIM_CODEC_PROCESS_FINAL);
@@ -211,7 +194,8 @@ WimWriterWriteResource(WIM_IO *Out,const void *Data,uint64_t Size,uint8_t Flags,
                        uint32_t ChunkSize,int Compress,WIM_RESOURCE_DESCRIPTOR *D)
 {
     uint64_t Pos;WIM_WRITER_STATUS S;WIM_WRITER_BUFFER Enc={0};int Any=0;
-    if(!D)return WIM_WRITER_INVALID_ARGUMENT;memset(D,0,sizeof(*D));
+    if(!D)return WIM_WRITER_INVALID_ARGUMENT;
+    memset(D,0,sizeof(*D));
     if(!Size)return WIM_WRITER_OK;
     if(!Data||Size>WIM_RESOURCE_SIZE_MASK||Size>(uint64_t)SIZE_MAX)return WIM_WRITER_INVALID_ARGUMENT;
     if(Compress&&Size>1){
@@ -286,16 +270,27 @@ WimWriterWrite(WIM_IO *Output,const WIM_WRITER_OPTIONS *Options)
     }
     Result=WimWriterWriteResource(Output,LookupBytes,LookupSize,0,ChunkSize,0,&LookupResource);if(Result!=WIM_WRITER_OK)goto Cleanup;
     Result=WimWriterWriteResource(Output,Options->XmlData,Options->XmlSize,0,ChunkSize,0,&XmlResource);if(Result!=WIM_WRITER_OK)goto Cleanup;
-    Result=WimWriterWriteResource(Output,Options->BootMetadata,Options->BootMetadataSize,0,ChunkSize,0,&BootResource);if(Result!=WIM_WRITER_OK)goto Cleanup;
+    memset(&BootResource,0,sizeof(BootResource));
+    if (Options->BootIndex) {
+        size_t Image = 0;
+        for (I=0; I<Options->BlobCount; ++I)
+            if ((Options->Blobs[I].Flags & WIM_RESOURCE_FLAG_METADATA) &&
+                ++Image == Options->BootIndex) {
+                BootResource = BlobResources[I];
+                break;
+            }
+    } else if (Options->BootMetadataSize) {
+        Result=WIM_WRITER_INVALID_ARGUMENT;goto Cleanup;
+    }
     Result=WimWriterWriteResource(Output,Options->IntegrityTable,Options->IntegrityTableSize,0,ChunkSize,0,&IntegrityResource);if(Result!=WIM_WRITER_OK)goto Cleanup;
     memcpy(Header,WIM_HEADER_SIGNATURE,8);WimWriterPut32(Header+8,WIM_WRITER_HEADER_SIZE);
     Version=Options->Version?Options->Version:WIM_WRITER_DEFAULT_VERSION;WimWriterPut32(Header+12,Version);
-    WimWriterPut32(Header+16,Options->Flags);WimWriterPut32(Header+20,Compress?ChunkSize:0);
+    WimWriterPut32(Header+16,Options->Flags|(Compress?WIM_HEADER_FLAG_COMPRESSION:0u));WimWriterPut32(Header+20,Compress?ChunkSize:0);
     if(Options->Guid)memcpy(Header+24,Options->Guid,16);
     WimWriterPut16(Header+40,1);WimWriterPut16(Header+42,1);WimWriterPut32(Header+44,Options->ImageCount);
     WimWriterEncodeResource(Header+48,&LookupResource);WimWriterEncodeResource(Header+72,&XmlResource);
     WimWriterEncodeResource(Header+96,&BootResource);WimWriterPut32(Header+120,Options->BootIndex);
-    WimWriterEncodeResource(Header+124,&IntegrityResource);WimWriterPut32(Header+204,WimWriterCrc32(Header,204));
+    WimWriterEncodeResource(Header+124,&IntegrityResource);/* Standard WIM reserved header bytes remain zero. */
     if(WimIoSeek(Output,0,WIM_IO_SEEK_BEGIN)!=WIM_IO_OK||
        WimIoWriteExact(Output,Header,sizeof(Header))!=WIM_IO_OK||WimIoFlush(Output)!=WIM_IO_OK){Result=WIM_WRITER_IO_ERROR;goto Cleanup;}
     Result=WIM_WRITER_OK;

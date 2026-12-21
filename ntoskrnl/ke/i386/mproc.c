@@ -18,6 +18,8 @@ typedef struct _APINFO
     DECLSPEC_ALIGN(PAGE_SIZE) KIDTENTRY Idt[256];
     DECLSPEC_ALIGN(PAGE_SIZE) KGDTENTRY Gdt[128];
     DECLSPEC_ALIGN(16) UINT8 NMIStackData[DOUBLE_FAULT_STACK_SIZE];
+    DECLSPEC_ALIGN(16) UINT8 DoubleFaultStackData[DOUBLE_FAULT_STACK_SIZE];
+
     KIPCR Pcr;
     ETHREAD Thread;
     KTSS Tss;
@@ -38,10 +40,14 @@ VOID
 NTAPI
 KeStartAllProcessors(VOID)
 {
-    PVOID KernelStack, DPCStack;
-    PAPINFO APInfo;
+    PVOID KernelStack = NULL, DPCStack = NULL;
+    PAPINFO APInfo = NULL;
     ULONG ProcessorCount;
     ULONG MaximumProcessors;
+    ULONG_PTR SavedKernelStack = KeLoaderBlock->KernelStack;
+    ULONG_PTR SavedThread = KeLoaderBlock->Thread;
+    ULONG_PTR SavedPrcb = KeLoaderBlock->Prcb;
+
 
     /* NOTE: NT6+ HAL exports HalEnumerateProcessors() and
      * HalQueryMaximumProcessorCount() that help determining
@@ -91,8 +97,44 @@ KeStartAllProcessors(VOID)
         KDESCRIPTOR bspGdt, bspIdt;
         __sgdt(&bspGdt.Limit);
         __sidt(&bspIdt.Limit);
+        if ((ULONG)bspGdt.Limit + 1 > sizeof(APInfo->Gdt) ||
+            (ULONG)bspGdt.Limit + 1 < KGDT_NMI_TSS + sizeof(KGDTENTRY) ||
+            (ULONG)bspIdt.Limit + 1 != sizeof(APInfo->Idt))
+            break;
+
         RtlCopyMemory(&APInfo->Gdt, (PVOID)bspGdt.Base, bspGdt.Limit + 1);
         RtlCopyMemory(&APInfo->Idt, (PVOID)bspIdt.Base, bspIdt.Limit + 1);
+
+        /* The AP needs its own initialized TSS and exception task state.
+           Copy the valid BSP templates before rebasing the descriptors. */
+        {
+            const USHORT Selectors[] = {KGDT_TSS, KGDT_DF_TSS, KGDT_NMI_TSS};
+            PKTSS Targets[] = {&APInfo->Tss, &APInfo->TssDoubleFault, &APInfo->TssNMI};
+            ULONG i;
+            for (i = 0; i < RTL_NUMBER_OF(Selectors); ++i)
+            {
+                PKGDTENTRY Entry = KiGetGdtEntry(&APInfo->Gdt, Selectors[i]);
+                ULONG_PTR Base = Entry->BaseLow |
+                    ((ULONG)Entry->HighWord.Bytes.BaseMid << 16) |
+                    ((ULONG)Entry->HighWord.Bytes.BaseHi << 24);
+                /* Only the normal TSS has a full I/O permission bitmap.
+                   KiDoubleFaultTSS and KiNMITSS stop at KTSS_IO_MAPS. */
+                SIZE_T Bytes = i ? KTSS_IO_MAPS : sizeof(KTSS);
+                RtlCopyMemory(Targets[i], (PVOID)Base, Bytes);
+                if (i)
+                {
+                    /* Offset just beyond the descriptor limit means no
+                       I/O permission bitmap is available to this task. */
+                    Entry->LimitLow = KTSS_IO_MAPS - 1;
+                    Entry->HighWord.Bits.LimitHi = 0;
+                    Targets[i]->IoMapBase = KTSS_IO_MAPS;
+                }
+                Targets[i]->CR3 = __readcr3();
+                Targets[i]->Backlink = 0;
+                Entry->HighWord.Bits.Type = I386_TSS;
+            }
+            APInfo->Tss.Esp0 = (ULONG_PTR)KernelStack;
+        }
 
         KiSetGdtDescriptorBase(KiGetGdtEntry(&APInfo->Gdt, KGDT_R0_PCR), (ULONG_PTR)&APInfo->Pcr);
         KiSetGdtDescriptorBase(KiGetGdtEntry(&APInfo->Gdt, KGDT_DF_TSS), (ULONG_PTR)&APInfo->TssDoubleFault);
@@ -102,11 +144,14 @@ KeStartAllProcessors(VOID)
         // Clear TSS Busy flag (aka set the type to "TSS (Available)")
         KiGetGdtEntry(&APInfo->Gdt, KGDT_TSS)->HighWord.Bits.Type = I386_TSS;
 
-        APInfo->TssDoubleFault.Esp0 = (ULONG_PTR)&APInfo->NMIStackData;
-        APInfo->TssDoubleFault.Esp = (ULONG_PTR)&APInfo->NMIStackData;
+        APInfo->TssDoubleFault.Esp0 = APInfo->TssDoubleFault.Esp =
+            (ULONG_PTR)APInfo->DoubleFaultStackData + sizeof(APInfo->DoubleFaultStackData);
+        APInfo->TssNMI.Esp0 = APInfo->TssNMI.Esp =
+            (ULONG_PTR)APInfo->NMIStackData + sizeof(APInfo->NMIStackData);
+        /* Task switches must load this CPU's PCR selector. */
+        APInfo->TssDoubleFault.Fs = KGDT_R0_PCR;
+        APInfo->TssNMI.Fs = KGDT_R0_PCR;
 
-        APInfo->TssNMI.Esp0 = (ULONG_PTR)&APInfo->NMIStackData;
-        APInfo->TssNMI.Esp = (ULONG_PTR)&APInfo->NMIStackData;
 
         // Fill the processor state
         PKPROCESSOR_STATE ProcessorState = &APInfo->Pcr.Prcb->ProcessorState;
@@ -140,8 +185,9 @@ KeStartAllProcessors(VOID)
 
         // Update the LOADER_PARAMETER_BLOCK structure for the new processor
         KeLoaderBlock->KernelStack = (ULONG_PTR)KernelStack;
-        KeLoaderBlock->Prcb = (ULONG_PTR)&APInfo->Pcr.Prcb;
-        KeLoaderBlock->Thread = (ULONG_PTR)&APInfo->Pcr.Prcb->IdleThread;
+        KeLoaderBlock->Prcb = (ULONG_PTR)APInfo->Pcr.Prcb;
+        KeLoaderBlock->Thread = (ULONG_PTR)&APInfo->Thread;
+
 
         // Start the CPU
         DPRINT("Attempting to Start a CPU with number: %lu\n", ProcessorCount);
@@ -151,13 +197,39 @@ KeStartAllProcessors(VOID)
         }
 
         // And wait for it to start
-        while (KeLoaderBlock->Prcb != 0)
         {
-            //TODO: Add a time out so we don't wait forever
+            ULONG Wait;
+            /* HAL has observed this processor. Once it is executing kernel
+               code it is unsafe to free its PCR or stack on timeout. */
+            for (Wait = 0; Wait < 100000; ++Wait)
+            {
+                KeMemoryBarrier();
+                if (!*(volatile ULONG_PTR *)&KeLoaderBlock->Prcb)
+                    break;
+                KeStallExecutionProcessor(100);
+            }
+            if (Wait == 100000)
+                KeBugCheckEx(HAL_INITIALIZATION_FAILED, ProcessorCount,
+                             (ULONG_PTR)APInfo->Pcr.Prcb,
+                             (ULONG_PTR)KernelStack, 0);
+            /* Pair with the AP's publication barrier before next startup. */
             KeMemoryBarrier();
-            YieldProcessor();
         }
+
+        /* The AP now owns these objects. Never free the last successful
+           processor's stack or PCR when the loop reaches its limit. */
+        APInfo = NULL;
+        KernelStack = NULL;
+        DPCStack = NULL;
+
     }
+
+    if (APInfo)
+        KiProcessorBlock[ProcessorCount] = NULL;
+    /* Restore the boot CPU's handoff; the APs own their private structures. */
+    KeLoaderBlock->KernelStack = SavedKernelStack;
+    KeLoaderBlock->Thread = SavedThread;
+    KeLoaderBlock->Prcb = SavedPrcb;
 
     // The last CPU didn't start - clean the data
     ProcessorCount--;

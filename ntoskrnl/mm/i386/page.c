@@ -21,7 +21,7 @@
 
 /* GLOBALS *****************************************************************/
 const
-ULONG_PTR
+MI_PTE_VALUE
 MmProtectToPteMask[32] =
 {
     //
@@ -293,7 +293,11 @@ MmDeleteVirtualMappingEx(
         PointerPte = MiAddressToPte(Address);
         OldPte.u.Long = InterlockedExchangePte(PointerPte, 0);
 
+#ifdef CONFIG_SMP
+        KeFlushEntireTb(TRUE, TRUE);
+#else
         KeInvalidateTlbEntry(Address);
+#endif
 
         if (OldPte.u.Long != 0)
         {
@@ -589,7 +593,7 @@ MmCreatePageFileMapping(PEPROCESS Process,
                         SWAPENTRY SwapEntry)
 {
     PMMPTE PointerPte;
-    ULONG_PTR Pte;
+    MI_PTE_VALUE Pte;
 
     /* This should not be called for kernel space anymore */
     ASSERT(Process != NULL);
@@ -636,7 +640,7 @@ MmCreateVirtualMappingUnsafeEx(
     ULONG ProtectionMask;
     PMMPTE PointerPte;
     MMPTE TempPte;
-    ULONG_PTR Pte;
+    MI_PTE_VALUE Pte;
 
     DPRINT("MmCreateVirtualMappingUnsafe(%p, %p, %lu, %x)\n",
            Process, Address, flProtect, Page);
@@ -690,7 +694,11 @@ MmCreateVirtualMappingUnsafeEx(
     /* There should not have been anything valid here */
     if (Pte != 0)
     {
+#ifdef _X86PAE_
+        DPRINT1("Bad PTE %I64x at %p for %p\n", (ULONGLONG)Pte, PointerPte, Address);
+#else
         DPRINT1("Bad PTE %lx at %p for %p\n", Pte, PointerPte, Address);
+#endif
         KeBugCheck(MEMORY_MANAGEMENT);
     }
 
@@ -811,7 +819,7 @@ MmGetPageProtect(PEPROCESS Process, PVOID Address)
             Protect = PAGE_READWRITE;
         else
             Protect = PAGE_READONLY;
-#if _MI_PAGING_LEVELS >= 3
+#if _MI_HAS_NO_EXECUTE || (_MI_PAGING_LEVELS >= 3)
         /* PAE & AMD64 long mode support NoExecute bit */
         if (!PointerPte->u.Flush.NoExecute)
             Protect <<= 4;
@@ -870,7 +878,13 @@ MmSetPageProtect(PEPROCESS Process, PVOID Address, ULONG flProtect)
     TempPte.u.Hard.Accessed = PointerPte->u.Hard.Accessed;
     TempPte.u.Hard.Dirty = PointerPte->u.Hard.Dirty;
 
+#ifdef _X86PAE_
+    OldPte = MiPaeUpdatePteBits(PointerPte,
+                                ~(ULONGLONG)(PTE_ACCESSED | PTE_DIRTY),
+                                TempPte.u.Long);
+#else
     OldPte.u.Long = InterlockedExchangePte(PointerPte, TempPte.u.Long);
+#endif
 
     // We should be able to bring a page back from PAGE_NOACCESS
     if (!OldPte.u.Hard.Valid && (FlagOn(OldPte.u.Long, 0x800) || (OldPte.u.Hard.PageFrameNumber == 0)))
@@ -880,7 +894,13 @@ MmSetPageProtect(PEPROCESS Process, PVOID Address, ULONG flProtect)
     }
 
     if (OldPte.u.Long != TempPte.u.Long)
+    {
+#ifdef CONFIG_SMP
+        KeFlushEntireTb(TRUE, TRUE);
+#else
         KeInvalidateTlbEntry(Address);
+#endif
+    }
 
     MiUnlockProcessWorkingSetUnsafe(Process, PsGetCurrentThread());
 }
@@ -911,10 +931,23 @@ MmSetDirtyBit(PEPROCESS Process, PVOID Address, BOOLEAN Bit)
         KeBugCheck(MEMORY_MANAGEMENT);
     }
 
-    PointerPte->u.Hard.Dirty = !!Bit;
+#ifdef _X86PAE_
+    MiPaeUpdatePteBits(PointerPte, PTE_DIRTY, Bit ? PTE_DIRTY : 0);
+#else
+    if (Bit)
+        InterlockedOr((volatile LONG *)&PointerPte->u.Long, PTE_DIRTY);
+    else
+        InterlockedAnd((volatile LONG *)&PointerPte->u.Long, ~PTE_DIRTY);
+#endif
 
     if (!Bit)
+    {
+#ifdef CONFIG_SMP
+        KeFlushEntireTb(TRUE, TRUE);
+#else
         KeInvalidateTlbEntry(Address);
+#endif
+    }
 
     MiUnlockProcessWorkingSetUnsafe(Process, PsGetCurrentThread());
 }

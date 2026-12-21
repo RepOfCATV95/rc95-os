@@ -433,54 +433,88 @@ IopGetBootPartitionTimeout(VOID)
 }
 
 CODE_SEG("INIT")
-static
-NTSTATUS
+static NTSTATUS
+IopMarkBootPartitionHandle(
+    _In_ HANDLE FileHandle)
+{
+    PFILE_OBJECT FileObject;
+    PDEVICE_OBJECT Device;
+    NTSTATUS Status;
+
+    Status = ObReferenceObjectByHandle(FileHandle, 0, IoFileObjectType,
+                                       KernelMode, (PVOID *)&FileObject, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    /* For a mounted filesystem file, identify the underlying boot disk.
+     * The file object holds the VPB reference until this handle is closed. */
+    Device = FileObject->Vpb && FileObject->Vpb->RealDevice ?
+             FileObject->Vpb->RealDevice : FileObject->DeviceObject;
+    Device->Flags |= DO_SYSTEM_BOOT_PARTITION;
+    ObReferenceObject(Device);
+    IopErrorLogObject = Device;
+    ObDereferenceObject(FileObject);
+    return STATUS_SUCCESS;
+}
+
+CODE_SEG("INIT")
+static NTSTATUS
 IopOpenBootPartition(
     _In_ PUNICODE_STRING DeviceName)
 {
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    IO_STATUS_BLOCK IoStatusBlock;
-    PFILE_OBJECT FileObject;
-    HANDLE FileHandle;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK IoStatus;
+    HANDLE Handle;
     NTSTATUS Status;
 
-    InitializeObjectAttributes(&ObjectAttributes,
-                               DeviceName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-    Status = ZwOpenFile(&FileHandle,
-                        FILE_READ_ATTRIBUTES,
-                        &ObjectAttributes,
-                        &IoStatusBlock,
-                        0,
-                        FILE_NON_DIRECTORY_FILE);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    InitializeObjectAttributes(&Attributes, DeviceName,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    Status = ZwOpenFile(&Handle, FILE_READ_ATTRIBUTES, &Attributes,
+                        &IoStatus, 0, FILE_NON_DIRECTORY_FILE);
+    if (!NT_SUCCESS(Status)) return Status;
 
-    /* Get the DO */
-    Status = ObReferenceObjectByHandle(FileHandle,
-                                       0,
-                                       IoFileObjectType,
-                                       KernelMode,
-                                       (PVOID *)&FileObject,
-                                       NULL);
-    if (!NT_SUCCESS(Status))
+    Status = IopMarkBootPartitionHandle(Handle);
+    ZwClose(Handle);
+    return Status;
+}
+
+/* Open the actual boot directory to force filesystem recognition/mount.
+ * Opening a bare disk can succeed without a usable filesystem. */
+CODE_SEG("INIT")
+static NTSTATUS
+IopOpenWimBootDirectory(PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    CHAR Buffer[512];
+    ANSI_STRING AnsiName;
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK IoStatus;
+    HANDLE Handle;
+    NTSTATUS Status;
+
+    if (!LoaderBlock->NtBootPathName || !LoaderBlock->NtBootPathName[0])
+        return STATUS_INVALID_PARAMETER;
+    Status = RtlStringCbPrintfA(Buffer, sizeof(Buffer), "\\ArcName\\%s%s",
+                                LoaderBlock->ArcBootDeviceName,
+                                LoaderBlock->NtBootPathName);
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlInitAnsiString(&AnsiName, Buffer);
+    Status = RtlAnsiStringToUnicodeString(&Name, &AnsiName, TRUE);
+    if (!NT_SUCCESS(Status)) return Status;
+    InitializeObjectAttributes(&Attributes, &Name,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    Status = ZwOpenFile(&Handle, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        &Attributes, &IoStatus,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (NT_SUCCESS(Status))
     {
-        NtClose(FileHandle);
-        return Status;
+        Status = IopMarkBootPartitionHandle(Handle);
+        ZwClose(Handle);
     }
-
-    /* Mark it as the boot partition */
-    FileObject->DeviceObject->Flags |= DO_SYSTEM_BOOT_PARTITION;
-
-    /* Save a copy of the DO for the I/O Error Logger */
-    ObReferenceObject(FileObject->DeviceObject);
-    IopErrorLogObject = FileObject->DeviceObject;
-
-    NtClose(FileHandle);
-    ObDereferenceObject(FileObject);
-    return STATUS_SUCCESS;
+    RtlFreeUnicodeString(&Name);
+    return Status;
 }
 
 CODE_SEG("INIT")
@@ -494,6 +528,11 @@ IopMarkBootPartition(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     LARGE_INTEGER Interval;
     NTSTATUS Status;
     LONG Timeout;
+    BOOLEAN WimBoot;
+
+    WimBoot = !_stricmp(LoaderBlock->ArcBootDeviceName, "ramdisk(0)") &&
+              LoaderBlock->LoadOptions &&
+              strstr(LoaderBlock->LoadOptions, "RC95WIMINDEX=") != NULL;
 
     /* Build the ARC device name */
     Status = RtlStringCbPrintfA(Buffer,
@@ -506,25 +545,29 @@ IopMarkBootPartition(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     Status = RtlAnsiStringToUnicodeString(&DeviceName, &DeviceString, TRUE);
     if (!NT_SUCCESS(Status)) return FALSE;
 
-    Timeout = IopGetBootPartitionTimeout();
+    Timeout = WimBoot ? 0 : IopGetBootPartitionTimeout();
     Interval.QuadPart = Int32x32To64(IOP_BOOT_PARTITION_POLL_INTERVAL, -10000);
     if (Timeout > 0)
         DPRINT1("Polling up to %ld ms for the boot device\n", Timeout);
 
     /* A boot disk behind a USB hub can still be enumerating, so name the disks
        that arrived since the last pass and try again until the timeout runs out */
-    Status = IopOpenBootPartition(&DeviceName);
-    while (!NT_SUCCESS(Status) && Timeout > 0)
+    Status = WimBoot ? IopOpenWimBootDirectory(LoaderBlock) :
+                       IopOpenBootPartition(&DeviceName);
+    /* A reserved memory-backed WIM is already present; waiting for disk PnP
+     * cannot repair a malformed image or an invalid image selection. */
+    while (!NT_SUCCESS(Status) && !WimBoot && Timeout > 0)
     {
         KeDelayExecutionThread(KernelMode, FALSE, &Interval);
         Timeout -= IOP_BOOT_PARTITION_POLL_INTERVAL;
 
-        IopCreateArcNames(LoaderBlock);
-        Status = IopOpenBootPartition(&DeviceName);
+        Status = IopCreateArcNames(LoaderBlock);
+        if (NT_SUCCESS(Status)) Status = IopOpenBootPartition(&DeviceName);
     }
 
     if (!NT_SUCCESS(Status))
     {
+        DPRINT1("Boot partition validation failed (WIM=%u): %lx\n", WimBoot, Status);
         KeBugCheckEx(INACCESSIBLE_BOOT_DEVICE,
                      (ULONG_PTR)&DeviceName,
                      Status,
@@ -646,7 +689,13 @@ IoInitSystem(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     if (!_strnicmp(LoaderBlock->ArcBootDeviceName, "ramdisk(0)", 10))
     {
         /* Initialize the ramdisk driver */
-        IopStartRamdisk(LoaderBlock);
+        Status = IopStartRamdisk(LoaderBlock);
+        if (!NT_SUCCESS(Status))
+        {
+            IopLoaderBlock = NULL;
+            DPRINT1("Boot ramdisk initialization failed: %lx\n", Status);
+            return FALSE;
+        }
     }
 
     /* No one should need loader block any longer */

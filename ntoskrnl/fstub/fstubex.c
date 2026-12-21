@@ -153,6 +153,8 @@ FstubWritePartitionTableEFI(IN PDISK_INFORMATION Disk,
                             IN PPARTITION_INFORMATION_EX PartitionEntries OPTIONAL
 );
 
+NTSTATUS FstubCaptureUndoSector(PDEVICE_OBJECT Device, ULONG Size, ULONGLONG Offset);
+
 NTSTATUS
 NTAPI
 FstubWriteSector(IN PDEVICE_OBJECT DeviceObject,
@@ -1759,6 +1761,9 @@ FstubWriteSector(IN PDEVICE_OBJECT DeviceObject,
     /* Compute starting offset */
     StartingOffset.QuadPart = StartingSector * SectorSize;
 
+    Status = FstubCaptureUndoSector(DeviceObject, SectorSize, StartingOffset.QuadPart);
+    if (!NT_SUCCESS(Status)) return Status;
+
     /* Initialize waiting event */
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
 
@@ -1790,14 +1795,134 @@ FstubWriteSector(IN PDEVICE_OBJECT DeviceObject,
     return Status;
 }
 
+
+/* Sector undo records are scoped to the synchronous metadata writer thread.
+ * Nested legacy writes join the outer transaction. */
+typedef struct _FSTUB_UNDO_SECTOR {
+    struct _FSTUB_UNDO_SECTOR *Next;
+    ULONG Size;
+    ULONGLONG Offset;
+    UCHAR Data[1];
+} FSTUB_UNDO_SECTOR;
+typedef struct _FSTUB_UNDO_CONTEXT {
+    struct _FSTUB_UNDO_CONTEXT *Next;
+    PETHREAD Thread;
+    PDEVICE_OBJECT Device;
+    FSTUB_UNDO_SECTOR *Head;
+    BOOLEAN Restoring;
+} FSTUB_UNDO_CONTEXT;
+static KSPIN_LOCK FstubUndoLock;
+static FSTUB_UNDO_CONTEXT *FstubUndoContexts;
+
+static FSTUB_UNDO_CONTEXT *
+FstubFindUndo(PDEVICE_OBJECT Device)
+{
+    KIRQL Irql;
+    FSTUB_UNDO_CONTEXT *Context;
+    KeAcquireSpinLock(&FstubUndoLock, &Irql);
+    for (Context = FstubUndoContexts; Context; Context = Context->Next)
+        if (Context->Thread == PsGetCurrentThread() && Context->Device == Device)
+            break;
+    KeReleaseSpinLock(&FstubUndoLock, Irql);
+    return Context;
+}
+
+PVOID
+FstubBeginSectorUndo(PDEVICE_OBJECT Device)
+{
+    KIRQL Irql;
+    FSTUB_UNDO_CONTEXT *Context;
+    if (FstubFindUndo(Device)) return NULL;
+    Context = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Context), 'uTsF');
+    if (!Context) return (PVOID)(ULONG_PTR)1;
+    RtlZeroMemory(Context, sizeof(*Context));
+    Context->Thread = PsGetCurrentThread();
+    Context->Device = Device;
+    KeAcquireSpinLock(&FstubUndoLock, &Irql);
+    Context->Next = FstubUndoContexts;
+    FstubUndoContexts = Context;
+    KeReleaseSpinLock(&FstubUndoLock, Irql);
+    return Context;
+}
+
+NTSTATUS
+FstubCaptureUndoSector(PDEVICE_OBJECT Device, ULONG Size, ULONGLONG Offset)
+{
+    FSTUB_UNDO_CONTEXT *Context = FstubFindUndo(Device);
+    FSTUB_UNDO_SECTOR *Entry;
+    NTSTATUS Status;
+    if (!Context || Context->Restoring) return STATUS_SUCCESS;
+    if (!Size || Offset % Size || Offset > MAXLONGLONG - Size ||
+        Size > MAXULONG - FIELD_OFFSET(FSTUB_UNDO_SECTOR, Data))
+        return STATUS_INVALID_PARAMETER;
+    for (Entry = Context->Head; Entry; Entry = Entry->Next)
+        if (Entry->Offset == Offset && Entry->Size == Size) return STATUS_SUCCESS;
+    Entry = ExAllocatePoolWithTag(NonPagedPool,
+                                  FIELD_OFFSET(FSTUB_UNDO_SECTOR, Data) + Size, 'uTsF');
+    if (!Entry) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = FstubReadSector(Device, Size, Offset / Size, Entry->Data);
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(Entry, 'uTsF');
+        return Status;
+    }
+    Entry->Size = Size;
+    Entry->Offset = Offset;
+    Entry->Next = Context->Head;
+    Context->Head = Entry;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+FstubEndSectorUndo(PVOID Cookie, NTSTATUS Status)
+{
+    FSTUB_UNDO_CONTEXT *Context = Cookie, **Link;
+    FSTUB_UNDO_SECTOR *Entry;
+    KIRQL Irql;
+    NTSTATUS RestoreStatus = STATUS_SUCCESS;
+    if (!Context) return Status;
+    if (Cookie == (PVOID)(ULONG_PTR)1) return STATUS_INSUFFICIENT_RESOURCES;
+    Context->Restoring = TRUE;
+    while ((Entry = Context->Head) != NULL)
+    {
+        Context->Head = Entry->Next;
+        if (!NT_SUCCESS(Status))
+        {
+            NTSTATUS Result = FstubWriteSector(Context->Device, Entry->Size,
+                                               Entry->Offset / Entry->Size, Entry->Data);
+            if (NT_SUCCESS(Result))
+            {
+                PVOID Verify = ExAllocatePoolWithTag(NonPagedPool, Entry->Size, 'uTsF');
+                if (!Verify) Result = STATUS_INSUFFICIENT_RESOURCES;
+                else
+                {
+                    Result = FstubReadSector(Context->Device, Entry->Size,
+                                             Entry->Offset / Entry->Size, Verify);
+                    if (NT_SUCCESS(Result) && !RtlEqualMemory(Verify, Entry->Data, Entry->Size))
+                        Result = STATUS_IO_DEVICE_ERROR;
+                    ExFreePoolWithTag(Verify, 'uTsF');
+                }
+            }
+            if (!NT_SUCCESS(Result)) RestoreStatus = Result;
+        }
+        ExFreePoolWithTag(Entry, 'uTsF');
+    }
+    KeAcquireSpinLock(&FstubUndoLock, &Irql);
+    for (Link = &FstubUndoContexts; *Link; Link = &(*Link)->Next)
+        if (*Link == Context) { *Link = Context->Next; break; }
+    KeReleaseSpinLock(&FstubUndoLock, Irql);
+    ExFreePoolWithTag(Context, 'uTsF');
+    return NT_SUCCESS(RestoreStatus) ? Status : RestoreStatus;
+}
+
 /* PUBLIC FUNCTIONS **********************************************************/
 
 /*
  * @implemented
  */
-NTSTATUS
+static NTSTATUS
 NTAPI
-IoCreateDisk(IN PDEVICE_OBJECT DeviceObject,
+IoCreateDiskInternal(IN PDEVICE_OBJECT DeviceObject,
              IN PCREATE_DISK Disk)
 {
     PARTITION_STYLE PartitionStyle;
@@ -2454,9 +2579,9 @@ IoVerifyPartitionTable(IN PDEVICE_OBJECT DeviceObject,
 /*
  * @implemented
  */
-NTSTATUS
+static NTSTATUS
 NTAPI
-IoWritePartitionTableEx(IN PDEVICE_OBJECT DeviceObject,
+IoWritePartitionTableExInternal(IN PDEVICE_OBJECT DeviceObject,
                         IN PDRIVE_LAYOUT_INFORMATION_EX DriveLayout)
 {
     NTSTATUS Status;
@@ -2557,3 +2682,23 @@ IoWritePartitionTableEx(IN PDEVICE_OBJECT DeviceObject,
 }
 
 /* EOF */
+
+NTSTATUS NTAPI
+IoCreateDisk(IN PDEVICE_OBJECT DeviceObject, IN PCREATE_DISK Disk)
+{
+    PVOID Cookie = FstubBeginSectorUndo(DeviceObject);
+    NTSTATUS Status;
+    if (Cookie == (PVOID)(ULONG_PTR)1) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = IoCreateDiskInternal(DeviceObject, Disk);
+    return FstubEndSectorUndo(Cookie, Status);
+}
+
+NTSTATUS NTAPI
+IoWritePartitionTableEx(IN PDEVICE_OBJECT DeviceObject, IN PDRIVE_LAYOUT_INFORMATION_EX DriveLayout)
+{
+    PVOID Cookie = FstubBeginSectorUndo(DeviceObject);
+    NTSTATUS Status;
+    if (Cookie == (PVOID)(ULONG_PTR)1) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = IoWritePartitionTableExInternal(DeviceObject, DriveLayout);
+    return FstubEndSectorUndo(Cookie, Status);
+}

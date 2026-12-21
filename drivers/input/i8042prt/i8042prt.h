@@ -73,6 +73,7 @@ typedef struct _I8042_MOUSE_EXTENSION *PI8042_MOUSE_EXTENSION;
 #define MOUSE_CONNECTED      0x20 /* Mouse received IOCTL_INTERNAL_MOUSE_CONNECT */
 #define MOUSE_STARTED        0x40 /* Mouse FDO received IRP_MN_START_DEVICE */
 #define MOUSE_INITIALIZED    0x80 /* Mouse interrupt is connected */
+#define CONTROLLER_DETECTED  0x100 /* Controller detection completed */
 
 typedef struct _PORT_DEVICE_EXTENSION
 {
@@ -80,6 +81,10 @@ typedef struct _PORT_DEVICE_EXTENSION
 	PUCHAR ControlPort; /* Usually 0x64 */
 	I8042_SETTINGS Settings;
 	ULONG Flags;
+	UCHAR ControllerMode; /* Cached command byte after detection */
+	/* Active children share the controller; never infer controller power from one FDO. */
+	volatile LONG ActivePowerPorts;
+	volatile LONG PendingPowerPorts;
 
 	PI8042_KEYBOARD_EXTENSION KeyboardExtension;
 	INTERRUPT_DATA KeyboardInterrupt;
@@ -144,6 +149,8 @@ typedef struct _I8042_KEYBOARD_EXTENSION
 	KEYBOARD_ATTRIBUTES KeyboardAttributes;
 
 	KEYBOARD_INDICATOR_PARAMETERS KeyboardIndicators;
+	KEYBOARD_TYPEMATIC_PARAMETERS KeyboardTypematic;
+	BOOLEAN KeyboardTypematicValid;
 
 	KEYBOARD_SCAN_STATE KeyboardScanState;
 	BOOLEAN KeyComplete;
@@ -180,6 +187,14 @@ typedef struct _I8042_MOUSE_EXTENSION
 	KDPC DpcMouse;
 
 	MOUSE_ATTRIBUTES MouseAttributes;
+	UCHAR SavedSampleRate;
+	UCHAR SavedResolution;
+	BOOLEAN SavedSampleRateValid;
+	BOOLEAN SavedResolutionValid;
+	BOOLEAN SavedReportingEnabled;
+	BOOLEAN SavedReportingValid;
+	UCHAR SavedReportingMode; /* 0xEA stream, 0xF0 remote */
+	BOOLEAN SavedReportingModeValid;
 
 	MOUSE_STATE MouseState;
 	BOOLEAN MouseComplete;
@@ -327,6 +342,10 @@ BOOLEAN
 i8042PacketIsr(
 	IN PPORT_DEVICE_EXTENSION DeviceExtension,
 	IN UCHAR Output);
+
+VOID
+i8042PacketDpc(
+	IN PPORT_DEVICE_EXTENSION DeviceExtension);
 
 NTSTATUS
 i8042StartPacket(

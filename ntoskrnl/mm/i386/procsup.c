@@ -20,6 +20,74 @@ MiArchCreateProcessAddressSpace(
     _In_ PEPROCESS Process,
     _In_ PULONG_PTR DirectoryTableBase)
 {
+#ifdef _X86PAE_
+    PFN_NUMBER Directories[PD_COUNT], Root = DirectoryTableBase[0] >> PAGE_SHIFT;
+    PMMPTE Mapping, Pd[PD_COUNT], Hyper;
+    PULONGLONG Pdpt;
+    MMPTE Entry = ValidKernelPteLocal;
+    KIRQL OldIrql;
+    ULONG i, j;
+
+    Mapping = MiReserveSystemPtes(PD_COUNT + 2, SystemPteSpace);
+    if (!Mapping) return FALSE;
+    OldIrql = MiAcquirePfnLock();
+    for (i = 0; i < PD_COUNT; ++i)
+    {
+        MI_SET_USAGE(MI_USAGE_PAGE_DIRECTORY);
+        Directories[i] = MiRemovePaePageBelow((PFN_NUMBER)-1);
+        if (!Directories[i])
+        {
+            while (i) MiInsertPageInFreeList(Directories[--i]);
+            MiReleasePfnLock(OldIrql);
+            MiReleaseSystemPtes(Mapping, PD_COUNT + 2, SystemPteSpace);
+            return FALSE;
+        }
+    }
+    MiReleasePfnLock(OldIrql);
+    for (i = 0; i < PD_COUNT; ++i)
+    {
+        Entry.u.Hard.PageFrameNumber = Directories[i];
+        MI_WRITE_VALID_PTE(Mapping + i, Entry);
+        Pd[i] = MiPteToAddress(Mapping + i);
+        RtlZeroMemory(Pd[i], PAGE_SIZE);
+    }
+    Entry.u.Hard.PageFrameNumber = Root;
+    MI_WRITE_VALID_PTE(Mapping + PD_COUNT, Entry);
+    Pdpt = MiPteToAddress(Mapping + PD_COUNT);
+    RtlZeroMemory(Pdpt, PAGE_SIZE);
+    Entry.u.Hard.PageFrameNumber = DirectoryTableBase[1] >> PAGE_SHIFT;
+    MI_WRITE_VALID_PTE(Mapping + PD_COUNT + 1, Entry);
+    Hyper = MiPteToAddress(Mapping + PD_COUNT + 1);
+    RtlZeroMemory(Hyper, PAGE_SIZE);
+
+    /* Copy system PDEs, then replace the private recursive and hyper aliases. */
+    for (i = MiGetPdeOffset(MmSystemRangeStart); i < PDE_PER_SYSTEM; ++i)
+        Pd[i / PDE_PER_PAGE][i % PDE_PER_PAGE] =
+            MiPaeReadPte(MmSystemPagePtes ? &MmSystemPagePtes[i] :
+                         &((PMMPDE)PDE_BASE)[i]);
+
+    for (i = 0; i < PD_COUNT; ++i)
+    {
+        Pdpt[i] = ((ULONGLONG)Directories[i] << PAGE_SHIFT) | 1;
+        Entry.u.Hard.PageFrameNumber = Directories[i];
+        Pd[3][i] = Entry;
+    }
+    Entry.u.Hard.PageFrameNumber = DirectoryTableBase[1] >> PAGE_SHIFT;
+    Pd[3][4] = Entry;
+    /* Do not inherit a second, process-private hyperspace PDE. */
+    Pd[3][5].u.Long = 0;
+    Entry.u.Hard.PageFrameNumber = Process->WorkingSetPage;
+    j = MiAddressToPteOffset(MmWorkingSetList);
+    Hyper[j] = Entry;
+    Entry.u.Hard.PageFrameNumber = Root;
+    Hyper[MiAddressToPteOffset(MI_PAE_PDPT_VA)] = Entry;
+    MiReleaseSystemPtes(Mapping, PD_COUNT + 2, SystemPteSpace);
+
+    OldIrql = MiAcquireExpansionLock();
+    InsertTailList(&MmProcessList, &Process->MmProcessLinks);
+    MiReleaseExpansionLock(OldIrql);
+    return TRUE;
+#else
     PFN_NUMBER PdeIndex = DirectoryTableBase[0] >> PAGE_SHIFT;
     PFN_NUMBER HyperIndex = DirectoryTableBase[1] >> PAGE_SHIFT;
     PMMPTE PointerPte;
@@ -95,4 +163,5 @@ MiArchCreateProcessAddressSpace(
     MiReleaseExpansionLock(OldIrql);
 
     return TRUE;
+#endif
 }

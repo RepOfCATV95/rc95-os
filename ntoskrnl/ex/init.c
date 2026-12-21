@@ -12,6 +12,7 @@
 #include <ntoskrnl.h>
 #include <reactos/buildno.h>
 #include "inbv/logo.h"
+#include "bgk/include/bgfx.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -70,6 +71,42 @@ CHAR NtBuildLab[] = KERNEL_VERSION_BUILD_STR "."
 
 /* Init flags and settings */
 ULONG ExpInitializationPhase;
+
+#ifdef _M_AMD64
+/* Keep the first concrete access violation from the initial user process.
+ * This is resident because exception dispatch can occur outside INIT code. */
+static PVOID volatile ExpInitialProcessId;
+static volatile LONG ExpInitialFaultState;
+static ULONG_PTR ExpInitialFaultIp, ExpInitialFaultAddress, ExpInitialFaultAccess;
+
+VOID
+NTAPI
+ExpRecordInitialUserFault(
+    _In_ PEXCEPTION_RECORD ExceptionRecord)
+{
+    PVOID ProcessId = InterlockedCompareExchangePointer(&ExpInitialProcessId,
+                                                        NULL, NULL);
+    if (!ProcessId || ProcessId != PsGetCurrentProcessId() ||
+        ExceptionRecord->ExceptionCode != STATUS_ACCESS_VIOLATION ||
+        ExceptionRecord->NumberParameters < 2)
+        return;
+
+    DPRINT1("INIT: SMSS access violation IP=%p VA=%p operation=%Ix\n",
+            ExceptionRecord->ExceptionAddress,
+            (PVOID)ExceptionRecord->ExceptionInformation[1],
+            ExceptionRecord->ExceptionInformation[0]);
+
+    if (InterlockedCompareExchange(&ExpInitialFaultState, 1, 0) != 0)
+        return;
+
+    ExpInitialFaultIp = (ULONG_PTR)ExceptionRecord->ExceptionAddress;
+    ExpInitialFaultAddress = ExceptionRecord->ExceptionInformation[1];
+    ExpInitialFaultAccess = ExceptionRecord->ExceptionInformation[0];
+    /* Publish only after all fields have been captured. */
+    InterlockedExchange(&ExpInitialFaultState, 2);
+}
+#endif
+
 BOOLEAN ExpInTextModeSetup;
 BOOLEAN IoRemoteBootClient;
 ULONG InitSafeBootMode;
@@ -172,11 +209,18 @@ ExpCreateSystemRootLink(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                                SePublicDefaultUnrestrictedSd);
 
     /* Build the ARC name */
-    sprintf(Buffer,
-            "\\ArcName\\%s%s",
-            LoaderBlock->ArcBootDeviceName,
-            LoaderBlock->NtBootPathName);
-    Buffer[strlen(Buffer) - 1] = ANSI_NULL;
+    Status = RtlStringCbPrintfA(Buffer, sizeof(Buffer), "\\ArcName\\%s%s",
+                                LoaderBlock->ArcBootDeviceName,
+                                LoaderBlock->NtBootPathName);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeUnicodeString(&LinkName);
+        return Status;
+    }
+
+    /* RC95LDR's BCD path may not include a trailing separator. */
+    if (Buffer[0] && Buffer[strlen(Buffer) - 1] == '\\')
+        Buffer[strlen(Buffer) - 1] = ANSI_NULL;
 
     /* Convert it to Unicode */
     RtlInitString(&TargetString, Buffer);
@@ -233,65 +277,107 @@ ExpInitNls(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Check if this is boot-time phase 0 initialization */
     if (!ExpInitializationPhase)
     {
-        /* Loop the memory descriptors */
-        ListHead = &LoaderBlock->MemoryDescriptorListHead;
-        NextEntry = ListHead->Flink;
-        while (NextEntry != ListHead)
+        ULONG NativeSizes[3];
+        if (KiRc95QueryNlsSizes(LoaderBlock, NativeSizes))
         {
-            /* Get the current block */
-            MdBlock = CONTAINING_RECORD(NextEntry,
-                                        MEMORY_ALLOCATION_DESCRIPTOR,
-                                        ListEntry);
+            SIZE_T Offsets[3], Cursor = 0;
+            PVOID Sources[3];
+            ULONG i;
 
-            /* Check if this is an NLS block */
-            if (MdBlock->MemoryType == LoaderNlsData)
+            Sources[0] = LoaderBlock->NlsData->AnsiCodePageData;
+            Sources[1] = LoaderBlock->NlsData->OemCodePageData;
+            Sources[2] = LoaderBlock->NlsData->UnicodeCodePageData;
+            for (i = 0; i < RTL_NUMBER_OF(NativeSizes); ++i)
             {
-                /* Increase the table size */
-                ExpNlsTableSize += MdBlock->PageCount * PAGE_SIZE;
-
-                /* FreeLdr-specific */
-                NlsTableSizes[NlsTablesEncountered] = MdBlock->PageCount * PAGE_SIZE;
-                NlsTablesEncountered++;
-                ASSERT(NlsTablesEncountered < 4);
+                /* RtlInitNlsTables consumes USHORT tables; maintain alignment
+                 * even if the loader provided a gap between the three files. */
+                if (Cursor > MAXULONG - 1u)
+                    KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+                Cursor = (Cursor + 1u) & ~(SIZE_T)1u;
+                Offsets[i] = Cursor;
+                if (!NativeSizes[i] || NativeSizes[i] > MAXULONG - Cursor)
+                    KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+                Cursor += NativeSizes[i];
             }
+            if (Cursor > MAXULONG - (PAGE_SIZE - 1u))
+                KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+            ExpNlsTableSize = (Cursor + PAGE_SIZE - 1u) & ~(SIZE_T)(PAGE_SIZE - 1u);
+            ExpNlsTableBase = ExAllocatePoolWithTag(NonPagedPool,
+                                                    ExpNlsTableSize, TAG_RTLI);
+            if (!ExpNlsTableBase) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+            RtlZeroMemory(ExpNlsTableBase, ExpNlsTableSize);
+            for (i = 0; i < RTL_NUMBER_OF(NativeSizes); ++i)
+                RtlCopyMemory((PUCHAR)ExpNlsTableBase + Offsets[i],
+                              Sources[i], NativeSizes[i]);
 
-            /* Go to the next block */
-            NextEntry = MdBlock->ListEntry.Flink;
-        }
-
-        /* Allocate the a new buffer since loader memory will be freed */
-        ExpNlsTableBase = ExAllocatePoolWithTag(NonPagedPool,
-                                                ExpNlsTableSize,
-                                                TAG_RTLI);
-        if (!ExpNlsTableBase) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
-
-        /* Copy the codepage data in its new location. */
-        if (NlsTablesEncountered == 1)
-        {
-            /* Ntldr-way boot process */
-            RtlCopyMemory(ExpNlsTableBase,
-                          LoaderBlock->NlsData->AnsiCodePageData,
-                          ExpNlsTableSize);
+            ExpAnsiCodePageDataOffset = (ULONG)Offsets[0];
+            ExpOemCodePageDataOffset = (ULONG)Offsets[1];
+            ExpUnicodeCaseTableDataOffset = (ULONG)Offsets[2];
         }
         else
         {
-            /*
-            * In NT, the memory blocks are contiguous, but in ReactOS they aren't,
-            * so unless someone fixes FreeLdr, we'll have to use this icky hack.
-            */
-            RtlCopyMemory(ExpNlsTableBase,
-                          LoaderBlock->NlsData->AnsiCodePageData,
-                          NlsTableSizes[0]);
+            /* Legacy loader layout: derive transport size from NLS descriptors. */
+            ListHead = &LoaderBlock->MemoryDescriptorListHead;
+            NextEntry = ListHead->Flink;
+            while (NextEntry != ListHead)
+            {
+                /* Get the current block */
+                MdBlock = CONTAINING_RECORD(NextEntry,
+                                            MEMORY_ALLOCATION_DESCRIPTOR,
+                                            ListEntry);
 
-            RtlCopyMemory((PVOID)((ULONG_PTR)ExpNlsTableBase + NlsTableSizes[0]),
-                          LoaderBlock->NlsData->OemCodePageData,
-                          NlsTableSizes[1]);
+                /* Check if this is an NLS block */
+                if (MdBlock->MemoryType == LoaderNlsData)
+                {
+                    /* Increase the table size */
+                    if (NlsTablesEncountered >= RTL_NUMBER_OF(NlsTableSizes) ||
+                        MdBlock->PageCount > (MAXULONG_PTR - ExpNlsTableSize) / PAGE_SIZE)
+                        KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+                    ExpNlsTableSize += MdBlock->PageCount * PAGE_SIZE;
 
-            RtlCopyMemory((PVOID)((ULONG_PTR)ExpNlsTableBase + NlsTableSizes[0] +
-                          NlsTableSizes[1]),
-                          LoaderBlock->NlsData->UnicodeCodePageData,
-                          NlsTableSizes[2]);
-            /* End of Hack */
+                    /* FreeLdr-specific */
+                    NlsTableSizes[NlsTablesEncountered++] = MdBlock->PageCount * PAGE_SIZE;
+                }
+
+                /* Go to the next block */
+                NextEntry = MdBlock->ListEntry.Flink;
+            }
+
+            if (!ExpNlsTableSize) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+            /* Allocate the a new buffer since loader memory will be freed */
+            ExpNlsTableBase = ExAllocatePoolWithTag(NonPagedPool,
+                                                    ExpNlsTableSize,
+                                                    TAG_RTLI);
+            if (!ExpNlsTableBase) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+
+            /* Copy the codepage data in its new location. */
+            if (NlsTablesEncountered == 1)
+            {
+                /* Ntldr-way boot process */
+                RtlCopyMemory(ExpNlsTableBase,
+                              LoaderBlock->NlsData->AnsiCodePageData,
+                              ExpNlsTableSize);
+            }
+            else
+            {
+                /*
+                * In NT, the memory blocks are contiguous, but in ReactOS they aren't,
+                * so unless someone fixes FreeLdr, we'll have to use this icky hack.
+                */
+                RtlCopyMemory(ExpNlsTableBase,
+                              LoaderBlock->NlsData->AnsiCodePageData,
+                              NlsTableSizes[0]);
+
+                RtlCopyMemory((PVOID)((ULONG_PTR)ExpNlsTableBase + NlsTableSizes[0]),
+                              LoaderBlock->NlsData->OemCodePageData,
+                              NlsTableSizes[1]);
+
+                RtlCopyMemory((PVOID)((ULONG_PTR)ExpNlsTableBase + NlsTableSizes[0] +
+                              NlsTableSizes[1]),
+                              LoaderBlock->NlsData->UnicodeCodePageData,
+                              NlsTableSizes[2]);
+                /* End of Hack */
+            }
         }
 
         /* Initialize and reset the NLS TAbles */
@@ -338,10 +424,11 @@ ExpInitNls(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     }
 
     /* Map the NLS Section in system space */
+    ViewSize = ExpNlsTableSize;
     Status = MmMapViewInSystemSpace(ExpNlsSectionPointer,
                                     &SectionBase,
-                                    &ExpNlsTableSize);
-    if (!NT_SUCCESS(Status))
+                                    &ViewSize);
+    if (!NT_SUCCESS(Status) || ViewSize < ExpNlsTableSize)
     {
         /* Failed */
         KeBugCheckEx(PHASE1_INITIALIZATION_FAILED, Status, 3, 0, 0);
@@ -367,6 +454,7 @@ ExpInitNls(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Reset the base to 0 */
     SectionBase = NULL;
+    ViewSize = 0;
 
     /* Map the section in the system process */
     Status = MmMapViewOfSection(ExpNlsSectionPointer,
@@ -605,6 +693,11 @@ ExpLoadInitialProcess(IN PINIT_BUFFER InitBuffer,
         KeBugCheckEx(SESSION3_INITIALIZATION_FAILED, Status, 0, 0, 0);
     }
 
+#ifdef _M_AMD64
+    InterlockedExchangePointer(&ExpInitialProcessId,
+                               ProcessInformation->ClientId.UniqueProcess);
+#endif
+
     /* Resume the thread */
     Status = ZwResumeThread(ProcessInformation->ThreadHandle, NULL);
     if (!NT_SUCCESS(Status))
@@ -801,7 +894,7 @@ ExpIsLoaderValid(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     Extension = LoaderBlock->Extension;
 
     /* Validate the size (Windows 2003 loader doesn't provide more) */
-    if (Extension->Size < LOADER_PARAMETER_EXTENSION_MIN_SIZE) return FALSE;
+    if (!Extension || Extension->Size < LOADER_PARAMETER_EXTENSION_MIN_SIZE) return FALSE;
 
     /* Don't validate upper versions */
     if (Extension->MajorVersion > 5) return TRUE;
@@ -967,15 +1060,18 @@ ExpInitializeExecutive(IN ULONG Cpu,
     PCHAR RcEnd = NULL;
     CHAR VersionBuffer[65];
 
+#ifdef _M_AMD64
+    if (!Cpu) KiRc95BootTrace("RC95: executive phase zero; validating loader extension");
+#endif
     /* Validate Loader */
     if (!ExpIsLoaderValid(LoaderBlock))
     {
         /* Invalid loader version */
         KeBugCheckEx(MISMATCHED_HAL,
                      3,
-                     LoaderBlock->Extension->Size,
-                     LoaderBlock->Extension->MajorVersion,
-                     LoaderBlock->Extension->MinorVersion);
+                     LoaderBlock->Extension ? LoaderBlock->Extension->Size : 0,
+                     LoaderBlock->Extension ? LoaderBlock->Extension->MajorVersion : 0,
+                     LoaderBlock->Extension ? LoaderBlock->Extension->MinorVersion : 0);
     }
 
     /* Initialize PRCB pool lookaside pointers */
@@ -1059,6 +1155,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
         }
     }
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; initializing NLS tables");
+#endif
     /* Setup NLS Base and offsets */
     NlsData = LoaderBlock->NlsData;
     ExpNlsTableBase = NlsData->AnsiCodePageData;
@@ -1078,6 +1177,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
                      &ExpNlsTableInfo);
     RtlResetRtlTranslations(&ExpNlsTableInfo);
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; initializing HAL and clocks");
+#endif
     /* Now initialize the HAL */
     if (!HalInitSystem(ExpInitializationPhase, LoaderBlock))
     {
@@ -1085,6 +1187,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
         KeBugCheck(HAL_INITIALIZATION_FAILED);
     }
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: HAL phase zero complete; enabling interrupts");
+#endif
     /* Make sure interrupts are active now */
     _enable();
 
@@ -1098,11 +1203,13 @@ ExpInitializeExecutive(IN ULONG Cpu,
 #endif
 
     /* Setup NT System Root Path */
-    sprintf(Buffer, "C:%s", LoaderBlock->NtBootPathName);
+    Status = RtlStringCbPrintfA(Buffer, sizeof(Buffer), "C:%s", LoaderBlock->NtBootPathName);
+    if (!NT_SUCCESS(Status)) KeBugCheck(SESSION3_INITIALIZATION_FAILED);
 
-    /* Convert to ANSI_STRING and null-terminate it */
+    /* Strip only an actual trailing separator, not the last path character. */
     RtlInitString(&AnsiPath, Buffer);
-    Buffer[--AnsiPath.Length] = ANSI_NULL;
+    if (AnsiPath.Length > 3 && Buffer[AnsiPath.Length - 1] == '\\')
+        Buffer[--AnsiPath.Length] = ANSI_NULL;
 
     /* Get the string from KUSER_SHARED_DATA's buffer */
     RtlInitEmptyUnicodeString(&NtSystemRoot,
@@ -1116,6 +1223,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
     /* Setup bugcheck messages */
     KiInitializeBugCheck();
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; reading SYSTEM hive settings");
+#endif
     /* Setup initial system settings */
     CmGetSystemControlValues(LoaderBlock->RegistryBase, CmControlVector);
 
@@ -1132,8 +1242,15 @@ ExpInitializeExecutive(IN ULONG Cpu,
     /* Initialize the executive at phase 0 */
     if (!ExInitSystem()) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; initializing memory manager");
+#endif
     /* Initialize the memory manager at phase 0 */
     if (!MmArmInitSystem(0, LoaderBlock)) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+#ifdef _M_AMD64
+    KiRc95ResumeBootTrace();
+    KiRc95BootTrace("RC95: memory manager phase zero complete; initializing executive services");
+#endif
 
     /* Load boot symbols */
     ExpLoadBootSymbols(LoaderBlock);
@@ -1158,6 +1275,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
     SharedUserData->Reserved3 = (ULONG_PTR)MmSystemRangeStart;
 #endif
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; relocating NLS files");
+#endif
     /* Make a copy of the NLS Tables */
     ExpInitNls(LoaderBlock);
 
@@ -1336,6 +1456,9 @@ ExpInitializeExecutive(IN ULONG Cpu,
     }
 #endif
 
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase zero; starting object and process managers");
+#endif
     /* Create the Basic Object Manager Types to allow new Object Types */
     if (!ObInitSystem()) KeBugCheck(OBJECT_INITIALIZATION_FAILED);
 
@@ -1371,6 +1494,49 @@ VOID
 NTAPI
 MmFreeLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock);
 
+/* RC95LDR emits bare BCD switches; legacy loaders may prefix them with '/'. */
+CODE_SEG("INIT")
+static BOOLEAN
+ExpHasBootOption(PCSTR Options, PCSTR Name)
+{
+    SIZE_T Length = strlen(Name);
+
+    while (Options && *Options)
+    {
+        PCSTR Start;
+        while (*Options == ' ' || *Options == '\t') ++Options;
+        if (*Options == '/' || *Options == '-') ++Options;
+        Start = Options;
+        while (*Options && *Options != ' ' && *Options != '\t') ++Options;
+        if ((SIZE_T)(Options - Start) == Length &&
+            strncmp(Start, Name, Length) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+#ifdef _M_AMD64
+CODE_SEG("INIT")
+static VOID
+ExpPhaseOneCheckpoint(BOOLEAN VideoTrace, const CHAR *Message)
+{
+    if (VideoTrace)
+    {
+        KiRc95RememberBootPhase(Message);
+        InbvDisplayString(Message);
+        InbvDisplayString("\r\n");
+    }
+    else
+    {
+        KiRc95BootTrace(Message);
+    }
+}
+#define EXP_PHASE1_TRACE(Message) ExpPhaseOneCheckpoint(Rc95VideoTrace, Message)
+#else
+#define EXP_PHASE1_TRACE(Message) ((void)0)
+#endif
+
 CODE_SEG("INIT")
 VOID
 NTAPI
@@ -1397,6 +1563,12 @@ Phase1InitializationDiscard(IN PVOID Context)
     HANDLE KeyHandle, OptionHandle;
     PRTL_USER_PROCESS_PARAMETERS ProcessParameters = NULL;
 
+    BOOLEAN BootVideoReady;
+#ifdef _M_AMD64
+    BOOLEAN Rc95VideoTrace = FALSE;
+    BOOLEAN Rc95NativeBios = KiRc95IsNativeBiosBoot();
+#endif
+
     /* Allocate the initialization buffer */
     InitBuffer = ExAllocatePoolWithTag(NonPagedPool,
                                        sizeof(INIT_BUFFER),
@@ -1408,6 +1580,9 @@ Phase1InitializationDiscard(IN PVOID Context)
     }
 
     /* Set to phase 1 */
+#ifdef _M_AMD64
+    KiRc95BootTrace("RC95: executive phase one entered");
+#endif
     ExpInitializationPhase = 1;
 
     /* Set us at maximum priority */
@@ -1420,42 +1595,90 @@ Phase1InitializationDiscard(IN PVOID Context)
     CommandLine = (LoaderBlock->LoadOptions ? _strupr(LoaderBlock->LoadOptions) : NULL);
 
     /* Check if GUI Boot is enabled */
-    NoGuiBoot = (CommandLine && (strstr(CommandLine, "NOGUIBOOT") != NULL));
+    NoGuiBoot = ExpHasBootOption(CommandLine, "NOGUIBOOT");
 
     /* Get the SOS setting */
-    SosEnabled = (CommandLine && (strstr(CommandLine, "SOS") != NULL));
+    SosEnabled = ExpHasBootOption(CommandLine, "SOS");
 
 #if 0 // Temporarily disabled until BGFX is fully implemented
     /* Check if BOOTVID fallback is enabled */
     BOOTVIDFallback = (CommandLine && (strstr(CommandLine, "COME_HOME_TO_ABC") != NULL));
 #endif
 
-    /* Setup the boot video driver */
-    InbvEnableBootDriver(!NoGuiBoot);
-    InbvDriverInitialize(LoaderBlock, IDB_MAX_RESOURCES);
+    /* Setup the boot video driver. Failure is not a boot failure. Keep
+     * the text checkpoint mapped until VGA has actually changed modes. */
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing boot video");
+    /* SOS explicitly selects the text boot screen even with NOGUIBOOT. */
+    InbvEnableBootDriver(!NoGuiBoot || SosEnabled);
+    BootVideoReady = InbvDriverInitialize(LoaderBlock, IDB_MAX_RESOURCES);
 
-    /* Check if GUI boot is enabled */
-    if (!NoGuiBoot)
+    if ((!NoGuiBoot || SosEnabled) &&
+#ifdef _M_AMD64
+        (BootVideoReady || !Rc95NativeBios))
+#else
+        (BootVideoReady || !SosEnabled))
+#endif
     {
-        /* It is, display the boot logo and enable printing strings */
-        InbvEnableDisplayString(SosEnabled);
-        DisplayBootBitmap(SosEnabled);
+#ifdef _M_AMD64
+        /* Do not write to the old text aperture after entering graphics.
+         * A requested native trace follows the boot console instead. */
+        /* The loader's early VGA trace is a recovery aid, not a request
+         * to suppress the splash. Keep full executive tracing opt-in. */
+        Rc95VideoTrace = Rc95NativeBios && !SosEnabled &&
+                         ExpHasBootOption(CommandLine, "RC95TRACE");
+        if (Rc95NativeBios)
+        {
+            /* Native BIOS supplied text VGA, not a GOP framebuffer. */
+            InbvEnableDisplayString(SosEnabled || Rc95VideoTrace);
+            if (Rc95VideoTrace)
+            {
+                /* Diagnostic mode avoids resource/animation dependencies
+                 * and shows the exact executive checkpoint on screen. */
+                InbvResetDisplay();
+                InbvSetTextColor(15); /* VGA white */
+                InbvSetScrollRegion(0, 0, 639, 479);
+                EXP_PHASE1_TRACE("RC95: boot video initialized; releasing text mapping");
+            }
+            else
+            {
+                DisplayBootBitmap(SosEnabled);
+            }
+        }
+        else
+#endif
+        {
+            InbvEnableDisplayString(SosEnabled);
+            DisplayGopBitmap(SosEnabled);
+            /* BGK can own the firmware surface independently of BOOTVID. */
+            if (!BGFXGraphicsActive && !BootVideoReady)
+            {
+                InbvNotifyDisplayOwnershipLost(NULL);
+                InbvEnableDisplayString(FALSE);
+            }
+        }
+#ifdef _M_AMD64
+        KiRc95FinishBootTrace();
+#endif
     }
     else
     {
-        /* Release display ownership if not using GUI boot */
         InbvNotifyDisplayOwnershipLost(NULL);
-
-        /* Don't allow boot-time strings */
         InbvEnableDisplayString(FALSE);
+#ifdef _M_AMD64
+        if (NoGuiBoot && !SosEnabled)
+            KiRc95FinishBootTrace();
+#endif
+        EXP_PHASE1_TRACE("RC95: boot video unavailable or disabled; continuing");
     }
+    EXP_PHASE1_TRACE("RC95: executive phase one; reading kernel resources");
 
-    /* Check if this is LiveCD (WinPE) mode */
-    if (CommandLine && strstr(CommandLine, "MININT") != NULL)
+    /* WinPE is an explicit boot policy, independent of the ramdisk format.
+     * RC95LDR maps winpe=Yes and direct Setup boot to the MININT switch. */
+    if (ExpHasBootOption(CommandLine, "MININT"))
     {
         /* Setup WinPE Settings */
         InitIsWinPEMode = TRUE;
-        InitWinPEModeType |= (strstr(CommandLine, "INRAM") != NULL) ? 0x80000000 : 0x00000001;
+        InitWinPEModeType |= ExpHasBootOption(CommandLine, "INRAM") ? 0x80000000 : 0x00000001;
     }
 
     /* Get the kernel's load entry */
@@ -1544,6 +1767,7 @@ Phase1InitializationDiscard(IN PVOID Context)
     /* Display the version string on-screen */
     InbvDisplayString(EndBuffer);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing power and system time");
     /* Initialize Power Subsystem in Phase 0 */
     if (!PoInitSystem(0)) KeBugCheck(INTERNAL_POWER_ERROR);
 
@@ -1682,6 +1906,7 @@ Phase1InitializationDiscard(IN PVOID Context)
     /* Update the progress bar */
     InbvUpdateProgressBar(5);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing objects, workers and kernel");
     /* Call OB initialization again */
     if (!ObInitSystem()) KeBugCheck(OBJECT1_INITIALIZATION_FAILED);
 
@@ -1698,12 +1923,14 @@ Phase1InitializationDiscard(IN PVOID Context)
         KeBugCheckEx(PHASE1_INITIALIZATION_FAILED, 0, 0, 3, 0);
     }
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing security reference monitor");
     /* Initialize the SRM in Phase 1 */
     if (!SeInitSystem()) KeBugCheck(SECURITY1_INITIALIZATION_FAILED);
 
     /* Update the progress bar */
     InbvUpdateProgressBar(10);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; creating system root link");
     /* Create SystemRoot Link */
     Status = ExpCreateSystemRootLink(LoaderBlock);
     if (!NT_SUCCESS(Status))
@@ -1712,18 +1939,22 @@ Phase1InitializationDiscard(IN PVOID Context)
         KeBugCheckEx(SYMBOLIC_INITIALIZATION_FAILED, Status, 0, 0, 0);
     }
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing memory manager");
     /* Set up Region Maps, Sections and the Paging File */
     if (!MmInitSystem(1, LoaderBlock)) KeBugCheck(MEMORY1_INITIALIZATION_FAILED);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; mapping NLS section");
     /* Create NLS section */
     ExpInitNls(LoaderBlock);
 
     /* Initialize the Rtl locale table */
     RtlpInitializeLocaleTable();
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing cache and registry");
     /* Initialize Cache Views */
     if (!CcInitializeCacheManager()) KeBugCheck(CACHE_INITIALIZATION_FAILED);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing registry");
     /* Initialize the Registry */
     if (!CmInitSystem1()) KeBugCheck(CONFIG_INITIALIZATION_FAILED);
 
@@ -1767,6 +1998,7 @@ Phase1InitializationDiscard(IN PVOID Context)
     /* Call the debugger DLL */
     KdDebuggerInitialize1(LoaderBlock);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing PnP manager");
     /* Setup PnP Manager in phase 1 */
     if (!PpInitSystem()) KeBugCheck(PP1_INITIALIZATION_FAILED);
 
@@ -1876,8 +2108,12 @@ Phase1InitializationDiscard(IN PVOID Context)
     /* Set maximum update to 75% */
     InbvSetProgressBarSubset(25, 75);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing I/O and boot drivers");
     /* Initialize the I/O Subsystem */
     if (!IoInitSystem(LoaderBlock)) KeBugCheck(IO1_INITIALIZATION_FAILED);
+#ifdef _M_AMD64
+    KiRc95FinishBootTrace();
+#endif
 
     /* Set maximum update to 100% */
     InbvSetProgressBarSubset(0, 100);
@@ -2031,9 +2267,11 @@ Phase1InitializationDiscard(IN PVOID Context)
     /* Update progress bar */
     InbvUpdateProgressBar(90);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; initializing process manager");
     /* Initialize the Process Manager at Phase 1 */
     if (!PsInitSystem(LoaderBlock)) KeBugCheck(PROCESS1_INITIALIZATION_FAILED);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; releasing loader block");
     /* Make sure nobody touches the loader block again */
     if (LoaderBlock == KeLoaderBlock) KeLoaderBlock = NULL;
     MmFreeLoaderBlock(LoaderBlock);
@@ -2045,24 +2283,67 @@ Phase1InitializationDiscard(IN PVOID Context)
     /* Update progress bar */
     InbvUpdateProgressBar(100);
 
+    /* Clear the screen */
+    if (BGFXGraphicsActive) FinalizeBootLogo();
+
     /* Allow strings to be displayed */
     InbvEnableDisplayString(TRUE);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; launching Session Manager");
     /* Launch initial process */
     ProcessInfo = &InitBuffer->ProcessInfo;
     ExpLoadInitialProcess(InitBuffer, &ProcessParameters, &Environment);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one; waiting for Session Manager");
     /* Wait 5 seconds for initial process to initialize */
     Timeout.QuadPart = Int32x32To64(5, -10000000);
     Status = ZwWaitForSingleObject(ProcessInfo->ProcessHandle, FALSE, &Timeout);
     if (Status == STATUS_SUCCESS)
     {
-        /* Failed, display error */
-        DPRINT1("INIT: Session Manager terminated.\n");
+        PROCESS_BASIC_INFORMATION BasicInformation;
+        NTSTATUS QueryStatus, ExitStatus;
 
-        /* Bugcheck the system if SMSS couldn't initialize */
-        KeBugCheck(SESSION5_INITIALIZATION_FAILED);
+        RtlZeroMemory(&BasicInformation, sizeof(BasicInformation));
+        QueryStatus = ZwQueryInformationProcess(ProcessInfo->ProcessHandle,
+                                                ProcessBasicInformation,
+                                                &BasicInformation,
+                                                sizeof(BasicInformation),
+                                                NULL);
+        ExitStatus = NT_SUCCESS(QueryStatus) ? BasicInformation.ExitStatus :
+                                               QueryStatus;
+        DPRINT1("INIT: Session Manager terminated (exit=%lx, query=%lx)\n",
+                ExitStatus, QueryStatus);
+
+#ifdef _M_AMD64
+        if (ExitStatus == STATUS_ACCESS_VIOLATION &&
+            InterlockedCompareExchange(&ExpInitialFaultState, 2, 2) == 2)
+        {
+            /* Param4 0x100 | operation distinguishes this from the
+             * ordinary exit-status/PID/query-status diagnostic. */
+            KeBugCheckEx(SESSION5_INITIALIZATION_FAILED,
+                         (ULONG_PTR)(LONG_PTR)ExitStatus,
+                         ExpInitialFaultIp,
+                         ExpInitialFaultAddress,
+                         0x100 | (ExpInitialFaultAccess & 0xFF));
+        }
+#endif
+
+        /* Preserve the real exit status even in a retail build. */
+        KeBugCheckEx(SESSION5_INITIALIZATION_FAILED,
+                     (ULONG_PTR)(LONG_PTR)ExitStatus,
+                     (ULONG_PTR)ProcessInfo->ClientId.UniqueProcess,
+                     (ULONG_PTR)(LONG_PTR)QueryStatus,
+                     1);
     }
+    else if (Status != STATUS_TIMEOUT)
+    {
+        KeBugCheckEx(SESSION5_INITIALIZATION_FAILED,
+                     (ULONG_PTR)(LONG_PTR)Status, 0, 0, 2);
+    }
+
+#ifdef _M_AMD64
+    InterlockedExchangePointer(&ExpInitialProcessId, NULL);
+#endif
 
     /* Close process handles */
     ZwClose(ProcessInfo->ThreadHandle);
@@ -2082,6 +2363,7 @@ Phase1InitializationDiscard(IN PVOID Context)
                         &Size,
                         MEM_RELEASE);
 
+    EXP_PHASE1_TRACE("RC95: executive phase one complete");
     /* Increase init phase */
     ExpInitializationPhase++;
 
@@ -2099,3 +2381,4 @@ Phase1Initialization(IN PVOID Context)
     /* Jump into zero page thread */
     MmZeroPageThread();
 }
+

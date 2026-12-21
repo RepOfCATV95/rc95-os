@@ -21,6 +21,7 @@
 #include <apitest.h>
 #include <stdio.h>
 #include <assert.h>
+#include <wingdi.h>
 #include <winuser.h>
 #include <winreg.h>
 #include <winsvc.h>

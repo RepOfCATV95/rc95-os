@@ -59,7 +59,7 @@ LibraryCreate(
     PLIBRARY_MODULE LibModule = NULL;
 
     DPRINT_TRACE_ENTRY();
-    if (!ServicePath || !OutLibraryModule)
+    if (!FxLdrValidPath(ServicePath) || !OutLibraryModule)
     {
         DPRINT_ERROR(("Invalid parameters: ServicePath=%p, OutLibraryModule=%p\n",
                      ServicePath, OutLibraryModule));
@@ -87,7 +87,8 @@ LibraryCreate(
     if (!NT_SUCCESS(status))
     {
         DPRINT_ERROR(("ExInitializeResourceLite failed with status 0x%x\n", status));
-        goto Failure;
+        ExFreePoolWithTag(LibModule, WDFLDR_TAG);
+        return status;
     }
 
     KeInitializeEvent(&LibModule->LoaderEvent, SynchronizationEvent, FALSE);
@@ -127,7 +128,7 @@ LibraryCreate(
     status = GetImageInfo(&LibModule->ImageName,
                           &LibModule->ImageAddress,
                           &LibModule->ImageSize);
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status) || (!LibraryInfo && status == STATUS_NOT_FOUND))
     {
         // Insert into loaded modules list. The LoadedModulesListLock is held here
         InsertHeadList(&WdfLdrGlobals.LoadedModulesList, &LibModule->LibraryListEntry);
@@ -280,20 +281,7 @@ NTAPI
 LibraryReleaseReference(
     _In_ PLIBRARY_MODULE LibModule)
 {
-    LONG refCount;
-    DPRINT_TRACE_ENTRY();
-
-    refCount = InterlockedDecrement(&LibModule->LibraryRefCount);
-    DPRINT_VERBOSE(("Released reference to library %wZ, RefCount=%d\n",
-                   &LibModule->ServicePath, refCount));
-
-    if (refCount <= 0)
-    {
-        DPRINT(("Library %wZ reference count reached zero, unloading\n", &LibModule->ServicePath));
-        LibraryUnload(LibModule);
-    }
-
-    DPRINT_TRACE_EXIT();
+    LibraryDereference(LibModule);
 }
 
 VOID
@@ -318,8 +306,7 @@ LibraryDereference(
     {
         if (LibModule->LibraryInfo)
             LibraryUnload(LibModule);
-        else
-            LibraryClose(LibModule);
+        LibraryClose(LibModule);
         LibraryFree(LibModule);
     }
 }
@@ -357,8 +344,7 @@ LibraryUnload(
             status));
     }
 
-    // Free the library module directly - caller handles the cleanup sequence
-    LibraryFree(LibModule);
+    /* The caller owns the module storage and frees it after unlinking. */
 }
 
 BOOLEAN
@@ -447,6 +433,7 @@ LibraryLinkInClient(
         }
     }
 
+    LibraryReference(LibModule);
     LibraryAcquireClientLock(LibModule);
     InsertHeadList(&LibModule->ClientsListHead, &clientModule->LibListEntry);
     InterlockedIncrement(&LibModule->ClientRefCount);
@@ -465,10 +452,7 @@ LibraryClientDereference(
 
     __DBGPRINT(("Dereference module %wZ, %d references left\n", &LibModule->ServicePath, refs));
 
-    if (refs <= 0)
-    {
-        LibraryUnload(LibModule);
-    }
+    ASSERT(refs >= 0);
 }
 
 BOOLEAN
@@ -505,6 +489,7 @@ LibraryUnlinkClient(
     {
         InitializeListHead(&clientModule->LibListEntry);
         ClientFree(clientModule);
+        LibraryDereference(LibModule);
         return TRUE;
     }
 
@@ -521,6 +506,7 @@ FindLibraryByServicePathLocked(
     UNICODE_STRING needleName;
 
     GetNameFromPath(ServicePath, &needleName);
+    if (!needleName.Length) return NULL;
 
     for (PLIST_ENTRY entry = WdfLdrGlobals.LoadedModulesList.Flink;
          entry != &WdfLdrGlobals.LoadedModulesList;
@@ -530,7 +516,7 @@ FindLibraryByServicePathLocked(
         PLIBRARY_MODULE currentLib = CONTAINING_RECORD(entry, LIBRARY_MODULE, LibraryListEntry);
         GetNameFromPath(&currentLib->ServicePath, &haystackName);
 
-        if (RtlEqualUnicodeString(&needleName, &haystackName, TRUE))
+        if (haystackName.Length && RtlEqualUnicodeString(&needleName, &haystackName, TRUE))
         {
             foundModule = currentLib;
             break;

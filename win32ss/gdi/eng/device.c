@@ -34,8 +34,9 @@ InitDeviceImpl(VOID)
 
 static
 BOOLEAN
-EngpHasVgaDriver(
-    _In_ PGRAPHICS_DEVICE pGraphicsDevice)
+EngpHasDisplayService(
+    _In_ PGRAPHICS_DEVICE pGraphicsDevice,
+    _In_ PCWSTR ServiceName)
 {
     WCHAR awcDeviceKey[256], awcServiceName[100];
     PWSTR lastBkSlash;
@@ -94,8 +95,7 @@ EngpHasVgaDriver(
         return FALSE;
     }
 
-    /* Device is using VGA driver if service name is 'VGASave' (case insensitive) */
-    return (_wcsicmp(awcServiceName, L"VGASave") == 0);
+    return (_wcsicmp(awcServiceName, ServiceName) == 0);
 }
 
 /*
@@ -182,8 +182,7 @@ NTSTATUS
 EngpUpdateGraphicsDeviceList(VOID)
 {
     ULONG iDevNum, ulMaxObjectNumber = 0;
-    WCHAR awcDeviceName[20], awcWinDeviceName[20];
-    UNICODE_STRING ustrDeviceName;
+    WCHAR awcDeviceName[32];
     WCHAR awcBuffer[256];
     NTSTATUS Status;
     PGRAPHICS_DEVICE pGraphicsDevice, pNewPrimaryGraphicsDevice = NULL;
@@ -204,6 +203,14 @@ EngpUpdateGraphicsDeviceList(VOID)
         ERR("Could not read MaxObjectNumber, defaulting to 0.\n");
     }
 
+    /* Video numbers are bounded by the video port's ULONG index. Do not
+     * allow a corrupt device map to wrap the enumeration. */
+    if (ulMaxObjectNumber == MAXULONG)
+    {
+        ZwClose(hkey);
+        return STATUS_INVALID_PARAMETER;
+    }
+
     TRACE("Found %lu devices\n", ulMaxObjectNumber + 1);
 
     /* Loop through all adapters, to detect new ones */
@@ -212,16 +219,24 @@ EngpUpdateGraphicsDeviceList(VOID)
         /* Create the adapter's key name */
         _swprintf(awcDeviceName, L"\\Device\\Video%lu", iDevNum);
 
-        /* Create the display device name */
-        _swprintf(awcWinDeviceName, L"\\\\.\\DISPLAY%lu", iDevNum + 1);
-        RtlInitUnicodeString(&ustrDeviceName, awcWinDeviceName);
-
-        /* Check if the device exists already */
-        pGraphicsDevice = EngpFindGraphicsDevice(&ustrDeviceName, iDevNum);
-        if (pGraphicsDevice != NULL)
+        /* Device-map indices and assigned DISPLAY numbers need not match.
+         * Include the detached VGA fallback in duplicate detection. */
+        EngAcquireSemaphoreShared(ghsemGraphicsDeviceList);
+        for (pGraphicsDevice = gpGraphicsDeviceFirst;
+             pGraphicsDevice;
+             pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice)
         {
-            continue;
+            if (_wcsicmp(pGraphicsDevice->szNtDeviceName, awcDeviceName) == 0)
+                break;
         }
+        if (!pGraphicsDevice && gpVgaGraphicsDevice &&
+            _wcsicmp(gpVgaGraphicsDevice->szNtDeviceName, awcDeviceName) == 0)
+        {
+            pGraphicsDevice = gpVgaGraphicsDevice;
+        }
+        EngReleaseSemaphore(ghsemGraphicsDeviceList);
+        if (pGraphicsDevice)
+            continue;
 
         /* Read the reg key name */
         cbValue = sizeof(awcBuffer);
@@ -249,46 +264,38 @@ EngpUpdateGraphicsDeviceList(VOID)
     {
         if (pGraphicsDevice == gpVgaGraphicsDevice)
             continue;
-        if (pGraphicsDevice->StateFlags & DISPLAY_DEVICE_VGA_COMPATIBLE && EngpHasVgaDriver(pGraphicsDevice))
+        if (pGraphicsDevice->StateFlags & DISPLAY_DEVICE_VGA_COMPATIBLE && EngpHasDisplayService(pGraphicsDevice, L"VGASave"))
         {
             gpVgaGraphicsDevice = pGraphicsDevice;
             break;
         }
     }
 
-    /* Handle gbBaseVideo */
+    /* Base video is a selection policy, not a device removal operation.
+     * The old code freed the primary device and its driver names while
+     * gpPrimaryGraphicsDevice (and VideoPort callbacks) still referenced it.
+     * Keep all registered devices alive and expose only VGA during fallback. */
     if (gbBaseVideo)
     {
-        PGRAPHICS_DEVICE pToDelete;
-
-        /* Lock list */
         EngAcquireSemaphore(ghsemGraphicsDeviceList);
-
-        /* Remove every device from linked list, except base-video one */
-        pGraphicsDevice = gpGraphicsDeviceFirst;
-        while (pGraphicsDevice)
+        if (!gpVgaGraphicsDevice)
         {
-            if (!EngpHasVgaDriver(pGraphicsDevice))
-            {
-                /* Not base-video device. Remove it */
-                pToDelete = pGraphicsDevice;
-                TRACE("Removing non-base-video device %S (%S)\n", pToDelete->szWinDeviceName, pToDelete->szNtDeviceName);
-
-                EngpUnlinkGraphicsDevice(pGraphicsDevice);
-                pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice;
-
-                /* Free memory */
-                ExFreePoolWithTag(pToDelete->pDiplayDrivers, GDITAG_DRVSUP);
-                ExFreePoolWithTag(pToDelete, GDITAG_GDEVICE);
-            }
-            else
-            {
-                pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice;
-            }
+            EngReleaseSemaphore(ghsemGraphicsDeviceList);
+            ERR("Base video requested but no VGA save device is available\n");
+            return STATUS_DEVICE_DOES_NOT_EXIST;
         }
 
-        /* Unlock list */
+        if (gpPrimaryGraphicsDevice && gpPrimaryGraphicsDevice != gpVgaGraphicsDevice)
+        {
+            gpPrimaryGraphicsDevice->StateFlags &= ~DISPLAY_DEVICE_PRIMARY_DEVICE;
+            if (gpPrimaryGraphicsDevice->pVgaDevice == gpVgaGraphicsDevice)
+                gpPrimaryGraphicsDevice->pVgaDevice = NULL;
+        }
+        EngpLinkGraphicsDevice(gpVgaGraphicsDevice);
+        gpPrimaryGraphicsDevice = gpVgaGraphicsDevice;
+        gpPrimaryGraphicsDevice->StateFlags |= DISPLAY_DEVICE_PRIMARY_DEVICE;
         EngReleaseSemaphore(ghsemGraphicsDeviceList);
+        return STATUS_SUCCESS;
     }
 
     /* Choose a primary device (if none already exists) */
@@ -298,12 +305,31 @@ EngpUpdateGraphicsDeviceList(VOID)
              pGraphicsDevice;
              pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice)
         {
-            if (!EngpHasVgaDriver(pGraphicsDevice))
+            if (!EngpHasDisplayService(pGraphicsDevice, L"VGASave"))
             {
                 pNewPrimaryGraphicsDevice = pGraphicsDevice;
                 break;
             }
         }
+#ifdef _M_AMD64
+        /* Prefer a successfully initialized VESA miniport to the fixed
+         * firmware framebuffer, but never override a native display driver.
+         * On UEFI, the VBE probe rejects the adapter before it is registered. */
+        if (pNewPrimaryGraphicsDevice &&
+            EngpHasDisplayService(pNewPrimaryGraphicsDevice, L"repfb"))
+        {
+            for (pGraphicsDevice = gpGraphicsDeviceFirst;
+                 pGraphicsDevice;
+                 pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice)
+            {
+                if (EngpHasDisplayService(pGraphicsDevice, L"vga"))
+                {
+                    pNewPrimaryGraphicsDevice = pGraphicsDevice;
+                    break;
+                }
+            }
+        }
+#endif
         if (!pNewPrimaryGraphicsDevice)
             pNewPrimaryGraphicsDevice = gpGraphicsDeviceFirst;
         if (pNewPrimaryGraphicsDevice)
@@ -327,7 +353,7 @@ EngpUpdateGraphicsDeviceList(VOID)
         EngReleaseSemaphore(ghsemGraphicsDeviceList);
     }
 
-    return STATUS_SUCCESS;
+    return gpPrimaryGraphicsDevice ? STATUS_SUCCESS : STATUS_DEVICE_DOES_NOT_EXIST;
 }
 
 /* Open display settings registry key
@@ -352,12 +378,14 @@ EngpGetRegistryHandleFromDeviceMap(
 
     /* Query the registry path */
     cbSize = sizeof(szDeviceKey);
-    RegQueryValue(hKey,
-                  pGraphicsDevice->szNtDeviceName,
-                  REG_SZ,
-                  szDeviceKey,
-                  &cbSize);
+    Status = RegQueryValue(hKey,
+                           pGraphicsDevice->szNtDeviceName,
+                           REG_SZ,
+                           szDeviceKey,
+                           &cbSize);
     ZwClose(hKey);
+    if (!NT_SUCCESS(Status))
+        return NULL;
 
     /* Open the registry key */
     Status = RegOpenKey(szDeviceKey, &hKey);
@@ -804,6 +832,23 @@ EngpFindGraphicsDevice(
 
     /* Lock list */
     EngAcquireSemaphoreShared(ghsemGraphicsDeviceList);
+
+    if (gbBaseVideo)
+    {
+        pGraphicsDevice = gpVgaGraphicsDevice;
+        if (pGraphicsDevice && pustrDevice && pustrDevice->Buffer)
+        {
+            RtlInitUnicodeString(&ustrCurrent, pGraphicsDevice->szWinDeviceName);
+            if (!RtlEqualUnicodeString(&ustrCurrent, pustrDevice, FALSE))
+                pGraphicsDevice = NULL;
+        }
+        else if (iDevNum != 0)
+        {
+            pGraphicsDevice = NULL;
+        }
+        EngReleaseSemaphore(ghsemGraphicsDeviceList);
+        return pGraphicsDevice;
+    }
 
     if (pustrDevice && pustrDevice->Buffer)
     {

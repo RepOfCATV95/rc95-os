@@ -306,120 +306,137 @@ RtlpTryToUnwindEpilog(
     _In_ ULONG64 ControlPc,
     _Inout_opt_ PKNONVOLATILE_CONTEXT_POINTERS ContextPointers,
     _In_ ULONG64 ImageBase,
-    _In_ PRUNTIME_FUNCTION FunctionEntry)
+    _In_ PRUNTIME_FUNCTION FunctionEntry,
+    _In_ BYTE FrameRegister)
 {
-    CONTEXT LocalContext;
-    BYTE *InstrPtr;
-    DWORD Instr;
-    BYTE Reg, Mod;
-    ULONG64 EndAddress;
+    CONTEXT LocalContext = *Context;
+    const BYTE *Instruction = (const BYTE *)ControlPc;
+    const BYTE *End = (const BYTE *)(ImageBase + FunctionEntry->EndAddress);
+    BYTE Pops[8];
+    ULONG Count = 0, Index, ReturnAdjustment = 0;
+    ULONG64 StackPointer = Context->Rsp;
 
-    /* Make a local copy of the context */
-    LocalContext = *Context;
+    /* Microsoft x64 epilog grammar: optional stack adjustment, zero or
+     * more nonvolatile pops, then RET (or a permitted tail jump).
+     * Recognize RET epilogs even before the end of a function: optimized
+     * MSVC builds can have several. Never decode beyond the runtime
+     * function range or touch the stack until the whole sequence matches. */
+    if (Instruction >= End)
+        return FALSE;
 
-    InstrPtr = (BYTE*)ControlPc;
-
-    /* Check if first instruction of epilog is "add rsp, x" */
-    Instr = *(DWORD*)InstrPtr;
-    if ( (Instr & 0x00fffdff) == 0x00c48148 )
+    if (End - Instruction >= 4 &&
+        Instruction[0] == 0x48 && Instruction[2] == 0xc4)
     {
-        if ( (Instr & 0x0000ff00) == 0x8300 )
+        if (Instruction[1] == 0x83)
         {
-            /* This is "add rsp, 0x??" */
-            LocalContext.Rsp += Instr >> 24;
-            InstrPtr += 4;
+            StackPointer += (LONG)(CHAR)Instruction[3];
+            Instruction += 4;
         }
-        else
+        else if (Instruction[1] == 0x81)
         {
-            /* This is "add rsp, 0x???????? */
-            LocalContext.Rsp += *(DWORD*)(InstrPtr + 3);
-            InstrPtr += 7;
+            LONG Displacement;
+            if (End - Instruction < 7)
+                return FALSE;
+            RtlCopyMemory(&Displacement, Instruction + 3, sizeof(Displacement));
+            StackPointer += Displacement;
+            Instruction += 7;
         }
     }
-    /* Check if first instruction of epilog is "lea rsp, ..." */
-    else if ( (Instr & 0x38fffe) == 0x208d48 )
+    else if (End - Instruction >= 3 &&
+             (Instruction[0] == 0x48 || Instruction[0] == 0x49) &&
+             Instruction[1] == 0x8d && (Instruction[2] & 0x38) == 0x20)
     {
-        /* Get the register */
-        Reg = (Instr >> 16) & 0x7;
+        BYTE Mod = Instruction[2] >> 6;
+        BYTE Base = Instruction[2] & 7;
+        BYTE Rex = Instruction[0];
+        LONG Displacement = 0;
 
-        /* REX.R */
-        Reg += (Instr & 1) * 8;
+        Instruction += 3;
+        if (Mod == 3)
+            return FALSE;
 
-        LocalContext.Rsp = GetReg(&LocalContext, Reg);
-
-        /* Get addressing mode */
-        Mod = (Instr >> 22) & 0x3;
-        if (Mod == 0)
+        /* R12 uses a SIB byte. Only an unindexed frame-register base is
+         * valid here; reject other LEA addressing forms. */
+        if (Base == 4)
         {
-            /* No displacement */
-            InstrPtr += 3;
+            BYTE Sib;
+            if (Instruction == End)
+                return FALSE;
+            Sib = *Instruction++;
+            if ((Sib & 0x38) != 0x20)
+                return FALSE;
+            Base = Sib & 7;
         }
-        else if (Mod == 1)
+        if (Mod == 0 && Base == 5)
+            return FALSE;
+        Base += (Rex & 1) * 8;
+        if (!FrameRegister || Base != FrameRegister)
+            return FALSE;
+
+        if (Mod == 1)
         {
-            /* 1 byte displacement */
-            LocalContext.Rsp += (LONG)(CHAR)(Instr >> 24);
-            InstrPtr += 4;
+            if (Instruction == End)
+                return FALSE;
+            Displacement = (CHAR)*Instruction++;
         }
         else if (Mod == 2)
         {
-            /* 4 bytes displacement */
-            LocalContext.Rsp += *(LONG*)(InstrPtr + 3);
-            InstrPtr += 7;
+            if (End - Instruction < (LONG)sizeof(Displacement))
+                return FALSE;
+            RtlCopyMemory(&Displacement, Instruction, sizeof(Displacement));
+            Instruction += sizeof(Displacement);
         }
+        StackPointer = GetReg(&LocalContext, Base) + Displacement;
     }
 
-    /* Loop the following instructions before the ret */
-    EndAddress = FunctionEntry->EndAddress + ImageBase - 1;
-    while ((DWORD64)InstrPtr < EndAddress)
+    while (Instruction < End)
     {
-        Instr = *(DWORD*)InstrPtr;
-
-        /* Check for a simple pop */
-        if ( (Instr & 0xf8) == 0x58 )
+        BYTE Reg = 0, Opcode = *Instruction;
+        if (Opcode == 0xc3)
+            break;
+        if (Opcode == 0xc2)
         {
-            /* Opcode pops a basic register from stack */
-            Reg = Instr & 0x7;
-            PopReg(&LocalContext, ContextPointers, Reg);
-            InstrPtr++;
-            continue;
+            USHORT Immediate;
+            if (End - Instruction < 3)
+                return FALSE;
+            RtlCopyMemory(&Immediate, Instruction + 1, sizeof(Immediate));
+            ReturnAdjustment = Immediate;
+            break;
         }
+        if (Opcode == 0xf3 && End - Instruction >= 2 &&
+            Instruction[1] == 0xc3)
+            break;
 
-        /* Check for REX + pop */
-        if ( (Instr & 0xf8fb) == 0x5841 )
+        if (Opcode == 0x41)
         {
-            /* Opcode is pop r8 .. r15 */
-            Reg = ((Instr >> 8) & 0x7) + 8;
-            PopReg(&LocalContext, ContextPointers, Reg);
-            InstrPtr += 2;
-            continue;
+            if (End - Instruction < 2)
+                return FALSE;
+            Reg = 8;
+            Opcode = *++Instruction;
         }
+        if ((Opcode & 0xf8) != 0x58)
+            return FALSE;
+        Reg += Opcode & 7;
 
-        /* Opcode not allowed for Epilog */
-        return FALSE;
+        /* POP of volatile registers or RSP is not an x64 epilog. */
+        if (!(Reg == 3 || Reg == 5 || Reg == 6 || Reg == 7 || Reg >= 12) ||
+            Count == sizeof(Pops))
+            return FALSE;
+
+        Pops[Count++] = Reg;
+        ++Instruction;
     }
 
-    // check for popfq
-
-    // also allow end with jmp imm, jmp [target], iretq
-
-    /* Check if we are at the ret instruction */
-    if ((DWORD64)InstrPtr != EndAddress)
-    {
-        /* If we went past the end of the function, something is broken! */
-        ASSERT((DWORD64)InstrPtr <= EndAddress);
+    if (Instruction == End)
         return FALSE;
-    }
 
-    /* Make sure this is really a ret instruction */
-    if (*InstrPtr != 0xc3)
-    {
-        return FALSE;
-    }
+    /* Only now is it safe to publish the simulated unwind. */
+    LocalContext.Rsp = StackPointer;
+    for (Index = 0; Index < Count; ++Index)
+        PopReg(&LocalContext, ContextPointers, Pops[Index]);
 
-    /* Unwind is finished, pop new Rip from Stack */
-    LocalContext.Rip = *(DWORD64*)LocalContext.Rsp;
-    LocalContext.Rsp += sizeof(DWORD64);
-
+    LocalContext.Rip = *(DWORD64 *)LocalContext.Rsp;
+    LocalContext.Rsp += sizeof(DWORD64) + ReturnAdjustment;
     *Context = LocalContext;
     return TRUE;
 }
@@ -514,9 +531,10 @@ RtlVirtualUnwind(
     *EstablisherFrame = GetEstablisherFrame(Context, UnwindInfo, CodeOffset);
 
     /* Check if we are in the function epilog and try to finish it */
-    if ((CodeOffset > UnwindInfo->SizeOfProlog) && (UnwindInfo->CountOfCodes > 0))
+    if ((CodeOffset >= UnwindInfo->SizeOfProlog) && (UnwindInfo->CountOfCodes > 0))
     {
-        if (RtlpTryToUnwindEpilog(Context, ControlPc, ContextPointers, ImageBase, FunctionEntry))
+        if (RtlpTryToUnwindEpilog(Context, ControlPc, ContextPointers, ImageBase,
+                                 FunctionEntry, UnwindInfo->FrameRegister))
         {
             /* There's no exception routine */
             return NULL;

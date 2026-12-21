@@ -1,11 +1,13 @@
 /*
  * COPYRIGHT:   See COPYING in the top level directory
- * PROJECT:     ReactOS Userinit Logon Application
+ * PROJECT:     RC95-OS Userinit Logon Application
  * FILE:        base/system/userinit/livecd.c
  * PROGRAMMERS: Eric Kohl
+ *              Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #include "userinit.h"
+#include <reactos/rc95unattend_win32.h>
 
 HWND hList;
 HWND hLocaleList;
@@ -690,7 +692,7 @@ LocaleDlgProc(
                         static WCHAR szMsg[RC_STRING_MAX_SIZE];
                         INT ret;
                         LoadStringW(GetModuleHandle(NULL), IDS_CANCEL_CONFIRM, szMsg, ARRAYSIZE(szMsg));
-                        ret = MessageBoxW(hwndDlg, szMsg, L"ReactOS LiveCD", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+                        ret = MessageBoxW(hwndDlg, szMsg, L"CATV 95 LiveCD", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
                         if (ret == IDOK || ret == IDYES)
                         {
                             pState->NextPage = DONE;
@@ -786,7 +788,7 @@ StartDlgProc(
                             static WCHAR szMsg[RC_STRING_MAX_SIZE];
                             INT ret;
                             LoadStringW(GetModuleHandle(NULL), IDS_CANCEL_CONFIRM, szMsg, ARRAYSIZE(szMsg));
-                            ret = MessageBoxW(hwndDlg, szMsg, L"ReactOS LiveCD", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+                            ret = MessageBoxW(hwndDlg, szMsg, L"CATV 95 LiveCD", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
                             if (ret == IDOK || ret == IDYES)
                             {
                                 pState->NextPage = DONE;
@@ -810,59 +812,23 @@ StartDlgProc(
 }
 
 static VOID
-ParseUnattend(
-    _In_ LPCWSTR UnattendInf,
-    _Out_ LIVECD_UNATTEND* pUnattend)
+ParseUnattend(LPCWSTR Path, LIVECD_UNATTEND *Unattend)
 {
-    WCHAR Buffer[MAX_PATH];
-
-    pUnattend->bEnabled = FALSE;
-
-    if (!GetPrivateProfileStringW(L"Unattend", L"Signature", L"", Buffer, _countof(Buffer), UnattendInf))
-    {
-        ERR("Unable to parse Signature\n");
+    RC95_ANSWER Answer;
+    Unattend->bEnabled = FALSE;
+    if (!Rc95ReadAnswerW(Path, &Answer) || !Answer.Enabled)
         return;
-    }
-
-    if (_wcsicmp(Buffer, L"$ReactOS$") && _wcsicmp(Buffer, L"$Windows NT$"))
-    {
-        TRACE("Unknown signature: %S\n", Buffer);
-        return;
-    }
-
-    if (!GetPrivateProfileStringW(L"Unattend", L"UnattendSetupEnabled", L"", Buffer, _countof(Buffer), UnattendInf))
-    {
-        ERR("Unable to parse UnattendSetupEnabled\n");
-        return;
-    }
-
-    if (_wcsicmp(Buffer, L"yes") != 0)
-    {
-        TRACE("Unattended setup is not enabled\n");
-        return;
-    }
-    /* If the user presses Ctrl+Shift+F10, disable unattended setup */
+    /* Preserve the interactive override for booted installation media. */
     if ((GetKeyState(VK_CONTROL) & GetKeyState(VK_SHIFT) & GetKeyState(VK_F10)) < 0)
-    {
-        WARN("Unattended setup is disabled by keypress\n");
         return;
-    }
-
-    pUnattend->bEnabled = TRUE;
-    pUnattend->LocaleID = 0;
-
-    if (GetPrivateProfileStringW(L"Unattend", L"LocaleID", L"", Buffer, _countof(Buffer), UnattendInf) && Buffer[0])
-    {
-        pUnattend->LocaleID = wcstol(Buffer, NULL, 16);
-    }
+    Unattend->LocaleID = Answer.LocaleID;
+    Unattend->bEnabled = TRUE;
 }
 
-
-/**
- * @brief
- * Expands the path for the ReactOS Installer "reactos.exe".
- * See also base/setup/welcome/welcome.c!ExpandInstallerPath()
- **/
+/* The boot WIM's system drive is not necessarily the installation medium.
+ * Launch Setup from the physical volume containing the external install WIM
+ * and the matching architecture's setup executable. Ambiguity requires the
+ * user to select the medium explicitly instead of silently picking a drive. */
 static BOOL
 ExpandInstallerPath(
     _In_ PCWSTR pInstallerName,
@@ -870,117 +836,74 @@ ExpandInstallerPath(
     _In_ SIZE_T PathSize)
 {
     SYSTEM_INFO SystemInfo;
-    SIZE_T cchInstallerNameLen;
-    PWSTR ptr;
-    DWORD dwAttribs;
-
-    cchInstallerNameLen = wcslen(pInstallerName);
-    if (PathSize < cchInstallerNameLen)
-    {
-        /* The buffer is not large enough to contain the installer file name */
-        *pInstallerPath = UNICODE_NULL;
-        return FALSE;
-    }
-
-    /*
-     * First, try to find the installer using the default drive, under
-     * the directory whose name corresponds to the currently-running
-     * CPU architecture.
-     */
-    GetSystemInfo(&SystemInfo);
+    PCWSTR Architecture;
+    WCHAR Drives[128], Candidate[MAX_PATH], Archive[MAX_PATH];
+    PWSTR Drive;
+    DWORD Length, Attributes, Type, ErrorMode;
+    BOOL Found = FALSE;
 
     *pInstallerPath = UNICODE_NULL;
-    /* Alternatively one can use SharedUserData->NtSystemRoot */
-    GetSystemWindowsDirectoryW(pInstallerPath, PathSize - cchInstallerNameLen - 1);
-    ptr = wcschr(pInstallerPath, L'\\');
-    if (ptr)
-        *++ptr = UNICODE_NULL;
-    else
-        *pInstallerPath = UNICODE_NULL;
-
-    /* Append the corresponding CPU architecture */
+    GetSystemInfo(&SystemInfo);
     switch (SystemInfo.wProcessorArchitecture)
     {
-        case PROCESSOR_ARCHITECTURE_INTEL:
-            StringCchCatW(pInstallerPath, PathSize, L"I386");
-            break;
-
-        case PROCESSOR_ARCHITECTURE_MIPS:
-            StringCchCatW(pInstallerPath, PathSize, L"MIPS");
-            break;
-
-        case PROCESSOR_ARCHITECTURE_ALPHA:
-            StringCchCatW(pInstallerPath, PathSize, L"ALPHA");
-            break;
-
-        case PROCESSOR_ARCHITECTURE_PPC:
-            StringCchCatW(pInstallerPath, PathSize, L"PPC");
-            break;
-
-        case PROCESSOR_ARCHITECTURE_SHX:
-            StringCchCatW(pInstallerPath, PathSize, L"SHX");
-            break;
-
-        case PROCESSOR_ARCHITECTURE_ARM:
-            StringCchCatW(pInstallerPath, PathSize, L"ARM");
-            break;
-
-        case PROCESSOR_ARCHITECTURE_IA64:
-            StringCchCatW(pInstallerPath, PathSize, L"IA64");
-            break;
-
-        case PROCESSOR_ARCHITECTURE_ALPHA64:
-            StringCchCatW(pInstallerPath, PathSize, L"ALPHA64");
-            break;
-
-        case PROCESSOR_ARCHITECTURE_AMD64:
-            StringCchCatW(pInstallerPath, PathSize, L"AMD64");
-            break;
-
-        // case PROCESSOR_ARCHITECTURE_MSIL: /* .NET CPU-independent code */
-        case PROCESSOR_ARCHITECTURE_UNKNOWN:
+        case PROCESSOR_ARCHITECTURE_INTEL:   Architecture = L"I386"; break;
+        case PROCESSOR_ARCHITECTURE_MIPS:    Architecture = L"MIPS"; break;
+        case PROCESSOR_ARCHITECTURE_ALPHA:   Architecture = L"ALPHA"; break;
+        case PROCESSOR_ARCHITECTURE_PPC:     Architecture = L"PPC"; break;
+        case PROCESSOR_ARCHITECTURE_SHX:     Architecture = L"SHX"; break;
+        case PROCESSOR_ARCHITECTURE_ARM:     Architecture = L"ARM"; break;
+        case PROCESSOR_ARCHITECTURE_IA64:    Architecture = L"IA64"; break;
+        case PROCESSOR_ARCHITECTURE_ALPHA64: Architecture = L"ALPHA64"; break;
+        case PROCESSOR_ARCHITECTURE_AMD64:   Architecture = L"AMD64"; break;
         default:
-            WARN("Unknown processor architecture %lu\n", SystemInfo.wProcessorArchitecture);
-            SystemInfo.wProcessorArchitecture = PROCESSOR_ARCHITECTURE_UNKNOWN;
-            break;
+            WARN("Unknown processor architecture %u\n", (UINT)SystemInfo.wProcessorArchitecture);
+            return FALSE;
     }
 
-    if (SystemInfo.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_UNKNOWN)
-        StringCchCatW(pInstallerPath, PathSize, L"\\");
-    StringCchCatW(pInstallerPath, PathSize, pInstallerName);
-
-    dwAttribs = GetFileAttributesW(pInstallerPath);
-    if ((dwAttribs != INVALID_FILE_ATTRIBUTES) &&
-        !(dwAttribs & FILE_ATTRIBUTE_DIRECTORY))
+    Length = GetLogicalDriveStringsW(ARRAYSIZE(Drives), Drives);
+    if (!Length || Length >= ARRAYSIZE(Drives))
+        return FALSE;
+    ErrorMode = SetErrorMode(SEM_FAILCRITICALERRORS);
+    SetErrorMode(ErrorMode | SEM_FAILCRITICALERRORS);
+    for (Drive = Drives; *Drive; Drive += wcslen(Drive) + 1)
     {
-        /* We have found the installer */
-        return TRUE;
+        Type = GetDriveTypeW(Drive);
+        if (Type != DRIVE_CDROM && Type != DRIVE_FIXED && Type != DRIVE_REMOVABLE)
+            continue;
+        if (FAILED(StringCchPrintfW(Archive, ARRAYSIZE(Archive), L"%ssources\\install.wim", Drive)))
+            continue;
+        Attributes = GetFileAttributesW(Archive);
+        if (Attributes == INVALID_FILE_ATTRIBUTES || (Attributes & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            if (FAILED(StringCchPrintfW(Archive, ARRAYSIZE(Archive), L"%sinstall.wim", Drive)))
+                continue;
+            Attributes = GetFileAttributesW(Archive);
+            if (Attributes == INVALID_FILE_ATTRIBUTES || (Attributes & FILE_ATTRIBUTE_DIRECTORY))
+                continue;
+        }
+        if (FAILED(StringCchPrintfW(Candidate, ARRAYSIZE(Candidate), L"%s%s\\%s",
+                                    Drive, Architecture, pInstallerName)))
+            continue;
+        Attributes = GetFileAttributesW(Candidate);
+        if (Attributes == INVALID_FILE_ATTRIBUTES || (Attributes & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+        if (Found)
+        {
+            WARN("More than one installation medium found; explicit selection required\n");
+            *pInstallerPath = UNICODE_NULL;
+            SetErrorMode(ErrorMode);
+            return FALSE;
+        }
+        if (FAILED(StringCchCopyW(pInstallerPath, PathSize, Candidate)))
+        {
+            *pInstallerPath = UNICODE_NULL;
+            SetErrorMode(ErrorMode);
+            return FALSE;
+        }
+        Found = TRUE;
     }
-
-    WARN("Couldn't find the installer '%s', trying alternative.\n", debugstr_w(pInstallerPath));
-
-    /*
-     * We failed. Try to find the installer from either the current
-     * ReactOS installation directory, or from our current directory.
-     */
-    *pInstallerPath = UNICODE_NULL;
-    /* Alternatively one can use SharedUserData->NtSystemRoot */
-    if (GetSystemWindowsDirectoryW(pInstallerPath, PathSize - cchInstallerNameLen - 1))
-        StringCchCatW(pInstallerPath, PathSize, L"\\");
-    StringCchCatW(pInstallerPath, PathSize, pInstallerName);
-
-    dwAttribs = GetFileAttributesW(pInstallerPath);
-    if ((dwAttribs != INVALID_FILE_ATTRIBUTES) &&
-        !(dwAttribs & FILE_ATTRIBUTE_DIRECTORY))
-    {
-        /* We have found the installer */
-        return TRUE;
-    }
-
-    /* Installer not found */
-    ERR("Couldn't find the installer '%s'\n", debugstr_w(pInstallerPath));
-    *pInstallerPath = UNICODE_NULL;
-    return FALSE;
+    SetErrorMode(ErrorMode);
+    return Found;
 }
 
 VOID
@@ -988,35 +911,34 @@ RunLiveCD(
     PSTATE pState)
 {
     LIVECD_UNATTEND Unattend = {0};
-    WCHAR UnattendInf[MAX_PATH];
+    WCHAR AnswerPath[MAX_PATH];
 
-    /* Try to locate the ReactOS Installer */
-    if (!ExpandInstallerPath(L"reactos.exe", Installer, _countof(Installer)))
+    /* Try to locate the CATV 95 Installer on the installation medium. */
+    if (!ExpandInstallerPath(L"rc95sup.exe", Installer, _countof(Installer)))
         *Installer = UNICODE_NULL;
     if (*Installer)
-        TRACE("ReactOS Installer: '%S'\n", Installer);
+        TRACE("CATV 95 Installer: '%S'\n", Installer);
     else
-        WARN("Could not find the ReactOS Installer\n");
+        WARN("Could not find the CATV 95 Installer\n");
 
-    /* If the ReactOS Installer was located, use its path for the
-     * unattended file; otherwise, use the current ReactOS directory. */
-    StringCchCopyW(UnattendInf, _countof(UnattendInf), Installer);
-    if (*UnattendInf)
+    /* RC95LDR boots sources/boot.wim. The external answer belongs to the
+     * physical install.wim media, not the WIM RAM disk. */
+    AnswerPath[0] = UNICODE_NULL;
+    if (*Installer && SUCCEEDED(StringCchCopyW(AnswerPath, _countof(AnswerPath), Installer)))
     {
-        /* Find the last path separator and truncate the path there.
-         * If there is none, NUL the path. */
-        PWCHAR ptr = wcsrchr(UnattendInf, L'\\');
-        if (!ptr)
-            ptr = UnattendInf;
-        *ptr = UNICODE_NULL;
+        PWCHAR Ptr = wcsrchr(AnswerPath, L'\\');
+        if (Ptr)
+        {
+            *Ptr = UNICODE_NULL;
+            Ptr = wcsrchr(AnswerPath, L'\\');
+        }
+        if (Ptr)
+        {
+            *Ptr = UNICODE_NULL;
+            if (SUCCEEDED(StringCchCatW(AnswerPath, _countof(AnswerPath), L"\\sources\\unattend.xml")))
+                ParseUnattend(AnswerPath, &Unattend);
+        }
     }
-    if (!*UnattendInf)
-    {
-        /* No actual path was found, fall back to the ReactOS directory */
-        GetWindowsDirectoryW(UnattendInf, _countof(UnattendInf));
-    }
-    StringCchCatW(UnattendInf, _countof(UnattendInf), L"\\unattend.inf");
-    ParseUnattend(UnattendInf, &Unattend);
     pState->Unattend = &Unattend;
 
     InitLogo(&pState->ImageInfo, NULL);

@@ -198,19 +198,11 @@ HidClassFDO_DispatchRequestSynchronous(
     // wait for the request to finish
     //
     if (Status == STATUS_PENDING)
-    {
         KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
 
-        //
-        // update status
-        //
-        Status = Irp->IoStatus.Status;
-    }
-
-    //
-    // done
-    //
-    return Status;
+    /* Completion status is authoritative for both immediate and pending
+     * requests. The completion routine keeps the IRP owned by our caller. */
+    return Irp->IoStatus.Status;
 }
 
 NTSTATUS
@@ -260,134 +252,88 @@ HidClassFDO_DispatchRequest(
     return Status;
 }
 
-NTSTATUS
-HidClassFDO_GetDescriptors(
-    IN PDEVICE_OBJECT DeviceObject)
+static NTSTATUS
+HidClassFDO_QueryDescriptor(
+    PDEVICE_OBJECT DeviceObject,
+    ULONG ControlCode,
+    PVOID Buffer,
+    ULONG BufferLength,
+    PULONG_PTR BytesReturned)
 {
-    PHIDCLASS_FDO_EXTENSION FDODeviceExtension;
     PIRP Irp;
     PIO_STACK_LOCATION IoStack;
     NTSTATUS Status;
 
-    //
-    // get device extension
-    //
-    FDODeviceExtension = DeviceObject->DeviceExtension;
-    ASSERT(FDODeviceExtension->Common.IsFDO);
-
-    //
-    // let's allocate irp
-    //
     Irp = IoAllocateIrp(DeviceObject->StackSize, FALSE);
     if (!Irp)
-    {
-        //
-        // no memory
-        //
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
 
-    //
-    // get stack location
-    //
     IoStack = IoGetNextIrpStackLocation(Irp);
-
-    //
-    // init stack location
-    //
     IoStack->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
-    IoStack->Parameters.DeviceIoControl.IoControlCode = IOCTL_HID_GET_DEVICE_DESCRIPTOR;
-    IoStack->Parameters.DeviceIoControl.OutputBufferLength = sizeof(HID_DESCRIPTOR);
+    IoStack->Parameters.DeviceIoControl.IoControlCode = ControlCode;
+    IoStack->Parameters.DeviceIoControl.OutputBufferLength = BufferLength;
     IoStack->Parameters.DeviceIoControl.InputBufferLength = 0;
     IoStack->Parameters.DeviceIoControl.Type3InputBuffer = NULL;
-    Irp->UserBuffer = &FDODeviceExtension->HidDescriptor;
-
-    //
-    // send request
-    //
+    Irp->UserBuffer = Buffer;
+    Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    Irp->IoStatus.Information = 0;
     Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
-    if (!NT_SUCCESS(Status))
-    {
-        //
-        // failed to get device descriptor
-        //
-        DPRINT1("[HIDCLASS] IOCTL_HID_GET_DEVICE_DESCRIPTOR failed with %x\n", Status);
-        IoFreeIrp(Irp);
-        return Status;
-    }
-
-    //
-    // let's get device attributes
-    //
-    IoStack->Parameters.DeviceIoControl.IoControlCode = IOCTL_HID_GET_DEVICE_ATTRIBUTES;
-    IoStack->Parameters.DeviceIoControl.OutputBufferLength = sizeof(HID_DEVICE_ATTRIBUTES);
-    Irp->UserBuffer = &FDODeviceExtension->Common.Attributes;
-
-    //
-    // send request
-    //
-    Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
-    if (!NT_SUCCESS(Status))
-    {
-        //
-        // failed to get device descriptor
-        //
-        DPRINT1("[HIDCLASS] IOCTL_HID_GET_DEVICE_ATTRIBUTES failed with %x\n", Status);
-        IoFreeIrp(Irp);
-        return Status;
-    }
-
-    //
-    // sanity checks
-    //
-    ASSERT(FDODeviceExtension->HidDescriptor.bLength == sizeof(HID_DESCRIPTOR));
-    ASSERT(FDODeviceExtension->HidDescriptor.bNumDescriptors > 0);
-    ASSERT(FDODeviceExtension->HidDescriptor.DescriptorList[0].wReportLength > 0);
-    ASSERT(FDODeviceExtension->HidDescriptor.DescriptorList[0].bReportType == HID_REPORT_DESCRIPTOR_TYPE);
-
-    //
-    // now allocate space for the report descriptor
-    //
-    FDODeviceExtension->ReportDescriptor = ExAllocatePoolWithTag(NonPagedPool,
-                                                                 FDODeviceExtension->HidDescriptor.DescriptorList[0].wReportLength,
-                                                                 HIDCLASS_TAG);
-    if (!FDODeviceExtension->ReportDescriptor)
-    {
-        //
-        // not enough memory
-        //
-        IoFreeIrp(Irp);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    //
-    // init stack location
-    //
-    IoStack->Parameters.DeviceIoControl.IoControlCode = IOCTL_HID_GET_REPORT_DESCRIPTOR;
-    IoStack->Parameters.DeviceIoControl.OutputBufferLength = FDODeviceExtension->HidDescriptor.DescriptorList[0].wReportLength;
-    Irp->UserBuffer = FDODeviceExtension->ReportDescriptor;
-
-    //
-    // send request
-    //
-    Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
-    if (!NT_SUCCESS(Status))
-    {
-        //
-        // failed to get device descriptor
-        //
-        DPRINT1("[HIDCLASS] IOCTL_HID_GET_REPORT_DESCRIPTOR failed with %x\n", Status);
-        IoFreeIrp(Irp);
-        return Status;
-    }
-
-    //
-    // completed successfully
-    //
+    *BytesReturned = Irp->IoStatus.Information;
     IoFreeIrp(Irp);
-    return STATUS_SUCCESS;
+    return Status;
 }
 
+NTSTATUS
+HidClassFDO_GetDescriptors(
+    IN PDEVICE_OBJECT DeviceObject)
+{
+    PHIDCLASS_FDO_EXTENSION Extension = DeviceObject->DeviceExtension;
+    NTSTATUS Status;
+    ULONG_PTR Returned;
+    ULONG ReportLength;
+
+    RtlZeroMemory(&Extension->HidDescriptor, sizeof(Extension->HidDescriptor));
+    Status = HidClassFDO_QueryDescriptor(DeviceObject, IOCTL_HID_GET_DEVICE_DESCRIPTOR,
+                                        &Extension->HidDescriptor,
+                                        sizeof(Extension->HidDescriptor), &Returned);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (Returned < sizeof(HID_DESCRIPTOR) ||
+        Extension->HidDescriptor.bLength < sizeof(HID_DESCRIPTOR) ||
+        !Extension->HidDescriptor.bNumDescriptors ||
+        Extension->HidDescriptor.DescriptorList[0].bReportType != HID_REPORT_DESCRIPTOR_TYPE ||
+        !Extension->HidDescriptor.DescriptorList[0].wReportLength)
+        return STATUS_DEVICE_DATA_ERROR;
+
+    RtlZeroMemory(&Extension->Common.Attributes, sizeof(Extension->Common.Attributes));
+    Status = HidClassFDO_QueryDescriptor(DeviceObject, IOCTL_HID_GET_DEVICE_ATTRIBUTES,
+                                        &Extension->Common.Attributes,
+                                        sizeof(Extension->Common.Attributes), &Returned);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    /* Some minidrivers return an incorrect byte count for attributes.
+     * The structure's Size field is required by the HID contract. */
+    if (Extension->Common.Attributes.Size != sizeof(HID_DEVICE_ATTRIBUTES))
+        return STATUS_DEVICE_DATA_ERROR;
+
+    ReportLength = Extension->HidDescriptor.DescriptorList[0].wReportLength;
+    Extension->ReportDescriptor = ExAllocatePoolWithTag(NonPagedPool, ReportLength, HIDCLASS_TAG);
+    if (!Extension->ReportDescriptor)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlZeroMemory(Extension->ReportDescriptor, ReportLength);
+    Status = HidClassFDO_QueryDescriptor(DeviceObject, IOCTL_HID_GET_REPORT_DESCRIPTOR,
+                                        Extension->ReportDescriptor, ReportLength, &Returned);
+    if (NT_SUCCESS(Status) && Returned != ReportLength)
+        Status = STATUS_DEVICE_DATA_ERROR;
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(Extension->ReportDescriptor, HIDCLASS_TAG);
+        Extension->ReportDescriptor = NULL;
+    }
+    return Status;
+}
 
 NTSTATUS
 HidClassFDO_StartDevice(
@@ -418,7 +364,7 @@ HidClassFDO_StartDevice(
     //
     // let's start the lower device too
     //
-    IoSkipCurrentIrpStackLocation(Irp);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
     Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
     if (!NT_SUCCESS(Status))
     {
@@ -428,9 +374,16 @@ HidClassFDO_StartDevice(
         return Status;
     }
 
-    //
-    // let's get the descriptors
-    //
+    /* Existing collection PDOs share the parsed descriptor. Keep it
+     * alive across a stop/start instead of replacing their pointers. */
+    if (FDODeviceExtension->ReportDescriptor)
+    {
+        Status = HidClassStartReads(DeviceObject);
+        Irp->IoStatus.Status = Status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return Status;
+    }
+
     Status = HidClassFDO_GetDescriptors(DeviceObject);
     if (!NT_SUCCESS(Status))
     {
@@ -447,14 +400,27 @@ HidClassFDO_StartDevice(
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("[HIDCLASS] Failed to retrieve the collection description %x\n", Status);
+        ExFreePoolWithTag(FDODeviceExtension->ReportDescriptor, HIDCLASS_TAG);
+        FDODeviceExtension->ReportDescriptor = NULL;
+        RtlZeroMemory(&FDODeviceExtension->Common.DeviceDescription,
+                      sizeof(FDODeviceExtension->Common.DeviceDescription));
         Irp->IoStatus.Status = Status;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return Status;
     }
 
-    //
-    // complete request
-    //
+    if (!FDODeviceExtension->Common.DeviceDescription.CollectionDescLength)
+    {
+        HidP_FreeCollectionDescription(&FDODeviceExtension->Common.DeviceDescription);
+        RtlZeroMemory(&FDODeviceExtension->Common.DeviceDescription,
+                      sizeof(FDODeviceExtension->Common.DeviceDescription));
+        ExFreePoolWithTag(FDODeviceExtension->ReportDescriptor, HIDCLASS_TAG);
+        FDODeviceExtension->ReportDescriptor = NULL;
+        Status = STATUS_DEVICE_DATA_ERROR;
+    }
+
+    if (NT_SUCCESS(Status))
+        Status = HidClassStartReads(DeviceObject);
     Irp->IoStatus.Status = Status;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return Status;
@@ -467,6 +433,7 @@ HidClassFDO_RemoveDevice(
 {
     NTSTATUS Status;
     PHIDCLASS_FDO_EXTENSION FDODeviceExtension;
+    KIRQL OldIrql;
 
     //
     // get device extension
@@ -474,12 +441,21 @@ HidClassFDO_RemoveDevice(
     FDODeviceExtension = DeviceObject->DeviceExtension;
     ASSERT(FDODeviceExtension->Common.IsFDO);
 
-    /* FIXME cleanup */
+    /* Close admission before draining the report worker. The parent
+     * reference survives detach until all collections/files have gone. */
+    IoAcquireCancelSpinLock(&OldIrql);
+    FDODeviceExtension->Removed = TRUE;
+    IoReleaseCancelSpinLock(OldIrql);
+    HidClassStopReads(DeviceObject);
+
+    Status = IoAcquireRemoveLock(&FDODeviceExtension->RemoveLock, Irp);
+    if (NT_SUCCESS(Status))
+        IoReleaseRemoveLockAndWait(&FDODeviceExtension->RemoveLock, Irp);
 
     //
     // dispatch to minidriver
     //
-    IoSkipCurrentIrpStackLocation(Irp);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
     Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
 
     //
@@ -493,6 +469,7 @@ HidClassFDO_RemoveDevice(
     //
     IoDetachDevice(FDODeviceExtension->Common.HidDeviceExtension.NextDeviceObject);
     IoDeleteDevice(DeviceObject);
+    HidClassReleaseParent(DeviceObject);
 
     return Status;
 }
@@ -516,7 +493,8 @@ HidClassFDO_CopyDeviceRelations(
     // allocate result
     //
     DeviceRelations = ExAllocatePoolWithTag(NonPagedPool,
-                                            sizeof(DEVICE_RELATIONS) + (FDODeviceExtension->DeviceRelations->Count - 1) * sizeof(PDEVICE_OBJECT),
+                                            FIELD_OFFSET(DEVICE_RELATIONS, Objects) +
+                                            (SIZE_T)FDODeviceExtension->DeviceRelations->Count * sizeof(PDEVICE_OBJECT),
                                             HIDCLASS_TAG);
     if (!DeviceRelations)
     {
@@ -530,8 +508,11 @@ HidClassFDO_CopyDeviceRelations(
     //
     // copy device objects
     //
+    DeviceRelations->Count = 0;
     for (Index = 0; Index < FDODeviceExtension->DeviceRelations->Count; Index++)
     {
+        if (!FDODeviceExtension->DeviceRelations->Objects[Index])
+            continue;
         //
         // reference pdo
         //
@@ -540,13 +521,8 @@ HidClassFDO_CopyDeviceRelations(
         //
         // store object
         //
-        DeviceRelations->Objects[Index] = FDODeviceExtension->DeviceRelations->Objects[Index];
+        DeviceRelations->Objects[DeviceRelations->Count++] = FDODeviceExtension->DeviceRelations->Objects[Index];
     }
-
-    //
-    // set object count
-    //
-    DeviceRelations->Count = FDODeviceExtension->DeviceRelations->Count;
 
     //
     // store result
@@ -588,6 +564,24 @@ HidClassFDO_DeviceRelations(
         return IoCallDriver(FDODeviceExtension->Common.HidDeviceExtension.NextDeviceObject, Irp);
     }
 
+    KeWaitForSingleObject(&FDODeviceExtension->RelationsMutex, Executive, KernelMode, FALSE, NULL);
+    if (FDODeviceExtension->Removed || !FDODeviceExtension->ReportDescriptor)
+    {
+        /* PnP can query before the first successful start. Do not cache
+         * an empty relation that would hide all collections permanently. */
+        DeviceRelations = ExAllocatePoolWithTag(NonPagedPool,
+                                               FIELD_OFFSET(DEVICE_RELATIONS, Objects),
+                                               HIDCLASS_TAG);
+        Status = DeviceRelations ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+        if (DeviceRelations)
+            DeviceRelations->Count = 0;
+        Irp->IoStatus.Information = (ULONG_PTR)DeviceRelations;
+        Irp->IoStatus.Status = Status;
+        KeReleaseMutex(&FDODeviceExtension->RelationsMutex, FALSE);
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return Status;
+    }
+
     if (FDODeviceExtension->DeviceRelations == NULL)
     {
         //
@@ -601,19 +595,29 @@ HidClassFDO_DeviceRelations(
             //
             DPRINT1("[HIDCLASS] HidClassPDO_CreatePDO failed with %x\n", Status);
             Irp->IoStatus.Status = Status;
+            KeReleaseMutex(&FDODeviceExtension->RelationsMutex, FALSE);
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return STATUS_SUCCESS;
+            return Status;
         }
-        //
-        // sanity check
-        //
-        ASSERT(FDODeviceExtension->DeviceRelations->Count > 0);
+    }
+
+    else
+    {
+        Status = HidClassPDO_RefreshPDOs(DeviceObject);
+        if (!NT_SUCCESS(Status))
+        {
+            KeReleaseMutex(&FDODeviceExtension->RelationsMutex, FALSE);
+            Irp->IoStatus.Status = Status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Status;
+        }
     }
 
     //
     // now copy device relations
     //
     Status = HidClassFDO_CopyDeviceRelations(DeviceObject, &DeviceRelations);
+    KeReleaseMutex(&FDODeviceExtension->RelationsMutex, FALSE);
     //
     // store result
     //
@@ -655,6 +659,25 @@ HidClassFDO_PnP(
         case IRP_MN_REMOVE_DEVICE:
         {
              return HidClassFDO_RemoveDevice(DeviceObject, Irp);
+        }
+        case IRP_MN_STOP_DEVICE:
+        case IRP_MN_SURPRISE_REMOVAL:
+        {
+            if (IoStack->MinorFunction == IRP_MN_SURPRISE_REMOVAL)
+            {
+                KIRQL OldIrql;
+                IoAcquireCancelSpinLock(&OldIrql);
+                FDODeviceExtension->Removed = TRUE;
+                IoReleaseCancelSpinLock(OldIrql);
+            }
+            HidClassStopReads(DeviceObject);
+            KeWaitForSingleObject(&FDODeviceExtension->ControlMutex, Executive, KernelMode, FALSE, NULL);
+            IoCopyCurrentIrpStackLocationToNext(Irp);
+            Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
+            KeReleaseMutex(&FDODeviceExtension->ControlMutex, FALSE);
+            Irp->IoStatus.Status = Status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Status;
         }
         case IRP_MN_QUERY_DEVICE_RELATIONS:
         {

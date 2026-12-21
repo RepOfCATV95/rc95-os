@@ -890,8 +890,8 @@ NtGetNlsSectionPtr(
         /* Check if we came from user mode */
         if (KeGetPreviousMode() != KernelMode)
         {
-            ProbeForRead(SectionPointer, sizeof(*SectionPointer), sizeof(UCHAR));
-            ProbeForRead(SectionSize, sizeof(*SectionSize), sizeof(UCHAR));
+            ProbeForWrite(SectionPointer, sizeof(*SectionPointer), sizeof(UCHAR));
+            ProbeForWrite(SectionSize, sizeof(*SectionSize), sizeof(UCHAR));
         }
 
         *SectionPointer = BaseAddress;
@@ -979,9 +979,9 @@ NtInitializeNlsFiles(
         /* Check if we came from user mode */
         if (KeGetPreviousMode() != KernelMode)
         {
-            ProbeForRead(DefaultLocaleId, sizeof(*DefaultLocaleId), sizeof(UCHAR));
-            ProbeForRead(BaseAddress, sizeof(*BaseAddress), sizeof(UCHAR));
-            ProbeForRead(DefaultCasingTableSize, sizeof(*DefaultCasingTableSize), sizeof(UCHAR));
+            ProbeForWrite(DefaultLocaleId, sizeof(*DefaultLocaleId), sizeof(UCHAR));
+            ProbeForWrite(BaseAddress, sizeof(*BaseAddress), sizeof(UCHAR));
+            ProbeForWrite(DefaultCasingTableSize, sizeof(*DefaultCasingTableSize), sizeof(UCHAR));
         }
 
         *DefaultLocaleId = PsDefaultSystemLocaleId;

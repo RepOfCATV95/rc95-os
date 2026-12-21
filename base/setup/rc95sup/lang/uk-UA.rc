@@ -114,8 +114,8 @@ BEGIN
     LTEXT "Choose the &directory where you want to install ReactOS:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Завантажувач", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Select the location where the FreeLoader\nbootloader should be installed.\n\nBy default, it is installed on the system partition of the boot disk (and either in the Master or the Volume Boot Record for BIOS-based computers).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Select the location where the Republic of CATV 95 OS Loader\nbootloader should be installed.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Скасувати", IDCANCEL, 248, 113, 50, 14
 END
@@ -223,10 +223,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "Не встановлювати"
-    IDS_BOOTLOADER_REMOVABLE "Removable media"
     IDS_BOOTLOADER_SYSTEM "System partition (Default)"
-    IDS_BOOTLOADER_MBRVBR "MBR та VBR (Default)"
+    IDS_BOOTLOADER_MBRVBR "MBR та VBR"
     IDS_BOOTLOADER_VBRONLY "Лише VBR"
 END
 
@@ -318,4 +316,30 @@ the Setup program cannot install ReactOS.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Setup does not currently support installing the bootloader on the computer you are using.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Перевірка журналів відновлення попередніх установлень..."
+    IDS_ERROR_RECOVERY_STARTUP "Не вдалося відновити попереднє встановлення (0x%08lx). Безпечне продовження встановлення неможливе. Розділи не змінено."
+    IDS_ERROR_RECOVERY_PARTITIONS "Помилка відновлення завантаження (0x%08lx). Зміну та форматування розділів заблоковано. Збережіть журнал відновлення."
+    IDS_ERROR_RECOVERY_CLEANUP "Деякі операції відновлення файлів або очищення резервних копій завершилися помилкою. На диску можуть залишитися резервні копії."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Встановлення не завершено. Зміни розділів, зокрема форматування, незворотні. Програма встановлення не може відновити попередню структуру розділів або видалені дані."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Цю інсталяцію неможливо оновити. Потрібна чиста інсталяція. Створіть резервні копії особистих файлів перед виконанням чистої інсталяції. Роботу програми інсталяції буде перервано."
+    IDS_LEGACY_WIM_TITLE "Архів покинутої інсталяції"
+    IDS_LEGACY_WIM_PROMPT "Вибраний том інсталяції містить папку rc95wim.dir без журналу. Остаточно видалити папку та наявний у ній файл install.wim? Виберіть «Так», лише якщо знаєте, що файли належать до покинутої інсталяції."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Програма інсталяції не може безпечно видалити попередню тимчасову папку WIM (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Ініціалізація диска GPT"
+    IDS_GPT_CONFIRM "Ініціалізувати диск %lu та відформатувати нові розділи EFI FAT32 і NTFS? Ці зміни незворотні."
+    IDS_GPT_PREPARE_FAILED "Помилка автоматичної підготовки GPT (0x%08lx)."
+    IDS_GPT_SUMMARY "Диск %lu - нова розмітка GPT"
 END

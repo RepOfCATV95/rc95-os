@@ -261,7 +261,7 @@ Fat32WriteFAT(IN HANDLE FileHandle,
     Buffer[11] = 0x0f;
 
     /* Write first sector of the FAT */
-    FileOffset.QuadPart = (SectorOffset + BootSector->ReservedSectors) * BootSector->BytesPerSector;
+    FileOffset.QuadPart = ((ULONGLONG)SectorOffset + BootSector->ReservedSectors) * BootSector->BytesPerSector;
     Status = NtWriteFile(FileHandle,
                          NULL,
                          NULL,
@@ -287,7 +287,7 @@ Fat32WriteFAT(IN HANDLE FileHandle,
     for (i = 1; i < BootSector->FATSectors32; i += Sectors)
     {
         /* Zero some sectors of the FAT */
-        FileOffset.QuadPart = (SectorOffset + BootSector->ReservedSectors + i) * BootSector->BytesPerSector;
+        FileOffset.QuadPart = ((ULONGLONG)SectorOffset + BootSector->ReservedSectors + i) * BootSector->BytesPerSector;
 
         if ((BootSector->FATSectors32 - i) <= Sectors)
         {
@@ -393,12 +393,23 @@ Fat32Format(IN HANDLE FileHandle,
 {
     FAT32_BOOT_SECTOR BootSector;
     OEM_STRING VolumeLabel;
-    ULONG TmpVal1;
-    ULONG TmpVal2;
+    ULONGLONG FatSectors;
+    ULONGLONG AvailableSectors;
+    ULONGLONG EntriesPerSector;
+    BOOLEAN AutoCluster = (ClusterSize == 0);
     NTSTATUS Status;
-    ULONG UsableFatEntries;
-    ULONG FirstDataSector;
-    ULONG DataClusters;
+    ULONGLONG FirstDataSector;
+    ULONGLONG DataClusters;
+
+    if (DiskGeometry->BytesPerSector < 512 || DiskGeometry->BytesPerSector > 4096 ||
+        (DiskGeometry->BytesPerSector & (DiskGeometry->BytesPerSector - 1)) ||
+        PartitionInfo->PartitionLength.QuadPart <= 0 ||
+        PartitionInfo->PartitionLength.QuadPart % DiskGeometry->BytesPerSector ||
+        (ULONGLONG)PartitionInfo->PartitionLength.QuadPart / DiskGeometry->BytesPerSector > MAXULONG)
+        return STATUS_INVALID_PARAMETER;
+    if (ClusterSize && (ClusterSize < DiskGeometry->BytesPerSector ||
+        ClusterSize > 32768 || (ClusterSize & (ClusterSize - 1))))
+        return STATUS_INVALID_PARAMETER;
 
     /* Calculate cluster size */
     if (ClusterSize == 0)
@@ -425,6 +436,9 @@ Fat32Format(IN HANDLE FileHandle,
         }
     }
 
+    if (ClusterSize < DiskGeometry->BytesPerSector)
+        ClusterSize = DiskGeometry->BytesPerSector;
+
     RtlZeroMemory(&BootSector, sizeof(FAT32_BOOT_SECTOR));
     memcpy(&BootSector.OEMName[0], "MSWIN4.1", 8);
     /* FIXME: Add dummy bootloader for real */
@@ -441,6 +455,9 @@ Fat32Format(IN HANDLE FileHandle,
     BootSector.FATSectors = 0;
     BootSector.SectorsPerTrack = DiskGeometry->SectorsPerTrack;
     BootSector.Heads = DiskGeometry->TracksPerCylinder;
+    if (PartitionInfo->StartingOffset.QuadPart < 0 ||
+        PartitionInfo->StartingOffset.QuadPart % DiskGeometry->BytesPerSector)
+        return STATUS_INVALID_PARAMETER;
     BootSector.HiddenSectors = (PartitionInfo->PartitionStyle == PARTITION_STYLE_MBR) ? PartitionInfo->Mbr.HiddenSectors : 0;
     BootSector.SectorsHuge = PartitionInfo->PartitionLength.QuadPart >>
         GetShiftCount(BootSector.BytesPerSector); /* Use shifting to avoid 64-bit division */
@@ -468,26 +485,28 @@ Fat32Format(IN HANDLE FileHandle,
 
     memcpy(&BootSector.SysType[0], "FAT32   ", 8);
 
-    /* Calculate number of FAT sectors */
-    /* (BytesPerSector / 4) FAT entries (32bit) fit into one sector */
-    TmpVal1 = BootSector.SectorsHuge - BootSector.ReservedSectors;
-    TmpVal2 = ((BootSector.BytesPerSector / 4) * BootSector.SectorsPerCluster) + BootSector.FATCount;
-    BootSector.FATSectors32 = (TmpVal1 + (TmpVal2 - 1)) / TmpVal2;
-    DPRINT("FATSectors32 = %lu\n", BootSector.FATSectors32);
-
-    /* edge case: first 2 fat entries are not usable, so the calculation might need a correction */
-    UsableFatEntries = BootSector.FATSectors32 * (BootSector.BytesPerSector / 4) - 2;
-    FirstDataSector = BootSector.ReservedSectors + BootSector.FATCount * BootSector.FATSectors32;
-    DataClusters = (BootSector.SectorsHuge - FirstDataSector) / BootSector.SectorsPerCluster;
-    if (DataClusters > UsableFatEntries)
+    /* Include the two reserved FAT entries and use wide arithmetic. */
+    if (BootSector.SectorsHuge <= BootSector.ReservedSectors)
+        return STATUS_INVALID_PARAMETER;
+    AvailableSectors = BootSector.SectorsHuge - BootSector.ReservedSectors;
+    EntriesPerSector = BootSector.BytesPerSector / 4;
+    for (;;)
     {
-        /* Need more fat entries */
-        BootSector.FATSectors32 += (DataClusters - UsableFatEntries);
-
-        DPRINT("UsableFatEntries = %lu\n", UsableFatEntries);
-        DPRINT("DataClusters = %lu\n", DataClusters);
-        DPRINT("BootSector.FATSectors32 incremented to %lu\n", BootSector.FATSectors32);
+        ULONGLONG Divisor = EntriesPerSector * BootSector.SectorsPerCluster + BootSector.FATCount;
+        FatSectors = (AvailableSectors + 2 * BootSector.SectorsPerCluster + Divisor - 1) / Divisor;
+        FirstDataSector = BootSector.ReservedSectors + BootSector.FATCount * FatSectors;
+        if (FirstDataSector >= BootSector.SectorsHuge || FatSectors > MAXULONG)
+            return STATUS_INVALID_PARAMETER;
+        DataClusters = (BootSector.SectorsHuge - FirstDataSector) / BootSector.SectorsPerCluster;
+        if (DataClusters + 2 > FatSectors * EntriesPerSector)
+            return STATUS_INVALID_PARAMETER;
+        if (DataClusters >= 65525 && DataClusters < 0x0ffffff5)
+            break;
+        if (!AutoCluster || DataClusters >= 0x0ffffff5 || BootSector.SectorsPerCluster == 1)
+            return STATUS_INVALID_PARAMETER;
+        BootSector.SectorsPerCluster /= 2;
     }
+    BootSector.FATSectors32 = (ULONG)FatSectors;
 
     /* Init context data */
     Context->TotalSectorCount =

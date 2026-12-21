@@ -557,7 +557,10 @@ Ki386InitializeTss(IN PKTSS Tss,
     TssEntry->BaseLow = (USHORT)((ULONG_PTR)Tss & 0xFFFF);
     TssEntry->HighWord.Bytes.BaseMid = (UCHAR)((ULONG_PTR)Tss >> 16);
     TssEntry->HighWord.Bytes.BaseHi = (UCHAR)((ULONG_PTR)Tss >> 24);
-    TssEntry->LimitLow = KTSS_IO_MAPS;
+    TssEntry->LimitLow = KTSS_IO_MAPS - 1;
+    TssEntry->HighWord.Bits.LimitHi = 0;
+    Tss->IoMapBase = KTSS_IO_MAPS;
+
 
     /* Now setup the NMI Task Gate */
     TaskGateEntry = (PKGDTENTRY)&Idt[2];
@@ -587,7 +590,10 @@ Ki386InitializeTss(IN PKTSS Tss,
     TssEntry->BaseLow = (USHORT)((ULONG_PTR)Tss & 0xFFFF);
     TssEntry->HighWord.Bytes.BaseMid = (UCHAR)((ULONG_PTR)Tss >> 16);
     TssEntry->HighWord.Bytes.BaseHi = (UCHAR)((ULONG_PTR)Tss >> 24);
-    TssEntry->LimitLow = KTSS_IO_MAPS;
+    TssEntry->LimitLow = KTSS_IO_MAPS - 1;
+    TssEntry->HighWord.Bits.LimitHi = 0;
+    Tss->IoMapBase = KTSS_IO_MAPS;
+
 }
 
 VOID
@@ -595,35 +601,12 @@ NTAPI
 KeFlushCurrentTb(VOID)
 {
 
-#if !defined(_GLOBAL_PAGES_ARE_AWESOME_)
-
-    /* Flush the TLB by resetting CR3 */
+    /* Reloading CR3 alone does not invalidate global entries. */
+    ULONG Cr4 = __readcr4();
+    if (Cr4 & CR4_PGE) __writecr4(Cr4 & ~CR4_PGE);
     __writecr3(__readcr3());
+    if (Cr4 & CR4_PGE) __writecr4(Cr4);
 
-#else
-
-    /* Check if global pages are enabled */
-    if (KeFeatureBits & KF_GLOBAL_PAGE)
-    {
-        ULONG Cr4;
-
-        /* Disable PGE (Note: may not have been enabled yet) */
-        Cr4 = __readcr4();
-        __writecr4(Cr4 & ~CR4_PGE);
-
-        /* Flush everything */
-        __writecr3(__readcr3());
-
-        /* Re-enable PGE */
-        __writecr4(Cr4);
-    }
-    else
-    {
-        /* No global pages, resetting CR3 is enough */
-        __writecr3(__readcr3());
-    }
-
-#endif
 
 }
 
@@ -1306,6 +1289,18 @@ KiFlushTargetEntireTb(IN PKIPI_CONTEXT PacketContext,
     KeFlushCurrentTb();
 }
 
+#ifdef CONFIG_SMP
+static
+ULONG_PTR
+NTAPI
+KiI386FlushTbWorker(ULONG_PTR Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    KeFlushCurrentTb();
+    return 0;
+}
+#endif
+
 /*
  * @implemented
  */
@@ -1314,6 +1309,17 @@ NTAPI
 KeFlushEntireTb(IN BOOLEAN Invalid,
                 IN BOOLEAN AllProcessors)
 {
+#ifdef CONFIG_SMP
+    /* The generic rendezvous returns only after every target has flushed.
+       Conservatively invalidate all CPUs even for a process-local request. */
+    UNREFERENCED_PARAMETER(Invalid);
+    UNREFERENCED_PARAMETER(AllProcessors);
+    if (KeActiveProcessors & ~KeGetCurrentPrcb()->SetMember)
+        KeIpiGenericCall(KiI386FlushTbWorker, 0);
+    else
+        KeFlushCurrentTb();
+    InterlockedExchangeAdd(&KiTbFlushTimeStamp, 1);
+#else
     KIRQL OldIrql;
 #ifdef CONFIG_SMP
     KAFFINITY TargetAffinity;
@@ -1360,6 +1366,7 @@ KeFlushEntireTb(IN BOOLEAN Invalid,
     /* Update the flush stamp and return to original IRQL */
     InterlockedExchangeAdd(&KiTbFlushTimeStamp, 1);
     KeLowerIrql(OldIrql);
+#endif
 }
 
 /*

@@ -9,6 +9,7 @@
 /* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/rc95ldr/loaderblock.h>
 #define NDEBUG
 #include <debug.h>
 #include "internal/i386/trap_x.h"
@@ -448,35 +449,19 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     if (Number == 0)
         KeFeatureBits = Prcb->FeatureBits | (ULONG64)Prcb->FeatureBitsHigh << 32;
 
-    /* Set the default NX policy (opt-in) */
-    SharedUserData->NXSupportPolicy = NX_SUPPORT_POLICY_OPTIN;
-
-    /* Check if NPX is always on */
-    if (strstr(KeLoaderBlock->LoadOptions, "NOEXECUTE=ALWAYSON"))
-    {
-        /* Set it always on */
-        SharedUserData->NXSupportPolicy = NX_SUPPORT_POLICY_ALWAYSON;
-        KeFeatureBits |= KF_NX_ENABLED;
-    }
-    else if (strstr(KeLoaderBlock->LoadOptions, "NOEXECUTE=OPTOUT"))
-    {
-        /* Set it in opt-out mode */
-        SharedUserData->NXSupportPolicy = NX_SUPPORT_POLICY_OPTOUT;
-        KeFeatureBits |= KF_NX_ENABLED;
-    }
-    else if ((strstr(KeLoaderBlock->LoadOptions, "NOEXECUTE=OPTIN")) ||
-             (strstr(KeLoaderBlock->LoadOptions, "NOEXECUTE")))
-    {
-        /* Set the feature bits */
-        KeFeatureBits |= KF_NX_ENABLED;
-    }
-    else if ((strstr(KeLoaderBlock->LoadOptions, "NOEXECUTE=ALWAYSOFF")) ||
-             (strstr(KeLoaderBlock->LoadOptions, "EXECUTE")))
-    {
-        /* Set disabled mode */
-        SharedUserData->NXSupportPolicy = NX_SUPPORT_POLICY_ALWAYSOFF;
-        KeFeatureBits |= KF_NX_DISABLED;
-    }
+#ifdef _X86PAE_
+    /* This build requires NXE: RC95LDR already installed NX mappings.
+       Report the actual policy rather than accepting an incompatible
+       request to disable execute protection. */
+    SharedUserData->NXSupportPolicy = NX_SUPPORT_POLICY_ALWAYSON;
+    KeFeatureBits |= KF_NX_ENABLED;
+    KeFeatureBits &= ~KF_NX_DISABLED;
+#else
+    /* 32-bit non-PAE hardware PTEs have no execute-disable bit. */
+    SharedUserData->NXSupportPolicy = NX_SUPPORT_POLICY_ALWAYSOFF;
+    KeFeatureBits &= ~KF_NX_ENABLED;
+    KeFeatureBits |= KF_NX_DISABLED;
+#endif
 
     /* Save CPU state */
     KiSaveProcessorControlState(&Prcb->ProcessorState);
@@ -559,6 +544,13 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     ((PETHREAD)InitThread)->ThreadsProcess = (PEPROCESS)InitProcess;
 
     /* Set basic CPU Features that user mode can read */
+#ifdef _X86PAE_
+    SharedUserData->ProcessorFeatures[PF_PAE_ENABLED] = TRUE;
+    SharedUserData->ProcessorFeatures[PF_NX_ENABLED] = TRUE;
+#else
+    SharedUserData->ProcessorFeatures[PF_PAE_ENABLED] = FALSE;
+    SharedUserData->ProcessorFeatures[PF_NX_ENABLED] = FALSE;
+#endif
     SharedUserData->ProcessorFeatures[PF_FLOATING_POINT_PRECISION_ERRATA] = FALSE;
     SharedUserData->ProcessorFeatures[PF_MMX_INSTRUCTIONS_AVAILABLE] =
         (KeFeatureBits & KF_MMX) ? TRUE: FALSE;
@@ -574,15 +566,24 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
         (KeFeatureBits & KF_RDTSC) ? TRUE: FALSE;
     SharedUserData->ProcessorFeatures[PF_RDRAND_INSTRUCTION_AVAILABLE] =
         (KeFeatureBits & KF_RDRAND) ? TRUE : FALSE;
-    // Note: On x86 we lack support for saving/restoring SSE state
+    /*
+     * FXSR is enabled during machine-dependent initialization and the
+     * context-switch path saves/restores the complete FXSAVE area. Only
+     * advertise later XMM instruction sets when both the hardware and the
+     * OS-managed SSE state support are present.
+     */
     SharedUserData->ProcessorFeatures[PF_SSE3_INSTRUCTIONS_AVAILABLE] =
-        (KeFeatureBits & KF_SSE3) ? TRUE : FALSE;
+        ((KeFeatureBits & (KF_FXSR | KF_XMMI | KF_SSE3)) ==
+         (KF_FXSR | KF_XMMI | KF_SSE3)) ? TRUE : FALSE;
     SharedUserData->ProcessorFeatures[PF_SSSE3_INSTRUCTIONS_AVAILABLE] =
-        (KeFeatureBits & KF_SSSE3) ? TRUE : FALSE;
+        ((KeFeatureBits & (KF_FXSR | KF_XMMI | KF_SSSE3)) ==
+         (KF_FXSR | KF_XMMI | KF_SSSE3)) ? TRUE : FALSE;
     SharedUserData->ProcessorFeatures[PF_SSE4_1_INSTRUCTIONS_AVAILABLE] =
-        (KeFeatureBits & KF_SSE4_1) ? TRUE : FALSE;
+        ((KeFeatureBits & (KF_FXSR | KF_XMMI | KF_SSE4_1)) ==
+         (KF_FXSR | KF_XMMI | KF_SSE4_1)) ? TRUE : FALSE;
     SharedUserData->ProcessorFeatures[PF_SSE4_2_INSTRUCTIONS_AVAILABLE] =
-        (KeFeatureBits & KF_SSE4_2) ? TRUE : FALSE;
+        ((KeFeatureBits & (KF_FXSR | KF_XMMI | KF_SSE4_2)) ==
+         (KF_FXSR | KF_XMMI | KF_SSE4_2)) ? TRUE : FALSE;
 
     /* Set up the thread-related fields in the PRCB */
     Prcb->CurrentThread = InitThread;
@@ -637,7 +638,8 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
 
     /* Raise back to HIGH_LEVEL and clear the PRCB for the loader block */
     KeRaiseIrql(HIGH_LEVEL, &DummyIrql);
-    LoaderBlock->Prcb = 0;
+    if (!Number) LoaderBlock->Prcb = 0;
+
 }
 
 CODE_SEG("INIT")
@@ -707,6 +709,16 @@ KiSystemStartupBootStack(VOID)
 
     /* Set the right wait IRQL */
     Thread->WaitIrql = DISPATCH_LEVEL;
+    /* Only advertise an AP to IPI senders after its interrupt state and
+       idle thread are initialized; release the BSP's startup handshake. */
+    if (KeGetCurrentProcessorNumber())
+    {
+        InterlockedOr((PLONG)&KeActiveProcessors,
+                      (LONG)KeGetCurrentPrcb()->SetMember);
+        KeMemoryBarrier();
+        KeLoaderBlock->Prcb = 0;
+    }
+
 
     /* Jump into the idle loop */
     KiIdleLoop();
@@ -752,6 +764,33 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Boot cycles timestamp */
     BootCycles = __rdtsc();
+
+#ifdef _X86PAE_
+    /* A two-level loader cannot start this kernel. Avoid touching the
+       recursive aliases until CR4.PAE and EFER.NXE are confirmed. */
+    {
+        extern ULONG Ke386Pae, Ke386NoExecute;
+        if (!(__readcr4() & 0x20) || !(__readmsr(0xC0000080) & (1ULL << 11)))
+            KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940, __readcr4(), 0, 0);
+        Ke386Pae = TRUE;
+        Ke386NoExecute = TRUE;
+    }
+#else
+    if (__readcr4() & 0x20)
+        KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940, __readcr4(), 0, 0);
+#endif
+
+    if (*(PULONG)LoaderBlock == RC95LDR_RC95_LOADER_BLOCK_SIGNATURE)
+    {
+        extern ULONG KiRc95LoaderValidationDetail;
+        LoaderBlock = KiRc95ConsumeLoaderBlock(LoaderBlock);
+        if (!LoaderBlock)
+        {
+            /* Throw a bugcheck at user if signature of RC95LDR is incorrect */
+            KeBugCheckEx(RC95LDR_INVALID_SIGNATURE, RC95LDR_RC95_LOADER_BLOCK_SIGNATURE,
+                         KiRc95LoaderValidationDetail, 0, 0);
+        }
+    }
 
     /* Save the loader block and get the current CPU */
     KeLoaderBlock = LoaderBlock;
@@ -825,17 +864,15 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     RtlCopyMemory(&Idt[8], &DoubleFaultEntry, sizeof(KIDTENTRY));
 
 AppCpuInit:
-    //TODO: We don't setup IPIs yet so freeze other processors here.
     if (Cpu)
     {
-        KeMemoryBarrier();
-        LoaderBlock->Prcb = 0;
-
-        for (;;)
-        {
-            YieldProcessor();
-        }
+        KiGetMachineBootPointers(&Gdt, &Idt, &Pcr, &Tss);
+        InitialThread->ApcState.Process = &KiInitialProcess.Pcb;
+        Pcr->Prcb->MultiThreadSetMaster = Pcr->Prcb;
+        Ke386SetDs(KGDT_R3_DATA | RPL_MASK);
+        Ke386SetEs(KGDT_R3_DATA | RPL_MASK);
     }
+
 
     /* Loop until we can release the freeze lock */
     do
@@ -856,8 +893,13 @@ AppCpuInit:
     HalInitializeProcessor(Cpu, KeLoaderBlock);
 
     /* Set active processors */
-    KeActiveProcessors |= __readfsdword(KPCR_SET_MEMBER);
+    if (!Cpu) KeActiveProcessors |= __readfsdword(KPCR_SET_MEMBER);
+
     KeNumberProcessors++;
+    /* The BSP initializes this lock in KiInitializeKernel. APs must not
+       leave it held after publishing their processor number. */
+    if (Cpu) InterlockedExchange((PLONG)&KiFreezeExecutionLock, 0);
+
 
     /* Check if this is the boot CPU */
     if (!Cpu)

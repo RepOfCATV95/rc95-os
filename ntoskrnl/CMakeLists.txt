@@ -45,7 +45,18 @@ add_executable(ntoskrnl
     ${CMAKE_CURRENT_BINARY_DIR}/ntoskrnl.def)
 set_module_type(ntoskrnl kernel)
 
-source_group(TREE ${REACTOS_SOURCE_DIR}/ntoskrnl PREFIX "Source Files" FILES ${NTOSKRNL_SOURCE})
+# The kernel also compiles the shared ARC boot-display discovery helper from
+# sdk/include. Keep that external source out of the ntoskrnl TREE group.
+set(NTOSKRNL_TREE_SOURCES ${NTOSKRNL_SOURCE})
+list(REMOVE_ITEM NTOSKRNL_TREE_SOURCES
+    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers/bootvid/framebuf.c
+    ${REACTOS_SOURCE_DIR}/boot/rc95ldr/winload/rc95loaderblockvalidate.c)
+source_group(TREE ${REACTOS_SOURCE_DIR}/ntoskrnl PREFIX "Source Files"
+    FILES ${NTOSKRNL_TREE_SOURCES})
+source_group("Source Files\\BootVideo"
+    FILES ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers/bootvid/framebuf.c)
+source_group("Source Files\\BootLoader"
+    FILES ${REACTOS_SOURCE_DIR}/boot/rc95ldr/winload/rc95loaderblockvalidate.c)
 
 target_link_libraries(ntoskrnl ntoskrnl_vista cportlib csq ${PSEH_LIB} arbiter cmlib ntlsalib rtl rtl_vista ${ROSSYM_LIB} libcntpr setjmp wdmguid poguid ioevent sdbread_km)
 
@@ -59,6 +70,35 @@ add_dependencies(ntoskrnl psdk asm)
 add_cd_file(TARGET ntoskrnl DESTINATION reactos/system32 NO_CAB FOR all)
 
 add_subdirectory(ntkrnlmp)
+
+# The paging ABI is a build-wide IA-32 setting shared by RC95LDR, HAL,
+# generated assembler offsets, boot drivers and both kernel configurations.
+# Publish the conventional PAE image names from the already-linked kernels;
+# do not build a second, potentially incompatible set in the same tree.
+if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
+    function(rc95_add_pae_kernel_image _target _kernel)
+        # Keep the image next to the corresponding kernel, including the
+        # configuration-specific directory used by multi-config generators.
+        add_custom_target(${_target} ALL
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:${_kernel}>"
+                "$<TARGET_FILE_DIR:${_kernel}>/${_target}.exe"
+            COMMENT "Creating IA-32 PAE kernel image ${_target}.exe"
+            VERBATIM)
+        add_dependencies(${_target} ${_kernel})
+
+        # Setup and RC95LDR still consume ntoskrnl.exe / ntkrnlmp.exe.
+        # Register the additional image using the linked binary directly,
+        # not a generated copy whose path varies with the build generator.
+        add_cd_file(TARGET ${_target}
+            FILE "$<TARGET_FILE:${_kernel}>"
+            NAME_ON_CD "${_target}.exe"
+            DESTINATION reactos/system32 NO_CAB FOR all)
+    endfunction()
+
+    add_subdirectory(ntkrnlpa)
+    add_subdirectory(ntkrlpamp)
+endif()
 
 add_asm_files(ntdllsys_asm ntdll.S)
 add_library(ntdllsys ${ntdllsys_asm})

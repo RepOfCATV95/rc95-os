@@ -6,7 +6,7 @@
  * PROGRAMMERS: Copyright Victor Kirhenshtein (sauros@iname.com)
                 Copyright Jason Filby (jasonfilby@yahoo.com)
                 Copyright Martijn Vernooij (o112w8r02@sneakemail.com)
-                Copyright 2006-2007 Hervé Poussineau (hpoussin@reactos.org)
+                Copyright 2006-2007 HervÃ© Poussineau (hpoussin@reactos.org)
  */
 
 /* INCLUDES ******************************************************************/
@@ -183,6 +183,7 @@ i8042SendHookWorkItem(
 	if (!NT_SUCCESS(Status))
 	{
 		WARN_(I8042PRT, "IoCallDriver() failed with status 0x%08lx\n", Status);
+		WorkItemData->Irp->IoStatus.Status = Status;
 		goto cleanup;
 	}
 
@@ -297,8 +298,12 @@ i8042PacketIsr(
 			DeviceExtension->PacketResends = 0;
 			return TRUE;
 
-		default:
+		case KBD_ACK:
 			DeviceExtension->PacketResends = 0;
+			break;
+		default:
+			/* An ordinary input byte, not a command reply. */
+			return FALSE;
 	}
 
 	if (DeviceExtension->Packet.CurrentByte >= DeviceExtension->Packet.ByteCount)
@@ -336,9 +341,26 @@ i8042StartPacket(
 	KIRQL Irql;
 	NTSTATUS Status;
 
+	if (!DeviceExtension->HighestDIRQLInterrupt)
+	{
+		Status = STATUS_DEVICE_NOT_READY;
+		goto complete;
+	}
+
 	Irql = KeAcquireInterruptSpinLock(DeviceExtension->HighestDIRQLInterrupt);
 
-	if (DeviceExtension->Packet.State != Idle)
+	/* A suspended child must not issue commands through the shared controller.
+	 * Leave the other child's input and command path untouched. */
+	if ((FdoDeviceExtension->Type == Keyboard || FdoDeviceExtension->Type == Mouse) &&
+	    !((InterlockedCompareExchange(&DeviceExtension->ActivePowerPorts, 0, 0) &
+	       ~InterlockedCompareExchange(&DeviceExtension->PendingPowerPorts, 0, 0)) &
+	      (FdoDeviceExtension->Type == Keyboard ? KEYBOARD_STARTED : MOUSE_STARTED)))
+	{
+		Status = STATUS_DEVICE_NOT_READY;
+		goto done;
+	}
+
+	if (DeviceExtension->Packet.State != Idle || DeviceExtension->CurrentIrp)
 	{
 		Status = STATUS_DEVICE_BUSY;
 		goto done;
@@ -355,10 +377,19 @@ i8042StartPacket(
 			goto done;
 	}
 
-	DeviceExtension->Packet.Bytes = Bytes;
+	if (!Bytes || !ByteCount || ByteCount > sizeof(DeviceExtension->PacketBuffer))
+	{
+		Status = STATUS_INVALID_PARAMETER;
+		goto done;
+	}
+
+	RtlMoveMemory(DeviceExtension->PacketBuffer, Bytes, ByteCount);
+	DeviceExtension->Packet.Bytes = DeviceExtension->PacketBuffer;
 	DeviceExtension->Packet.CurrentByte = 0;
 	DeviceExtension->Packet.ByteCount = ByteCount;
 	DeviceExtension->Packet.State = SendingBytes;
+	DeviceExtension->PacketComplete = FALSE;
+	DeviceExtension->PacketResends = 0;
 	DeviceExtension->PacketResult = Status = STATUS_PENDING;
 	DeviceExtension->CurrentIrp = Irp;
 	DeviceExtension->CurrentIrpDevice = FdoDeviceExtension->Fdo;
@@ -368,6 +399,8 @@ i8042StartPacket(
 		Status = STATUS_IO_TIMEOUT;
 		DeviceExtension->Packet.State = Idle;
 		DeviceExtension->PacketResult = STATUS_ABANDONED;
+		DeviceExtension->CurrentIrp = NULL;
+		DeviceExtension->CurrentIrpDevice = NULL;
 		goto done;
 	}
 
@@ -376,12 +409,12 @@ i8042StartPacket(
 done:
 	KeReleaseInterruptSpinLock(DeviceExtension->HighestDIRQLInterrupt, Irql);
 
+complete:
 	if (Status != STATUS_PENDING)
 	{
-		DeviceExtension->CurrentIrp = NULL;
-		DeviceExtension->CurrentIrpDevice = NULL;
 		Irp->IoStatus.Status = Status;
 		IoCompleteRequest(Irp, IO_NO_INCREMENT);
+		IoStartNextPacket(FdoDeviceExtension->Fdo, FALSE);
 	}
 	return Status;
 }
@@ -457,6 +490,69 @@ i8042InternalDeviceControl(
 	return Status;
 }
 
+/* Restore the cached controller configuration without resetting either port.
+ * The shared interrupt lock also serializes command packet transmission.
+ * Do not disturb a live sibling or an outstanding command transaction. */
+static VOID
+i8042RestoreControllerMode(
+	IN PPORT_DEVICE_EXTENSION Port)
+{
+	KIRQL Irql;
+
+	if (!Port->HighestDIRQLInterrupt || !Port->ControlPort || !Port->DataPort)
+		return;
+
+	Irql = KeAcquireInterruptSpinLock(Port->HighestDIRQLInterrupt);
+	if (InterlockedCompareExchange(&Port->ActivePowerPorts, 0, 0) == 0 &&
+	    Port->Packet.State == Idle && !Port->CurrentIrp)
+	{
+		if (!i8042Write(Port, Port->ControlPort, KBD_WRITE_MODE) ||
+		    !i8042Write(Port, Port->DataPort, Port->ControllerMode))
+		{
+			WARN_(I8042PRT, "Failed to restore controller mode after power transition\n");
+		}
+	}
+	KeReleaseInterruptSpinLock(Port->HighestDIRQLInterrupt, Irql);
+}
+
+/* Report only device power transitions accepted by the lower stack. */
+static NTSTATUS NTAPI
+i8042PowerCompletion(
+	IN PDEVICE_OBJECT DeviceObject,
+	IN PIRP Irp,
+	IN PVOID Context)
+{
+	PFDO_DEVICE_EXTENSION Extension = DeviceObject->DeviceExtension;
+	POWER_STATE State;
+	LONG PortBit;
+
+	if (NT_SUCCESS(Irp->IoStatus.Status))
+	{
+		State.DeviceState = (DEVICE_POWER_STATE)(ULONG_PTR)Context;
+		if (Extension->Type == Keyboard || Extension->Type == Mouse)
+		{
+			PortBit = Extension->Type == Keyboard ? KEYBOARD_STARTED : MOUSE_STARTED;
+			if (State.DeviceState == PowerDeviceD0)
+			{
+				i8042RestoreControllerMode(Extension->PortDeviceExtension);
+				InterlockedOr(&Extension->PortDeviceExtension->ActivePowerPorts, PortBit);
+			}
+			else
+				InterlockedAnd(&Extension->PortDeviceExtension->ActivePowerPorts, ~PortBit);
+		}
+		PoSetPowerState(DeviceObject, DevicePowerState, State);
+	}
+
+	if (Extension->Type == Keyboard || Extension->Type == Mouse)
+		InterlockedAnd(&Extension->PortDeviceExtension->PendingPowerPorts,
+		               ~(LONG)(Extension->Type == Keyboard ? KEYBOARD_STARTED : MOUSE_STARTED));
+
+	if (Irp->PendingReturned)
+		IoMarkIrpPending(Irp);
+
+	return STATUS_CONTINUE_COMPLETION;
+}
+
 static NTSTATUS NTAPI
 i8042Power(
 	IN PDEVICE_OBJECT DeviceObject,
@@ -464,9 +560,27 @@ i8042Power(
 {
 	PFDO_DEVICE_EXTENSION DeviceExtension = DeviceObject->DeviceExtension;
 	PDEVICE_OBJECT LowerDevice = DeviceExtension->LowerDevice;
+	PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
 
 	PoStartNextPowerIrp(Irp);
-	IoSkipCurrentIrpStackLocation(Irp);
+	if (Stack->MinorFunction == IRP_MN_SET_POWER &&
+	    Stack->Parameters.Power.Type == DevicePowerState &&
+	    Stack->Parameters.Power.State.DeviceState >= PowerDeviceD0 &&
+	    Stack->Parameters.Power.State.DeviceState <= PowerDeviceD3)
+	{
+		if (DeviceExtension->Type == Keyboard || DeviceExtension->Type == Mouse)
+			InterlockedOr(&DeviceExtension->PortDeviceExtension->PendingPowerPorts,
+			              DeviceExtension->Type == Keyboard ? KEYBOARD_STARTED : MOUSE_STARTED);
+		IoCopyCurrentIrpStackLocationToNext(Irp);
+		IoSetCompletionRoutine(Irp, i8042PowerCompletion,
+			(PVOID)(ULONG_PTR)Stack->Parameters.Power.State.DeviceState,
+			TRUE, TRUE, TRUE);
+	}
+	else
+	{
+		IoSkipCurrentIrpStackLocation(Irp);
+	}
+
 	return PoCallDriver(LowerDevice, Irp);
 }
 

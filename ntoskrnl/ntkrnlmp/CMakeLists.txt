@@ -4,7 +4,13 @@ include(../ntos.cmake)
 include_directories(${REACTOS_SOURCE_DIR}/ntoskrnl)
 spec2def(ntkrnlmp.exe ../ntoskrnl.spec)
 
-if(MSVC_IDE)
+if(ARCH STREQUAL "i386")
+    # MSVC preprocesses .S/.s files in add_asm_files before the executable
+    # target exists. Directory definitions reach that invocation for both
+    # Ninja and Visual Studio; target_compile_definitions alone do not.
+    # Keep the UP directory free of CONFIG_SMP.
+    add_compile_definitions(CONFIG_SMP)
+elseif(MSVC_IDE)
     set_source_files_properties(${NTKRNLMP_ASM_SOURCE} PROPERTIES COMPILE_DEFINITIONS "CONFIG_SMP")
 endif()
 

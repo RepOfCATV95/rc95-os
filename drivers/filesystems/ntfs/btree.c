@@ -135,6 +135,10 @@ AllocateIndexNode(PDEVICE_EXTENSION DeviceExt,
     ULONG BytesToWrite;
     ULONG BitmapBits;
     LARGE_INTEGER DataSize;
+    PNTFS_ATTR_CONTEXT FreshAllocation = NULL;
+    NTSTATUS RestoreStatus;
+    BOOLEAN BitmapWriteAttempted = FALSE;
+    BOOLEAN OriginalBitSet;
 
     DPRINT("AllocateIndexNode(%p, %p, %lu, %p, %lu, %p) called.\n", DeviceExt,
             FileRecord,
@@ -146,6 +150,8 @@ AllocateIndexNode(PDEVICE_EXTENSION DeviceExt,
     if (DeviceExt == NULL || FileRecord == NULL ||
         IndexAllocationCtx == NULL || IndexAllocationCtx->pRecord == NULL ||
         NewVCN == NULL || IndexBufferSize == 0 ||
+        !IndexAllocationCtx->pRecord->IsNonResident ||
+        IndexBufferSize != DeviceExt->NtfsInfo.BytesPerIndexRecord ||
         DeviceExt->NtfsInfo.BytesPerIndexRecord == 0 ||
         DeviceExt->NtfsInfo.BytesPerSector == 0 ||
         DeviceExt->NtfsInfo.BytesPerCluster == 0)
@@ -155,7 +161,9 @@ AllocateIndexNode(PDEVICE_EXTENSION DeviceExt,
 
     // Get the length of the attribute allocation
     IndexAllocationLength = AttributeDataLength(IndexAllocationCtx->pRecord);
-    if (IndexAllocationLength % DeviceExt->NtfsInfo.BytesPerIndexRecord != 0)
+    if (IndexAllocationLength > MAXLONGLONG - IndexBufferSize ||
+        IndexBufferSize % DeviceExt->NtfsInfo.BytesPerSector ||
+        IndexAllocationLength % DeviceExt->NtfsInfo.BytesPerIndexRecord != 0)
         return STATUS_FILE_CORRUPT_ERROR;
 
     // Find the bitmap attribute for the index
@@ -262,36 +270,57 @@ AllocateIndexNode(PDEVICE_EXTENSION DeviceExt,
         if (!NT_SUCCESS(Status))
         {
             DPRINT1("ERROR: Failed to set length of bitmap attribute!\n");
-            ReleaseAttributeContext(BitmapCtx);
-            return Status;
+            goto Rollback;
         }
+    }
+
+    // Resizing the bitmap can relocate the index allocation attribute.
+    {
+        PNTFS_ATTR_CONTEXT CurrentAllocation;
+        Status = FindAttribute(DeviceExt, FileRecord, AttributeIndexAllocation,
+                               L"$I30", 4, &CurrentAllocation, &IndexAllocationOffset);
+        if (!NT_SUCCESS(Status))
+        {
+            goto Rollback;
+        }
+        FreshAllocation = CurrentAllocation;
     }
 
     // Enlarge Index Allocation attribute
     DataSize.QuadPart = IndexAllocationLength + IndexBufferSize;
     Status = SetNonResidentAttributeDataLength(DeviceExt,
-                                               IndexAllocationCtx,
+                                               FreshAllocation,
                                                IndexAllocationOffset,
                                                FileRecord,
                                                &DataSize);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("ERROR: Failed to set length of index allocation!\n");
-        ReleaseAttributeContext(BitmapCtx);
-        return Status;
+        goto Rollback;
     }
 
     // Update file record on disk
-    Status = UpdateFileRecord(DeviceExt, IndexAllocationCtx->FileMFTIndex, FileRecord);
+    Status = UpdateFileRecord(DeviceExt, FreshAllocation->FileMFTIndex, FileRecord);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("ERROR: Failed to update file record!\n");
-        ReleaseAttributeContext(BitmapCtx);
-        return Status;
+        goto Rollback;
     }
 
-    // Set the bit for the new index record
-    RtlSetBits(&Bitmap, NextNodeNumber, 1);
+    // Allocation growth can also relocate the bitmap within the file record.
+    ReleaseAttributeContext(BitmapCtx);
+    BitmapCtx = NULL;
+    Status = FindAttribute(DeviceExt, FileRecord, AttributeBitmap,
+                           L"$I30", 4, &BitmapCtx, &BitmapOffset);
+    if (!NT_SUCCESS(Status))
+    {
+        goto Rollback;
+    }
+
+    // Preserve the original bit for a possible short or failed write.
+    OriginalBitSet = RtlCheckBit(&Bitmap, (ULONG)NextNodeNumber) != 0;
+    RtlSetBits(&Bitmap, (ULONG)NextNodeNumber, 1);
+    BitmapWriteAttempted = TRUE;
 
     // Write the new bitmap attribute
     Status = WriteAttribute(DeviceExt,
@@ -306,6 +335,7 @@ AllocateIndexNode(PDEVICE_EXTENSION DeviceExt,
         DPRINT1("ERROR: Unable to write complete $I30 bitmap attribute!\\n");
         if (NT_SUCCESS(Status))
             Status = STATUS_DEVICE_DATA_ERROR;
+        goto Rollback;
     }
 
     // Calculate VCN of new node number. An index record smaller than a cluster is addressed
@@ -316,10 +346,87 @@ AllocateIndexNode(PDEVICE_EXTENSION DeviceExt,
         *NewVCN = NextNodeNumber * (IndexBufferSize / DeviceExt->NtfsInfo.BytesPerCluster);
 
     DPRINT("New VCN: %I64u\n", *NewVCN);
+    Status = STATUS_SUCCESS;
+    goto Cleanup;
 
+Rollback:
+    /* Reacquire attributes after each resize: offsets may have changed. */
+    if (FreshAllocation)
+    {
+        ReleaseAttributeContext(FreshAllocation);
+        FreshAllocation = NULL;
+    }
+    if (BitmapCtx)
+    {
+        ReleaseAttributeContext(BitmapCtx);
+        BitmapCtx = NULL;
+    }
+
+    RestoreStatus = FindAttribute(DeviceExt, FileRecord, AttributeBitmap,
+                                  L"$I30", 4, &BitmapCtx, &BitmapOffset);
+    if (NT_SUCCESS(RestoreStatus) && BitmapWriteAttempted && BitmapLength)
+    {
+        if (!OriginalBitSet)
+            RtlClearBits(&Bitmap, (ULONG)NextNodeNumber, 1);
+        RestoreStatus = WriteAttribute(DeviceExt, BitmapCtx, 0,
+                                       (const PUCHAR)BitmapPtr,
+                                       (ULONG)BitmapLength, &BytesWritten, FileRecord);
+        if (NT_SUCCESS(RestoreStatus) && BytesWritten != (ULONG)BitmapLength)
+            RestoreStatus = STATUS_DEVICE_DATA_ERROR;
+    }
+    if (!NT_SUCCESS(RestoreStatus))
+        DPRINT1("Unable to restore index bitmap: %lx\n", RestoreStatus);
+    if (BitmapCtx)
+    {
+        ReleaseAttributeContext(BitmapCtx);
+        BitmapCtx = NULL;
+    }
+
+    RestoreStatus = FindAttribute(DeviceExt, FileRecord, AttributeIndexAllocation,
+                                  L"$I30", 4, &FreshAllocation, &IndexAllocationOffset);
+    if (NT_SUCCESS(RestoreStatus))
+    {
+        if (AttributeDataLength(FreshAllocation->pRecord) != IndexAllocationLength)
+        {
+            DataSize.QuadPart = IndexAllocationLength;
+            RestoreStatus = SetNonResidentAttributeDataLength(DeviceExt, FreshAllocation,
+                                                              IndexAllocationOffset,
+                                                              FileRecord, &DataSize);
+        }
+        ReleaseAttributeContext(FreshAllocation);
+        FreshAllocation = NULL;
+    }
+    if (!NT_SUCCESS(RestoreStatus))
+        DPRINT1("Unable to restore index allocation: %lx\n", RestoreStatus);
+
+    RestoreStatus = FindAttribute(DeviceExt, FileRecord, AttributeBitmap,
+                                  L"$I30", 4, &BitmapCtx, &BitmapOffset);
+    if (NT_SUCCESS(RestoreStatus))
+    {
+        if (AttributeDataLength(BitmapCtx->pRecord) != BitmapLength)
+        {
+            DataSize.QuadPart = BitmapLength;
+            if (BitmapCtx->pRecord->IsNonResident)
+                RestoreStatus = SetNonResidentAttributeDataLength(DeviceExt, BitmapCtx,
+                                                                  BitmapOffset, FileRecord, &DataSize);
+            else
+                RestoreStatus = SetResidentAttributeDataLength(DeviceExt, BitmapCtx,
+                                                               BitmapOffset, FileRecord, &DataSize);
+        }
+    }
+    if (!NT_SUCCESS(RestoreStatus))
+        DPRINT1("Unable to restore index bitmap length: %lx\n", RestoreStatus);
+
+    RestoreStatus = UpdateFileRecord(DeviceExt, IndexAllocationCtx->FileMFTIndex, FileRecord);
+    if (!NT_SUCCESS(RestoreStatus))
+        DPRINT1("Unable to persist index rollback: %lx\n", RestoreStatus);
+
+Cleanup:
+    if (FreshAllocation)
+        ReleaseAttributeContext(FreshAllocation);
+    if (BitmapCtx)
+        ReleaseAttributeContext(BitmapCtx);
     ExFreePoolWithTag(BitmapMem, TAG_NTFS);
-    ReleaseAttributeContext(BitmapCtx);
-
     return Status;
 }
 
@@ -1009,8 +1116,16 @@ CreateIndexRootFromBTree(PDEVICE_EXTENSION DeviceExt,
     for (i = 0; i < Tree->RootNode->KeyCount; i++)
     {
         // Would adding the current entry to the index increase the index size beyond the limit we've set?
-        ULONG IndexSize = NewIndexRoot->Header.TotalSizeOfEntries - NewIndexRoot->Header.FirstEntryOffset + CurrentKey->IndexEntry->Length;
-        if (IndexSize > MaxIndexSize)
+        ULONG Used = NewIndexRoot->Header.TotalSizeOfEntries;
+        ULONG Capacity = DeviceExt->NtfsInfo.BytesPerFileRecord -
+                         FIELD_OFFSET(INDEX_ROOT_ATTRIBUTE, Header);
+        if (!CurrentKey || !CurrentKey->IndexEntry ||
+            CurrentKey->IndexEntry->Length < 16 ||
+            (CurrentKey->IndexEntry->Length & 7) ||
+            Used > Capacity || CurrentKey->IndexEntry->Length > Capacity - Used ||
+            Used - NewIndexRoot->Header.FirstEntryOffset > MaxIndexSize ||
+            CurrentKey->IndexEntry->Length > MaxIndexSize -
+                (Used - NewIndexRoot->Header.FirstEntryOffset))
         {
             DPRINT1("TODO: Adding file would require creating an attribute list!\n");
             ExFreePoolWithTag(NewIndexRoot, TAG_NTFS);
@@ -1047,6 +1162,23 @@ CreateIndexRootFromBTree(PDEVICE_EXTENSION DeviceExt,
     return STATUS_SUCCESS;
 }
 
+/* USA protection uses 512-byte strides independently of disk I/O geometry. */
+static ULONG
+NtfsIndexEntriesOffset(ULONG BufferSize)
+{
+    ULONG UsaEnd;
+    if (BufferSize < 512 || BufferSize > 65536 ||
+        (BufferSize & (BufferSize - 1)))
+        return 0;
+    UsaEnd = sizeof(INDEX_BUFFER);
+    if (UsaEnd < 0x28)
+        UsaEnd = 0x28;
+    UsaEnd = (UsaEnd + (BufferSize / 512 + 1) * sizeof(USHORT) + 7) & ~7;
+    if (UsaEnd > 510 || UsaEnd >= BufferSize)
+        return 0;
+    return UsaEnd - FIELD_OFFSET(INDEX_BUFFER, Header);
+}
+
 NTSTATUS
 CreateIndexBufferFromBTreeNode(PDEVICE_EXTENSION DeviceExt,
                                PB_TREE_FILENAME_NODE Node,
@@ -1059,11 +1191,18 @@ CreateIndexBufferFromBTreeNode(PDEVICE_EXTENSION DeviceExt,
     PINDEX_ENTRY_ATTRIBUTE CurrentNodeEntry;
     NTSTATUS Status;
 
-    // TODO: Fix magic, do math
+    ULONG FirstEntryOffset = NtfsIndexEntriesOffset(BufferSize);
+
+    if (!DeviceExt || !Node || !IndexBuffer || !FirstEntryOffset ||
+        BufferSize != DeviceExt->NtfsInfo.BytesPerIndexRecord ||
+        !DeviceExt->NtfsInfo.BytesPerSector ||
+        BufferSize % DeviceExt->NtfsInfo.BytesPerSector || !Node->HasValidVCN)
+        return STATUS_INVALID_PARAMETER;
+
     RtlZeroMemory(IndexBuffer, BufferSize);
     IndexBuffer->Ntfs.Type = NRH_INDX_TYPE;
-    IndexBuffer->Ntfs.UsaOffset = 0x28;
-    IndexBuffer->Ntfs.UsaCount = 9;
+    IndexBuffer->Ntfs.UsaOffset = (USHORT)max(sizeof(INDEX_BUFFER), 0x28);
+    IndexBuffer->Ntfs.UsaCount = (USHORT)(BufferSize / 512 + 1);
 
     // TODO: Check bitmap for VCN
     ASSERT(Node->HasValidVCN);
@@ -1071,7 +1210,7 @@ CreateIndexBufferFromBTreeNode(PDEVICE_EXTENSION DeviceExt,
 
     // Windows seems to alternate between using 0x28 and 0x40 for the first entry offset of each index buffer.
     // Interestingly, neither Windows nor chkdsk seem to mind if we just use 0x28 for every index record.
-    IndexBuffer->Header.FirstEntryOffset = 0x28;
+    IndexBuffer->Header.FirstEntryOffset = FirstEntryOffset;
     IndexBuffer->Header.AllocatedSize = BufferSize - FIELD_OFFSET(INDEX_BUFFER, Header);
 
     // Start summing the total size of this node's entries
@@ -1083,10 +1222,13 @@ CreateIndexBufferFromBTreeNode(PDEVICE_EXTENSION DeviceExt,
     for (i = 0; i < Node->KeyCount; i++)
     {
         // Would adding the current entry to the index increase the node size beyond the allocation size?
-        ULONG IndexSize = FIELD_OFFSET(INDEX_BUFFER, Header)
-            + IndexBuffer->Header.TotalSizeOfEntries
-            + CurrentNodeEntry->Length;
-        if (IndexSize > BufferSize)
+        ULONG Remaining = IndexBuffer->Header.AllocatedSize -
+                          IndexBuffer->Header.TotalSizeOfEntries;
+        if (!CurrentKey || !CurrentKey->IndexEntry ||
+            CurrentKey->IndexEntry->Length < 16 ||
+            (CurrentKey->IndexEntry->Length & 7))
+            return STATUS_FILE_CORRUPT_ERROR;
+        if (CurrentKey->IndexEntry->Length > Remaining)
         {
             DPRINT1("TODO: Adding file would require creating a new node!\n");
             return STATUS_NOT_IMPLEMENTED;
@@ -1228,6 +1370,133 @@ SetIndexEntryVCN(PINDEX_ENTRY_ATTRIBUTE IndexEntry, ULONGLONG VCN)
     *Destination = VCN;
 }
 
+/* Count nodes that will need new allocation records in this write pass. */
+static NTSTATUS
+CountNewIndexNodes(PB_TREE_FILENAME_NODE Node, ULONG Depth, PULONGLONG Count)
+{
+    PB_TREE_KEY Key;
+    ULONG i;
+    NTSTATUS Status;
+
+    if (!Node || Depth > 64)
+        return STATUS_FILE_CORRUPT_ERROR;
+    if (!Node->HasValidVCN)
+    {
+        if (*Count == MAXULONG)
+            return STATUS_INTEGER_OVERFLOW;
+        ++*Count;
+    }
+    Key = Node->FirstKey;
+    for (i = 0; i < Node->KeyCount; ++i)
+    {
+        if (!Key)
+            return STATUS_FILE_CORRUPT_ERROR;
+        if (Key->LesserChild)
+        {
+            Status = CountNewIndexNodes(Key->LesserChild, Depth + 1, Count);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+        Key = Key->NextKey;
+    }
+    return Key ? STATUS_FILE_CORRUPT_ERROR : STATUS_SUCCESS;
+}
+
+static NTSTATUS
+PlanIndexAllocationGrowth(PDEVICE_EXTENSION DeviceExt,
+                          PB_TREE Tree,
+                          ULONG IndexBufferSize,
+                          PFILE_RECORD_HEADER FileRecord)
+{
+    ULONGLONG NewNodes = 0, OldLength = 0, OldBitmap = 0;
+    ULONGLONG OldAllocationBytes = 0, OldBitmapBytes = 0;
+    ULONGLONG NewLength, NewBitmap, Nodes, ClusterSize;
+    ULONGLONG AllocationClusters, BitmapClusters, ExistingClusters;
+    BOOLEAN BitmapNonResident = FALSE;
+    PNTFS_ATTR_CONTEXT Context;
+    PB_TREE_KEY Key;
+    ULONG Offset, i;
+    NTSTATUS Status;
+
+    ClusterSize = DeviceExt->NtfsInfo.BytesPerCluster;
+    if (!ClusterSize || !IndexBufferSize ||
+        IndexBufferSize != DeviceExt->NtfsInfo.BytesPerIndexRecord)
+        return STATUS_INVALID_PARAMETER;
+
+    Key = Tree->RootNode->FirstKey;
+    for (i = 0; i < Tree->RootNode->KeyCount; ++i)
+    {
+        if (!Key) return STATUS_FILE_CORRUPT_ERROR;
+        if (Key->LesserChild)
+        {
+            Status = CountNewIndexNodes(Key->LesserChild, 1, &NewNodes);
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        Key = Key->NextKey;
+    }
+    if (Key) return STATUS_FILE_CORRUPT_ERROR;
+    if (!NewNodes) return STATUS_SUCCESS;
+
+    Status = FindAttribute(DeviceExt, FileRecord, AttributeIndexAllocation,
+                           L"$I30", 4, &Context, &Offset);
+    if (NT_SUCCESS(Status))
+    {
+        if (!Context->pRecord->IsNonResident)
+        {
+            ReleaseAttributeContext(Context);
+            return STATUS_FILE_CORRUPT_ERROR;
+        }
+        OldLength = AttributeDataLength(Context->pRecord);
+        OldAllocationBytes = AttributeAllocatedLength(Context->pRecord);
+        ReleaseAttributeContext(Context);
+    }
+    else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_NOT_FOUND)
+        return Status;
+
+    Status = FindAttribute(DeviceExt, FileRecord, AttributeBitmap,
+                           L"$I30", 4, &Context, &Offset);
+    if (NT_SUCCESS(Status))
+    {
+        OldBitmap = AttributeDataLength(Context->pRecord);
+        BitmapNonResident = Context->pRecord->IsNonResident;
+        if (BitmapNonResident)
+            OldBitmapBytes = AttributeAllocatedLength(Context->pRecord);
+        ReleaseAttributeContext(Context);
+    }
+    else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_NOT_FOUND)
+        return Status;
+
+    if (OldLength > MAXLONGLONG || OldLength % IndexBufferSize ||
+        NewNodes > (MAXLONGLONG - OldLength) / IndexBufferSize)
+        return STATUS_INTEGER_OVERFLOW;
+    NewLength = OldLength + NewNodes * IndexBufferSize;
+    Nodes = NewLength / IndexBufferSize;
+    if (Nodes > MAXULONG || OldBitmap > MAXULONG / 8)
+        return STATUS_NOT_SUPPORTED;
+    NewBitmap = (Nodes + 7) / 8;
+    NewBitmap = (NewBitmap + ATTR_RECORD_ALIGNMENT - 1) &
+                ~((ULONGLONG)ATTR_RECORD_ALIGNMENT - 1);
+    NewBitmap = max(NewBitmap, OldBitmap);
+    if (NewBitmap > MAXULONG / 8)
+        return STATUS_NOT_SUPPORTED;
+
+    AllocationClusters = NewLength / ClusterSize + !!(NewLength % ClusterSize);
+    ExistingClusters = OldAllocationBytes / ClusterSize;
+    AllocationClusters = AllocationClusters > ExistingClusters ?
+                         AllocationClusters - ExistingClusters : 0;
+    /* Resident bitmaps consume MFT space, not separate disk clusters.
+       Report the nonresident requirement if the bitmap must be promoted. */
+    BitmapClusters = NewBitmap / ClusterSize + !!(NewBitmap % ClusterSize);
+    ExistingClusters = OldBitmapBytes / ClusterSize;
+    BitmapClusters = BitmapClusters > ExistingClusters ?
+                     BitmapClusters - ExistingClusters : 0;
+
+    DPRINT("Index growth: %I64u nodes, allocation %I64u bytes, bitmap %I64u bytes, additional allocation clusters %I64u, bitmap clusters if nonresident %I64u (currently nonresident %u)\\n",
+           NewNodes, NewLength, NewBitmap, AllocationClusters,
+           BitmapClusters, BitmapNonResident);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 UpdateIndexAllocation(PDEVICE_EXTENSION DeviceExt,
                       PB_TREE Tree,
@@ -1244,6 +1513,11 @@ UpdateIndexAllocation(PDEVICE_EXTENSION DeviceExt,
 
     DPRINT("UpdateIndexAllocation() called.\n");
 
+    Status = PlanIndexAllocationGrowth(DeviceExt, Tree, IndexBufferSize, FileRecord);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+
     Status = FindAttribute(DeviceExt, FileRecord, AttributeIndexAllocation, L"$I30", 4, &IndexAllocationContext, &IndexAllocationOffset);
     if (NT_SUCCESS(Status))
     {
@@ -1255,6 +1529,8 @@ UpdateIndexAllocation(PDEVICE_EXTENSION DeviceExt,
                      IndexBufferSize);
 #endif
     }
+    else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_NOT_FOUND)
+        return Status;
     // Walk through the root node and update all the sub-nodes
     CurrentKey = Tree->RootNode->FirstKey;
     for (i = 0; i < Tree->RootNode->KeyCount; i++)
@@ -1309,6 +1585,13 @@ UpdateIndexAllocation(PDEVICE_EXTENSION DeviceExt,
             // Is the Index Entry large enough to store the VCN?
             if (!BooleanFlagOn(CurrentKey->IndexEntry->Flags, NTFS_INDEX_ENTRY_NODE))
             {
+                if (CurrentKey->IndexEntry->Length > MAXUSHORT - sizeof(ULONGLONG))
+                {
+                    if (HasIndexAllocation)
+                        ReleaseAttributeContext(IndexAllocationContext);
+                    return STATUS_INTEGER_OVERFLOW;
+                }
+
                 // Allocate memory for the larger index entry
                 PINDEX_ENTRY_ATTRIBUTE NewEntry = ExAllocatePoolWithTag(NonPagedPool,
                                                                         CurrentKey->IndexEntry->Length + sizeof(ULONGLONG),
@@ -1409,6 +1692,9 @@ UpdateIndexNode(PDEVICE_EXTENSION DeviceExt,
             // Is the Index Entry large enough to store the VCN?
             if (!BooleanFlagOn(CurrentKey->IndexEntry->Flags, NTFS_INDEX_ENTRY_NODE))
             {
+                if (CurrentKey->IndexEntry->Length > MAXUSHORT - sizeof(ULONGLONG))
+                    return STATUS_INTEGER_OVERFLOW;
+
                 // Allocate memory for the larger index entry
                 PINDEX_ENTRY_ATTRIBUTE NewEntry = ExAllocatePoolWithTag(NonPagedPool,
                                                                         CurrentKey->IndexEntry->Length + sizeof(ULONGLONG),
@@ -1430,10 +1716,13 @@ UpdateIndexNode(PDEVICE_EXTENSION DeviceExt,
                 CurrentKey->IndexEntry = NewEntry;
             }
 
-            // Update the VCN stored in the index entry of CurrentKey
-            SetIndexEntryVCN(CurrentKey->IndexEntry, CurrentKey->LesserChild->VCN);
+            // A changed child reference must also be persisted in its parent.
+            if (!BooleanFlagOn(CurrentKey->IndexEntry->Flags, NTFS_INDEX_ENTRY_NODE) ||
+                GetIndexEntryVCN(CurrentKey->IndexEntry) != CurrentKey->LesserChild->VCN)
+                Node->DiskNeedsUpdating = TRUE;
 
             CurrentKey->IndexEntry->Flags |= NTFS_INDEX_ENTRY_NODE;
+            SetIndexEntryVCN(CurrentKey->IndexEntry, CurrentKey->LesserChild->VCN);
         }
 
         CurrentKey = CurrentKey->NextKey;
@@ -1446,17 +1735,22 @@ UpdateIndexNode(PDEVICE_EXTENSION DeviceExt,
         ULONGLONG NodeOffset;
         ULONG LengthWritten;
         PINDEX_BUFFER IndexBuffer;
+        PNTFS_ATTR_CONTEXT CurrentAllocation;
 
         // Does the node need to be assigned a VCN?
         if (!Node->HasValidVCN)
         {
+            Status = FindAttribute(DeviceExt, FileRecord, AttributeIndexAllocation,
+                                   L"$I30", 4, &CurrentAllocation, &IndexAllocationOffset);
+            if (!NT_SUCCESS(Status)) return Status;
             // Allocate the node
             Status = AllocateIndexNode(DeviceExt,
                                        FileRecord,
                                        IndexBufferSize,
-                                       IndexAllocationContext,
+                                       CurrentAllocation,
                                        IndexAllocationOffset,
                                        &Node->VCN);
+            ReleaseAttributeContext(CurrentAllocation);
             if (!NT_SUCCESS(Status))
             {
                 DPRINT1("ERROR: Failed to allocate index record in index allocation!\n");
@@ -1486,8 +1780,25 @@ UpdateIndexNode(PDEVICE_EXTENSION DeviceExt,
         // Get Offset of index buffer in index allocation
         NodeOffset = GetAllocationOffsetFromVCN(DeviceExt, IndexBufferSize, Node->VCN);
 
+        Status = FindAttribute(DeviceExt, FileRecord, AttributeIndexAllocation,
+                               L"$I30", 4, &CurrentAllocation, &IndexAllocationOffset);
+        if (!NT_SUCCESS(Status))
+        {
+            ExFreePoolWithTag(IndexBuffer, TAG_NTFS);
+            return Status;
+        }
+        if (NodeOffset % IndexBufferSize ||
+            NodeOffset > AttributeDataLength(CurrentAllocation->pRecord) ||
+            IndexBufferSize > AttributeDataLength(CurrentAllocation->pRecord) - NodeOffset)
+        {
+            ExFreePoolWithTag(IndexBuffer, TAG_NTFS);
+            ReleaseAttributeContext(CurrentAllocation);
+            return STATUS_FILE_CORRUPT_ERROR;
+        }
+
         // Write the buffer to the index allocation
-        Status = WriteAttribute(DeviceExt, IndexAllocationContext, NodeOffset, (const PUCHAR)IndexBuffer, IndexBufferSize, &LengthWritten, FileRecord);
+        Status = WriteAttribute(DeviceExt, CurrentAllocation, NodeOffset, (const PUCHAR)IndexBuffer, IndexBufferSize, &LengthWritten, FileRecord);
+        ReleaseAttributeContext(CurrentAllocation);
         if (!NT_SUCCESS(Status) || LengthWritten != IndexBufferSize)
         {
             DPRINT1("ERROR: Failed to update index allocation!\n");
@@ -1755,6 +2066,7 @@ NtfsInsertKey(PB_TREE Tree,
     ULONG NodeSize;
     ULONG AllocatedNodeSize;
     ULONG MaxNodeSizeWithoutHeader;
+    ULONG FirstEntryOffset;
     ULONG i;
 
     *MedianKey = NULL;
@@ -1880,8 +2192,10 @@ NtfsInsertKey(PB_TREE Tree,
         // Calculate maximum size of index entries without any headers
         AllocatedNodeSize = IndexRecordSize - FIELD_OFFSET(INDEX_BUFFER, Header);
 
-        // TODO: Replace magic with math
-        MaxNodeSizeWithoutHeader = AllocatedNodeSize - 0x28;
+        FirstEntryOffset = NtfsIndexEntriesOffset(IndexRecordSize);
+        if (!FirstEntryOffset || AllocatedNodeSize < FirstEntryOffset)
+            return STATUS_INVALID_PARAMETER;
+        MaxNodeSizeWithoutHeader = AllocatedNodeSize - FirstEntryOffset;
 
         // Has the node grown larger than its allocated size?
         if (NodeSize > MaxNodeSizeWithoutHeader)

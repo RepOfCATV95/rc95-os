@@ -1,0 +1,87 @@
+/*
+ * PROJECT:    RC95-OS loader tests
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Mount real mkbtrfs output through the native Btrfs reader
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+#include "rc95ldr_btrfs.h"
+#include "mkbtrfs.h"
+#include <stdio.h>
+#include <string.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "Btrfs roundtrip line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+typedef struct _DISK {
+    FILE *File;
+    uint32_t BlockSize;
+} DISK;
+
+static RC95LDR_STATUS
+ReadDisk(void *Context, uint64_t Lba, uint32_t Blocks, void *Buffer, size_t Length)
+{
+    DISK *D = Context;
+    if (Length != (size_t)Blocks * D->BlockSize ||
+        fseek(D->File, (long)(Lba * D->BlockSize), SEEK_SET) ||
+        fread(Buffer, 1, Length, D->File) != Length)
+        return Rc95LdrIoError;
+    return Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+WriteDisk(void *Context, uint64_t Lba, uint32_t Blocks, const void *Buffer, size_t Length)
+{
+    DISK *D = Context;
+    if (Length != (size_t)Blocks * D->BlockSize ||
+        fseek(D->File, (long)(Lba * D->BlockSize), SEEK_SET) ||
+        fwrite(Buffer, 1, Length, D->File) != Length)
+        return Rc95LdrIoError;
+    return Rc95LdrSuccess;
+}
+
+static int
+Roundtrip(uint32_t BlockSize)
+{
+    static uint8_t Workspace[RC95MKBTRFS_FORMAT_WORKSPACE_MAX];
+    static RC95LDR_BTRFS_VOLUME Volume;
+    RC95LDR_BTRFS_INODE Inode;
+    RC95MKBTRFS_FORMAT_OPTIONS Options;
+    RC95MKBTRFS_FORMAT_RESULT Result;
+    RC95LDR_BLOCK_DEVICE Device;
+    DISK Disk;
+    uint64_t Start = 8, Blocks = RC95MKBTRFS_MIN_VOLUME_BYTES / BlockSize;
+
+    Disk.File = tmpfile();
+    CHECK(Disk.File != NULL);
+    Disk.BlockSize = BlockSize;
+    CHECK(!fseek(Disk.File, (long)((Start + Blocks) * BlockSize - 1), SEEK_SET));
+    CHECK(fputc(0, Disk.File) != EOF);
+    memset(&Options, 0, sizeof(Options));
+    Options.StructureSize = sizeof(Options);
+    Options.Entropy = 95;
+    memset(&Device, 0, sizeof(Device));
+    Device.DeviceContext = &Disk;
+    Device.BlockSize = BlockSize;
+    Device.BlockCount = Start + Blocks;
+    Device.Read = ReadDisk;
+    Device.Write = WriteDisk;
+    CHECK(Rc95MkBtrfsFormat(&Device, Start, Blocks, &Options, Workspace,
+          sizeof(Workspace), &Result) == Rc95LdrSuccess);
+    CHECK(Rc95LdrBtrfsMountPartition(&Volume, &Device, Start, Blocks,
+          Workspace, sizeof(Workspace)) == Rc95LdrSuccess);
+    CHECK(Rc95LdrBtrfsLoadChunkTree(&Volume, Workspace, sizeof(Workspace)) == Rc95LdrSuccess);
+    CHECK(Rc95LdrBtrfsLoadRootTree(&Volume, Workspace, sizeof(Workspace)) == Rc95LdrSuccess);
+    CHECK(Rc95LdrBtrfsReadInode(&Volume, 256, Workspace, sizeof(Workspace), &Inode) == Rc95LdrSuccess);
+    CHECK((Inode.Mode & 0170000u) == 0040000u);
+    CHECK(Volume.PartitionDevice.Write == NULL);
+    Rc95LdrBtrfsUnmount(&Volume);
+    fclose(Disk.File);
+    return 0;
+}
+
+int main(void)
+{
+    if (Roundtrip(512) || Roundtrip(4096))
+        return 1;
+    puts("Btrfs formatter/loader roundtrip passed (512-byte and 4 KiB blocks)");
+    return 0;
+}

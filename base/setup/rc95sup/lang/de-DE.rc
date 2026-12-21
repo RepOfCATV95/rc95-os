@@ -106,8 +106,8 @@ BEGIN
     LTEXT "Choose the &directory where you want to install CATV 95:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Bootloader", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Select the location where the FreeLoader\nbootloader should be installed.\n\nBy default, it is installed on the system partition of the boot disk (and either in the Master or the Volume Boot Record for BIOS-based computers).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Select the location where the Republic of CATV 95 OS Loader\nbootloader should be installed.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Abbrechen", IDCANCEL, 248, 113, 50, 14
 END
@@ -215,10 +215,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "Keine Installation"
-    IDS_BOOTLOADER_REMOVABLE "Removable media"
     IDS_BOOTLOADER_SYSTEM "System partition (Default)"
-    IDS_BOOTLOADER_MBRVBR "MBR und VBR (Default)"
+    IDS_BOOTLOADER_MBRVBR "MBR und VBR"
     IDS_BOOTLOADER_VBRONLY "Nur VBR"
 END
 
@@ -310,4 +308,30 @@ the Setup program cannot install CATV 95.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Setup does not currently support installing the bootloader on the computer you are using.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Wiederherstellungsprotokolle früherer Installationen werden überprüft..."
+    IDS_ERROR_RECOVERY_STARTUP "Die Wiederherstellung der vorherigen Installation ist fehlgeschlagen (0x%08lx). Setup kann nicht sicher fortgesetzt werden. Es wurden keine Partitionsänderungen vorgenommen."
+    IDS_ERROR_RECOVERY_PARTITIONS "Die Startwiederherstellung ist fehlgeschlagen (0x%08lx). Partitionsänderungen und Formatierung wurden gesperrt. Bewahren Sie das Wiederherstellungsprotokoll auf."
+    IDS_ERROR_RECOVERY_CLEANUP "Einige Dateiwiederherstellungen oder Bereinigungen von Sicherungen sind fehlgeschlagen. Sicherungen können auf dem Datenträger verbleiben."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Die Installation wurde nicht abgeschlossen. Partitionsänderungen einschließlich Formatierung sind unumkehrbar. Setup kann die vorherige Partitionierung oder gelöschte Daten nicht wiederherstellen."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Diese Installation kann nicht aktualisiert werden. Eine Neuinstallation ist erforderlich. Sichern Sie Ihre persönlichen Dateien vor der Neuinstallation. Setup wird jetzt abgebrochen."
+    IDS_LEGACY_WIM_TITLE "Verwaistes Installationsarchiv"
+    IDS_LEGACY_WIM_PROMPT "Das ausgewählte Installationsvolume enthält einen Ordner rc95wim.dir ohne Journal. Den Ordner und eine darin vorhandene Datei install.wim endgültig löschen? Wählen Sie nur dann Ja, wenn die Dateien nachweislich zu einer abgebrochenen Installation gehören."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Setup kann den vorherigen temporären WIM-Ordner nicht sicher entfernen (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT-Datenträger initialisieren"
+    IDS_GPT_CONFIRM "Datenträger %lu initialisieren und neue FAT32-EFI- und NTFS-Installationspartitionen formatieren? Diese Änderungen sind unwiderruflich."
+    IDS_GPT_PREPARE_FAILED "Automatische GPT-Vorbereitung fehlgeschlagen (0x%08lx)."
+    IDS_GPT_SUMMARY "Datenträger %lu - neues GPT-Layout"
 END
