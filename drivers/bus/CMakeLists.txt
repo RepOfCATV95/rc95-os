@@ -1,7 +1,10 @@
 
 if(NOT ARCH STREQUAL "arm")
-add_subdirectory(acpi)
+   add_subdirectory(acpi)
 endif()
+#if(ARCH STREQUAL "i386" AND (NOT SARCH STREQUAL "pc98" OR SARCH STREQUAL "xbox"))
+   #add_subdirectory(ntapm)
+#endif()
 add_subdirectory(isapnp)
 add_subdirectory(pci)
 add_subdirectory(pcix)
