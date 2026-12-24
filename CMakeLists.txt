@@ -55,11 +55,14 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
                  "Debug" "Release" "MinSizeRel" "RelWithDebInfo")
 endif()
 
-# Versioning
+# Compile options (including the NT target and DLL export version)
+include(sdk/cmake/config.cmake)
+
+# Versioning depends on the selected target configuration.
 include(sdk/include/reactos/version.cmake)
 
-# Compile options
-include(sdk/cmake/config.cmake)
+# Version selection and resource metadata are computed in sdk/cmake/config.cmake.
+# Keep this shared between native host tools and cross-compiled OS binaries.
 
 # Compiler flags handling
 include(sdk/cmake/compilerflags.cmake)
@@ -223,28 +226,35 @@ Enable this if the module uses typeid or dynamic_cast. You will probably need to
         message(WARNING "-- Disabling precompiled headers support (ccache).")
         option(PCH "Whether to use precompiled headers" OFF)
         set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE ccache)
-    elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-        message(WARNING "-- Disabling precompiled headers on GCC by default CORE-17108.")
+    elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS_EQUAL 15)
+        message(STATUS "-- Disabling precompiled headers on GCC <= 15 by default CORE-17108.")
         option(PCH "Whether to use precompiled headers" OFF)
     else()
         option(PCH "Whether to use precompiled headers" ON)
     endif()
 
-    # Version Options
-    add_definitions(-DWINVER=0x502
-                    -D_WIN32_IE=0x603
-                    -D_WIN32_WINNT=0x502
-                    -D_WIN32_WINDOWS=0x502
-                    -D_SETUPAPI_VER=0x502
+    # Version options are derived centrally from the selected NT target.
+
+    add_definitions(-DWINVER=${REACTOS_TARGET_NT}
+                    -D_WIN32_IE=${REACTOS_TARGET_IE}
+                    -D_WIN32_WINNT=${REACTOS_TARGET_NT}
+                    -D_WIN32_WINDOWS=${REACTOS_TARGET_NT}
+                    -D_SETUPAPI_VER=${REACTOS_TARGET_NT}
                     -DMINGW_HAS_SECURE_API=1
-                    -DD3D_UMD_INTERFACE_VERSION=0x000C # Vista
-                    -DDXGKDDI_INTERFACE_VERSION=0x1052 # Vista
-                    -DDLL_EXPORT_VERSION=${DLL_EXPORT_VERSION})
+                    -DD3D_UMD_INTERFACE_VERSION=${REACTOS_TARGET_D3D_UMD}
+                    -DDXGKDDI_INTERFACE_VERSION=${REACTOS_TARGET_DXGKDDI}
+                    -DDLL_EXPORT_VERSION=${DLL_EXPORT_VERSION}
+                    -DVER_PRODUCTMAJORVERSION=${REACTOS_NT_MAJOR}
+                    -DVER_PRODUCTMINORVERSION=${REACTOS_NT_MINOR}
+                    -DVER_PRODUCTBUILD=${REACTOS_PRODUCT_BUILD}
+                    -DVER_PRODUCTBUILD_QFE=${REACTOS_PRODUCT_QFE})
 
     if(DLL_EXPORT_VERSION GREATER_EQUAL 0x600)
         add_definitions(-DNEW_VISTA)
-        if(DLL_EXPORT_VERSION GREATER_EQUAL 0x601)
-            add_definitions(-DBT2_BOOT)
+        if(DLL_EXPORT_VERSION EQUAL 0x601)
+            add_definitions(-DWIN7_BOOT)
+        elseif(DLL_EXPORT_VERSION GREATER_EQUAL 0xA00)
+            add_definitions(-DSTRONTIUM_BOOT)
         endif()
     endif()
 
