@@ -74,8 +74,8 @@ typedef struct
 
 static const UINT max_entry_size = offsetof( FILE_BOTH_DIRECTORY_INFORMATION, FileName[256] );
 
-const WCHAR windows_dir[] = L"C:\\windows";
-const WCHAR system_dir[] = L"C:\\windows\\system32";
+const WCHAR windows_dir[] = L"C:\\WINNT";
+const WCHAR system_dir[] = L"C:\\WINNT\\system32";
 
 #ifdef __REACTOS__
 BOOL oem_file_apis = FALSE;
@@ -95,8 +95,8 @@ static const WCHAR *get_machine_wow64_dir( WORD machine )
     switch (machine)
     {
     case IMAGE_FILE_MACHINE_TARGET_HOST: return system_dir;
-    case IMAGE_FILE_MACHINE_I386:        return L"C:\\windows\\syswow64";
-    case IMAGE_FILE_MACHINE_ARMNT:       return L"C:\\windows\\sysarm32";
+    case IMAGE_FILE_MACHINE_I386:        return L"C:\\WINNT\\syswow64";
+    case IMAGE_FILE_MACHINE_ARMNT:       return L"C:\\WINNT\\sysarm32";
     default: return NULL;
     }
 }
@@ -349,14 +349,14 @@ static NTSTATUS find_actctx_dllpath( const WCHAR *name, WCHAR **path )
         goto done;
     }
 
-    needed = sizeof(L"C:\\windows\\winsxs\\") + info->ulAssemblyDirectoryNameLength + sizeof(WCHAR);
+    needed = sizeof(L"C:\\WINNT\\winsxs\\") + info->ulAssemblyDirectoryNameLength + sizeof(WCHAR);
 
     if (!(*path = p = RtlAllocateHeap( GetProcessHeap(), 0, needed )))
     {
         status = STATUS_NO_MEMORY;
         goto done;
     }
-    lstrcpyW( p, L"C:\\windows\\winsxs\\" );
+    lstrcpyW( p, L"C:\\WINNT\\winsxs\\" );
     p += lstrlenW(p);
     memcpy( p, info->lpAssemblyDirectoryName, info->ulAssemblyDirectoryNameLength );
     p += info->ulAssemblyDirectoryNameLength / sizeof(WCHAR);
