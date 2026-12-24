@@ -1,0 +1,45 @@
+; NTAPM.INF
+
+[Version]
+Signature  = "$Windows NT$"
+LayoutFile = layout.inf
+Class      = APMSupport
+ClassGUID  = {D45B1C18-C8FA-11D1-9F77-0000F805F530}
+Provider   = %Provider%
+DriverVer  = 12/24/2026,1.00
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[ClassInstall32.NT]
+AddReg = ApmClass.NT.AddReg
+
+[ApmClass.NT.AddReg]
+HKR, , ,             0, %ApmClassName%
+HKR, , Installer32,  0, "syssetup.dll,NtApmClassInstaller"
+
+[Manufacturer]
+%Provider% = Models
+
+[Models]
+%NtApm.DeviceDesc% = NtApm, Root\NTAPM
+
+[NtApm]
+CopyFiles = NtApm_CopyFiles
+
+[NtApm_CopyFiles]
+ntapm.sys
+
+[NtApm.Services]
+AddService = ntapm, 0x00000002, NtApm_Service_Install
+
+[NtApm_Service_Install]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\ntapm.sys
+
+[Strings]
+Provider          = "Republic of CATV 95"
+ApmClassName      = "APM Support"
+NtApm.DeviceDesc  = "NT APM/Legacy Support"

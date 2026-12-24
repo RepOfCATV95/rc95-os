@@ -19,6 +19,7 @@ list(APPEND INF_FILES
     monitor.inf
     msmouse.inf
     ndisuio.inf
+    ntapm.inf
     NET_NIC.inf
     nettcpip.inf
     ports.inf

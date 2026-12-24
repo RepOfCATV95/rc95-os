@@ -1,2 +1,1 @@
-
-add_subdirectory(appbatt)
+add_subdirectory(apmbatt)

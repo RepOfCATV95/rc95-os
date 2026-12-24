@@ -31,6 +31,7 @@ HKR, , Installer32, 0, "batt.dll,BatteryClassInstall"
 [GenericMfg]
 %ACPI\PNP0C0A.DeviceDesc% = CmBatt,ACPI\PNP0C0A
 %ACPI\ACPI0003.DeviceDesc% = AcAdapter,ACPI\ACPI0003
+%NTAPM\APMBATT.DeviceDesc% = ApmBatt,NTAPM\APMBATT
 
 [AcAdapter]
 AddReg=AcAdapter_Addreg
@@ -68,6 +69,22 @@ StartType     = 3
 ErrorControl  = 1
 ServiceBinary = %12%\cmbatt.sys
 
+[ApmBatt]
+CopyFiles = ApmBatt_CopyFiles
+
+[ApmBatt_CopyFiles]
+apmbatt.sys
+battc.sys
+
+[ApmBatt.Services]
+AddService = apmbatt, 0x00000002, ApmBatt_Service_Install
+
+[ApmBatt_Service_Install]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\apmbatt.sys
+
 [Strings]
 ; Non-localizable
 ReactOS = "ReactOS Project"
@@ -79,6 +96,7 @@ BatteryClassName = "Batteries"
 
 GenericMfg = "(Generic batteries)"
 ACPI\PNP0C0A.DeviceDesc = "ACPI-compliant control method battery"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "AC adapter"
 
 [Strings.0404]
@@ -86,6 +104,7 @@ BatteryClassName = "電池"
 
 GenericMfg = "(標準電池)"
 ACPI\PNP0C0A.DeviceDesc = "ACPI 相容控制模式電池"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "交流配接器"
 
 [Strings.0405]
@@ -93,6 +112,7 @@ BatteryClassName = "Baterie"
 
 GenericMfg = "(Generické baterie)"
 ACPI\PNP0C0A.DeviceDesc = "ACPI baterie"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "Síťový adaptér"
 
 [Strings.0407]
@@ -100,6 +120,7 @@ BatteryClassName = "Batterien"
 
 GenericMfg = "(Generische Batterien)"
 ACPI\PNP0C0A.DeviceDesc = "ACPI-konforme Kontrollmethodenbatterie"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "Netzteil"
 
 [Strings.0a]
@@ -107,6 +128,7 @@ BatteryClassName = "Baterías"
 
 GenericMfg = "(Baterías genéricas)"
 ACPI\PNP0C0A.DeviceDesc = "Método de control de batería compatible con ACPI"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "Adaptador de corriente alterna"
 
 [Strings.040C]
@@ -114,6 +136,7 @@ BatteryClassName = "Batteries"
 
 GenericMfg = "(Batteries génériques)"
 ACPI\PNP0C0A.DeviceDesc = "Batterie à méthode de contrôle compatible ACPI"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "Adaptateur secteur"
 
 [Strings.040D]
@@ -121,6 +144,7 @@ BatteryClassName = "סוללות"
 
 GenericMfg = "(סוללות כלליות)"
 ACPI\PNP0C0A.DeviceDesc = "ACPI-compliant control method battery"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "AC adapter"
 
 [Strings.0415]
@@ -128,6 +152,7 @@ BatteryClassName = "Baterie"
 
 GenericMfg = "(Standardowe baterie)"
 ACPI\PNP0C0A.DeviceDesc = "Bateria zgodna z ACPI"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "Zasilacz"
 
 [Strings.0418]
@@ -135,6 +160,7 @@ BatteryClassName = "Acumulatori"
 
 GenericMfg = "(acumulator generic)"
 ACPI\PNP0C0A.DeviceDesc = "Metodă de control acumulator conformă cu ACPI"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "Adaptor de curent alternativ"
 
 [Strings.0419]
@@ -142,6 +168,7 @@ BatteryClassName = "Батареи"
 
 GenericMfg = "(Стандартные батареи)"
 ACPI\PNP0C0A.DeviceDesc = "Батареи с ACPI-совместимым методом управления"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "AC адаптер"
 
 [Strings.041f]
@@ -149,6 +176,7 @@ BatteryClassName = "Piller"
 
 GenericMfg = "(Genel Piller)"
 ACPI\PNP0C0A.DeviceDesc = "ACPI Uyumlu Denetim Yöntemi Pili"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "AC Adaptörü"
 
 [Strings.0422]
@@ -156,6 +184,7 @@ BatteryClassName = "Батареї"
 
 GenericMfg = "(Стандартні батареї)"
 ACPI\PNP0C0A.DeviceDesc = "Батареї з ACPI-сумісним методом керування"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "AC адаптер"
 
 [Strings.0804]
@@ -163,6 +192,7 @@ BatteryClassName = "电池"
 
 GenericMfg = "(通用电池)"
 ACPI\PNP0C0A.DeviceDesc = "ACPI 兼容控制模式电池"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "交流适配器"
 
 [Strings.0816]
@@ -170,6 +200,7 @@ BatteryClassName = "Baterias"
 
 GenericMfg = "(Baterias genéricas)"
 ACPI\PNP0C0A.DeviceDesc = "Método de control de bateria compativel com ACPI"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "Adaptador de corrente alterna"
 
 [Strings.0C04]
@@ -177,4 +208,5 @@ BatteryClassName = "電池"
 
 GenericMfg = "(標準電池)"
 ACPI\PNP0C0A.DeviceDesc = "ACPI 相容控制模式電池"
+NTAPM\APMBATT.DeviceDesc = "APM battery"
 ACPI\ACPI0003.DeviceDesc = "交流配接器"
