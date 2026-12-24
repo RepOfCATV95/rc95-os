@@ -45,10 +45,6 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/welcome_config/)
     add_custom_target(converted_welcome_i18n_files DEPENDS ${_converted_welcome_i18n_files})
 endif()
 
-# freeldr.ini
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/bootcd.ini DESTINATION root NO_CAB NAME_ON_CD freeldr.ini FOR bootcd)
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/bootcd_regtest.ini DESTINATION root NO_CAB NAME_ON_CD freeldr.ini FOR regtest)
-
 # Internal Setup hardware/registry metadata (answers use sources/unattend.xml).
 add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/setupdata.inf DESTINATION reactos NO_CAB FOR bootcd regtest)
 
