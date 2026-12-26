@@ -306,6 +306,10 @@ rc95ldr_add_winload_host_test(rc95ldr_bcd_policy_tests bcd_policy_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_dependency_tests dependency_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_handoff_tests handoff_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_rc95nativeprovider_tests rc95nativeprovider_tests.c)
+# This test directly exercises the production GPT/MBR identity helpers.
+# Link their owning library explicitly rather than depending on transitive
+# WINLOAD policy linkage or providing a test-only identity implementation.
+target_link_libraries(rc95ldr_rc95nativeprovider_tests PRIVATE rc95ldr_core)
 rc95ldr_add_winload_host_test(rc95ldr_ntprepare_tests ntprepare_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_osprepare_tests osprepare_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_profile_tests profile_tests.c)

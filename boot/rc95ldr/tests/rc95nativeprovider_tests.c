@@ -1,4 +1,11 @@
+/*
+ * PROJECT:    RC95-OS loader tests
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Test native loader preparation and partition identity dependencies
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 #include "rc95ldrrc95nativeprovider.h"
+#include "rc95ldrdiscover.h"
 #include <assert.h>
 #include <string.h>
 
@@ -87,6 +94,68 @@ static void TestAutomaticMachineType(void)
     Base.Architecture = Rc95LdrNtArchPowerPc;
     assert(Rc95LdrNormalizeRc95NativeMachine(&Base) == Rc95LdrUnsupported);
     assert(Rc95LdrNormalizeRc95NativeMachine(NULL) == Rc95LdrInvalidParameter);
+}
+
+/* Exercise the same discovery implementation used by native ARC binding.
+ * BCD identity must survive firmware enumeration order and sector size. */
+static void TestProductionPartitionIdentity(void)
+{
+    RC95LDR_PARTITION_INFO Partitions[2] = {{0}};
+    RC95LDR_PARTITION_IDENTITY Identity;
+    size_t Index;
+
+    Partitions[0].Style = Rc95LdrPartitionGpt;
+    Partitions[0].BlockSize = 4096u;
+    Partitions[0].StartLba = 256u;
+    Partitions[0].BlockCount = 1024u;
+    Partitions[0].FileSystem = Rc95LdrFsNtfs;
+    Partitions[0].DiskGuid[0] = 0x95;
+    Partitions[0].UniqueGuid[0] = 0x64;
+    Partitions[1] = Partitions[0];
+    Partitions[1].DiskGuid[0] = 0x32;
+
+    assert(Rc95LdrGetPartitionIdentity(&Partitions[0], &Identity) ==
+        Rc95LdrSuccess);
+    assert(Identity.Kind == Rc95LdrPartitionIdGpt);
+    assert(memcmp(Identity.GptDiskGuid, Partitions[0].DiskGuid, 16) == 0);
+    assert(memcmp(Identity.GptUniqueGuid, Partitions[0].UniqueGuid, 16) == 0);
+    assert(Rc95LdrResolvePartition(Partitions, 2u, &Identity, Rc95LdrFsNtfs,
+        &Index) == Rc95LdrSuccess && Index == 0u);
+
+    Partitions[1] = Partitions[0];
+    assert(Rc95LdrResolvePartition(Partitions, 2u, &Identity, Rc95LdrFsNtfs,
+        &Index) == Rc95LdrCorruptData);
+    memset(Partitions[0].UniqueGuid, 0, 16);
+    assert(Rc95LdrGetPartitionIdentity(&Partitions[0], &Identity) ==
+        Rc95LdrCorruptData);
+
+    /* 4Kn MBR: identity is a byte offset, never a 512-byte sector index.
+       Use an offset beyond 4 GiB to catch accidental 32-bit truncation. */
+    memset(Partitions, 0, sizeof(Partitions));
+    Partitions[0].Style = Rc95LdrPartitionMbr;
+    Partitions[0].MbrDiskSignature = 0x12345678u;
+    Partitions[0].BlockSize = 4096u;
+    Partitions[0].StartLba = 0x100001u;
+    Partitions[0].BlockCount = 1024u;
+    Partitions[0].FileSystem = Rc95LdrFsNtfs;
+    Partitions[1] = Partitions[0];
+    ++Partitions[1].StartLba;
+
+    assert(Rc95LdrGetPartitionIdentity(&Partitions[0], &Identity) ==
+        Rc95LdrSuccess);
+    assert(Identity.Kind == Rc95LdrPartitionIdMbr);
+    assert(Identity.MbrDiskSignature == 0x12345678u);
+    assert(Identity.MbrPartitionOffsetBytes == UINT64_C(0x100001000));
+    assert(Rc95LdrResolvePartition(Partitions, 2u, &Identity, Rc95LdrFsNtfs,
+        &Index) == Rc95LdrSuccess && Index == 0u);
+
+    Partitions[0].StartLba = UINT64_MAX / 4096u + 1u;
+    assert(Rc95LdrGetPartitionIdentity(&Partitions[0], &Identity) ==
+        Rc95LdrIntegerOverflow);
+    Partitions[0].StartLba = 1u;
+    Partitions[0].MbrDiskSignature = 0;
+    assert(Rc95LdrGetPartitionIdentity(&Partitions[0], &Identity) ==
+        Rc95LdrCorruptData);
 }
 
 static void TestRejectsNull(void)
@@ -394,6 +463,7 @@ static void TestReleaseIsIdempotent(void)
 int main(void)
 {
     TestAutomaticMachineType();
+    TestProductionPartitionIdentity();
     TestRejectsNull();
     TestRejectsNonRc95Profile();
     TestRejectsUnimplementedPowerPcBeforeAllocating();
