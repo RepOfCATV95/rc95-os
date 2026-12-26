@@ -253,6 +253,7 @@ ApmQueryStatus(
     APM_REGS Regs = { APM_GET_POWER_STATUS, APM_ALL_DEVICES, 0, 0 };
     UCHAR AcLine, Battery, Flags, Percent;
     BOOLEAN WasPresent = Status->BatteryPresent;
+    BOOLEAN FlagsKnown;
 
     Status->Valid = NT_SUCCESS(ApmCall(Low, &Regs));
     if (!Status->Valid)
@@ -263,23 +264,43 @@ ApmQueryStatus(
     Flags = Regs.Cx >> 8;
     Percent = Regs.Cx & 0xFF;
 
-    /* The flag byte and remaining time exist from APM 1.1 */
-    if (Version < 0x0101 || Flags == 0xFF)
+    /* APM 1.0 has no flag byte; 0xFF means the flags are unknown. */
+    FlagsKnown = (Version >= 0x0101 && Flags != 0xFF);
+    if (!FlagsKnown)
         Flags = 0;
 
-    Status->BatteryPresent = !(Flags & 0x80);
     Status->AcOnline = (AcLine == 1);
-    Status->Discharging = (AcLine == 0 || AcLine == 2); /* 2 = on backup power */
-    Status->Charging = (Battery == 3 || (Flags & 0x08));
-    Status->Critical = (Battery == 2 || (Flags & 0x04));
-    Status->Percent = (Percent <= 100) ? Percent : BATTERY_UNKNOWN_CAPACITY;
+    if (FlagsKnown)
+        Status->BatteryPresent = !(Flags & 0x80);
+    else if (Battery <= 3 || Percent <= 100)
+        Status->BatteryPresent = TRUE;
+    else
+    {
+        /* Do not invent a battery or change its tag on an unknown reading. */
+        Status->Valid = FALSE;
+        Status->Percent = BATTERY_UNKNOWN_CAPACITY;
+        Status->SecondsRemaining = BATTERY_UNKNOWN_TIME;
+        return;
+    }
+
+    Status->Charging = Status->BatteryPresent &&
+                       (Battery == 3 || (Flags & 0x08));
+    Status->Discharging = Status->BatteryPresent && !Status->Charging &&
+                          (AcLine == 0 || AcLine == 2); /* 2 = on backup power */
+    Status->Critical = Status->BatteryPresent &&
+                       (Battery == 2 || (Flags & 0x04));
+    Status->Percent = (Status->BatteryPresent && Percent <= 100) ?
+                      Percent : BATTERY_UNKNOWN_CAPACITY;
 
     Status->SecondsRemaining = BATTERY_UNKNOWN_TIME;
-    if (Version >= 0x0101 && Regs.Dx != 0xFFFF)
+    if (Status->BatteryPresent && Version >= 0x0101 && Regs.Dx != 0xFFFF)
         Status->SecondsRemaining = (Regs.Dx & 0x7FFF) * ((Regs.Dx & 0x8000) ? 60 : 1);
 
     if (Status->BatteryPresent && !WasPresent)
-        Status->BatteryTag++;
+    {
+        if (++Status->BatteryTag == BATTERY_TAG_INVALID)
+            ++Status->BatteryTag;
+    }
 }
 
 /* Publishes a new status to the battery PDO, and tells its driver if anything changed */
@@ -367,6 +388,17 @@ ApmThread(
     NTSTATUS Status;
 
     RtlZeroMemory(&Current, sizeof(Current));
+    Current.Percent = BATTERY_UNKNOWN_CAPACITY;
+    Current.SecondsRemaining = BATTERY_UNKNOWN_TIME;
+
+    /* Keep tags distinct across PnP stop/start of the same battery PDO. */
+    {
+        KIRQL Irql;
+
+        KeAcquireSpinLock(&Pdo->StatusLock, &Irql);
+        Current.BatteryTag = Pdo->Status.BatteryTag;
+        KeReleaseSpinLock(&Pdo->StatusLock, Irql);
+    }
 
     Status = ApmMapLowMemory(&Low);
     if (NT_SUCCESS(Status))
