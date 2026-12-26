@@ -1851,7 +1851,7 @@ static NTSTATUS write_superblocks(HANDLE h, btrfs_dev* dev, btrfs_root* chunk_ro
 
     sblen = sizeof(*sb);
     if (sblen & (sector_size - 1))
-        sblen = (sblen & sector_size) + sector_size;
+        sblen = (sblen + sector_size - 1) & ~(sector_size - 1);
 
     bytes_used = 0;
 
@@ -2341,7 +2341,7 @@ static bool is_mounted_multi_device(HANDLE h, uint32_t sector_size) {
 
     sblen = sizeof(*sb);
     if (sblen & (sector_size - 1))
-        sblen = (sblen & sector_size) + sector_size;
+        sblen = (sblen + sector_size - 1) & ~(sector_size - 1);
 
     sb = malloc(sblen);
     if (!sb)
@@ -2556,10 +2556,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
     }
 
     if (def_sector_size == 0) {
-        sector_size = dg.BytesPerSector;
-
-        if (sector_size == 0x200 || sector_size == 0)
-            sector_size = 0x1000;
+        sector_size = max(dg.BytesPerSector, 0x1000);
     } else {
         if (dg.BytesPerSector != 0 && (def_sector_size < dg.BytesPerSector || def_sector_size % dg.BytesPerSector != 0 || !is_power_of_two(def_sector_size / dg.BytesPerSector))) {
             NtClose(h);
@@ -2569,10 +2566,14 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
         sector_size = def_sector_size;
     }
 
+    if (sector_size < 4096 || sector_size > 65536 || !is_power_of_two(sector_size)) {
+        NtClose(h);
+        return STATUS_INVALID_PARAMETER;
+    }
     if (def_node_size == 0)
-        node_size = 0x4000;
+        node_size = max(sector_size, 0x4000);
     else {
-        if (def_node_size < sector_size || def_node_size % sector_size != 0 || !is_power_of_two(def_node_size / sector_size)) {
+        if (def_node_size > 65536 || def_node_size < sector_size || def_node_size % sector_size != 0 || !is_power_of_two(def_node_size / sector_size)) {
             NtClose(h);
             return STATUS_INVALID_PARAMETER;
         }

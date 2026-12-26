@@ -23,6 +23,7 @@
 #include <rtlfuncs.h>
 #include <arc/arc.h>
 #include <reactos/drivers/ntddrdsk.h>
+#include <reactos/drivers/wimfs.h>
 #include "../../../filesystems/fs_rec/fs_rec.h"
 #include <stdio.h>
 #define NDEBUG
@@ -95,6 +96,8 @@ typedef struct _RAMDISK_DRIVE_EXTENSION
 
     /* Data we get from the creator */
     GUID DiskGuid;
+    WIMFS_SOURCE_HINT SourceHint;
+    volatile LONG SourceHintState;
     UNICODE_STRING GuidString;
     UNICODE_STRING SymbolicLinkName;
     ULONG DiskType;
@@ -264,6 +267,15 @@ QueryParameters(IN PUNICODE_STRING RegistryPath)
     }
 }
 
+static BOOLEAN
+RamdiskIsWimDisk(_In_ const GUID *DiskGuid)
+{
+    GUID Identity = WIMFS_RAMDISK_GUID_INIT;
+    Identity.Data1 = DiskGuid->Data1;
+    return Identity.Data1 != 0 &&
+           RtlCompareMemory(&Identity, DiskGuid, sizeof(GUID)) == sizeof(GUID);
+}
+
 PVOID
 NTAPI
 RamdiskMapPages(IN PRAMDISK_DRIVE_EXTENSION DeviceExtension,
@@ -365,6 +377,7 @@ RamdiskCreateDiskDevice(IN PRAMDISK_BUS_EXTENSION DeviceExtension,
     PVOID BaseAddress;
     LARGE_INTEGER CurrentOffset, CylinderSize, DiskLength;
     ULONG CylinderCount, SizeByCylinders;
+    BOOLEAN WimDisk = RamdiskIsWimDisk(&Input->DiskGuid);
 
     /* Check if we're a boot RAM disk */
     DiskType = Input->DiskType;
@@ -536,8 +549,16 @@ RamdiskCreateDiskDevice(IN PRAMDISK_BUS_EXTENSION DeviceExtension,
         GuidString.Buffer = NULL;
 
         /* Check if this is a boot disk, or a registry ram drive */
-        if (!(Input->Options.ExportAsCd) &&
-            (Input->DiskType == RAMDISK_BOOT_DISK))
+        if (WimDisk)
+        {
+            /* A WIM archive is neither a FAT boot sector nor an MBR. */
+            DriveExtension->BytesPerSector = 512;
+            DriveExtension->SectorsPerTrack = 128;
+            DriveExtension->NumberOfHeads = 16;
+            DeviceObject->SectorSize = 512;
+        }
+        else if (!(Input->Options.ExportAsCd) &&
+                 (Input->DiskType == RAMDISK_BOOT_DISK))
         {
             /* Not an ISO boot, but it's a boot FS -- map it to figure out the
              * drive settings */
@@ -728,6 +749,24 @@ RamdiskGetPartitionInfo(IN PIRP Irp,
         Irp->IoStatus.Status = Status;
         Irp->IoStatus.Information = 0;
         return Status;
+    }
+
+    if (RamdiskIsWimDisk(&DeviceExtension->DiskGuid))
+    {
+        /* Report the raw archive extent, not bogus MBR bytes at offset 450. */
+        PartitionInfo = Irp->AssociatedIrp.SystemBuffer;
+        if (!PartitionInfo)
+        {
+            Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+            Irp->IoStatus.Information = 0;
+            return STATUS_INVALID_PARAMETER;
+        }
+        RtlZeroMemory(PartitionInfo, sizeof(*PartitionInfo));
+        PartitionInfo->PartitionLength = DeviceExtension->DiskLength;
+        PartitionInfo->BootIndicator = TRUE;
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = sizeof(*PartitionInfo);
+        return STATUS_SUCCESS;
     }
 
     /* Map the partition table */
@@ -947,23 +986,14 @@ RamdiskReadWriteReal(IN PIRP Irp,
     PVOID Source, Destination;
     NTSTATUS Status;
 
-    /* Get the MDL and check if it's mapped */
+    Irp->IoStatus.Information = 0;
+    if (!Irp->MdlAddress ||
+        MmGetMdlByteCount(Irp->MdlAddress) <
+            IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length)
+        return STATUS_INVALID_PARAMETER;
+
     Mdl = Irp->MdlAddress;
-    if (Mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))
-    {
-        /* Use the mapped address */
-        SystemVa = Mdl->MappedSystemVa;
-    }
-    else
-    {
-        /* Map it ourselves */
-        SystemVa = MmMapLockedPagesSpecifyCache(Mdl,
-                                                0,
-                                                MmCached,
-                                                NULL,
-                                                0,
-                                                NormalPagePriority);
-    }
+    SystemVa = MmGetSystemAddressForMdlSafe(Mdl, NormalPagePriority);
 
     /* Make sure we were able to map it */
     CurrentBase = SystemVa;
@@ -1053,6 +1083,8 @@ RamdiskReadWrite(IN PDEVICE_OBJECT DeviceObject,
     PIO_STACK_LOCATION IoStackLocation;
     NTSTATUS Status, ReturnStatus;
 
+    Irp->IoStatus.Information = 0;
+
     /* Get the device extension and make sure this isn't a bus */
     DeviceExtension = DeviceObject->DeviceExtension;
     if (DeviceExtension->Type == RamdiskBus)
@@ -1062,14 +1094,25 @@ RamdiskReadWrite(IN PDEVICE_OBJECT DeviceObject,
         goto Complete;
     }
 
-    /* Capture parameters */
+    /* Validate the requested range before mapping any loader-owned pages.
+     * The WIM backing allocation is immutable and sector padded. */
     IoStackLocation = IoGetCurrentIrpStackLocation(Irp);
-    // Length = IoStackLocation->Parameters.Read.Length;
-    // ByteOffset = IoStackLocation->Parameters.Read.ByteOffset;
-
-    /* FIXME: Validate offset */
-
-    /* FIXME: Validate sector */
+    if (DeviceExtension->DiskType == RAMDISK_BOOT_DISK)
+    {
+        LONGLONG Offset = IoStackLocation->Parameters.Read.ByteOffset.QuadPart;
+        ULONG Length = IoStackLocation->Parameters.Read.Length;
+        if (Offset < 0 || Offset > DeviceExtension->DiskLength.QuadPart ||
+            Length > DeviceExtension->DiskLength.QuadPart - Offset)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Complete;
+        }
+        if (!Length)
+        {
+            Status = STATUS_SUCCESS;
+            goto Complete;
+        }
+    }
 
     /* Validate write */
     if ((IoStackLocation->MajorFunction == IRP_MJ_WRITE) &&
@@ -1233,6 +1276,11 @@ RamdiskDeviceControl(IN PDEVICE_OBJECT DeviceObject,
 
             case IOCTL_DISK_SET_PARTITION_INFO:
             {
+                if (DriveExtension->DiskOptions.Readonly)
+                {
+                    Status = STATUS_MEDIA_WRITE_PROTECTED;
+                    break;
+                }
                 Status = RamdiskSetPartitionInfo(Irp, DriveExtension);
                 break;
             }
@@ -1265,6 +1313,74 @@ RamdiskDeviceControl(IN PDEVICE_OBJECT DeviceObject,
                 break;
             }
 
+            case IOCTL_WIMFS_SET_SOURCE_HINT:
+            case IOCTL_WIMFS_QUERY_SOURCE_HINT:
+            {
+                GUID Identity = WIMFS_RAMDISK_GUID_INIT;
+                PWIMFS_SOURCE_HINT Hint = Irp->AssociatedIrp.SystemBuffer;
+                ULONG Index;
+                Identity.Data1 = DriveExtension->DiskGuid.Data1;
+                Status = STATUS_INVALID_DEVICE_REQUEST;
+                if (!Identity.Data1 ||
+                    RtlCompareMemory(&Identity, &DriveExtension->DiskGuid, sizeof(GUID)) != sizeof(GUID))
+                    break;
+                if (IoStackLocation->Parameters.DeviceIoControl.IoControlCode ==
+                    IOCTL_WIMFS_SET_SOURCE_HINT)
+                {
+                    if (Irp->RequestorMode != KernelMode) { Status = STATUS_ACCESS_DENIED; break; }
+                    if (!Hint || IoStackLocation->Parameters.DeviceIoControl.InputBufferLength != sizeof(*Hint) ||
+                        Hint->Version != WIMFS_SOURCE_HINT_VERSION || Hint->Size != sizeof(*Hint))
+                    { Status = STATUS_INVALID_PARAMETER; break; }
+                    for (Index = 0; Index < sizeof(Hint->ArcPath) && Hint->ArcPath[Index]; ++Index)
+                    {
+                        CHAR Ch = Hint->ArcPath[Index];
+                        if (!((Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z') ||
+                              (Ch >= '0' && Ch <= '9') || Ch == '(' || Ch == ')'))
+                            break;
+                    }
+                    if (!Index || Index == sizeof(Hint->ArcPath) || Hint->ArcPath[Index])
+                    { Status = STATUS_INVALID_PARAMETER; break; }
+                    if (InterlockedCompareExchange(&DriveExtension->SourceHintState, 1, 0) != 0)
+                    { Status = STATUS_ACCESS_DENIED; break; }
+                    RtlZeroMemory(&DriveExtension->SourceHint, sizeof(*Hint));
+                    DriveExtension->SourceHint.Version = Hint->Version;
+                    DriveExtension->SourceHint.Size = Hint->Size;
+                    RtlCopyMemory(DriveExtension->SourceHint.ArcPath, Hint->ArcPath, Index);
+                    InterlockedExchange(&DriveExtension->SourceHintState, 2);
+                    Status = STATUS_SUCCESS;
+                }
+                else
+                {
+                    if (!Hint || IoStackLocation->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*Hint))
+                    { Status = STATUS_BUFFER_TOO_SMALL; break; }
+                    if (InterlockedCompareExchange(&DriveExtension->SourceHintState, 2, 2) != 2)
+                    { Status = STATUS_NOT_FOUND; break; }
+                    RtlCopyMemory(Hint, &DriveExtension->SourceHint, sizeof(*Hint));
+                    Information = sizeof(*Hint);
+                    Status = STATUS_SUCCESS;
+                }
+                break;
+            }
+            case IOCTL_WIMFS_QUERY_IMAGE:
+            {
+                GUID Identity = WIMFS_RAMDISK_GUID_INIT;
+                Identity.Data1 = DriveExtension->DiskGuid.Data1;
+                if (!Identity.Data1 ||
+                    RtlCompareMemory(&Identity, &DriveExtension->DiskGuid, sizeof(GUID)) != sizeof(GUID))
+                {
+                    Status = STATUS_INVALID_DEVICE_REQUEST;
+                    break;
+                }
+                if (IoStackLocation->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG))
+                {
+                    Status = STATUS_BUFFER_TOO_SMALL;
+                    break;
+                }
+                *(PULONG)Irp->AssociatedIrp.SystemBuffer = Identity.Data1;
+                Information = sizeof(ULONG);
+                Status = STATUS_SUCCESS;
+                break;
+            }
             case IOCTL_DISK_GET_LENGTH_INFO:
             {
                 PGET_LENGTH_INFORMATION LengthInformation = Irp->AssociatedIrp.SystemBuffer;
@@ -1315,8 +1431,12 @@ RamdiskDeviceControl(IN PDEVICE_OBJECT DeviceObject,
                 break;
             }
 
-            case IOCTL_DISK_GET_DRIVE_LAYOUT:
             case IOCTL_DISK_IS_WRITABLE:
+                Status = DriveExtension->DiskOptions.Readonly ?
+                         STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS;
+                break;
+
+            case IOCTL_DISK_GET_DRIVE_LAYOUT:
             case IOCTL_SCSI_MINIPORT:
             case IOCTL_STORAGE_QUERY_PROPERTY:
             case IOCTL_MOUNTDEV_QUERY_UNIQUE_ID:

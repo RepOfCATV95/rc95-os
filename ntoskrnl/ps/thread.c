@@ -148,6 +148,41 @@ PspUnhandledExceptionInSystemThread(PEXCEPTION_POINTERS ExceptionPointers)
             ExceptionPointers->ExceptionRecord->ExceptionInformation[2],
             ExceptionPointers->ExceptionRecord->ExceptionInformation[3]);
 
+    /* A null instruction address cannot be resolved against a module.
+     * Preserve the thread entry and call-site evidence in the debug log. */
+    DPRINT1("PS: Thread %p start %p\n",
+            PsGetCurrentThread(), PsGetCurrentThread()->StartAddress);
+#ifdef _M_AMD64
+    if (ExceptionPointers->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION)
+    {
+        PCONTEXT Context = ExceptionPointers->ContextRecord;
+        DPRINT1("PS: RIP %p RSP %p RCX %p RDX %p R8 %p R9 %p\n",
+                (PVOID)Context->Rip, (PVOID)Context->Rsp,
+                (PVOID)Context->Rcx, (PVOID)Context->Rdx,
+                (PVOID)Context->R8, (PVOID)Context->R9);
+
+        if (Context->Rip == 0)
+        {
+            ULONG_PTR Low, High;
+            IoGetStackLimits(&Low, &High);
+            if (High >= sizeof(ULONG_PTR) &&
+                Context->Rsp >= Low && Context->Rsp <= High - sizeof(ULONG_PTR))
+            {
+                _SEH2_TRY
+                {
+                    DPRINT1("PS: Possible null-call return address %p\n",
+                            *(PVOID *)(ULONG_PTR)Context->Rsp);
+                }
+                _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    /* Do not replace the original exception. */
+                }
+                _SEH2_END;
+            }
+        }
+    }
+#endif
+
     /* Bugcheck the system */
     KeBugCheckEx(SYSTEM_THREAD_EXCEPTION_NOT_HANDLED,
                  ExceptionPointers->ExceptionRecord->ExceptionCode,

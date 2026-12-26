@@ -117,8 +117,8 @@ BEGIN
     LTEXT "ReactOS'u kurmak istediğiniz &dizini seçiniz:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Önyükleyici", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "FreeLoader önyükleyicisinin kurulacağı konumu seçiniz.\n\nVarsayılan olarak önyükleme diskinin sistem bölümüne (ve BIOS tabanlı bilgisayarlarda Ana ya da Birim Önyükleme Kaydına) kurulur.", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Republic of CATV 95 OS Loader önyükleyicisinin kurulacağı konumu seçiniz.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "Tamam", IDOK, 193, 113, 50, 14
     PUSHBUTTON "İptal", IDCANCEL, 248, 113, 50, 14
 END
@@ -226,10 +226,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "Kurulum yok"
-    IDS_BOOTLOADER_REMOVABLE "Çıkarılabilir medya"
     IDS_BOOTLOADER_SYSTEM "Sistem bölümü (Varsayılan)"
-    IDS_BOOTLOADER_MBRVBR "MBR ve VBR (Varsayılan)"
+    IDS_BOOTLOADER_MBRVBR "MBR ve VBR"
     IDS_BOOTLOADER_VBRONLY "Yalnızca VBR"
 END
 
@@ -321,4 +319,30 @@ Kurulum programı ReactOS'u kuramaz.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Kurulum şu anda kullandığınız bilgisayara önyükleyici kurmayı desteklemiyor.\
 \nYine de devam etmek için Tamam'a tıklayınız."
     IDS_ERROR_BOOTLDR_FAILED "Kurulum önyükleyiciyi kuramadı (Durum 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Önceki kurulumların kurtarma günlükleri denetleniyor..."
+    IDS_ERROR_RECOVERY_STARTUP "Önceki kurulumun kurtarılması başarısız oldu (0x%08lx). Kur güvenli biçimde devam edemiyor. Bölümlerde değişiklik yapılmadı."
+    IDS_ERROR_RECOVERY_PARTITIONS "Önyükleme kurtarması başarısız oldu (0x%08lx). Bölüm değişiklikleri ve biçimlendirme engellendi. Kurtarma günlüğünü saklayın."
+    IDS_ERROR_RECOVERY_CLEANUP "Bazı dosya geri yükleme veya yedek temizleme işlemleri başarısız oldu. Kurtarma yedekleri diskte kalmış olabilir."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Kurulum tamamlanmadı. Biçimlendirme dahil bölüm değişiklikleri geri alınamaz. Kur önceki bölüm düzenini veya silinen verileri geri yükleyemez."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Bu kurulum yükseltilemez. Temiz kurulum gereklidir. Temiz kurulum yapmadan önce kişisel dosyalarınızı yedekleyin. Kurulum şimdi iptal edilecek."
+    IDS_LEGACY_WIM_TITLE "Yarım bırakılmış kurulum arşivi"
+    IDS_LEGACY_WIM_PROMPT "Seçilen kurulum biriminde günlüğü olmayan bir rc95wim.dir klasörü var. Klasör ve içindeki varsa install.wim dosyası kalıcı olarak silinsin mi? Yalnızca dosyaların yarım bırakılmış bir kuruluma ait olduğunu biliyorsanız Evet'i seçin."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Kurulum önceki geçici WIM klasörünü güvenli bir şekilde kaldıramıyor (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT diskini başlat"
+    IDS_GPT_CONFIRM "%lu numaralı disk başlatılsın ve yeni FAT32 EFI ile NTFS bölümleri biçimlendirilsin mi? Bu değişiklikler geri alınamaz."
+    IDS_GPT_PREPARE_FAILED "Otomatik GPT hazırlığı başarısız oldu (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - yeni GPT düzeni"
 END

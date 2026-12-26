@@ -227,6 +227,7 @@ do_reg_operation(HANDLE KeyHandle,
   WCHAR EmptyStr = 0;
   ULONG Type;
   ULONG Size;
+  NTSTATUS Status = STATUS_SUCCESS;
 
   if (Flags & FLG_ADDREG_DELVAL)  /* deletion */
     {
@@ -341,7 +342,7 @@ do_reg_operation(HANDLE KeyHandle,
 
           DPRINT("setting dword %wZ to %lx\n", ValueName, dw);
 
-          NtSetValueKey (KeyHandle,
+          Status = NtSetValueKey (KeyHandle,
                          ValueName,
                          0,
                          Type,
@@ -354,7 +355,7 @@ do_reg_operation(HANDLE KeyHandle,
 
           if (Str)
             {
-              NtSetValueKey (KeyHandle,
+              Status = NtSetValueKey (KeyHandle,
                              ValueName,
                              0,
                              Type,
@@ -363,7 +364,7 @@ do_reg_operation(HANDLE KeyHandle,
             }
           else
             {
-              NtSetValueKey (KeyHandle,
+              Status = NtSetValueKey (KeyHandle,
                              ValueName,
                              0,
                              Type,
@@ -390,7 +391,7 @@ do_reg_operation(HANDLE KeyHandle,
           SpInfGetBinaryField(Context, 5, Data, Size, NULL);
         }
 
-      NtSetValueKey (KeyHandle,
+      Status = NtSetValueKey (KeyHandle,
                      ValueName,
                      0,
                      Type,
@@ -400,7 +401,7 @@ do_reg_operation(HANDLE KeyHandle,
       RtlFreeHeap (ProcessHeap, 0, Data);
     }
 
-  return TRUE;
+  return NT_SUCCESS(Status);
 }
 
 /***********************************************************************
@@ -1128,3 +1129,257 @@ RegCleanupRegistry(
 }
 
 /* EOF */
+
+/* Upgrade migration uses real offline hives, never the dummy repair roots.
+ * Only OS service registration fields and explicitly owned product entries
+ * are imported. Account, device, profile and application settings are excluded. */
+/* Product identity belongs to the installed OS. Preserve the original
+ * value type, bytes and absence in every migrated control set. This guard
+ * is independent of INF flags and the migration allowlist. */
+static BOOLEAN
+IsPreservedUpgradeProductValue(PCWSTR Value)
+{
+    return !_wcsicmp(Value, L"ReportAsWorkstation") ||
+           !_wcsicmp(Value, L"ProductType") ||
+           !_wcsicmp(Value, L"ProductSuite");
+}
+
+static BOOLEAN
+UpgradeRegistrySection(HINF Inf, PCWSTR Section, HANDLE System, HANDLE Software,
+                       ULONG ControlSet)
+{
+    INFCONTEXT Line;
+    WCHAR Root[16], Key[MAX_INF_STRING_LENGTH], Value[MAX_INF_STRING_LENGTH];
+    WCHAR Target[MAX_INF_STRING_LENGTH];
+    static const PCWSTR Fields[] = {
+        L"Type", L"ImagePath", L"ErrorControl", L"Group",
+        L"DisplayName", L"Description", L"Start", L"ServiceDll"
+    };
+    static const WCHAR ServicePrefix[] = L"SYSTEM\\CurrentControlSet\\Services\\";
+    static const WCHAR ProductPrefix[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    HANDLE Hive, Handle;
+    UNICODE_STRING Name, ValueName;
+    OBJECT_ATTRIBUTES Attributes;
+    ULONG Flags, i, Needed;
+    NTSTATUS Status;
+    BOOLEAN Allowed;
+    PCWSTR Tail, Slash;
+
+    if (!SpInfFindFirstLine(Inf, Section, NULL, &Line)) return TRUE;
+    do
+    {
+        if (!SpInfGetStringField(&Line, 1, Root, ARRAYSIZE(Root), NULL) ||
+            _wcsicmp(Root, L"HKLM") ||
+            !SpInfGetStringField(&Line, 2, Key, ARRAYSIZE(Key), NULL) ||
+            !SpInfGetStringField(&Line, 3, Value, ARRAYSIZE(Value), NULL))
+            continue;
+        /* Never import product identity defaults during an upgrade. */
+        if (IsPreservedUpgradeProductValue(Value))
+            continue;
+        Flags = 0;
+        SpInfGetIntField(&Line, 4, (PINT)&Flags);
+        if (Flags & (FLG_ADDREG_DELVAL | FLG_ADDREG_APPEND | FLG_ADDREG_KEYONLY))
+            continue;
+        if (!_wcsnicmp(Key, ServicePrefix, ARRAYSIZE(ServicePrefix)-1))
+        {
+            Tail = Key + ARRAYSIZE(ServicePrefix)-1;
+            if (!*Tail) continue;
+            Slash = wcschr(Tail, L'\\');
+            if (Slash && (_wcsicmp(Slash, L"\\Parameters") ||
+                          _wcsicmp(Value, L"ServiceDll"))) continue;
+            Allowed = FALSE;
+            for (i = 0; i < ARRAYSIZE(Fields); ++i)
+                if (!_wcsicmp(Value, Fields[i])) Allowed = TRUE;
+            if (!Allowed) continue;
+            if (!NT_SUCCESS(RtlStringCchPrintfW(Target, ARRAYSIZE(Target),
+                                                L"ControlSet%03lu\\Services\\%s",
+                                                ControlSet, Tail))) return FALSE;
+            Hive = System;
+        }
+        else if (!_wcsicmp(Key, ProductPrefix) &&
+                 (!_wcsicmp(Value, L"CurrentVersion") ||
+                  !_wcsicmp(Value, L"CurrentBuildNumber") ||
+                  !_wcsicmp(Value, L"CurrentBuild") ||
+                  !_wcsicmp(Value, L"BuildLab") ||
+                  !_wcsicmp(Value, L"BuildLabEx")))
+        {
+            if (!NT_SUCCESS(RtlStringCchCopyW(Target, ARRAYSIZE(Target), Key + 9)))
+                return FALSE;
+            Hive = Software;
+        }
+        else continue;
+        RtlInitUnicodeString(&Name, Target);
+        InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, Hive, NULL);
+        Status = CreateNestedKey(&Handle, KEY_ALL_ACCESS, &Attributes, REG_OPTION_NON_VOLATILE);
+        if (!NT_SUCCESS(Status)) return FALSE;
+        RtlInitUnicodeString(&ValueName, Value);
+        /* Keep administrator-selected startup modes and explicit no-clobber values. */
+        if (!_wcsicmp(Value, L"Start") || (Flags & FLG_ADDREG_NOCLOBBER))
+        {
+            Status = NtQueryValueKey(Handle, &ValueName, KeyValueBasicInformation,
+                                     NULL, 0, &Needed);
+            if (Status == STATUS_BUFFER_TOO_SMALL || Status == STATUS_BUFFER_OVERFLOW ||
+                NT_SUCCESS(Status))
+            {
+                NtClose(Handle);
+                continue;
+            }
+            if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
+            {
+                NtClose(Handle);
+                return FALSE;
+            }
+        }
+        Allowed = do_reg_operation(Handle, &ValueName, &Line, Flags);
+        NtClose(Handle);
+        if (!Allowed) return FALSE;
+    } while (SpInfFindNextLine(&Line, &Line));
+    return TRUE;
+}
+
+
+/*
+ * Second-stage handoff goes into the installed OS hive, not the
+ * live SYSTEM hive used by the first-stage installer.
+ */
+NTSTATUS
+SetOfflineSetupProgress(PUNICODE_STRING Root, BOOLEAN Upgrade)
+{
+    static const WCHAR Mount[] = L"\\Registry\\Machine\\USetup_StageHandoff";
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Hive = NULL, Key = NULL;
+    BOOLEAN Restore, Mounted = FALSE;
+    NTSTATUS Status, Unload;
+    ULONG Disposition;
+    ULONG Enabled = 1, Disabled = 0;
+
+    if (!Root || !Root->Buffer)
+        return STATUS_INVALID_PARAMETER;
+
+    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &Restore);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = ConnectRegistry(NULL, Mount, Root, L"SYSTEM");
+    if (!NT_SUCCESS(Status))
+        goto RestorePrivilege;
+    Mounted = TRUE;
+
+    RtlInitUnicodeString(&Name, Mount);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenKey(&Hive, KEY_CREATE_SUB_KEY, &Attributes);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    RtlInitUnicodeString(&Name, L"Setup");
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, Hive, NULL);
+    Status = NtCreateKey(&Key, KEY_SET_VALUE, &Attributes, 0, NULL,
+                         REG_OPTION_NON_VOLATILE, &Disposition);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    RtlInitUnicodeString(&Name, L"SystemSetupInProgress");
+    Status = NtSetValueKey(Key, &Name, 0, REG_DWORD,
+                           Upgrade ? &Disabled : &Enabled, sizeof(Enabled));
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    RtlInitUnicodeString(&Name, L"UpgradeInProgress");
+    Status = NtSetValueKey(Key, &Name, 0, REG_DWORD,
+                           Upgrade ? &Enabled : &Disabled, sizeof(Enabled));
+    if (NT_SUCCESS(Status))
+        Status = NtFlushKey(Key);
+
+Done:
+    if (Key) NtClose(Key);
+    if (Hive) NtClose(Hive);
+    if (Mounted)
+    {
+        Unload = DisconnectRegistry(NULL, Mount, 0);
+        if (NT_SUCCESS(Status))
+            Status = Unload;
+    }
+RestorePrivilege:
+    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Restore, FALSE, &Restore);
+    return Status;
+}
+
+NTSTATUS
+MigrateUpgradeRegistry(PUNICODE_STRING Root, PCWSTR Source, LCID Locale)
+{
+    static const WCHAR SystemMount[] = L"\\Registry\\Machine\\USetup_UpgradeSystem";
+    static const WCHAR SoftwareMount[] = L"\\Registry\\Machine\\USetup_UpgradeSoftware";
+    HANDLE System = NULL, Software = NULL, Select = NULL;
+    BOOLEAN Restore, Backup, MountedSystem = FALSE, MountedSoftware = FALSE;
+    NTSTATUS Status, Unload;
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    ULONG Needed, ControlSet, ErrorLine, Index;
+    union { KEY_VALUE_PARTIAL_INFORMATION Info; UCHAR Bytes[64]; } Data;
+    static const PCWSTR SelectValues[] = { L"Default", L"Current", L"LastKnownGood" };
+    WCHAR Path[MAX_PATH];
+    HINF Inf = INVALID_HANDLE_VALUE;
+
+    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &Restore);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, TRUE, FALSE, &Backup);
+    if (!NT_SUCCESS(Status)) goto RestorePrivilege;
+    Status = ConnectRegistry(NULL, SystemMount, Root, L"SYSTEM");
+    if (!NT_SUCCESS(Status)) goto Done;
+    MountedSystem = TRUE;
+    Status = ConnectRegistry(NULL, SoftwareMount, Root, L"SOFTWARE");
+    if (!NT_SUCCESS(Status)) goto Done;
+    MountedSoftware = TRUE;
+    RtlInitUnicodeString(&Name, SystemMount);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenKey(&System, KEY_ALL_ACCESS, &Attributes);
+    if (!NT_SUCCESS(Status)) goto Done;
+    RtlInitUnicodeString(&Name, SoftwareMount);
+    Status = NtOpenKey(&Software, KEY_ALL_ACCESS, &Attributes);
+    if (!NT_SUCCESS(Status)) goto Done;
+    RtlInitUnicodeString(&Name, L"Select");
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, System, NULL);
+    Status = NtOpenKey(&Select, KEY_QUERY_VALUE, &Attributes);
+    if (!NT_SUCCESS(Status)) goto Done;
+    CombinePaths(Path, ARRAYSIZE(Path), 2, Source, L"registry.inf");
+    Inf = SpInfOpenInfFile(Path, NULL, INF_STYLE_WIN4, Locale, &ErrorLine);
+    if (Inf == INVALID_HANDLE_VALUE) { Status = STATUS_UNSUCCESSFUL; goto Done; }
+    for (Index = 0; Index < ARRAYSIZE(SelectValues); ++Index)
+    {
+        RtlInitUnicodeString(&Name, SelectValues[Index]);
+        Status = NtQueryValueKey(Select, &Name, KeyValuePartialInformation,
+                                 &Data, sizeof(Data), &Needed);
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (Data.Info.Type != REG_DWORD || Data.Info.DataLength != sizeof(ULONG))
+        { Status = STATUS_DATA_ERROR; goto Done; }
+        RtlCopyMemory(&ControlSet, Data.Info.Data, sizeof(ControlSet));
+        if (!ControlSet && Index != 0) continue;
+        if (!ControlSet || ControlSet > 999)
+        { Status = STATUS_DATA_ERROR; goto Done; }
+        if (!UpgradeRegistrySection(Inf, L"AddReg", System, Software, ControlSet) ||
+            !UpgradeRegistrySection(Inf, L"AddReg.NT" INF_ARCH, System, Software, ControlSet))
+        { Status = STATUS_UNSUCCESSFUL; goto Done; }
+    }
+    Status = NtFlushKey(System);
+    if (NT_SUCCESS(Status)) Status = NtFlushKey(Software);
+Done:
+    if (Inf != INVALID_HANDLE_VALUE) SpInfCloseInfFile(Inf);
+    if (Select) NtClose(Select);
+    if (Software) NtClose(Software);
+    if (System) NtClose(System);
+    if (MountedSoftware)
+    {
+        Unload = DisconnectRegistry(NULL, SoftwareMount, 0);
+        if (NT_SUCCESS(Status)) Status = Unload;
+    }
+    if (MountedSystem)
+    {
+        Unload = DisconnectRegistry(NULL, SystemMount, 0);
+        if (NT_SUCCESS(Status)) Status = Unload;
+    }
+    RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, Backup, FALSE, &Backup);
+RestorePrivilege:
+    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Restore, FALSE, &Restore);
+    return Status;
+}

@@ -15,6 +15,7 @@
 /* INCLUDES *****************************************************************/
 
 #include "precomp.h"
+#include <ntddstor.h> // For STORAGE_DEVICE_NUMBER
 
 #include "partlist.h"
 #include "fsrec.h"
@@ -102,12 +103,9 @@ C_ASSERT(sizeof(FAT32_BOOTSECTOR) == FAT32_BOOTSECTOR_SIZE);
 
 typedef struct _BTRFS_BOOTSECTOR
 {
-    UCHAR JumpBoot[3];
-    UCHAR ChunkMapSize;
-    UCHAR BootDrive;
-    ULONGLONG PartitionStartLBA;
-    UCHAR Fill[1521]; // 1536 - 15
-    USHORT BootSectorMagic;
+    UCHAR BootCode[0x1B0];
+    ULONG PartitionStartLBA;
+    UCHAR Fill[BTRFS_BOOTSECTOR_SIZE - 0x1B4];
 } BTRFS_BOOTSECTOR, *PBTRFS_BOOTSECTOR;
 C_ASSERT(sizeof(BTRFS_BOOTSECTOR) == BTRFS_BOOTSECTOR_SIZE);
 
@@ -136,7 +134,7 @@ typedef struct _NTFS_BOOTSECTOR
     UCHAR Checksum[4];
     UCHAR BootStrap[426];
     USHORT EndSector;
-    UCHAR BootCodeAndData[7680]; // The remainder of the boot sector (8192 - 512)
+    UCHAR BootCodeAndData[NTFS_BOOTSECTOR_SIZE - SECTORSIZE];
 } NTFS_BOOTSECTOR, *PNTFS_BOOTSECTOR;
 C_ASSERT(sizeof(NTFS_BOOTSECTOR) == NTFS_BOOTSECTOR_SIZE);
 
@@ -309,6 +307,28 @@ ChkdskFileSystem(
 }
 
 
+/* Allocation units are byte counts, not counts of 512-byte sectors.
+ * Keep provider-specific limits conservative until their formatters are tested. */
+static NTSTATUS
+ValidateFormatGeometry(PCWSTR Fs, ULONG Sector, ULONG Cluster)
+{
+    ULONG Maximum;
+    if (Sector < 512 || Sector > 4096 || (Sector & (Sector - 1)))
+        return STATUS_NOT_SUPPORTED;
+    if (!_wcsicmp(Fs, L"FAT") || !_wcsicmp(Fs, L"FAT16") || !_wcsicmp(Fs, L"FAT32"))
+        Maximum = 32768;
+    else if (!_wcsicmp(Fs, L"NTFS"))
+        Maximum = 65536;
+    else if (!_wcsicmp(Fs, L"BTRFS"))
+        Maximum = 65536;
+    else
+        return STATUS_NOT_SUPPORTED;
+    if (Cluster && (Cluster < Sector || Cluster > Maximum ||
+                    (Cluster & (Cluster - 1)) || Cluster % Sector))
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
 /** FormatEx() **/
 NTSTATUS
 NTAPI
@@ -333,6 +353,26 @@ FormatFileSystem_UStr(
         // Success = FALSE;
         // Callback(DONE, 0, &Success);
         return STATUS_NOT_SUPPORTED;
+    }
+
+    {
+        HANDLE Device;
+        IO_STATUS_BLOCK Io;
+        DISK_GEOMETRY Geometry;
+        OBJECT_ATTRIBUTES Attributes;
+        NTSTATUS Status;
+        InitializeObjectAttributes(&Attributes, DriveRoot, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        Status = NtOpenFile(&Device, GENERIC_READ | SYNCHRONIZE, &Attributes, &Io,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+        if (!NT_SUCCESS(Status)) return Status;
+        Status = NtDeviceIoControlFile(Device, NULL, NULL, NULL, &Io,
+                                      IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0,
+                                      &Geometry, sizeof(Geometry));
+        NtClose(Device);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Io.Information < sizeof(Geometry)) return STATUS_DATA_ERROR;
+        Status = ValidateFormatGeometry(FileSystemName, Geometry.BytesPerSector, ClusterSize);
+        if (!NT_SUCCESS(Status)) return Status;
     }
 
     /* Set the BackwardCompatible flag in case we format with older FAT12/16 */
@@ -407,6 +447,30 @@ FormatFileSystem(
 // Bootsector routines
 //
 
+/* Restore the complete overwritten range on failed or short writes.
+ * Only raw in-place installation has an original destination to restore. */
+static NTSTATUS
+WriteBootImageWithUndo(HANDLE Destination, HANDLE Root, PBOOTCODE Image, PBOOTCODE Original)
+{
+    IO_STATUS_BLOCK IoStatus;
+    LARGE_INTEGER Offset;
+    NTSTATUS Status, Restore;
+    Offset.QuadPart = 0;
+    Status = NtWriteFile(Destination, NULL, NULL, NULL, &IoStatus,
+                         Image->BootCode, Image->Length, &Offset, NULL);
+    if (NT_SUCCESS(Status) && IoStatus.Information != Image->Length)
+        Status = STATUS_DISK_FULL;
+    if (!NT_SUCCESS(Status) && Destination == Root)
+    {
+        Offset.QuadPart = 0;
+        Restore = NtWriteFile(Destination, NULL, NULL, NULL, &IoStatus,
+                              Original->BootCode, Original->Length, &Offset, NULL);
+        if (!NT_SUCCESS(Restore) || IoStatus.Information != Original->Length)
+            DPRINT1("Boot image restoration failed: 0x%08lx\n", Restore);
+    }
+    return Status;
+}
+
 NTSTATUS
 InstallFatBootCode(
     IN PCWSTR SrcPath,          // FAT12/16 bootsector source file (on the installation medium)
@@ -415,8 +479,6 @@ InstallFatBootCode(
 {
     NTSTATUS Status;
     UNICODE_STRING Name;
-    IO_STATUS_BLOCK IoStatusBlock;
-    LARGE_INTEGER FileOffset;
     BOOTCODE OrigBootSector = {0};
     BOOTCODE NewBootSector  = {0};
 
@@ -444,20 +506,8 @@ InstallFatBootCode(
                   FIELD_OFFSET(FAT_BOOTSECTOR, BootCodeAndData) -
                   FIELD_OFFSET(FAT_BOOTSECTOR, OemName));
 
-    /* Free the original bootsector */
+    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &OrigBootSector);
     FreeBootCode(&OrigBootSector);
-
-    /* Write the new bootsector to DstPath */
-    FileOffset.QuadPart = 0ULL;
-    Status = NtWriteFile(DstPath,
-                         NULL,
-                         NULL,
-                         NULL,
-                         &IoStatusBlock,
-                         NewBootSector.BootCode,
-                         NewBootSector.Length,
-                         &FileOffset,
-                         NULL);
 
     /* Free the new bootsector */
     FreeBootCode(&NewBootSector);
@@ -596,9 +646,10 @@ InstallBtrfsBootCode(
     NTSTATUS LockStatus;
     UNICODE_STRING Name;
     IO_STATUS_BLOCK IoStatusBlock;
-    LARGE_INTEGER FileOffset;
     PARTITION_INFORMATION_EX PartInfo;
+    DISK_GEOMETRY Geometry;
     BOOTCODE NewBootSector = {0};
+    BOOTCODE Original = {0};
 
     /* Allocate and read the new bootsector from SrcPath */
     RtlInitUnicodeString(&Name, SrcPath);
@@ -612,10 +663,10 @@ InstallBtrfsBootCode(
      * The BTRFS driver requires the volume to be locked in order to modify
      * the first sectors of the partition, even though they are outside the
      * file-system space / in the reserved area (they are situated before
-     * the super-block at 0x1000) and is in principle allowed by the NT
+     * the super-block at 0x10000) and is in principle allowed by the NT
      * storage stack.
      * So we lock here in order to write the bootsector at sector 0.
-     * If locking fails, we ignore and continue nonetheless.
+     * Fail closed if locking fails.
      */
     LockStatus = NtFsControlFile(DstPath,
                                  NULL,
@@ -629,7 +680,21 @@ InstallBtrfsBootCode(
                                  0);
     if (!NT_SUCCESS(LockStatus))
     {
-        DPRINT1("WARNING: Failed to lock BTRFS volume for writing bootsector! Operations may fail! (Status 0x%lx)\n", LockStatus);
+        FreeBootCode(&NewBootSector);
+        return LockStatus;
+    }
+
+    /* The real-mode VBR uses 512-byte sector arithmetic. Reject 4Kn
+       before writing rather than installing a non-bootable layout. */
+    Status = NtDeviceIoControlFile(RootPartition, NULL, NULL, NULL, &IoStatusBlock,
+                                  IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0,
+                                  &Geometry, sizeof(Geometry));
+    if (!NT_SUCCESS(Status)) goto Quit;
+    if (IoStatusBlock.Information < sizeof(Geometry) ||
+        Geometry.BytesPerSector != SECTORSIZE)
+    {
+        Status = STATUS_NOT_SUPPORTED;
+        goto Quit;
     }
 
     /* Obtain partition info and write it to the bootsector */
@@ -649,26 +714,24 @@ InstallBtrfsBootCode(
         goto Quit;
     }
 
-    /* Write new bootsector to RootPath */
-    ((PBTRFS_BOOTSECTOR)NewBootSector.BootCode)->PartitionStartLBA =
-        PartInfo.StartingOffset.QuadPart / SECTORSIZE;
-
-    /* Write sector 0 */
-    FileOffset.QuadPart = 0ULL;
-    Status = NtWriteFile(DstPath,
-                         NULL,
-                         NULL,
-                         NULL,
-                         &IoStatusBlock,
-                         NewBootSector.BootCode,
-                         NewBootSector.Length,
-                         &FileOffset,
-                         NULL);
-    if (!NT_SUCCESS(Status))
+    /* Write the RC95LDR Btrfs boot image to the reserved partition area. */
+    if (IoStatusBlock.Information < sizeof(PartInfo) ||
+        PartInfo.PartitionLength.QuadPart < 0x10000 ||
+        PartInfo.StartingOffset.QuadPart < 0 ||
+        PartInfo.StartingOffset.QuadPart % SECTORSIZE ||
+        (ULONGLONG)PartInfo.StartingOffset.QuadPart / SECTORSIZE >= 0xFFFFFFFFull)
     {
-        DPRINT1("NtWriteFile() failed (Status %lx)\n", Status);
+        Status = STATUS_INTEGER_OVERFLOW;
         goto Quit;
     }
+
+    ((PBTRFS_BOOTSECTOR)NewBootSector.BootCode)->PartitionStartLBA =
+        (ULONG)((ULONGLONG)PartInfo.StartingOffset.QuadPart / SECTORSIZE);
+
+    Status = ReadBootCodeByHandle(&Original, RootPartition, NewBootSector.Length);
+    if (!NT_SUCCESS(Status)) goto Quit;
+    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &Original);
+    FreeBootCode(&Original);
 
 Quit:
     /* Unlock the volume */
@@ -685,6 +748,7 @@ Quit:
     if (!NT_SUCCESS(LockStatus))
     {
         DPRINT1("Failed to unlock BTRFS volume (Status 0x%lx)\n", LockStatus);
+        if (NT_SUCCESS(Status)) Status = LockStatus;
     }
 
     /* Free the new bootsector */
@@ -701,8 +765,6 @@ InstallNtfsBootCode(
 {
     NTSTATUS Status;
     UNICODE_STRING Name;
-    IO_STATUS_BLOCK IoStatusBlock;
-    LARGE_INTEGER FileOffset;
     BOOTCODE OrigBootSector = {0};
     BOOTCODE NewBootSector  = {0};
 
@@ -714,7 +776,7 @@ InstallNtfsBootCode(
         return Status;
     }
 
-    /* Allocate and read the new bootsector (16 sectors) from SrcPath */
+    /* Allocate and read the new bootsector (eight sectors) from SrcPath */
     RtlInitUnicodeString(&Name, SrcPath);
     Status = ReadBootCodeFromFile(&NewBootSector, &Name, NTFS_BOOTSECTOR_SIZE);
     if (!NT_SUCCESS(Status))
@@ -729,24 +791,9 @@ InstallNtfsBootCode(
                   &((PNTFS_BOOTSECTOR)OrigBootSector.BootCode)->OEMID,
                   FIELD_OFFSET(NTFS_BOOTSECTOR, BootStrap) - FIELD_OFFSET(NTFS_BOOTSECTOR, OEMID));
 
-    /* Write sector 0 */
-    FileOffset.QuadPart = 0ULL;
-    Status = NtWriteFile(DstPath,
-                         NULL,
-                         NULL,
-                         NULL,
-                         &IoStatusBlock,
-                         NewBootSector.BootCode,
-                         NewBootSector.Length,
-                         &FileOffset,
-                         NULL);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtWriteFile() failed (Status %lx)\n", Status);
-        goto Quit;
-    }
+    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &OrigBootSector);
+    FreeBootCode(&OrigBootSector);
 
-Quit:
     /* Free the new bootsector */
     FreeBootCode(&NewBootSector);
 
@@ -846,6 +893,129 @@ FormatVolume(
     return STATUS_SUCCESS;
 }
 
+/* Verify the current partition device, not just its cached device number. */
+static NTSTATUS
+ValidateGptFormatPartition(
+    IN PPARTENTRY Part,
+    IN const GUID *Id,
+    IN const GUID *Type)
+{
+    NTSTATUS Status;
+    HANDLE Handle;
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+    PARTITION_INFORMATION_EX Info;
+    STORAGE_DEVICE_NUMBER Number;
+
+    if (!Part || !Part->DiskEntry || !Part->Volume ||
+        !Part->IsPartitioned || !Part->IsGptPartition || Part->New ||
+        !Part->PartitionNumber || Part->Volume->PartEntry != Part ||
+        Part->Volume->FormatState == Formatted ||
+        RtlCompareMemory(&Part->GptPartitionId, Id, sizeof(GUID)) != sizeof(GUID) ||
+        RtlCompareMemory(&Part->GptPartitionType, Type, sizeof(GUID)) != sizeof(GUID) ||
+        _wcsicmp(Part->DeviceName, Part->Volume->Info.DeviceName) != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    RtlInitUnicodeString(&Name, Part->DeviceName);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&Handle, GENERIC_READ | SYNCHRONIZE, &Attributes, &Io,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtDeviceIoControlFile(Handle, NULL, NULL, NULL, &Io,
+                                   IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                                   NULL, 0, &Number, sizeof(Number));
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    if (Io.Information < sizeof(Number) || Number.DeviceType != FILE_DEVICE_DISK ||
+        Number.DeviceNumber != Part->DiskEntry->DiskNumber ||
+        Number.PartitionNumber != Part->PartitionNumber)
+    {
+        Status = STATUS_DATA_ERROR;
+        goto Done;
+    }
+    Status = NtDeviceIoControlFile(Handle, NULL, NULL, NULL, &Io,
+                                   IOCTL_DISK_GET_PARTITION_INFO_EX,
+                                   NULL, 0, &Info, sizeof(Info));
+    if (NT_SUCCESS(Status) &&
+        (Io.Information < sizeof(Info) || Info.PartitionStyle != PARTITION_STYLE_GPT ||
+         Info.PartitionNumber != Part->PartitionNumber ||
+         Info.StartingOffset.QuadPart < 0 || Info.PartitionLength.QuadPart <= 0 ||
+         (ULONGLONG)Info.StartingOffset.QuadPart % Part->DiskEntry->BytesPerSector ||
+         (ULONGLONG)Info.PartitionLength.QuadPart % Part->DiskEntry->BytesPerSector ||
+         (ULONGLONG)Info.StartingOffset.QuadPart / Part->DiskEntry->BytesPerSector != Part->StartSector.QuadPart ||
+         (ULONGLONG)Info.PartitionLength.QuadPart / Part->DiskEntry->BytesPerSector != Part->SectorCount.QuadPart ||
+         RtlCompareMemory(&Info.Gpt.PartitionId, Id, sizeof(GUID)) != sizeof(GUID) ||
+         RtlCompareMemory(&Info.Gpt.PartitionType, Type, sizeof(GUID)) != sizeof(GUID)))
+        Status = STATUS_DATA_ERROR;
+Done:
+    NtClose(Handle);
+    return Status;
+}
+
+NTSTATUS
+FormatNewGptInstallVolumes(
+    IN PPARTLIST List,
+    IN PPARTENTRY Esp,
+    IN PPARTENTRY Install,
+    IN const GUID *DiskId,
+    IN const GUID *PartitionIds,
+    IN BOOLEAN Authorized,
+    IN BOOLEAN Upgrade,
+    IN BOOLEAN RecoveryComplete,
+    IN ULONG SourceDiskNumber,
+    IN PFMIFSCALLBACK Callback OPTIONAL)
+{
+    static const GUID EspType =
+        {0xC12A7328,0xF81F,0x11D2,{0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B}};
+    static const GUID DataType =
+        {0xEBD0A0A2,0xB9E5,0x4433,{0x87,0xC0,0x68,0xB6,0xB7,0x26,0x99,0xC7}};
+    PDISKENTRY Disk;
+    NTSTATUS Status;
+
+    if (!Authorized || Upgrade || !RecoveryComplete || SourceDiskNumber == MAXULONG)
+        return STATUS_ACCESS_DENIED;
+    if (!List || !Esp || !Install || Esp == Install || !DiskId || !PartitionIds ||
+        !Esp->DiskEntry || Esp->DiskEntry != Install->DiskEntry ||
+        List->SystemPartition != Esp)
+        return STATUS_INVALID_PARAMETER;
+    Disk = Esp->DiskEntry;
+    if (Disk->PartList != List || Disk->DiskNumber == SourceDiskNumber ||
+        Disk->DiskStyle != PARTITION_STYLE_GPT || !Disk->GptDiskIdValid ||
+        Disk->Dirty || Disk->BytesPerSector != 512 ||
+        RtlCompareMemory(&Disk->GptDiskId, DiskId, sizeof(GUID)) != sizeof(GUID) ||
+        Esp->SectorCount.QuadPart != 100ULL * 1024 * 1024 / 512)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    /* Validate both targets before the first irreversible format. */
+    Status = ValidateGptFormatPartition(Esp, &PartitionIds[0], &EspType);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = ValidateGptFormatPartition(Install, &PartitionIds[2], &DataType);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = FormatVolume(&Esp->Volume->Info, L"FAT32", FMIFS_HARDDISK,
+                          NULL, TRUE, 512, Callback);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Esp->Volume->FormatState = Formatted;
+    Esp->Volume->New = FALSE;
+
+    /* Revalidate the second target after formatting the ESP. */
+    Status = ValidateGptFormatPartition(Install, &PartitionIds[2], &DataType);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = FormatVolume(&Install->Volume->Info, L"NTFS", FMIFS_HARDDISK,
+                          NULL, TRUE, 0, Callback);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Install->Volume->FormatState = Formatted;
+    Install->Volume->New = FALSE;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 NTAPI
 FormatPartition(
@@ -868,6 +1038,9 @@ FormatPartition(
         DPRINT1("No file system specified\n");
         return STATUS_UNRECOGNIZED_VOLUME;
     }
+
+    Status = ValidateFormatGeometry(FileSystemName, DiskEntry->BytesPerSector, ClusterSize);
+    if (!NT_SUCCESS(Status)) return Status;
 
     /*
      * Prepare the partition for formatting (for MBR disks, reset the

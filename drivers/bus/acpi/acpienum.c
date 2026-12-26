@@ -41,18 +41,26 @@ Bus_PlugInDevice (
     for (entry = FdoData->ListOfPDOs.Flink;
         entry != &FdoData->ListOfPDOs; entry = entry->Flink)
     {
-        struct acpi_device *CurrentDevice;
+        struct acpi_device *CurrentDevice = NULL;
 
         pdoData = CONTAINING_RECORD (entry, PDO_DEVICE_DATA, Link);
 
         //dont duplicate devices
-        if (pdoData->AcpiHandle == Device->handle)
+        if (Device->handle && pdoData->AcpiHandle == Device->handle)
             return STATUS_SUCCESS;
 
+        /* Fixed-feature buttons both have NULL namespace handles. They
+         * are distinct devices unless their hardware IDs match. */
+        if (!pdoData->AcpiHandle && !Device->handle && pdoData->HardwareIDs)
+        {
+            _swprintf(temp, L"ACPI\\%hs", Device->pnp.hardware_id);
+            if (!wcscmp(pdoData->HardwareIDs, temp))
+                return STATUS_SUCCESS;
+        }
+
         //check everything but fixed feature devices
-        if (pdoData->AcpiHandle)
-            acpi_bus_get_device(pdoData->AcpiHandle, &CurrentDevice);
-        else
+        if (!pdoData->AcpiHandle ||
+            acpi_bus_get_device(pdoData->AcpiHandle, &CurrentDevice) || !CurrentDevice)
             continue;
 
         //check if the HID matches

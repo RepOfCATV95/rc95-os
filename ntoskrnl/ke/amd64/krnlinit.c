@@ -147,6 +147,8 @@ KiSystemStartupBootStack(VOID)
     PKPROCESS Process = Thread->ApcState.Process;
     PVOID KernelStack = (PVOID)KeLoaderBlock->KernelStack;
 
+    if (Prcb->Number == 0) KiRc95BootTrace("RC95: resident kernel stack entered; initializing PRCB");
+
     /* Set Node Data */
     Prcb->ParentNode = KeNodeBlock[0];
     Prcb->ParentNode->ProcessorMask |= Prcb->SetMember;
@@ -187,6 +189,7 @@ KiSystemStartupBootStack(VOID)
     }
 
     /* Calculate the CPU frequency */
+    if (Prcb->Number == 0) KiRc95BootTrace("RC95: calibrating kernel CPU frequency");
     KiCalculateCpuFrequency(Prcb);
 
     /* Raise to Dispatch */
@@ -296,8 +299,11 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     /* Initialize the startup thread */
     KiInitializeHandBuiltThread(InitThread, InitProcess, IdleStack);
 
-    /* Initialize the Kernel Executive */
+    /* Preserve the VGA checkpoint across early executive/HAL setup.
+     * MM releases the bootstrap mapping before walking its PFN database. */
+    KiRc95BootTrace("RC95: kernel startup complete; entering executive initialization");
     ExpInitializeExecutive(0, LoaderBlock);
+    KiRc95BootTrace("RC95: executive phase zero initialized; starting scheduler");
 
     /* Calculate the time reciprocal */
     KiTimeIncrementReciprocal =
@@ -314,4 +320,6 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     if (!DpcStack) KeBugCheckEx(NO_PAGES_AVAILABLE, 1, 0, 0, 0);
     Prcb->DpcStack = DpcStack;
 }
+
+
 

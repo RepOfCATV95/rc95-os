@@ -203,7 +203,7 @@ IntVideoPortReleaseResources(
     _In_ PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension)
 {
     NTSTATUS Status;
-    BOOLEAN ConflictDetected;
+    BOOLEAN ConflictDetected = FALSE;
     // An empty CM_RESOURCE_LIST
     UCHAR EmptyResourceList[FIELD_OFFSET(CM_RESOURCE_LIST, List)] = {0};
 
@@ -347,11 +347,18 @@ IntVideoPortMapMemory(
    INFO_(VIDEOPRT, "- NumberOfUchars: %lx\n", NumberOfUchars);
    INFO_(VIDEOPRT, "- InIoSpace: %x\n", InIoSpace);
 
+   if (!NumberOfUchars)
+   {
+      if (Status)
+         *Status = ERROR_INVALID_PARAMETER;
+      return NULL;
+   }
+
    InIoSpace &= ~VIDEO_MEMORY_SPACE_DENSE;
 
    if (ProcessHandle != NULL && (InIoSpace & VIDEO_MEMORY_SPACE_USER_MODE) == 0)
    {
-      INFO_(VIDEOPRT, "ProcessHandle is not NULL (0x%x) but InIoSpace does not have "
+      INFO_(VIDEOPRT, "ProcessHandle is not NULL (%p) but InIoSpace does not have "
              "VIDEO_MEMORY_SPACE_USER_MODE set! Setting "
              "VIDEO_MEMORY_SPACE_USER_MODE.\n",
              ProcessHandle);
@@ -359,7 +366,7 @@ IntVideoPortMapMemory(
    }
    else if (ProcessHandle == NULL && (InIoSpace & VIDEO_MEMORY_SPACE_USER_MODE) != 0)
    {
-      INFO_(VIDEOPRT, "ProcessHandle is NULL (0x%x) but InIoSpace does have "
+      INFO_(VIDEOPRT, "ProcessHandle is NULL (%p) but InIoSpace does have "
              "VIDEO_MEMORY_SPACE_USER_MODE set! Setting ProcessHandle "
              "to NtCurrentProcess()\n",
              ProcessHandle);
@@ -368,31 +375,6 @@ IntVideoPortMapMemory(
 
    CacheType = (InIoSpace & VIDEO_MEMORY_SPACE_P6CACHE) ?
                MmWriteCombined : MmNonCached;
-
-   if ((InIoSpace & VIDEO_MEMORY_SPACE_USER_MODE) == 0 &&
-       !IsListEmpty(&DeviceExtension->AddressMappingListHead))
-   {
-      Entry = DeviceExtension->AddressMappingListHead.Flink;
-      while (Entry != &DeviceExtension->AddressMappingListHead)
-      {
-         AddressMapping = CONTAINING_RECORD(
-            Entry,
-            VIDEO_PORT_ADDRESS_MAPPING,
-            List);
-         if (IoAddress.QuadPart == AddressMapping->IoAddress.QuadPart &&
-             NumberOfUchars <= AddressMapping->NumberOfUchars &&
-             CacheType == AddressMapping->CacheType)
-         {
-            {
-               AddressMapping->MappingCount++;
-               if (Status)
-                  *Status = NO_ERROR;
-               return AddressMapping->MappedAddress;
-            }
-         }
-         Entry = Entry->Flink;
-      }
-   }
 
    AddressSpace = (ULONG)InIoSpace;
    AddressSpace &= ~(VIDEO_MEMORY_SPACE_USER_MODE | VIDEO_MEMORY_SPACE_P6CACHE);
@@ -412,11 +394,40 @@ IntVideoPortMapMemory(
    /* I/O space */
    if (AddressSpace != 0)
    {
-      ASSERT(0 == TranslatedAddress.u.HighPart);
+      if (TranslatedAddress.QuadPart <= 0 || TranslatedAddress.QuadPart > 0xFFFF ||
+          NumberOfUchars - 1 > 0xFFFF - TranslatedAddress.u.LowPart)
+      {
+         if (Status)
+            *Status = ERROR_INVALID_PARAMETER;
+         return NULL;
+      }
       if (Status)
          *Status = NO_ERROR;
 
       return (PVOID)(ULONG_PTR)TranslatedAddress.u.LowPart;
+   }
+
+   if ((InIoSpace & VIDEO_MEMORY_SPACE_USER_MODE) == 0 &&
+       !IsListEmpty(&DeviceExtension->AddressMappingListHead))
+   {
+      Entry = DeviceExtension->AddressMappingListHead.Flink;
+      while (Entry != &DeviceExtension->AddressMappingListHead)
+      {
+         AddressMapping = CONTAINING_RECORD(
+            Entry,
+            VIDEO_PORT_ADDRESS_MAPPING,
+            List);
+         if (TranslatedAddress.QuadPart == AddressMapping->IoAddress.QuadPart &&
+             NumberOfUchars <= AddressMapping->NumberOfUchars &&
+             CacheType == AddressMapping->CacheType)
+         {
+            AddressMapping->MappingCount++;
+            if (Status)
+               *Status = NO_ERROR;
+            return AddressMapping->MappedAddress;
+         }
+         Entry = Entry->Flink;
+      }
    }
 
    /* user space */
@@ -441,7 +452,7 @@ IntVideoPortMapMemory(
             *Status = ERROR_INVALID_PARAMETER;
          return NULL;
       }
-      INFO_(VIDEOPRT, "Mapped user address = 0x%08x\n", MappedAddress);
+      INFO_(VIDEOPRT, "Mapped user address = %p\n", MappedAddress);
    }
    else /* kernel space */
    {
@@ -465,11 +476,16 @@ IntVideoPortMapMemory(
             TAG_VIDEO_PORT);
 
          if (AddressMapping == NULL)
-            return MappedAddress;
+         {
+            MmUnmapIoSpace(MappedAddress, NumberOfUchars);
+            if (Status)
+               *Status = ERROR_NOT_ENOUGH_MEMORY;
+            return NULL;
+         }
 
          RtlZeroMemory(AddressMapping, sizeof(VIDEO_PORT_ADDRESS_MAPPING));
          AddressMapping->NumberOfUchars = NumberOfUchars;
-         AddressMapping->IoAddress = IoAddress;
+         AddressMapping->IoAddress = TranslatedAddress;
          AddressMapping->SystemIoBusNumber = DeviceExtension->SystemIoBusNumber;
          AddressMapping->MappedAddress = MappedAddress;
          AddressMapping->CacheType = CacheType;
@@ -613,7 +629,7 @@ VideoPortMapMemory(
    NTSTATUS Status;
 
    TRACE_(VIDEOPRT, "VideoPortMapMemory\n");
-   INFO_(VIDEOPRT, "- *VirtualAddress: 0x%x\n", *VirtualAddress);
+   INFO_(VIDEOPRT, "- *VirtualAddress: %p\n", *VirtualAddress);
 
    DeviceExtension = VIDEO_PORT_GET_DEVICE_EXTENSION(HwDeviceExtension);
    *VirtualAddress = IntVideoPortMapMemory(
@@ -989,7 +1005,7 @@ VideoPortVerifyAccessRanges(
     _In_reads_opt_(NumAccessRanges) PVIDEO_ACCESS_RANGE AccessRanges)
 {
     PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension;
-    BOOLEAN ConflictDetected;
+    BOOLEAN ConflictDetected = FALSE;
     ULONG ResourceListSize;
     PCM_RESOURCE_LIST ResourceList;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptor;
@@ -1124,10 +1140,14 @@ VideoPortVerifyAccessRanges(
         PartialDescriptor->ShareDisposition = AccessRanges[i].RangeShareable ?
             CmResourceShareShared : CmResourceShareDeviceExclusive;
         PartialDescriptor->Flags = 0;
-        if (AccessRanges[i].RangePassive & VIDEO_RANGE_PASSIVE_DECODE)
-            PartialDescriptor->Flags |= CM_RESOURCE_PORT_PASSIVE_DECODE;
-        if (AccessRanges[i].RangePassive & VIDEO_RANGE_10_BIT_DECODE)
-            PartialDescriptor->Flags |= CM_RESOURCE_PORT_10_BIT_DECODE;
+        if (AccessRanges[i].RangeInIoSpace)
+        {
+            PartialDescriptor->Flags = CM_RESOURCE_PORT_IO;
+            if (AccessRanges[i].RangePassive & VIDEO_RANGE_PASSIVE_DECODE)
+                PartialDescriptor->Flags |= CM_RESOURCE_PORT_PASSIVE_DECODE;
+            if (AccessRanges[i].RangePassive & VIDEO_RANGE_10_BIT_DECODE)
+                PartialDescriptor->Flags |= CM_RESOURCE_PORT_10_BIT_DECODE;
+        }
     }
 
     if (DeviceExtension->IsLegacyDevice || DeviceExtension->IsLegacyDetect || DeviceExtension->IsVgaDetect)

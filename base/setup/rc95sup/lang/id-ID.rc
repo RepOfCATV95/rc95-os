@@ -106,8 +106,8 @@ BEGIN
     LTEXT "Pilih &direktori yang ingin kamu pasang ReactOS:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Bootloader", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Memilih lokasi di mana Freeloader\nbootloader seharusnya dipasang.\n\nPada Aslinya, ini terpasang pada partisi sistem dari disk boot(bisa juga di Master atau Volume Boot Record untuk komputer berbasis BIOS).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Memilih lokasi di mana Republic of CATV 95 OS Loader\nbootloader seharusnya dipasang.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Batal", IDCANCEL, 248, 113, 50, 14
 END
@@ -215,10 +215,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "Tidak ada pemasangan"
-    IDS_BOOTLOADER_REMOVABLE "Media yang bisa dilepas"
     IDS_BOOTLOADER_SYSTEM "Partisi sistem (Asli)"
-    IDS_BOOTLOADER_MBRVBR "MBR dan VBR (Asli)"
+    IDS_BOOTLOADER_MBRVBR "MBR dan VBR"
     IDS_BOOTLOADER_VBRONLY "Hanya VBR"
 END
 
@@ -310,4 +308,30 @@ Program penyetelan tidak bisa memasang ReactOS.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Penyetelan saat ini tidak didukung untuk memasang bootloader pada komputer yang kamu gunakan.\
 \nKlik OK untuk tetap melanjutkan"
     IDS_ERROR_BOOTLDR_FAILED "Penyetelan tidak bisa memasang bootloader (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Memeriksa jurnal pemulihan instalasi sebelumnya..."
+    IDS_ERROR_RECOVERY_STARTUP "Pemulihan instalasi sebelumnya gagal (0x%08lx). Setup tidak dapat dilanjutkan dengan aman. Tidak ada perubahan partisi yang diterapkan."
+    IDS_ERROR_RECOVERY_PARTITIONS "Pemulihan boot gagal (0x%08lx). Perubahan dan pemformatan partisi diblokir. Simpan jurnal pemulihan."
+    IDS_ERROR_RECOVERY_CLEANUP "Beberapa operasi pemulihan berkas atau pembersihan cadangan gagal. Cadangan pemulihan mungkin masih ada di disk."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Instalasi tidak selesai. Perubahan partisi, termasuk pemformatan, tidak dapat dibatalkan. Setup tidak dapat memulihkan tata letak partisi sebelumnya atau data yang dihapus."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Instalasi ini tidak dapat ditingkatkan. Instalasi bersih diperlukan. Cadangkan berkas pribadi Anda sebelum melakukan instalasi bersih. Program penataan akan dihentikan sekarang."
+    IDS_LEGACY_WIM_TITLE "Arsip instalasi terbengkalai"
+    IDS_LEGACY_WIM_PROMPT "Volume instalasi yang dipilih berisi folder rc95wim.dir tanpa jurnal. Hapus folder dan berkas install.wim di dalamnya secara permanen? Pilih Ya hanya jika Anda tahu bahwa berkas ini berasal dari instalasi yang terbengkalai."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Program penataan tidak dapat menghapus folder WIM sementara sebelumnya dengan aman (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inisialisasi disk GPT"
+    IDS_GPT_CONFIRM "Inisialisasi disk %lu dan format partisi EFI FAT32 serta NTFS baru? Perubahan ini tidak dapat dibatalkan."
+    IDS_GPT_PREPARE_FAILED "Persiapan GPT otomatis gagal (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - tata letak GPT baru"
 END

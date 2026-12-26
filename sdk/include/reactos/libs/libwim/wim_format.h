@@ -7,6 +7,8 @@
 #define WIM_HEADER_SIGNATURE "MSWIM\0\0\0"
 #define WIM_HEADER_MIN_SIZE 208u
 
+/* Set (together with one algorithm flag) when any resource may be compressed. */
+#define WIM_HEADER_FLAG_COMPRESSION     0x00000002u
 #define WIM_HEADER_FLAG_COMPRESS_XPRESS 0x00020000u
 #define WIM_HEADER_FLAG_COMPRESS_LZX    0x00040000u
 #define WIM_HEADER_FLAG_COMPRESS_LZMS   0x00080000u

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- RC95-OS unattended setup; disabled until explicitly configured. -->
+<unattend xmlns="urn:rc95:unattend:1">
+    <Enabled>0</Enabled>
+    <LocaleID>00000409</LocaleID>
+    <ImageIndex>1</ImageIndex>
+    <InstallationDirectory>WINNT</InstallationDirectory>
+    <FormatPartition>0</FormatPartition>
+    <!-- An enabled answer requires one stable disk identity and exact byte
+         geometry. See unattend.md; never copy example identities to media. -->
+</unattend>

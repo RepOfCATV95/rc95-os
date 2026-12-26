@@ -30,4 +30,4 @@ endif()
 add_cd_file(TARGET welcome DESTINATION reactos FOR all)
 
 # welcome.exe renamed as setup.exe for the BootCD
-add_cd_file(TARGET welcome DESTINATION root NO_CAB NAME_ON_CD setup.exe FOR bootcd)
+add_cd_file(TARGET welcome DESTINATION root NO_CAB NAME_ON_CD setup.exe FOR bootcd regtest)

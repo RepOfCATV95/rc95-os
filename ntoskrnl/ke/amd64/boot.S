@@ -40,5 +40,32 @@ PUBLIC KiSwitchToBootStack
 
 .ENDP
 
+/* The C bootstrap has installed its resident GDT and initialized the TSS.
+ * Reload CS explicitly: LGDT does not update cached segment descriptors.
+ * REX.W + RETF consumes the two 64-bit stack entries on both assemblers. */
+PUBLIC KiRc95LoadBootSegments
+KiRc95LoadBootSegments:
+    push KGDT64_R0_CODE
+#ifdef _USE_ML
+    lea rax, [KiRc95BootSegmentsReady]
+#else
+    lea rax, [rip + KiRc95BootSegmentsReady]
+#endif
+    push rax
+#ifdef _USE_ML
+    DB 48h, 0CBh
+#else
+    .byte 0x48, 0xcb
+#endif
+KiRc95BootSegmentsReady:
+    mov ax, KGDT64_R0_DATA
+    mov ss, ax
+    mov ds, ax
+    mov es, ax
+    mov ax, KGDT64_SYS_TSS
+    ltr ax
+    ret
+
 END
+
 

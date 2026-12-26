@@ -36,6 +36,94 @@
 #define LOWORD(l)	((USHORT)((ULONG_PTR)(l)))
 #define HIWORD(l)	((USHORT)(((ULONG_PTR)(l)>>16)&0xFFFF))
 
+/* Some VBE 3 firmware leaves the extended linear fields empty. Use
+ * the original fields consistently for both mode reporting and mapping. */
+static BOOLEAN
+VBEUseLinearModeInfo(
+   PVBE_DEVICE_EXTENSION DeviceExtension,
+   PVBE_MODEINFO Mode)
+{
+   return (Mode->ModeAttributes & VBE_MODEATTR_LINEAR) &&
+          DeviceExtension->VbeInfo.Version >= 0x300 &&
+          Mode->LinBytesPerScanLine != 0;
+}
+
+static ULONG
+VBEGetModeStride(
+   PVBE_DEVICE_EXTENSION DeviceExtension,
+   PVBE_MODEINFO Mode)
+{
+   return VBEUseLinearModeInfo(DeviceExtension, Mode) ?
+          Mode->LinBytesPerScanLine : Mode->BytesPerScanLine;
+}
+
+static BOOLEAN
+VBEIsUsableMode(
+   PVBE_DEVICE_EXTENSION DeviceExtension,
+   PVBE_MODEINFO Mode)
+{
+   ULONG BytesPerPixel;
+   ULONG Stride;
+
+   /* VBE mode attributes: supported by hardware (bit 0), graphics (bit 4). */
+   if ((Mode->ModeAttributes & 0x11) != 0x11 ||
+       Mode->NumberOfPlanes != 1 ||
+       Mode->XResolution < 640 || Mode->YResolution < 480)
+      return FALSE;
+
+   switch (Mode->BitsPerPixel)
+   {
+      case 8: BytesPerPixel = 1; break;
+      case 15:
+      case 16: BytesPerPixel = 2; break;
+      case 24: BytesPerPixel = 3; break;
+      case 32: BytesPerPixel = 4; break;
+      default: return FALSE;
+   }
+
+   Stride = VBEGetModeStride(DeviceExtension, Mode);
+   if (Stride < (ULONG)Mode->XResolution * BytesPerPixel ||
+       ((Mode->ModeAttributes & VBE_MODEATTR_LINEAR) &&
+        ((ULONGLONG)Mode->PhysBasePtr + (ULONGLONG)Stride * Mode->YResolution >
+         0x100000000ULL)))
+      return FALSE;
+
+   if (Mode->BitsPerPixel > 8)
+   {
+      UCHAR RedSize, GreenSize, BlueSize;
+      UCHAR RedPosition, GreenPosition, BluePosition;
+
+      if (VBEUseLinearModeInfo(DeviceExtension, Mode) &&
+          Mode->LinRedMaskSize && Mode->LinGreenMaskSize && Mode->LinBlueMaskSize)
+      {
+         RedSize = Mode->LinRedMaskSize;
+         GreenSize = Mode->LinGreenMaskSize;
+         BlueSize = Mode->LinBlueMaskSize;
+         RedPosition = Mode->LinRedFieldPosition;
+         GreenPosition = Mode->LinGreenFieldPosition;
+         BluePosition = Mode->LinBlueFieldPosition;
+      }
+      else
+      {
+         RedSize = Mode->RedMaskSize;
+         GreenSize = Mode->GreenMaskSize;
+         BlueSize = Mode->BlueMaskSize;
+         RedPosition = Mode->RedFieldPosition;
+         GreenPosition = Mode->GreenFieldPosition;
+         BluePosition = Mode->BlueFieldPosition;
+      }
+
+      if (!RedSize || RedSize > 8 || !GreenSize || GreenSize > 8 ||
+          !BlueSize || BlueSize > 8 ||
+          RedPosition + RedSize > Mode->BitsPerPixel ||
+          GreenPosition + GreenSize > Mode->BitsPerPixel ||
+          BluePosition + BlueSize > Mode->BitsPerPixel)
+         return FALSE;
+   }
+
+   return TRUE;
+}
+
 VIDEO_ACCESS_RANGE VBEAccessRange[] =
 {
     { {{0x3b0}}, 0x3bb - 0x3b0 + 1, 1, 1, 0 },
@@ -49,6 +137,9 @@ ULONG NTAPI
 DriverEntry(IN PVOID Context1, IN PVOID Context2)
 {
    VIDEO_HW_INITIALIZATION_DATA InitData;
+#ifdef _M_AMD64
+   static UCHAR LegacyContext;
+#endif
 
    VideoPortZeroMemory(&InitData, sizeof(InitData));
    InitData.HwInitDataSize = sizeof(VIDEO_HW_INITIALIZATION_DATA);
@@ -63,8 +154,59 @@ DriverEntry(IN PVOID Context1, IN PVOID Context2)
    InitData.HwLegacyResourceList = VBEAccessRange;
    InitData.HwLegacyResourceCount = ARRAYSIZE(VBEAccessRange);
 
+#ifdef _M_AMD64
+   /* Generic VESA is firmware-based, not a PCI hardware-ID-specific PnP
+    * miniport. Request the VideoPort legacy probe on native AMD64 BIOS. */
+   InitData.AdapterInterfaceType = Isa;
+   return VideoPortInitialize(Context1, Context2, &InitData, &LegacyContext);
+#else
    return VideoPortInitialize(Context1, Context2, &InitData, NULL);
+#endif
 }
+
+#ifdef _M_AMD64
+/* Before publishing a legacy display adapter, prove the HAL can actually
+ * execute a VBE controller query. UEFI's fixed framebuffer remains usable
+ * when INT 10h is unavailable. */
+static BOOLEAN
+VBEProbeController(PVOID HwDeviceExtension)
+{
+   VIDEO_PORT_INT10_INTERFACE Interface;
+   INT10_BIOS_ARGUMENTS Registers;
+   VBE_INFO Info;
+   USHORT Segment, Offset;
+   ULONG Length = 0x400;
+   BOOLEAN Valid = FALSE;
+
+   VideoPortZeroMemory(&Interface, sizeof(Interface));
+   Interface.Version = VIDEO_PORT_INT10_INTERFACE_VERSION_1;
+   Interface.Size = sizeof(Interface);
+   if (VideoPortQueryServices(HwDeviceExtension, VideoPortServicesInt10,
+                              (PINTERFACE)&Interface) != NO_ERROR)
+      return FALSE;
+
+   if (Interface.Int10AllocateBuffer(Interface.Context, &Segment, &Offset,
+                                     &Length) != NO_ERROR)
+      return FALSE;
+   if (Length >= sizeof(Info) &&
+       Interface.Int10WriteMemory(Interface.Context, Segment, Offset, "VBE2", 4) == NO_ERROR)
+   {
+      VideoPortZeroMemory(&Registers, sizeof(Registers));
+      Registers.Eax = VBE_GET_CONTROLLER_INFORMATION;
+      Registers.Edi = Offset;
+      Registers.SegEs = Segment;
+      if (Interface.Int10CallBios(Interface.Context, &Registers) == NO_ERROR &&
+          VBE_GETRETURNCODE(Registers.Eax) == VBE_SUCCESS &&
+          Interface.Int10ReadMemory(Interface.Context, Segment, Offset,
+                                   &Info, sizeof(Info)) == NO_ERROR &&
+          VideoPortCompareMemory(Info.Signature, "VESA", 4) == 4 &&
+          Info.Version >= 0x200 && Info.VideoModePtr != 0)
+         Valid = TRUE;
+   }
+   Interface.Int10FreeBuffer(Interface.Context, Segment, Offset);
+   return Valid;
+}
+#endif
 
 /*
  * VBEFindAdapter
@@ -82,11 +224,17 @@ VBEFindAdapter(
    IN OUT PVIDEO_PORT_CONFIG_INFO ConfigInfo,
    OUT PUCHAR Again)
 {
+   *Again = FALSE;
    if (VideoPortIsNoVesa())
        return ERROR_DEV_NOT_EXIST;
 
    if (ConfigInfo->Length < sizeof(VIDEO_PORT_CONFIG_INFO))
        return ERROR_INVALID_PARAMETER;
+
+#ifdef _M_AMD64
+   if (!VBEProbeController(HwDeviceExtension))
+       return ERROR_DEV_NOT_EXIST;
+#endif
 
    ConfigInfo->VdmPhysicalVideoMemoryAddress = VBEAccessRange[2].RangeStart;
    ConfigInfo->VdmPhysicalVideoMemoryLength = VBEAccessRange[2].RangeLength;
@@ -192,6 +340,11 @@ VBEInitialize(PVOID HwDeviceExtension)
    ULONG CurrentMode;
    PVBE_MODEINFO VbeModeInfo;
 
+   if (VBEDeviceExtension->ModeCount != 0)
+      return TRUE;
+
+   VBEDeviceExtension->CurrentMode = (USHORT)-1;
+
    if (VideoPortIsNoVesa())
    {
       VBEDeviceExtension->Int10Interface.Version = 0;
@@ -236,39 +389,47 @@ VBEInitialize(PVOID HwDeviceExtension)
       return FALSE;
    }
 
+   if (Length < 0x300 ||
+       VBEDeviceExtension->TrampolineMemoryOffset > 0xFD00u)
+      goto Failure;
+
    /*
     * Get the VBE general information.
     */
 
-   VBEDeviceExtension->Int10Interface.Int10WriteMemory(
+   Status = VBEDeviceExtension->Int10Interface.Int10WriteMemory(
       VBEDeviceExtension->Int10Interface.Context,
       VBEDeviceExtension->TrampolineMemorySegment,
       VBEDeviceExtension->TrampolineMemoryOffset,
       "VBE2",
       4);
+   if (Status != NO_ERROR)
+      goto Failure;
 
    VideoPortZeroMemory(&BiosRegisters, sizeof(BiosRegisters));
    BiosRegisters.Eax = VBE_GET_CONTROLLER_INFORMATION;
    BiosRegisters.Edi = VBEDeviceExtension->TrampolineMemoryOffset;
    BiosRegisters.SegEs = VBEDeviceExtension->TrampolineMemorySegment;
-   VBEDeviceExtension->Int10Interface.Int10CallBios(
+   Status = VBEDeviceExtension->Int10Interface.Int10CallBios(
       VBEDeviceExtension->Int10Interface.Context,
       &BiosRegisters);
 
-   if (VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS)
+   if (Status == NO_ERROR && VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS)
    {
-      VBEDeviceExtension->Int10Interface.Int10ReadMemory(
+      Status = VBEDeviceExtension->Int10Interface.Int10ReadMemory(
          VBEDeviceExtension->Int10Interface.Context,
          VBEDeviceExtension->TrampolineMemorySegment,
          VBEDeviceExtension->TrampolineMemoryOffset,
          &VBEDeviceExtension->VbeInfo,
          sizeof(VBEDeviceExtension->VbeInfo));
+      if (Status != NO_ERROR)
+         goto Failure;
 
       /* Verify the VBE signature. */
       if (VideoPortCompareMemory(VBEDeviceExtension->VbeInfo.Signature, "VESA", 4) != 4)
       {
          VideoPortDebugPrint(Error, "No VBE BIOS present\n");
-         return FALSE;
+         goto Failure;
       }
 
       VideoPortDebugPrint(Trace, "VBE BIOS Present (%d.%d, %8ld Kb)\n",
@@ -285,13 +446,13 @@ VBEInitialize(PVOID HwDeviceExtension)
          VideoPortDebugPrint(Error, "VBE BIOS present, but incompatible version %d.%d\n",
                              VBEDeviceExtension->VbeInfo.Version / 0x100,
                              VBEDeviceExtension->VbeInfo.Version & 0xFF);
-         return FALSE;
+         goto Failure;
       }
    }
    else
    {
       VideoPortDebugPrint(Error, "No VBE BIOS found.\n");
-      return FALSE;
+      goto Failure;
    }
 
    /*
@@ -307,20 +468,29 @@ VBEInitialize(PVOID HwDeviceExtension)
     * in our trampoline memory. In either case the memory is already mapped.
     */
 
-   for (ModeCount = 0; ; ModeCount++)
+   /* Limit the mode list to a single far-pointer segment and a finite
+    * firmware table. A failed memory read must not reuse an old mode ID. */
+   for (ModeCount = 0; ModeCount < 1024; ModeCount++)
    {
       /* Read the VBE mode number. */
-      VBEDeviceExtension->Int10Interface.Int10ReadMemory(
+      if (LOWORD(VBEDeviceExtension->VbeInfo.VideoModePtr) + ModeCount * sizeof(USHORT) > 0xFFFEu)
+         goto Failure;
+      Status = VBEDeviceExtension->Int10Interface.Int10ReadMemory(
          VBEDeviceExtension->Int10Interface.Context,
          HIWORD(VBEDeviceExtension->VbeInfo.VideoModePtr),
          LOWORD(VBEDeviceExtension->VbeInfo.VideoModePtr) + (ModeCount << 1),
          &ModeTemp,
          sizeof(ModeTemp));
+      if (Status != NO_ERROR)
+         goto Failure;
 
       /* End of list? */
       if (ModeTemp == 0xFFFF || ModeTemp == 0)
          break;
    }
+
+   if (ModeCount == 0 || ModeCount == 1024)
+      goto Failure;
 
    /*
     * Allocate space for video modes information.
@@ -330,22 +500,29 @@ VBEInitialize(PVOID HwDeviceExtension)
       VideoPortAllocatePool(HwDeviceExtension, VpPagedPool, ModeCount * sizeof(VBE_MODEINFO), TAG_VBE);
    VBEDeviceExtension->ModeNumbers =
       VideoPortAllocatePool(HwDeviceExtension, VpPagedPool, ModeCount * sizeof(USHORT), TAG_VBE);
+   if (!VBEDeviceExtension->ModeInfo || !VBEDeviceExtension->ModeNumbers)
+      goto Failure;
 
-   /*
-    * Get the actual mode infos.
-    */
+   /* Snapshot the mode list before querying mode information. Some
+    * firmware returns the list inside the caller's controller buffer. */
+   for (CurrentMode = 0; CurrentMode < ModeCount; CurrentMode++)
+   {
+      Status = VBEDeviceExtension->Int10Interface.Int10ReadMemory(
+         VBEDeviceExtension->Int10Interface.Context,
+         HIWORD(VBEDeviceExtension->VbeInfo.VideoModePtr),
+         LOWORD(VBEDeviceExtension->VbeInfo.VideoModePtr) + (CurrentMode << 1),
+         &VBEDeviceExtension->ModeNumbers[CurrentMode],
+         sizeof(USHORT));
+      if (Status != NO_ERROR)
+         goto Failure;
+   }
 
+   /* Compact accepted modes in place without overwriting unprocessed IDs. */
    for (CurrentMode = 0, SuitableModeCount = 0;
         CurrentMode < ModeCount;
         CurrentMode++)
    {
-      /* Read the VBE mode number. */
-      VBEDeviceExtension->Int10Interface.Int10ReadMemory(
-         VBEDeviceExtension->Int10Interface.Context,
-         HIWORD(VBEDeviceExtension->VbeInfo.VideoModePtr),
-         LOWORD(VBEDeviceExtension->VbeInfo.VideoModePtr) + (CurrentMode << 1),
-         &ModeTemp,
-         sizeof(ModeTemp));
+      ModeTemp = VBEDeviceExtension->ModeNumbers[CurrentMode];
 
       /* Call VBE BIOS to read the mode info. */
       VideoPortZeroMemory(&BiosRegisters, sizeof(BiosRegisters));
@@ -353,24 +530,27 @@ VBEInitialize(PVOID HwDeviceExtension)
       BiosRegisters.Ecx = ModeTemp;
       BiosRegisters.Edi = VBEDeviceExtension->TrampolineMemoryOffset + 0x200;
       BiosRegisters.SegEs = VBEDeviceExtension->TrampolineMemorySegment;
-      VBEDeviceExtension->Int10Interface.Int10CallBios(
+      Status = VBEDeviceExtension->Int10Interface.Int10CallBios(
          VBEDeviceExtension->Int10Interface.Context,
          &BiosRegisters);
+      if (Status != NO_ERROR || VBE_GETRETURNCODE(BiosRegisters.Eax) != VBE_SUCCESS)
+         continue;
 
       /* Read the VBE mode info. */
-      VBEDeviceExtension->Int10Interface.Int10ReadMemory(
+      Status = VBEDeviceExtension->Int10Interface.Int10ReadMemory(
          VBEDeviceExtension->Int10Interface.Context,
          VBEDeviceExtension->TrampolineMemorySegment,
          VBEDeviceExtension->TrampolineMemoryOffset + 0x200,
          VBEDeviceExtension->ModeInfo + SuitableModeCount,
          sizeof(VBE_MODEINFO));
+      if (Status != NO_ERROR)
+         continue;
 
       VbeModeInfo = VBEDeviceExtension->ModeInfo + SuitableModeCount;
 
       /* Is this mode acceptable? */
       if (VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS &&
-          VbeModeInfo->XResolution >= 640 &&
-          VbeModeInfo->YResolution >= 480 &&
+          VBEIsUsableMode(VBEDeviceExtension, VbeModeInfo) &&
           (VbeModeInfo->MemoryModel == VBE_MEMORYMODEL_PACKEDPIXEL ||
            VbeModeInfo->MemoryModel == VBE_MEMORYMODEL_DIRECTCOLOR) &&
           VbeModeInfo->PhysBasePtr != 0)
@@ -399,7 +579,7 @@ VBEInitialize(PVOID HwDeviceExtension)
    {
 
       VideoPortDebugPrint(Warn, "VBEMP: No video modes supported\n");
-      return FALSE;
+      goto Failure;
    }
 
    VBEDeviceExtension->ModeCount = SuitableModeCount;
@@ -430,6 +610,20 @@ VBEInitialize(PVOID HwDeviceExtension)
    VideoPortEnumerateChildren(HwDeviceExtension, NULL);
 
    return TRUE;
+
+Failure:
+   if (VBEDeviceExtension->ModeInfo)
+      VideoPortFreePool(HwDeviceExtension, VBEDeviceExtension->ModeInfo);
+   if (VBEDeviceExtension->ModeNumbers)
+      VideoPortFreePool(HwDeviceExtension, VBEDeviceExtension->ModeNumbers);
+   VBEDeviceExtension->ModeInfo = NULL;
+   VBEDeviceExtension->ModeNumbers = NULL;
+   VBEDeviceExtension->ModeCount = 0;
+   VBEDeviceExtension->Int10Interface.Int10FreeBuffer(
+      VBEDeviceExtension->Int10Interface.Context,
+      VBEDeviceExtension->TrampolineMemorySegment,
+      VBEDeviceExtension->TrampolineMemoryOffset);
+   return FALSE;
 }
 
 /*
@@ -445,7 +639,8 @@ VBEStartIO(
 {
    BOOLEAN Result;
 
-   RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
+   RequestPacket->StatusBlock->Status = NO_ERROR;
+   RequestPacket->StatusBlock->Information = 0;
 
    switch (RequestPacket->IoControlCode)
    {
@@ -550,8 +745,8 @@ VBEStartIO(
          return FALSE;
    }
 
-   if (Result)
-      RequestPacket->StatusBlock->Status = NO_ERROR;
+   if (!Result && RequestPacket->StatusBlock->Status == NO_ERROR)
+      RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
 
    return TRUE;
 }
@@ -588,7 +783,8 @@ VBEGetPowerState(
    PVBE_DEVICE_EXTENSION VBEDeviceExtension =
      (PVBE_DEVICE_EXTENSION)HwDeviceExtension;
 
-   if (HwId != DISPLAY_ADAPTER_HW_ID ||
+   if (!VBEDeviceExtension->Int10Interface.Int10CallBios ||
+       HwId != DISPLAY_ADAPTER_HW_ID ||
        VideoPowerControl->Length < sizeof(VIDEO_POWER_MANAGEMENT))
       return ERROR_INVALID_FUNCTION;
 
@@ -658,7 +854,8 @@ VBESetPowerState(
    PVBE_DEVICE_EXTENSION VBEDeviceExtension =
      (PVBE_DEVICE_EXTENSION)HwDeviceExtension;
 
-   if (HwId != DISPLAY_ADAPTER_HW_ID ||
+   if (!VBEDeviceExtension->Int10Interface.Int10CallBios ||
+       HwId != DISPLAY_ADAPTER_HW_ID ||
        VideoPowerControl->Length < sizeof(VIDEO_POWER_MANAGEMENT) ||
        VideoPowerControl->PowerState < VideoPowerOn ||
        VideoPowerControl->PowerState > VideoPowerHibernate)
@@ -708,30 +905,35 @@ VBESetCurrentMode(
    PSTATUS_BLOCK StatusBlock)
 {
    INT10_BIOS_ARGUMENTS BiosRegisters;
+   VP_STATUS Status;
 
    if (RequestedMode->RequestedMode >= DeviceExtension->ModeCount)
    {
-      return ERROR_INVALID_PARAMETER;
+      StatusBlock->Status = ERROR_INVALID_PARAMETER;
+      return FALSE;
    }
 
    VideoPortZeroMemory(&BiosRegisters, sizeof(BiosRegisters));
    BiosRegisters.Eax = VBE_SET_VBE_MODE;
    BiosRegisters.Ebx = DeviceExtension->ModeNumbers[RequestedMode->RequestedMode];
-   DeviceExtension->Int10Interface.Int10CallBios(
+   Status = DeviceExtension->Int10Interface.Int10CallBios(
       DeviceExtension->Int10Interface.Context,
       &BiosRegisters);
 
-   if (VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS)
+   if (Status == NO_ERROR && VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS)
    {
       DeviceExtension->CurrentMode = RequestedMode->RequestedMode;
    }
    else
    {
       VideoPortDebugPrint(Error, "VBEMP: VBESetCurrentMode failed (%x)\n", BiosRegisters.Eax);
-      DeviceExtension->CurrentMode = -1;
+      DeviceExtension->CurrentMode = (USHORT)-1;
+      StatusBlock->Status = Status != NO_ERROR ? Status : ERROR_INVALID_FUNCTION;
+      return FALSE;
    }
 
-   return VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS;
+   StatusBlock->Status = NO_ERROR;
+   return TRUE;
 }
 
 /*
@@ -775,7 +977,12 @@ VBEMapVideoMemory(
    PHYSICAL_ADDRESS FrameBuffer;
    ULONG inIoSpace = VIDEO_MEMORY_SPACE_MEMORY;
 
-   StatusBlock->Information = sizeof(VIDEO_MEMORY_INFORMATION);
+   StatusBlock->Information = 0;
+   if (DeviceExtension->CurrentMode >= DeviceExtension->ModeCount)
+   {
+      StatusBlock->Status = ERROR_INVALID_PARAMETER;
+      return FALSE;
+   }
 
    if (DeviceExtension->ModeInfo[DeviceExtension->CurrentMode].ModeAttributes &
        VBE_MODEATTR_LINEAR)
@@ -784,18 +991,10 @@ VBEMapVideoMemory(
       FrameBuffer.QuadPart =
          DeviceExtension->ModeInfo[DeviceExtension->CurrentMode].PhysBasePtr;
       MapInformation->VideoRamBase = RequestedAddress->RequestedVirtualAddress;
-      if (DeviceExtension->VbeInfo.Version < 0x300)
-      {
-         MapInformation->VideoRamLength =
-            DeviceExtension->ModeInfo[DeviceExtension->CurrentMode].BytesPerScanLine *
-            DeviceExtension->ModeInfo[DeviceExtension->CurrentMode].YResolution;
-      }
-      else
-      {
-         MapInformation->VideoRamLength =
-            DeviceExtension->ModeInfo[DeviceExtension->CurrentMode].LinBytesPerScanLine *
-            DeviceExtension->ModeInfo[DeviceExtension->CurrentMode].YResolution;
-      }
+      MapInformation->VideoRamLength =
+         VBEGetModeStride(DeviceExtension,
+                          &DeviceExtension->ModeInfo[DeviceExtension->CurrentMode]) *
+         DeviceExtension->ModeInfo[DeviceExtension->CurrentMode].YResolution;
    }
 #ifdef VBE12_SUPPORT
    else
@@ -804,12 +1003,31 @@ VBEMapVideoMemory(
       MapInformation->VideoRamBase = RequestedAddress->RequestedVirtualAddress;
       MapInformation->VideoRamLength = 0x10000;
    }
+#else
+   else
+   {
+      StatusBlock->Status = ERROR_INVALID_PARAMETER;
+      return FALSE;
+   }
 #endif
 
-   VideoPortMapMemory(DeviceExtension, FrameBuffer,
+   if (!MapInformation->VideoRamLength)
+   {
+      StatusBlock->Status = ERROR_INVALID_PARAMETER;
+      return FALSE;
+   }
+   StatusBlock->Status = VideoPortMapMemory(DeviceExtension, FrameBuffer,
       &MapInformation->VideoRamLength, &inIoSpace,
       &MapInformation->VideoRamBase);
+   if (StatusBlock->Status != NO_ERROR)
+      return FALSE;
+   if (!MapInformation->VideoRamBase)
+   {
+      StatusBlock->Status = ERROR_INVALID_PARAMETER;
+      return FALSE;
+   }
 
+   StatusBlock->Information = sizeof(VIDEO_MEMORY_INFORMATION);
    MapInformation->FrameBufferBase = MapInformation->VideoRamBase;
    MapInformation->FrameBufferLength = MapInformation->VideoRamLength;
 
@@ -873,10 +1091,7 @@ VBEQueryMode(
    VideoMode->ModeIndex = VideoModeId;
    VideoMode->VisScreenWidth = VBEMode->XResolution;
    VideoMode->VisScreenHeight = VBEMode->YResolution;
-   if (DeviceExtension->VbeInfo.Version < 0x300)
-      VideoMode->ScreenStride = VBEMode->BytesPerScanLine;
-   else
-      VideoMode->ScreenStride = VBEMode->LinBytesPerScanLine;
+   VideoMode->ScreenStride = VBEGetModeStride(DeviceExtension, VBEMode);
    VideoMode->NumberOfPlanes = VBEMode->NumberOfPlanes;
    VideoMode->BitsPerPlane = VBEMode->BitsPerPixel / VBEMode->NumberOfPlanes;
    VideoMode->Frequency = 1;
@@ -896,23 +1111,24 @@ VBEQueryMode(
          VideoMode->BitsPerPlane = 16;
       }
 
-      if (DeviceExtension->VbeInfo.Version < 0x300)
+      if (!VBEUseLinearModeInfo(DeviceExtension, VBEMode) ||
+          !VBEMode->LinRedMaskSize || !VBEMode->LinGreenMaskSize || !VBEMode->LinBlueMaskSize)
       {
          VideoMode->NumberRedBits = VBEMode->RedMaskSize;
          VideoMode->NumberGreenBits = VBEMode->GreenMaskSize;
          VideoMode->NumberBlueBits = VBEMode->BlueMaskSize;
-         VideoMode->RedMask = ((1 << VBEMode->RedMaskSize) - 1) << VBEMode->RedFieldPosition;
-         VideoMode->GreenMask = ((1 << VBEMode->GreenMaskSize) - 1) << VBEMode->GreenFieldPosition;
-         VideoMode->BlueMask = ((1 << VBEMode->BlueMaskSize) - 1) << VBEMode->BlueFieldPosition;
+         VideoMode->RedMask = ((1UL << VBEMode->RedMaskSize) - 1) << VBEMode->RedFieldPosition;
+         VideoMode->GreenMask = ((1UL << VBEMode->GreenMaskSize) - 1) << VBEMode->GreenFieldPosition;
+         VideoMode->BlueMask = ((1UL << VBEMode->BlueMaskSize) - 1) << VBEMode->BlueFieldPosition;
       }
       else
       {
          VideoMode->NumberRedBits = VBEMode->LinRedMaskSize;
          VideoMode->NumberGreenBits = VBEMode->LinGreenMaskSize;
          VideoMode->NumberBlueBits = VBEMode->LinBlueMaskSize;
-         VideoMode->RedMask = ((1 << VBEMode->LinRedMaskSize) - 1) << VBEMode->LinRedFieldPosition;
-         VideoMode->GreenMask = ((1 << VBEMode->LinGreenMaskSize) - 1) << VBEMode->LinGreenFieldPosition;
-         VideoMode->BlueMask = ((1 << VBEMode->LinBlueMaskSize) - 1) << VBEMode->LinBlueFieldPosition;
+         VideoMode->RedMask = ((1UL << VBEMode->LinRedMaskSize) - 1) << VBEMode->LinRedFieldPosition;
+         VideoMode->GreenMask = ((1UL << VBEMode->LinGreenMaskSize) - 1) << VBEMode->LinGreenFieldPosition;
+         VideoMode->BlueMask = ((1UL << VBEMode->LinBlueMaskSize) - 1) << VBEMode->LinBlueFieldPosition;
       }
    }
    else
@@ -975,6 +1191,12 @@ VBEQueryCurrentMode(
    PVIDEO_MODE_INFORMATION VideoModeInfo,
    PSTATUS_BLOCK StatusBlock)
 {
+   if (DeviceExtension->CurrentMode >= DeviceExtension->ModeCount)
+   {
+      StatusBlock->Information = 0;
+      StatusBlock->Status = ERROR_INVALID_PARAMETER;
+      return FALSE;
+   }
    StatusBlock->Information = sizeof(VIDEO_MODE_INFORMATION);
 
    VBEQueryMode(

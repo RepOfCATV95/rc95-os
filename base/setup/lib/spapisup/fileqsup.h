@@ -1,18 +1,17 @@
 /*
- * COPYRIGHT:       See COPYING in the top level directory
- * PROJECT:         ReactOS Setup Library
- * FILE:            base/setup/lib/fileqsup.h
- * PURPOSE:         Interfacing with Setup* API File Queue support functions
- * PROGRAMMERS:     Casper S. Hornstrup (chorns@users.sourceforge.net)
- *                  Hermes Belusca-Maito (hermes.belusca@sfr.fr)
+ * PROJECT:     CATV 95 Setup Library
+ * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:     Native file queue callback ABI
+ * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ *              Casper S. Hornstrup (chorns@users.sourceforge.net)
+ *              Hermes Belusca-Maito (hermes.belusca@sfr.fr)
  */
 
 #pragma once
 
 #include "spapisup.h"
 
-// FIXME: Temporary measure until all the users of this header
-// (usetup...) use or define SetupAPI-conforming APIs.
+// Keep SetupAPI-compatible types available to native setuplib consumers.
 #if defined(_SETUPAPI_H_) || defined(_INC_SETUPAPI)
 
 #include <setupapi.h>
@@ -91,7 +90,7 @@ typedef BOOL
     IN PCWSTR SourcePath OPTIONAL,
     IN PCWSTR SourceFileName,
     IN PCWSTR SourceDescription OPTIONAL,
-    IN PCWSTR SourceCabinet OPTIONAL,
+    IN PCWSTR SourceCabinet OPTIONAL, // Reserved; must be NULL or empty for WIM installation.
     IN PCWSTR SourceTagFile OPTIONAL,
     IN PCWSTR TargetDirectory,
     IN PCWSTR TargetFileName OPTIONAL,

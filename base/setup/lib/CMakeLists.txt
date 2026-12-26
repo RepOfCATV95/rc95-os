@@ -13,6 +13,7 @@ list(APPEND SOURCE
     spapisup/fileqsup.c
     spapisup/infsupp.c
     utils/arcname.c
+    utils/bcdoperator.c
     utils/bldrsup.c
     utils/devutils.c
     utils/filesup.c
@@ -25,6 +26,7 @@ list(APPEND SOURCE
     utils/partlist.c
     utils/regutil.c
     utils/volutil.c
+    utils/wimoperator.c
     bootcode.c
     bootsup.c
     fsutil.c
@@ -39,6 +41,7 @@ list(APPEND SOURCE
 add_library(setuplib_static STATIC ${SOURCE})
 add_pch(setuplib_static precomp.h SOURCE)
 add_dependencies(setuplib_static xdk) # psdk
+target_link_libraries(setuplib_static PUBLIC rc95ldr_bcd libwim chkstk rc95unattend)
 target_include_directories(setuplib_static INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_library(setuplib MODULE
@@ -52,4 +55,4 @@ add_dependencies(setuplib xdk) # psdk
 set_module_type(setuplib nativedll)
 target_link_libraries(setuplib ntfslib ext2lib vfatlib btrfslib ${PSEH_LIB})
 add_importlibs(setuplib ntdll)
-add_cd_file(TARGET setuplib DESTINATION reactos/system32 NO_CAB FOR bootcd regtest)
+add_cd_file(TARGET setuplib DESTINATION sources/system32 NO_CAB FOR bootcd regtest)

@@ -18,7 +18,11 @@ DEFINE_GUID(GUID_WDF_LOADER_INTERFACE_CLASS_BIND, 0xFA4838CB, 0x1D08, 0x41E1, 0x
 //
 // Global State Variables
 //
-BOOLEAN gAlreadyInitialized = FALSE;
+/* Published only after the list, resource and AuxKlib are ready. */
+#define WDFLDR_INIT_NONE 0
+#define WDFLDR_INIT_BUSY 1
+#define WDFLDR_INIT_READY 2
+static volatile LONG gInitializationState;
 BOOLEAN gAlreadyUnloaded = FALSE;
 
 //
@@ -111,14 +115,28 @@ DllInitialize(
     UNICODE_STRING traceEntry = RTL_CONSTANT_STRING(L"TraceEntry");
     ULONG diagValue = 0;
 
+    LONG state;
+    LARGE_INTEGER delay;
+
     UNREFERENCED_PARAMETER(RegistryPath);
 
-    if (gAlreadyInitialized)
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    /* Boot DLLs normally arrive through MmCallDllInitialize. Also allow
+     * a client to initialize an older preloaded image which missed it. */
+    delay.QuadPart = -10000; /* One millisecond, relative */
+    for (;;)
     {
-        return STATUS_SUCCESS;
+        if (gAlreadyUnloaded) return STATUS_INVALID_DEVICE_STATE;
+        state = InterlockedCompareExchange(&gInitializationState,
+                                           WDFLDR_INIT_BUSY,
+                                           WDFLDR_INIT_NONE);
+        if (state == WDFLDR_INIT_READY) return STATUS_SUCCESS;
+        if (state == WDFLDR_INIT_NONE) break;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
 
-    gAlreadyInitialized = TRUE;
     RtlZeroMemory(&WdfLdrGlobals, sizeof(WdfLdrGlobals));
     RtlZeroMemory(&WdfLdrDiags, sizeof(WdfLdrDiags));
 
@@ -127,6 +145,7 @@ DllInitialize(
     if (!NT_SUCCESS(status))
     {
         DPRINT_ERROR(("ExInitializeResourceLite failed with Status 0x%x\n", status));
+        InterlockedExchange(&gInitializationState, WDFLDR_INIT_NONE);
         return status;
     }
 
@@ -167,11 +186,12 @@ DllInitialize(
     {
         DPRINT_ERROR(("AuxKlibInitialize failed with Status 0x%x\n", status));
         ExDeleteResourceLite(&WdfLdrGlobals.LoadedModulesListLock);
-        gAlreadyInitialized = FALSE;
+        InterlockedExchange(&gInitializationState, WDFLDR_INIT_NONE);
         return status;
     }
 
 
+    InterlockedExchange(&gInitializationState, WDFLDR_INIT_READY);
     DPRINT(("WDF Loader initialization completed successfully\n"));
     return STATUS_SUCCESS;
 }
@@ -181,7 +201,9 @@ VOID
 NTAPI
 DllUnload(VOID)
 {
-    if (gAlreadyUnloaded)
+    if (gAlreadyUnloaded ||
+        InterlockedCompareExchange(&gInitializationState, WDFLDR_INIT_READY,
+                                   WDFLDR_INIT_READY) != WDFLDR_INIT_READY)
     {
         return;
     }
@@ -206,11 +228,8 @@ DllUnload(VOID)
         {
             LibraryUnload(module);
         }
-        else
-        {
-            LibraryClose(module);
-            LibraryFree(module);
-        }
+        LibraryClose(module);
+        LibraryFree(module);
     }
 
     ExDeleteResourceLite(&WdfLdrGlobals.LoadedModulesListLock);
@@ -318,6 +337,13 @@ WdfRegisterLibrary(
 
     PAGED_CODE();
 
+    if (!LibraryInfo || !LibraryInfo->LibraryCommission ||
+        !LibraryInfo->LibraryDecommission || !FxLdrValidPath(ServicePath))
+        return STATUS_INVALID_PARAMETER;
+
+    status = DllInitialize(NULL);
+    if (!NT_SUCCESS(status)) return status;
+
     FxLdrAcquireLoadedModuleLock();
     pLibModule = FindLibraryByServicePathLocked(ServicePath);
 
@@ -326,8 +352,11 @@ WdfRegisterLibrary(
         // This happens when a driver which uses KMDF library is loaded before the library itself.
         // In such case, LibraryCreate(NULL, ...) was called in from WdfVersionBind
 
-        ASSERT(pLibModule->ImplicitlyLoaded == TRUE);
-        ASSERT(pLibModule->LibraryInfo == NULL);
+        if (!pLibModule->ImplicitlyLoaded || pLibModule->LibraryInfo)
+        {
+            FxLdrReleaseLoadedModuleLock();
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
 
         pLibModule->Version = LibraryInfo->Version;
         pLibModule->LibraryInfo = LibraryInfo;
@@ -338,7 +367,10 @@ WdfRegisterLibrary(
         if (!NT_SUCCESS(status))
         {
             __DBGPRINT(("ERROR: GetImageInfo(%wZ) failed with status 0x%x\n",
-                        pLibModule->ImageName, status));
+                        &pLibModule->ImageName, status));
+            pLibModule->LibraryInfo = NULL;
+            FxLdrReleaseLoadedModuleLock();
+            return status;
         }
     }
     else
@@ -385,14 +417,12 @@ WdfRegisterLibrary(
     return status;
 
 Failure:
-    // Dereference two times - the library should be cleaned up then
-    // Setting LibraryInfo to NULL so ZwUnloadDriver is not called
+    // The creator of an implicit module retains responsibility for rollback.
+    // Clear LibraryInfo so the failed registration does not call ZwUnloadDriver.
     pLibModule->LibraryInfo = NULL;
-    LibraryDereference(pLibModule);
-
-    // If the library was created in WdfVersionBind, it will be dereferenced there
-    if (pLibModule->ImplicitlyLoaded)
-        LibraryDereference(pLibModule);
+    if (!pLibModule->ImplicitlyLoaded)
+        LibraryDereference(pLibModule); /* Drop registration's initial reference. */
+    LibraryDereference(pLibModule); /* Drop temporary reference. */
     return status;
 }
 
@@ -426,7 +456,10 @@ WdfVersionBind(
 
     DPRINT_TRACE_ENTRY();
 
-    if (ComponentGlobals == NULL || BindInfo == NULL || BindInfo->FuncTable == NULL)
+    if (ComponentGlobals != NULL) *ComponentGlobals = NULL;
+
+    if (ComponentGlobals == NULL || BindInfo == NULL || BindInfo->FuncTable == NULL ||
+        !FxLdrValidPath(ServicePath))
     {
         DPRINT_ERROR(("Invalid parameters: ComponentGlobals=%p, BindInfo=%p\n",
                      ComponentGlobals, BindInfo));
@@ -434,7 +467,8 @@ WdfVersionBind(
         goto Exit;
     }
 
-    *ComponentGlobals = NULL;
+    status = DllInitialize(NULL);
+    if (!NT_SUCCESS(status)) goto Exit;
 
     status = ReferenceVersion(BindInfo, &pLibModule);
     if (!NT_SUCCESS(status))
@@ -453,6 +487,7 @@ WdfVersionBind(
     if (!NT_SUCCESS(status))
     {
         DPRINT_ERROR(("LibraryLinkInClient failed with status 0x%x\n", status));
+        BindInfo->Module = NULL;
         LibraryDereference(pLibModule);
         goto Exit;
     }
@@ -644,6 +679,7 @@ DereferenceVersion(
     }
 
     pLibModule = Info->Module;
+    LibraryReference(pLibModule);
 
     // Unregister the client if we have globals
     if (Globals && pLibModule->LibraryInfo &&
@@ -704,6 +740,12 @@ WdfRegisterClassLibrary(
     PLIBRARY_MODULE libModule;
 
     PAGED_CODE();
+
+    if (!ClassLibInfo || !FxLdrValidPath(SourceString))
+        return STATUS_INVALID_PARAMETER;
+
+    status = DllInitialize(NULL);
+    if (!NT_SUCCESS(status)) return status;
 
     status = STATUS_SUCCESS;
     FxLdrAcquireLoadedModuleLock();
@@ -801,6 +843,10 @@ WdfVersionBindClass(
     PCLASS_MODULE pClassModule = NULL;
 
     DPRINT_TRACE_ENTRY();
+
+    if (!BindInfo || !BindInfo->Module || !ClientGlobals || !*ClientGlobals ||
+        !ClassBindInfo)
+        return STATUS_INVALID_PARAMETER;
 
     pClassClientModule = ClassClientCreate();
     if (pClassClientModule == NULL)

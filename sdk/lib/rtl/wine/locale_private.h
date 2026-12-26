@@ -403,11 +403,15 @@ static inline int compare_locale_names( const WCHAR *n1, const WCHAR *n2 )
 static inline const NLS_LOCALE_LCNAME_INDEX *find_lcname_entry( const NLS_LOCALE_HEADER *header,
                                                                 const WCHAR *name )
 {
-    const WCHAR *strings = (const WCHAR *)((char *)header + header->strings_offset);
-    const NLS_LOCALE_LCNAME_INDEX *index = (const NLS_LOCALE_LCNAME_INDEX *)((char *)header + header->lcnames_offset);
-    int min = 0, max = header->nb_lcnames - 1;
+    const WCHAR *strings;
+    const NLS_LOCALE_LCNAME_INDEX *index;
+    int min = 0, max;
 
-    if (!name) return NULL;
+    if (!header || !name) return NULL;
+    strings = (const WCHAR *)((char *)header + header->strings_offset);
+    index = (const NLS_LOCALE_LCNAME_INDEX *)((char *)header + header->lcnames_offset);
+    max = header->nb_lcnames - 1;
+
     while (min <= max)
     {
         int res, pos = (min + max) / 2;
@@ -423,8 +427,12 @@ static inline const NLS_LOCALE_LCNAME_INDEX *find_lcname_entry( const NLS_LOCALE
 
 static inline const NLS_LOCALE_LCID_INDEX *find_lcid_entry( const NLS_LOCALE_HEADER *header, LCID lcid )
 {
-    const NLS_LOCALE_LCID_INDEX *index = (const NLS_LOCALE_LCID_INDEX *)((char *)header + header->lcids_offset);
-    int min = 0, max = header->nb_lcids - 1;
+    const NLS_LOCALE_LCID_INDEX *index;
+    int min = 0, max;
+
+    if (!header) return NULL;
+    index = (const NLS_LOCALE_LCID_INDEX *)((char *)header + header->lcids_offset);
+    max = header->nb_lcids - 1;
 
     while (min <= max)
     {

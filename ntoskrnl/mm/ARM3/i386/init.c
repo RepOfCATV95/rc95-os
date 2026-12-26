@@ -14,17 +14,23 @@
 
 #define MODULE_INVOLVED_IN_ARM3
 #include <mm/ARM3/miarm.h>
+#include <reactos/rc95ldr/loaderblock.h>
 
 /* GLOBALS ********************************************************************/
+#ifdef _X86PAE_
+C_ASSERT(sizeof(MMWSL) <= PAGE_SIZE);
+C_ASSERT(sizeof(MMPTE) == 8);
+C_ASSERT(PD_COUNT == 4);
+#endif
 
 /* Template PTE and PDE for a kernel page */
  /* FIXME: These should be PTE_GLOBAL */
-MMPTE ValidKernelPde = {{PTE_VALID|PTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
-MMPTE ValidKernelPte = {{PTE_VALID|PTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
+MMPTE ValidKernelPde = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
+MMPTE ValidKernelPte = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
 
 /* The same, but for local pages */
-MMPTE ValidKernelPdeLocal = {{PTE_VALID|PTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
-MMPTE ValidKernelPteLocal = {{PTE_VALID|PTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
+MMPTE ValidKernelPdeLocal = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
+MMPTE ValidKernelPteLocal = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
 
 /* Template PDE for a demand-zero page */
 MMPDE DemandZeroPde  = {{MM_READWRITE << MM_PTE_SOFTWARE_PROTECTION_BITS}};
@@ -32,7 +38,13 @@ MMPTE DemandZeroPte  = {{MM_READWRITE << MM_PTE_SOFTWARE_PROTECTION_BITS}};
 
 /* Template PTE for prototype page */
 MMPTE PrototypePte = {{(MM_READWRITE << MM_PTE_SOFTWARE_PROTECTION_BITS) |
-                      PTE_PROTOTYPE | (MI_PTE_LOOKUP_NEEDED << PAGE_SHIFT)}};
+                      PTE_PROTOTYPE |
+#ifdef _X86PAE_
+                      (MI_PTE_LOOKUP_NEEDED << 32)
+#else
+                      (MI_PTE_LOOKUP_NEEDED << PAGE_SHIFT)
+#endif
+                      }};
 
 /* Template PTE for decommited page */
 MMPTE MmDecommittedPte = {{MM_DECOMMIT << MM_PTE_SOFTWARE_PROTECTION_BITS}};
@@ -268,8 +280,12 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     //
     // Set CR3 for the system process
     //
+#ifdef _X86PAE_
+    PageFrameIndex = __readcr3() & ~0x1FUL;
+#else
     PointerPte = MiAddressToPde(PDE_BASE);
     PageFrameIndex = PFN_FROM_PTE(PointerPte) << PAGE_SHIFT;
+#endif
     PsGetCurrentProcess()->Pcb.DirectoryTableBase[0] = PageFrameIndex;
 
     //
@@ -278,9 +294,29 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     StartPde = MiAddressToPde(0);
     EndPde = MiAddressToPde(KSEG0_BASE);
     RtlZeroMemory(StartPde, (EndPde - StartPde) * sizeof(MMPTE));
+    KeFlushCurrentTb();
 
     /* Compute non paged pool limits and size */
     MiComputeNonPagedPoolVa(MiNumberOfFreePages);
+    {
+        const ULONG_PTR PfnBase = (ULONG_PTR)RC95LDR_RC95_I386_PFN_DATABASE;
+        /* The PFN database/color tables and initial nonpaged pool must
+           finish below the first system-view PDE in either paging mode. */
+        ULONG_PTR ViewBase = (ULONG_PTR)MiSystemViewStart & ~(PDE_MAPPED_VA - 1);
+        ULONGLONG PfnBytes = (ULONGLONG)MxPfnAllocation << PAGE_SHIFT;
+        SIZE_T PoolLimit;
+        if (ViewBase <= PfnBase || PfnBytes >= ViewBase - PfnBase)
+            KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages,
+                         (ULONG_PTR)PfnBytes, PfnBase, ViewBase);
+        PoolLimit = (SIZE_T)(ViewBase - PfnBase - PfnBytes) & ~(PAGE_SIZE - 1);
+        if (PoolLimit < MmMinimumNonPagedPoolSize)
+            KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages,
+                         PoolLimit, (ULONG_PTR)PfnBytes, ViewBase);
+        if (MmSizeOfNonPagedPoolInBytes > PoolLimit)
+            MmSizeOfNonPagedPoolInBytes = PoolLimit;
+        if (MmMaximumNonPagedPoolInBytes < MmSizeOfNonPagedPoolInBytes)
+            MmMaximumNonPagedPoolInBytes = MmSizeOfNonPagedPoolInBytes;
+    }
 
     //
     // Now calculate the nonpaged pool expansion VA region
@@ -312,7 +348,7 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     // with the old memory manager, so we'll create a "Shadow PFN Database"
     // instead, and arbitrarly start it at 0xB0000000.
     //
-    MmPfnDatabase = (PVOID)0xB0000000;
+    MmPfnDatabase = (PVOID)(ULONG_PTR)RC95LDR_RC95_I386_PFN_DATABASE;
     ASSERT(((ULONG_PTR)MmPfnDatabase & (PDE_MAPPED_VA - 1)) == 0);
 
     //
@@ -320,6 +356,9 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     // System PTEs: place it right after the loader mappings
     // using MmBootImageSize (LoaderPagesSpanned, PDE-aligned).
     //
+    if (!MmBootImageSize || MmBootImageSize > RC95LDR_RC95_I386_BOOT_LIMIT)
+        KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940, MmBootImageSize,
+                     (ULONG_PTR)RC95LDR_RC95_I386_BOOT_LIMIT, 0);
     MmSystemPteSpaceStart = (PVOID)((ULONG_PTR)KSEG0_BASE + MmBootImageSize);
     ASSERT(((ULONG_PTR)MmSystemPteSpaceStart & (PDE_MAPPED_VA - 1)) == 0);
     ASSERT((ULONG_PTR)MmSystemPteSpaceStart < (ULONG_PTR)MmPfnDatabase);
@@ -348,11 +387,12 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     // Now we actually need to get these many physical pages. Nonpaged pool
     // is actually also physically contiguous (but not the expansion)
     //
-    PageFrameIndex = MxGetNextPage(MxPfnAllocation +
-                                   (MmSizeOfNonPagedPoolInBytes >> PAGE_SHIFT));
+    /* MiMapPfnDatabase and MiInitializeColorTables allocate their backing
+       pages separately. Do not reserve MxPfnAllocation twice and silently
+       strand all those PFNs outside the free lists. */
+    PageFrameIndex = MxGetNextPage(MmSizeOfNonPagedPoolInBytes >> PAGE_SHIFT);
     ASSERT(PageFrameIndex != 0);
-    DPRINT("PFN DB PA PFN begins at: %lx\n", PageFrameIndex);
-    DPRINT("NP PA PFN begins at: %lx\n", PageFrameIndex + MxPfnAllocation);
+    DPRINT("NP PA PFN begins at: %lx\n", PageFrameIndex);
 
     /* Convert nonpaged pool size from bytes to pages */
     MmMaximumNonPagedPoolInPages = MmMaximumNonPagedPoolInBytes >> PAGE_SHIFT;
@@ -501,10 +541,19 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Allocate a page for hyperspace and create it */
     MI_SET_USAGE(MI_USAGE_PAGE_TABLE);
     MI_SET_PROCESS2("Kernel");
+#ifdef _X86PAE_
+    PageFrameIndex = MiRemovePaePageBelow(MI_PAE_LOW_PFN_LIMIT);
+    if (!PageFrameIndex) KeBugCheck(MEMORY_MANAGEMENT);
+#else
     PageFrameIndex = MiRemoveAnyPage(0);
+#endif
     TempPde = ValidKernelPdeLocal;
     TempPde.u.Hard.PageFrameNumber = PageFrameIndex;
+#ifdef _X86PAE_
+    InterlockedExchangePte(StartPde, TempPde.u.Long);
+#else
     MI_WRITE_VALID_PTE(StartPde, TempPde);
+#endif
     PsGetCurrentProcess()->Pcb.DirectoryTableBase[1] = PageFrameIndex << PAGE_SHIFT;
 
     /* Flush the TLB */
@@ -518,6 +567,11 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     //
     PointerPte = MiAddressToPte(HYPER_SPACE);
     RtlZeroMemory(PointerPte, PAGE_SIZE);
+#ifdef _X86PAE_
+    TempPte = ValidKernelPteLocal;
+    TempPte.u.Hard.PageFrameNumber = PsGetCurrentProcess()->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT;
+    MI_WRITE_VALID_PTE(MiAddressToPte(MI_PAE_PDPT_VA), TempPte);
+#endif
 
     //
     // Setup the mapping PTEs
@@ -545,7 +599,11 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     OldIrql = MiAcquirePfnLock();
 
     /* Reset the ref/share count so that MmInitializeProcessAddressSpace works */
+#ifdef _X86PAE_
+    Pfn1 = MiGetPfnEntry(PsGetCurrentProcess()->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT);
+#else
     Pfn1 = MiGetPfnEntry(PFN_FROM_PTE(MiAddressToPde(PDE_BASE)));
+#endif
     Pfn1->u2.ShareCount = 0;
     Pfn1->u3.e2.ReferenceCount = 0;
 

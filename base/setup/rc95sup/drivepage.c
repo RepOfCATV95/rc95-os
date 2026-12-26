@@ -1,20 +1,26 @@
 /*
- * PROJECT:     ReactOS GUI first stage setup application
+ * PROJECT:     CATV 95 Setup
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Disk partitions/Volumes page
  * COPYRIGHT:   Copyright 2008-2010 Matthias Kupfer <mkupfer@reactos.org>
  *              Copyright 2008-2009 Dmitry Chapyshev <dmitry@reactos.org>
  *              Copyright 2018-2026 Hermès Bélusca-Maïto <hermes.belusca-maito@reactos.org>
+ *              Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #include "rc95sup_header.h"
+#include "../lib/utils/wimoperator.h"
+#include "../lib/bootsup.h"
 #include <shlwapi.h>
 
 #include <math.h> // For pow()
 
-// #include <ntdddisk.h>
+/* The user-mode PSDK disk definitions are already provided by winioctl.h
+ * through the Setup headers. Do not include the kernel disk header here:
+ * ntdddisk.h redeclares the same structures and IOCTL macros. */
 #include <ntddstor.h>
 #include <ntddscsi.h>
+#include <ndk/obfuncs.h> /* NtClose, NtQueryObject */
 
 #include "resource.h"
 
@@ -229,9 +235,9 @@ MoreOptDlgProc(
             HWND hEdit;
             WNDPROC orgEditProc;
             BOOL bIsBIOS;
-            UINT uID;
+            UINT i;
             INT iItem, iCurrent = CB_ERR, iDefault = 0;
-            WCHAR szText[50];
+            WCHAR szText[128];
 
             /* Save pointer to the global setup data */
             pSetupData = (PSETUPDATA)lParam;
@@ -247,36 +253,35 @@ MoreOptDlgProc(
             SetWindowTextW(hEdit, pSetupData->USetupData.InstallationDirectory);
 
 
-            /* Initialize the list of available bootloader locations */
+            /* BIOS offers explicit boot-sector policies; EFI installs only
+             * to its system partition and never writes BIOS boot sectors. */
             bIsBIOS = ((pSetupData->USetupData.ArchType == ARCH_PcAT) ||
                        (pSetupData->USetupData.ArchType == ARCH_NEC98x86));
-            for (uID = IDS_BOOTLOADER_NOINST; uID <= IDS_BOOTLOADER_VBRONLY; ++uID)
             {
-                if ( ( bIsBIOS && (uID == IDS_BOOTLOADER_SYSTEM)) ||
-                     (!bIsBIOS && (uID == IDS_BOOTLOADER_MBRVBR || uID == IDS_BOOTLOADER_VBRONLY)) )
+                static const struct { UINT StringId; LONG Location; } Choices[] =
                 {
-                    continue; // Skip this choice.
-                }
-
-                LoadStringW(pSetupData->hInstance, uID, szText, ARRAYSIZE(szText));
-                iItem = SendDlgItemMessageW(hDlg, IDC_INSTFREELDR, CB_ADDSTRING, 0, (LPARAM)szText);
-                if (iItem != CB_ERR && iItem != CB_ERRSPACE)
+                    { IDS_BOOTLOADER_SYSTEM, GUI_BOOT_SYSTEM },
+                    { IDS_BOOTLOADER_MBRVBR, GUI_BOOT_MBRVBR },
+                    { IDS_BOOTLOADER_VBRONLY, GUI_BOOT_VBRONLY }
+                };
+                for (i = 0; i < (bIsBIOS ? ARRAYSIZE(Choices) : 1); ++i)
                 {
-                    UINT uBldrLoc = uID - IDS_BOOTLOADER_NOINST
-                                        - (bIsBIOS && (uID >= IDS_BOOTLOADER_SYSTEM) ? 1 : 0);
-                    SendDlgItemMessageW(hDlg, IDC_INSTFREELDR, CB_SETITEMDATA, iItem, uBldrLoc);
-
-                    /* Find the index of the current and default locations */
-                    if (uBldrLoc == pSetupData->USetupData.BootLoaderLocation)
+                    if (!LoadStringW(pSetupData->hInstance, Choices[i].StringId, szText, ARRAYSIZE(szText)))
+                        continue;
+                    iItem = SendDlgItemMessageW(hDlg, IDC_INSTBOOTLOADER, CB_ADDSTRING, 0, (LPARAM)szText);
+                    if (iItem == CB_ERR || iItem == CB_ERRSPACE)
+                        continue;
+                    SendDlgItemMessageW(hDlg, IDC_INSTBOOTLOADER, CB_SETITEMDATA, iItem, Choices[i].Location);
+                    if (Choices[i].Location == pSetupData->USetupData.BootLoaderLocation)
                         iCurrent = iItem;
-                    if (uBldrLoc == (IDS_BOOTLOADER_SYSTEM - IDS_BOOTLOADER_NOINST))
+                    if (Choices[i].Location == GUI_BOOT_SYSTEM)
                         iDefault = iItem;
                 }
             }
             /* Select the current location or fall back to the default one */
             if (iCurrent == CB_ERR)
                 iCurrent = iDefault;
-            SendDlgItemMessageW(hDlg, IDC_INSTFREELDR, CB_SETCURSEL, iCurrent, 0);
+            SendDlgItemMessageW(hDlg, IDC_INSTBOOTLOADER, CB_SETCURSEL, iCurrent, 0);
 
             return TRUE;
         }
@@ -326,12 +331,11 @@ MoreOptDlgProc(
                                InstallDir);
 
                 /* Retrieve the bootloader location */
-                iItem = SendDlgItemMessageW(hDlg, IDC_INSTFREELDR, CB_GETCURSEL, 0, 0);
+                iItem = SendDlgItemMessageW(hDlg, IDC_INSTBOOTLOADER, CB_GETCURSEL, 0, 0);
                 if (iItem != CB_ERR)
-                    uBldrLoc = SendDlgItemMessageW(hDlg, IDC_INSTFREELDR, CB_GETITEMDATA, iItem, 0);
-                if (uBldrLoc == CB_ERR) // Default location: System partition / MBR & VBR
-                    uBldrLoc = (IDS_BOOTLOADER_SYSTEM - IDS_BOOTLOADER_NOINST);
-                uBldrLoc = min(max(uBldrLoc, 0), 3);
+                    uBldrLoc = SendDlgItemMessageW(hDlg, IDC_INSTBOOTLOADER, CB_GETITEMDATA, iItem, 0);
+                if (uBldrLoc != GUI_BOOT_MBRVBR && uBldrLoc != GUI_BOOT_VBRONLY)
+                    uBldrLoc = GUI_BOOT_SYSTEM;
                 pSetupData->USetupData.BootLoaderLocation = uBldrLoc;
 
                 __fallthrough;
@@ -406,7 +410,7 @@ FormatDlgProcWorker(
             /* Add the 'Do not format' entry if needed */
             if (!PartCreateCtx->ForceFormat)
             {
-                WCHAR szText[50];
+                WCHAR szText[128];
 
                 LoadStringW(SetupData.hInstance, IDS_VOLUME_NOFORMAT, szText, _countof(szText));
                 iItem = SendDlgItemMessageW(hDlg, IDC_FSTYPE, CB_INSERTSTRING, 0, (LPARAM)szText);
@@ -424,7 +428,11 @@ FormatDlgProcWorker(
                         DefaultFs = L"BTRFS";
                         break;
 
-                    /* If we don't understand input, default to FAT */
+                    case 2:
+                        DefaultFs = L"NTFS";
+                        break;
+
+                    /* FAT */
                     default:
                         DefaultFs = L"FAT";
                         break;
@@ -746,7 +754,7 @@ CreateTreeListColumns(
 {
     UINT i;
     TLCOLUMN tlC;
-    WCHAR szText[50];
+    WCHAR szText[128];
 
     /* Create the columns */
     tlC.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
@@ -1621,6 +1629,194 @@ DoDeletePartition(
 }
 
 
+/* Compare bytes directly: rounding up to MB can accept an undersized region. */
+static BOOLEAN
+InstallRegionLargeEnough(PSETUPDATA Data, PPARTENTRY Part)
+{
+    ULONGLONG Required = (ULONGLONG)Data->USetupData.RequiredPartitionDiskSpace * 1024 * 1024;
+    ULONG SectorSize;
+    if (!Part || !Part->DiskEntry)
+        return FALSE;
+    SectorSize = Part->DiskEntry->BytesPerSector;
+    return SectorSize && Part->SectorCount.QuadPart &&
+           Part->SectorCount.QuadPart >= Required / SectorSize +
+                                        (Required % SectorSize != 0);
+}
+
+/* Resolve the actual archive, rather than opening the source root as a
+ * directory (a bare native volume name opens the device itself).
+ * Unknown/virtual sources and ambiguous disk identities remain protected. */
+static ULONG
+ResolveSetupFileDisk(PSETUPDATA Data, HANDLE File)
+{
+    static const WCHAR CdRom[] = L"\\Device\\CdRom";
+    HANDLE RawDisk;
+    NTSTATUS Status;
+    IO_STATUS_BLOCK Io;
+    FILE_FS_DEVICE_INFORMATION FsDevice;
+    struct { OBJECT_NAME_INFORMATION Info; WCHAR Buffer[1024]; } Object;
+    ULONG Returned, DiskNumber, LiveNumber, Result = MAXULONG;
+    SIZE_T Index, Count, First;
+    BOOT_DEVICE_IDENTITY Identity, Live;
+    PLIST_ENTRY Link;
+    PDISKENTRY Match = NULL;
+    WCHAR Path[MAX_PATH];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+
+    Status = NtQueryObject(File, ObjectNameInformation, &Object, sizeof(Object), &Returned);
+    if (!NT_SUCCESS(Status) || !Object.Info.Name.Buffer ||
+        Object.Info.Name.Length % sizeof(WCHAR))
+        goto Done;
+    Count = Object.Info.Name.Length / sizeof(WCHAR);
+    First = ARRAYSIZE(CdRom) - 1;
+    if (Count > First && !_wcsnicmp(Object.Info.Name.Buffer, CdRom, First))
+    {
+        Index = First;
+        while (Index < Count && Object.Info.Name.Buffer[Index] >= L'0' &&
+               Object.Info.Name.Buffer[Index] <= L'9')
+            ++Index;
+        if (Index > First && (Index == Count || Object.Info.Name.Buffer[Index] == L'\\'))
+        {
+            Status = NtQueryVolumeInformationFile(File, &Io, &FsDevice,
+                                                   sizeof(FsDevice), FileFsDeviceInformation);
+            if (NT_SUCCESS(Status) && Io.Information >= sizeof(FsDevice) &&
+                (FsDevice.DeviceType == FILE_DEVICE_CD_ROM ||
+                 FsDevice.DeviceType == FILE_DEVICE_CD_ROM_FILE_SYSTEM))
+                Result = SETUP_SOURCE_OPTICAL_DISK;
+            goto Done;
+        }
+    }
+
+    Status = QueryBootDeviceIdentityEx(File, &Identity, &DiskNumber);
+    if (!NT_SUCCESS(Status) || Identity.WholeDisk)
+        goto Done;
+
+    /* The disk signature/GUID belongs to the resolved file's backing volume.
+     * Reject duplicate identities in the inventory, even on another disk. */
+    for (Link = Data->PartitionList->DiskListHead.Flink;
+         Link != &Data->PartitionList->DiskListHead; Link = Link->Flink)
+    {
+        PDISKENTRY Entry = CONTAINING_RECORD(Link, DISKENTRY, ListEntry);
+        if (Entry->DiskStyle != Identity.Style)
+            continue;
+        if ((Identity.Style == PARTITION_STYLE_MBR && Entry->LayoutBuffer &&
+             Entry->LayoutBuffer->Signature == Identity.Signature) ||
+            (Identity.Style == PARTITION_STYLE_GPT && Entry->GptDiskIdValid &&
+             RtlCompareMemory(&Entry->GptDiskId, &Identity.DiskId, sizeof(GUID)) == sizeof(GUID)))
+        {
+            if (Match)
+            {
+                Status = STATUS_OBJECT_NAME_COLLISION;
+                goto Done;
+            }
+            Match = Entry;
+        }
+    }
+    if (!Match || Match->DiskNumber != DiskNumber || DiskNumber >= SETUP_SOURCE_OPTICAL_DISK)
+    {
+        Status = STATUS_WRONG_VOLUME;
+        goto Done;
+    }
+    if (FAILED(StringCchPrintfW(Path, ARRAYSIZE(Path),
+                                L"\\Device\\Harddisk%lu\\Partition0", Match->DiskNumber)))
+        goto Done;
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&RawDisk, GENERIC_READ | SYNCHRONIZE, &Attributes, &Io,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    Status = QueryBootDeviceIdentityRaw(RawDisk, &Live, &LiveNumber);
+    NtClose(RawDisk);
+    if (NT_SUCCESS(Status) && LiveNumber == DiskNumber && Live.WholeDisk && Live.Style == Identity.Style &&
+        Live.SectorSize == Identity.SectorSize && Live.DiskLength == Identity.DiskLength &&
+        ((Identity.Style == PARTITION_STYLE_MBR && Live.Signature == Identity.Signature) ||
+         (Identity.Style == PARTITION_STYLE_GPT &&
+          RtlCompareMemory(&Live.DiskId, &Identity.DiskId, sizeof(GUID)) == sizeof(GUID))))
+        Result = Match->DiskNumber;
+
+Done:
+    if (Result == MAXULONG)
+        DPRINT1("Installation WIM source disk unresolved (0x%08lx)\n", Status);
+    return Result;
+}
+
+ULONG
+ResolveSetupSourceDisk(PSETUPDATA Data)
+{
+    PUNICODE_STRING Source = &Data->USetupData.SourceRootPath;
+    HANDLE File, Root;
+    NTSTATUS Status;
+    ULONG Result, Returned;
+    SIZE_T Count;
+    struct { OBJECT_NAME_INFORMATION Info; WCHAR Buffer[1024]; } Object;
+    WCHAR RootPath[1024];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+
+    if (!Data->PartitionList || !Source->Buffer || !Source->Length ||
+        Source->Length % sizeof(WCHAR))
+        return MAXULONG;
+    Status = OpenSetupWimSource(Source->Buffer, &File);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("Cannot open installation WIM for source protection: 0x%08lx\n", Status);
+        return MAXULONG;
+    }
+
+    Result = ResolveSetupFileDisk(Data, File);
+    if (Result == MAXULONG)
+        goto Done;
+
+    /* The loose-file source must also be protected. Normally the archive's
+     * resolved name is already below the configured native source root.
+     * If aliases or reparses changed it, resolve the root independently. */
+    Count = Source->Length / sizeof(WCHAR);
+    while (Count && Source->Buffer[Count - 1] == L'\\') --Count;
+    Status = NtQueryObject(File, ObjectNameInformation, &Object, sizeof(Object), &Returned);
+    if (NT_SUCCESS(Status) && Count && Object.Info.Name.Buffer &&
+        Object.Info.Name.Length / sizeof(WCHAR) > Count &&
+        !_wcsnicmp(Object.Info.Name.Buffer, Source->Buffer, Count) &&
+        Object.Info.Name.Buffer[Count] == L'\\')
+        goto Done;
+    if (!Count || Count >= ARRAYSIZE(RootPath) - 1)
+    {
+        Result = MAXULONG;
+        goto Done;
+    }
+    RtlCopyMemory(RootPath, Source->Buffer, Count * sizeof(WCHAR));
+    RootPath[Count++] = L'\\';
+    RootPath[Count] = UNICODE_NULL;
+    RtlInitUnicodeString(&Name, RootPath);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&Root, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &Attributes, &Io,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!NT_SUCCESS(Status))
+        Result = MAXULONG;
+    else
+    {
+        if (ResolveSetupFileDisk(Data, Root) != Result)
+            Result = MAXULONG;
+        NtClose(Root);
+    }
+Done:
+    NtClose(File);
+    return Result;
+}
+
+BOOLEAN
+IsProtectedSourceDisk(PSETUPDATA Data, PDISKENTRY Disk)
+{
+    ULONG Source;
+    if (!Disk)
+        return TRUE;
+    Source = ResolveSetupSourceDisk(Data);
+    return Source == MAXULONG || Source == Disk->DiskNumber;
+}
+
 static BOOLEAN
 SelectInstallPartition(
     _In_ PSETUPDATA pSetupData,
@@ -1636,6 +1832,8 @@ SelectInstallPartition(
     if (CurrentPartition)
     {
         PartItem = FindPartitionItem(hList, CurrentPartition, &hItem);
+        if (!PartItem)
+            return FALSE;
         if (hItem)
             TreeList_SelectItem(hList, hItem);
     }
@@ -1647,13 +1845,63 @@ SelectInstallPartition(
         return FALSE; // Fail
     PartEntry = PartItem->PartEntry;
     ASSERT(PartEntry);
+    if (!PartEntry || !PartEntry->DiskEntry ||
+        IsContainerPartition(PartEntry->PartitionType))
+        return FALSE;
+    if (pSetupData->bUnattend &&
+        (!ValidateLiveAnswerTarget(pSetupData, PartEntry) ||
+         (!pSetupData->USetupData.FormatPartition &&
+          PartEntry->Volume->FormatState != Formatted)))
+        return FALSE;
+    if (pSetupData->bUnattend && !pSetupData->USetupData.Answer.FormatPartition &&
+        pSetupData->USetupData.Answer.HasFileSystem)
+    {
+        PCWSTR Actual = PartEntry->Volume->Info.FileSystem;
+        ULONG Requested = pSetupData->USetupData.Answer.FileSystem;
+        BOOLEAN Matches = Requested == 2 ? !_wcsicmp(Actual, L"NTFS") :
+                           Requested == 1 ? !_wcsicmp(Actual, L"BTRFS") :
+                           (!_wcsicmp(Actual, L"FAT") || !_wcsicmp(Actual, L"FAT32"));
+        if (!Matches) return FALSE;
+    }
+    pSetupData->AuthorizedRawDisk = NULL;
+    if (IsProtectedSourceDisk(pSetupData, PartEntry->DiskEntry))
+    {
+        DisplayMessage(hwndDlg, MB_ICONERROR | MB_OK, NULL,
+                       L"The installation source disk is protected or its identity cannot be resolved.");
+        return FALSE;
+    }
+    if (!InstallRegionLargeEnough(pSetupData, PartEntry))
+    {
+        DisplayMessage(hwndDlg, MB_ICONERROR | MB_OK, NULL,
+                       L"The selected partition is too small. Setup requires at least %lu MB.",
+                       pSetupData->USetupData.RequiredPartitionDiskSpace);
+        return FALSE;
+    }
+
+    if (pSetupData->USetupData.ArchType == ARCH_Efi &&
+        PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_RAW)
+    {
+        if (pSetupData->bUnattend || CurrentPartition || pSetupData->RepairUpdateFlag ||
+            PartEntry->IsPartitioned || !PartEntry->DiskEntry->NewDisk ||
+            PartEntry->DiskEntry->Dirty || PartEntry->DiskEntry->BytesPerSector != 512)
+            return FALSE;
+        if (DisplayMessage(hwndDlg, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2,
+                           MAKEINTRESOURCEW(IDS_GPT_CONFIRM_TITLE),
+                           MAKEINTRESOURCEW(IDS_GPT_CONFIRM),
+                           PartEntry->DiskEntry->DiskNumber) != IDYES)
+            return FALSE;
+        pSetupData->AuthorizedRawDisk = PartEntry->DiskEntry;
+        InstallPartition = PartEntry;
+        return TRUE;
+    }
 
     /*
      * Check whether the user wants to install ReactOS on a disk that
      * is not recognized by the computer's firmware and if so, display
      * a warning since such disks may not be bootable.
      */
-    if (PartEntry->DiskEntry->MediaType == FixedMedia &&
+    if (pSetupData->USetupData.ArchType != ARCH_Efi &&
+        PartEntry->DiskEntry->MediaType == FixedMedia &&
         !PartEntry->DiskEntry->BiosFound)
     {
         INT nRet;
@@ -1704,14 +1952,8 @@ SelectInstallPartition(
     ASSERT(!IsContainerPartition(PartEntry->PartitionType));
     ASSERT(PartEntry->Volume);
 
-#if 0 // TODO: Implement!
-    if (!IsPartitionLargeEnough(PartEntry))
-    {
-        MUIDisplayError(ERROR_INSUFFICIENT_PARTITION_SIZE, Ir, POPUP_WAIT_ANY_KEY,
-                        USetupData.RequiredPartitionDiskSpace);
-        return FALSE; // Fail
-    }
-#endif
+    if (!InstallRegionLargeEnough(pSetupData, PartEntry) || !PartEntry->Volume)
+        return FALSE;
 
     /* Force formatting only if the partition doesn't have a volume (may or may not be formatted) */
     if (PartEntry->Volume &&
@@ -1744,6 +1986,15 @@ SelectInstallPartition(
         if (ret != IDOK)
             return FALSE;
 
+        /* Never substitute another filesystem for an explicit unattended request. */
+        if (pSetupData->bUnattend && pSetupData->USetupData.FormatPartition)
+        {
+            PCWSTR Expected = pSetupData->USetupData.FsType == 2 ? L"NTFS" :
+                              pSetupData->USetupData.FsType == 1 ? L"BTRFS" : L"FAT";
+            if (!PartItem->VolCreate ||
+                _wcsicmp(PartItem->VolCreate->FileSystemName, Expected) != 0)
+                return FALSE;
+        }
         /* The partition will be formatted */
     }
 
@@ -1844,6 +2095,12 @@ DriveDlgProc(
                     break;
                 }
                 PartEntry = PartItem->PartEntry;
+                if (!PartEntry || IsProtectedSourceDisk(pSetupData, PartEntry->DiskEntry))
+                {
+                    DisplayMessage(hwndDlg, MB_ICONERROR | MB_OK, NULL,
+                                   L"The installation source disk is protected or its identity cannot be resolved.");
+                    break;
+                }
                 if (PartEntry->IsPartitioned)
                 {
                     /* Don't create a partition when one already exists */
@@ -1916,6 +2173,12 @@ DriveDlgProc(
                     break;
                 }
                 PartEntry = PartItem->PartEntry;
+                if (!PartEntry || IsProtectedSourceDisk(pSetupData, PartEntry->DiskEntry))
+                {
+                    DisplayMessage(hwndDlg, MB_ICONERROR | MB_OK, NULL,
+                                   L"The installation source disk is protected or its identity cannot be resolved.");
+                    break;
+                }
                 if (!PartEntry->Volume)
                 {
                     /* Don't format an unformattable partition */
@@ -1951,6 +2214,12 @@ DriveDlgProc(
                     break;
                 }
                 PartEntry = PartItem->PartEntry;
+                if (!PartEntry || IsProtectedSourceDisk(pSetupData, PartEntry->DiskEntry))
+                {
+                    DisplayMessage(hwndDlg, MB_ICONERROR | MB_OK, NULL,
+                                   L"The installation source disk is protected or its identity cannot be resolved.");
+                    break;
+                }
                 if (!PartEntry->IsPartitioned)
                 {
                     /* Don't delete an unpartitioned disk region */
@@ -2174,67 +2443,20 @@ DisableWizNext:
                     /* In unattended mode, switch directly to the next page.
                      * TODO: *UNLESS* there are inconsistencies in the data,
                      * in which case we should stay on the page! */
-                    if (pSetupData->bUnattend) do
+                    if (pSetupData->bUnattend)
                     {
-                        PPARTENTRY CurrentPartition;
-
-                        /* If DestinationDiskNumber or DestinationPartitionNumber are invalid
-                         * (see below), don't select the partition and show the list instead */
-                        if (pSetupData->USetupData.DestinationDiskNumber == -1 ||
-                            pSetupData->USetupData.DestinationPartitionNumber == -1)
-                        {
-                            break;
-                        }
-
-                        /* Determine the selected installation disk & partition */
-                        CurrentPartition = SelectPartition(pSetupData->PartitionList,
-                                                           pSetupData->USetupData.DestinationDiskNumber,
-                                                           pSetupData->USetupData.DestinationPartitionNumber);
-
-                        /* Now reset DestinationDiskNumber and DestinationPartitionNumber
-                         * to *invalid* values, so that if the corresponding partition is
-                         * determined to be invalid by the code below or in CreateInstallPartition,
-                         * we don't reselect it when SelectPartitionPage() is called again */
-                        pSetupData->USetupData.DestinationDiskNumber = -1;
-                        pSetupData->USetupData.DestinationPartitionNumber = -1;
-
-                        // FIXME: Here and in the AutoPartition case below, the CurrentPartition
-                        // may actually be unsuitable (MBR-extended, non-simple volume...).
-                        // More checks need to be made here!
-                        //
-                        // NOTE: We don't check for CurrentPartition->Volume in case
-                        // the partition doesn't contain a recognized volume/none exists.
-                        // We also don't check whether IsPartitioned is TRUE, because if
-                        // the partition is still empty space, we'll try to partition it.
-                        if (CurrentPartition && !IsContainerPartition(CurrentPartition->PartitionType))
-                            goto CreateInstallPartition;
-
-                        if (pSetupData->USetupData.AutoPartition)
-                        {
-                            /* Use whatever selected partition (or the first one) in the list */
-                            PPARTITEM PartItem;
-                            hList = GetDlgItem(hwndDlg, IDC_PARTITION);
-                            PartItem = GetSelectedPartition(hList, NULL);
-                            if (!PartItem)
-                                PartItem = FindPartitionItem(hList, NULL, NULL);
-                            if (PartItem)
-                                CurrentPartition = PartItem->PartEntry;
-
-                            // TODO: Do more checks, and loop until we find a valid partition.
-                            goto CreateInstallPartition;
-                        }
-                        break;
-
-CreateInstallPartition:
-                        /* Select the install partition and if success,
-                         * proceed with the installation */
-                        if (SelectInstallPartition(pSetupData, hwndDlg, CurrentPartition))
+                        PPARTENTRY Target = ResolveAnswerTarget(pSetupData->PartitionList,
+                                                              &pSetupData->USetupData.Answer);
+                        if (Target && ValidateLiveAnswerTarget(pSetupData, Target) &&
+                            SelectInstallPartition(pSetupData, hwndDlg, Target))
                         {
                             SetWindowLongPtrW(hwndDlg, DWLP_MSGRESULT, -1);
                             return TRUE;
                         }
-                        /* Halt the installation and display the page */
-                    } while (0);
+                        DisplayMessage(hwndDlg, MB_ICONERROR | MB_OK, NULL,
+                                       L"The unattended target could not be validated. Setup will stop.");
+                        PostMessageW(GetParent(hwndDlg), PSM_PRESSBUTTON, PSBTN_CANCEL, 0);
+                    }
                     break;
                 }
 

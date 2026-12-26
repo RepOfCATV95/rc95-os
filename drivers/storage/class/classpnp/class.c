@@ -3896,6 +3896,9 @@ ClassIoComplete(
 
     if (SRB_STATUS(srb->SrbStatus) != SRB_STATUS_SUCCESS) {
         LONGLONG retryInterval;
+        ULONG retriesRemaining = (ULONG)(ULONG_PTR)irpStack->Parameters.Others.Argument4;
+
+        retriesRemaining = min(retriesRemaining, MAXIMUM_RETRIES);
 
         TracePrint((TRACE_LEVEL_INFORMATION, TRACE_FLAG_GENERAL,  "ClassIoComplete: IRP %p, SRB %p\n", Irp, srb));
 
@@ -3914,8 +3917,7 @@ ClassIoComplete(
             ((irpStack->MajorFunction == IRP_MJ_DEVICE_CONTROL) ?
              irpStack->Parameters.DeviceIoControl.IoControlCode :
              0),
-            MAXIMUM_RETRIES -
-                ((ULONG)(ULONG_PTR)irpStack->Parameters.Others.Argument4),
+            MAXIMUM_RETRIES - retriesRemaining,
             &status,
             &retryInterval);
 
@@ -3944,12 +3946,10 @@ ClassIoComplete(
             retry = TRUE;
         }
 
-#ifndef __REACTOS__
-#pragma warning(suppress:4213) // okay to cast Arg4 as a ulong for this use case
-        if (retry && ((ULONG)(ULONG_PTR)irpStack->Parameters.Others.Argument4)--) {
-#else
-        if (retry && (*(ULONG *)&irpStack->Parameters.Others.Argument4)--) {
-#endif
+        if (retry && retriesRemaining != 0) {
+            // Argument4 is pointer-sized. Do not decrement only its low
+            // DWORD or wrap the exhausted retry count to MAXULONG.
+            irpStack->Parameters.Others.Argument4 = ULongToPtr(retriesRemaining - 1);
 
 
             //
@@ -9898,7 +9898,8 @@ ClassGetDescriptor(
         return ioStatus.Status;
     }
 
-    if (descriptor->Size == 0) {
+    if (ioStatus.Information < sizeof(STORAGE_DESCRIPTOR_HEADER) ||
+        descriptor->Size < sizeof(STORAGE_DESCRIPTOR_HEADER)) {
 
         //
         // This DebugPrint is to help third-party driver writers
@@ -9916,8 +9917,29 @@ ClassGetDescriptor(
     //
 
     length = descriptor->Size;
-    NT_ASSERT(length >= sizeof(STORAGE_PROPERTY_QUERY));
     length = max(length, sizeof(STORAGE_PROPERTY_QUERY));
+
+    // Legacy storage ports return older, shorter descriptors. Keep any
+    // extension fields that the class driver uses zero-filled.
+    switch (*PropertyId) {
+        case StorageAdapterProperty:
+            length = max(length, sizeof(STORAGE_ADAPTER_DESCRIPTOR));
+            break;
+        case StorageDeviceProperty:
+            length = max(length, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+            break;
+        case StorageMiniportProperty:
+            length = max(length, sizeof(STORAGE_MINIPORT_DESCRIPTOR));
+            break;
+        case StorageDevicePowerProperty:
+            length = max(length, sizeof(DEVICE_POWER_DESCRIPTOR));
+            break;
+        case StorageDeviceIoCapabilityProperty:
+            length = max(length, sizeof(STORAGE_DEVICE_IO_CAPABILITY_DESCRIPTOR));
+            break;
+        default:
+            break;
+    }
 
     descriptor = ExAllocatePoolWithTag(NonPagedPoolNx, length, '4BcS');
 
@@ -9963,6 +9985,55 @@ ClassGetDescriptor(
                        "query properties #1\n", ioStatus.Status));
         FREE_POOL(descriptor);
         return ioStatus.Status;
+    }
+
+    if (ioStatus.Information < sizeof(STORAGE_DESCRIPTOR_HEADER) ||
+        ioStatus.Information > length ||
+        descriptor->Size < sizeof(STORAGE_DESCRIPTOR_HEADER) ||
+        descriptor->Size > ioStatus.Information) {
+        FREE_POOL(descriptor);
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    if (*PropertyId == StorageDeviceProperty) {
+        PSTORAGE_DEVICE_DESCRIPTOR device = (PSTORAGE_DEVICE_DESCRIPTOR)descriptor;
+        ULONG offsets[4];
+        ULONG i, j;
+
+        if (descriptor->Size < FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties) ||
+            device->RawPropertiesLength >
+                descriptor->Size - FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties)) {
+            FREE_POOL(descriptor);
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+
+        offsets[0] = device->VendorIdOffset;
+        offsets[1] = device->ProductIdOffset;
+        offsets[2] = device->ProductRevisionOffset;
+        offsets[3] = device->SerialNumberOffset;
+        for (i = 0; i < RTL_NUMBER_OF(offsets); i++) {
+            if (offsets[i] == 0 || offsets[i] == MAXULONG)
+                continue;
+            if (offsets[i] < FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties) ||
+                offsets[i] >= descriptor->Size) {
+                FREE_POOL(descriptor);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            for (j = offsets[i]; j < descriptor->Size; j++) {
+                if (((PUCHAR)descriptor)[j] == 0)
+                    break;
+            }
+            if (j == descriptor->Size) {
+                FREE_POOL(descriptor);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+        }
+    } else if (*PropertyId == StorageAdapterProperty &&
+               descriptor->Size < RTL_SIZEOF_THROUGH_FIELD(STORAGE_ADAPTER_DESCRIPTOR, BusMinorVersion)) {
+        // SrbType and later fields are optional on old ports; the
+        // original adapter capability fields are required.
+        FREE_POOL(descriptor);
+        return STATUS_INFO_LENGTH_MISMATCH;
     }
 
     //
@@ -11366,6 +11437,8 @@ ClassSendDeviceIoControlSynchronous(
                     return;
                 }
 
+                RtlZeroMemory(irp->AssociatedIrp.SystemBuffer,
+                              max(InputBufferLength, OutputBufferLength));
                 if (InputBufferLength != 0)
                 {
                     RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, Buffer, InputBufferLength);
@@ -11472,14 +11545,9 @@ ClassSendDeviceIoControlSynchronous(
             // call into this routine anyways...
             //
 
-            if (OutputBufferLength != 0) {
-#ifdef _MSC_VER
-                #pragma warning(suppress: 6386) // Buffer's size is max(InputBufferLength, OutputBufferLength)
-#endif
-                RtlCopyMemory(Buffer, // irp->UserBuffer
-                              irp->AssociatedIrp.SystemBuffer,
-                              OutputBufferLength
-                              );
+            if (OutputBufferLength != 0 && IoStatus->Information != 0) {
+                SIZE_T bytesReturned = min((ULONG_PTR)OutputBufferLength, IoStatus->Information);
+                RtlCopyMemory(Buffer, irp->AssociatedIrp.SystemBuffer, bytesReturned);
             }
 
             //

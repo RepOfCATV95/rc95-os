@@ -610,6 +610,14 @@ HalpMapIoApic(
     Unit = &HalpIoApics[HalpIoApicCount];
     Unit->Base = (ULONG_PTR)IOAPIC_BASE + HalpIoApicCount * PAGE_SIZE;
     Pte = HalAddressToPte(Unit->Base);
+#ifdef _M_AMD64
+    /* Use the same supervisor, uncached and non-executable mapping as the
+       boot local APIC, replacing all bits before the first MMIO access. */
+    *(volatile ULONG64 *)Pte =
+        ((ULONG64)PhysicalBase & 0x000ffffffffff000ULL) | 0x1bULL |
+        ((__readmsr(0xc0000080) & (1ULL << 11)) ? (1ULL << 63) : 0);
+    __invlpg((PVOID)Unit->Base);
+#else
     Pte->PageFrameNumber = PhysicalBase / PAGE_SIZE;
     Pte->Valid = 1;
     Pte->Write = 1;
@@ -617,6 +625,7 @@ HalpMapIoApic(
     Pte->CacheDisable = 1;
     Pte->Global = 1;
     _ReadWriteBarrier();
+#endif
     Unit->Base += BYTE_OFFSET(PhysicalBase);
 
     /* Nothing decodes the address when all bits read back set */
@@ -1354,4 +1363,5 @@ KeRaiseIrqlToSynchLevel(VOID)
 }
 
 #endif /* !_M_AMD64 */
+
 

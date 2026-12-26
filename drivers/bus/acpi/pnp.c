@@ -77,7 +77,8 @@ Bus_FDO_PnP (
     )
 {
     NTSTATUS            status;
-    ULONG               length, prevcount, numPdosPresent;
+    SIZE_T              length;
+    ULONG               prevcount, numPdosPresent;
     PLIST_ENTRY         entry;
     PPDO_DEVICE_DATA    pdoData;
     PDEVICE_RELATIONS   relations, oldRelations;
@@ -185,8 +186,17 @@ Bus_FDO_PnP (
         // PDOs to it.
         //
 
-        length = sizeof(DEVICE_RELATIONS) +
-                (((numPdosPresent + prevcount) - 1) * sizeof (PDEVICE_OBJECT));
+        if (numPdosPresent > MAXULONG - prevcount ||
+            (SIZE_T)(numPdosPresent + prevcount) >
+            (MAXULONG_PTR - FIELD_OFFSET(DEVICE_RELATIONS, Objects)) / sizeof(PDEVICE_OBJECT))
+        {
+            ExReleaseFastMutex(&DeviceData->Mutex);
+            Irp->IoStatus.Status = STATUS_INTEGER_OVERFLOW;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_INTEGER_OVERFLOW;
+        }
+        length = FIELD_OFFSET(DEVICE_RELATIONS, Objects) +
+                 (SIZE_T)(numPdosPresent + prevcount) * sizeof(PDEVICE_OBJECT);
 
         relations = ExAllocatePoolWithTag(PagedPool, length, 'IpcA');
 
@@ -260,7 +270,7 @@ Bus_FDO_PnP (
 
     IoSkipCurrentIrpStackLocation (Irp);
     status = IoCallDriver (DeviceData->NextLowerDriver, Irp);
-    return STATUS_SUCCESS;
+    return status;
 }
 
 NTSTATUS
@@ -274,11 +284,19 @@ Bus_StartFdo (
 
     PAGED_CODE ();
 
-    FdoData->Common.DevicePowerState = PowerDeviceD0;
-    powerState.DeviceState = PowerDeviceD0;
-    PoSetPowerState ( FdoData->Common.Self, DevicePowerState, powerState );
+    /* The lower HAL PDO must accept its start before we consume the
+     * translated SCI or enable firmware events. */
+    status = Bus_SendIrpSynchronously(FdoData->NextLowerDriver, Irp);
+    if (!NT_SUCCESS(status))
+        return status;
 
-    SET_NEW_PNP_STATE(FdoData->Common, Started);
+    if (FdoData->Common.DevicePnPState == Started)
+        return STATUS_SUCCESS;
+
+    status = AcpiOsSetInterruptResources(
+        IoGetCurrentIrpStackLocation(Irp)->Parameters.StartDevice.AllocatedResourcesTranslated);
+    if (!NT_SUCCESS(status))
+        return status;
 
     AcpiStatus = AcpiInitializeSubsystem();
     if(ACPI_FAILURE(AcpiStatus)){
@@ -293,6 +311,7 @@ Bus_StartFdo (
         DPRINT1("Unable to AcpiInitializeTables: %s (0x%08X)\n",
                 AcpiFormatException(AcpiStatus),
                 AcpiStatus);
+        AcpiTerminate();
         return STATUS_UNSUCCESSFUL;
     }
 
@@ -321,7 +340,14 @@ Bus_StartFdo (
         AcpiTerminate();
         return STATUS_UNSUCCESSFUL;
     }
-	status = ACPIEnumerateDevices(FdoData);
+    status = ACPIEnumerateDevices(FdoData);
+    if (NT_SUCCESS(status))
+    {
+        FdoData->Common.DevicePowerState = PowerDeviceD0;
+        powerState.DeviceState = PowerDeviceD0;
+        PoSetPowerState(FdoData->Common.Self, DevicePowerState, powerState);
+        SET_NEW_PNP_STATE(FdoData->Common, Started);
+    }
 
     return status;
 }
@@ -428,7 +454,7 @@ Bus_InitializePdo (
     )
 {
     PPDO_DEVICE_DATA pdoData;
-    int acpistate;
+    int acpistate = ACPI_STATE_D0;
     DEVICE_POWER_STATE ntState;
     ACPI_HANDLE handle = 0;
     ACPI_STATUS status = 0;
@@ -439,9 +465,7 @@ Bus_InitializePdo (
 
     DPRINT("pdo 0x%p, extension 0x%p\n", Pdo, pdoData);
 
-    if (pdoData->AcpiHandle)
-        acpi_bus_get_power(pdoData->AcpiHandle, &acpistate);
-    else
+    if (pdoData->AcpiHandle && acpi_bus_get_power(pdoData->AcpiHandle, &acpistate))
         acpistate = ACPI_STATE_D0;
 
     switch(acpistate)

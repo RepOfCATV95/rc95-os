@@ -226,7 +226,9 @@ static int add_named_stream(CAP_CONTEXT *c,CAP_NODE *n,const char *name,
 static wchar_t *capture_wide_path(const char *path)
 {
     int n=MultiByteToWideChar(CP_ACP,0,path,-1,NULL,0);wchar_t *w;
-    if(!n)return NULL;w=(wchar_t*)malloc((size_t)n*sizeof(wchar_t));if(!w)return NULL;
+    if(!n)return NULL;
+    w=(wchar_t*)malloc((size_t)n*sizeof(wchar_t));
+    if(!w)return NULL;
     if(!MultiByteToWideChar(CP_ACP,0,path,-1,w,n)){free(w);return NULL;}return w;
 }
 static int capture_ads(CAP_CONTEXT *c,CAP_NODE *n)
@@ -392,7 +394,10 @@ static int append_dentry(CAP_BUFFER *m,CAP_NODE *n)
     put64(fixed+40,n->ctime);put64(fixed+48,n->atime);put64(fixed+56,n->mtime);
     if(n->has_data)memcpy(fixed+64,n->sha1,20);
     put64(fixed+88,n->hardlink_group);
-    if(n->stream_count>UINT16_MAX)goto done;put16(fixed+96,(uint16_t)n->stream_count);put16(fixed+98,0);put16(fixed+100,(uint16_t)name.n);
+    if(n->stream_count>UINT16_MAX)goto done;
+    put16(fixed+96,(uint16_t)n->stream_count);
+    put16(fixed+98,0);
+    put16(fixed+100,(uint16_t)name.n);
     total=DENTRY_FIXED+name.n+2;pad=(8-(total&7))&7;put64(fixed,(uint64_t)(total+pad));
     if(!buf_append(m,fixed,sizeof(fixed))||!buf_append(m,name.p,name.n)||!buf_zero(m,2+pad))goto done;
     {
@@ -458,7 +463,7 @@ static int build_xml(CAP_BUFFER *xml,const char *name,const char *description,
 {
     char number[64];
 #define APP(s) do{if(!buf_append(xml,(s),sizeof(s)-1))return 0;}while(0)
-    APP("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    APP("<?xml version=\"1.0\" encoding=\"UTF-16\"?>");
     APP("<WIM><IMAGE INDEX=\"1\"><NAME>");
     if(!xml_text(xml,name))return 0;
     APP("</NAME><DESCRIPTION>");
@@ -473,6 +478,9 @@ static int build_xml(CAP_BUFFER *xml,const char *name,const char *description,
     snprintf(number,sizeof(number),"%llu",(unsigned long long)c->total_bytes);
     if(!buf_append(xml,number,strlen(number)))return 0;
     APP("</TOTALBYTES></IMAGE></WIM>");
+    { CAP_BUFFER wide={0}; const uint8_t bom[2]={0xff,0xfe};
+      if(!buf_zero(xml,1)||!buf_append(&wide,bom,2)||!append_utf16(&wide,(const char*)xml->p)) { free(wide.p); return 0; }
+      free(xml->p); *xml=wide; }
 #undef APP
     return 1;
 }
@@ -485,7 +493,7 @@ WIM_CAPTURE_STATUS WimCaptureDirectory(const char *source,const char *output,
     uint64_t limit=CAPTURE_DEFAULT_LIMIT;size_t i,blobCount;int result=WIM_CAPTURE_FAILED;
     if(!source||!source[0]||!output||!output[0])return WIM_CAPTURE_INVALID_ARGUMENT;
     if(options) {
-        if(options->StructureSize<sizeof(*options))return WIM_CAPTURE_INVALID_ARGUMENT;
+        if(options->StructureSize<sizeof(*options)||options->BootIndex>1)return WIM_CAPTURE_INVALID_ARGUMENT;
         if(options->ImageName&&options->ImageName[0])imageName=options->ImageName;
         if(options->Description)description=options->Description;
         if(options->MaximumTotalBytes)limit=options->MaximumTotalBytes;
@@ -520,6 +528,7 @@ WIM_CAPTURE_STATUS WimCaptureDirectory(const char *source,const char *output,
     blobs[0].Data=metadata.p;blobs[0].Size=metadata.n;blobs[0].ReferenceCount=1;blobs[0].Flags=WIM_RESOURCE_FLAG_METADATA;
     for(i=0;i<c.resource_count;i++){blobs[i+1].Data=c.resources[i].data;blobs[i+1].Size=c.resources[i].size;blobs[i+1].ReferenceCount=c.resources[i].refs;blobs[i+1].Flags=0;}
     memset(&writer,0,sizeof(writer));writer.StructureSize=sizeof(writer);writer.ImageCount=1;
+    writer.BootIndex=options?options->BootIndex:0;
     writer.Flags=WIM_HEADER_FLAG_COMPRESS_XPRESS;writer.ChunkSize=32768;
     writer.Blobs=blobs;writer.BlobCount=blobCount;writer.XmlData=xml.p;writer.XmlSize=xml.n;
     if(WimIoOpenFile(&io,output,WIM_IO_FILE_CREATE)!=WIM_IO_OK)goto done;

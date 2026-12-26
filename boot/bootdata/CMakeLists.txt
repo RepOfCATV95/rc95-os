@@ -1,20 +1,17 @@
 
 add_subdirectory(packages)
 
-# Setup settings file
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/txtsetup.sif DESTINATION reactos NO_CAB FOR bootcd regtest)
-
 add_custom_target(converted_caroots_inf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf)
 utf16le_convert(${CMAKE_CURRENT_SOURCE_DIR}/caroots.inf ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf)
-add_cd_file(TARGET converted_caroots_inf FILE ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf DESTINATION reactos NO_CAB FOR bootcd regtest)
+add_cd_file(TARGET converted_caroots_inf FILE ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf DESTINATION sources NO_CAB FOR bootcd regtest)
 
 # Common hives
 add_registry_inf(
     hivecls.inf
     hivedef.inf
     hivesft.inf
-    hivesys.inf
-    hivebcd.inf)
+    hivesys.inf)
+# BCD entries are registered by bootloader/bootdata.
 
 # Regtest
 add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/bootcdregtest/regtest.cmd DESTINATION reactos/bin FOR all)
@@ -48,14 +45,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/welcome_config/)
     add_custom_target(converted_welcome_i18n_files DEPENDS ${_converted_welcome_i18n_files})
 endif()
 
-# freeldr.ini
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/bootcd.ini DESTINATION root NO_CAB NAME_ON_CD freeldr.ini FOR bootcd)
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/bootcd_regtest.ini DESTINATION root NO_CAB NAME_ON_CD freeldr.ini FOR regtest)
-
-# Unattend
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/bootcd/unattend.inf DESTINATION reactos NO_CAB FOR bootcd)
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/bootcdregtest/unattend.inf DESTINATION reactos NO_CAB FOR regtest)
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/livecd/unattend.inf DESTINATION reactos NO_CAB FOR livecd)
+# Internal Setup hardware/registry metadata (answers use sources/unattend.xml).
+add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/setupdata.inf DESTINATION sources NO_CAB FOR bootcd regtest)
 
 # LiveImage shortcuts
 add_custom_target(livecd_links)
@@ -113,9 +104,10 @@ set(dir_quicklaunch             "Users/Default/AppData/Roaming/Microsoft/Interne
 
 cmdenvvar(envvar_systemdrive "SystemDrive" TRUE)
 cmdenvvar(envvar_archdir     "PROCESSOR_ARCHITECTURE:x86=I386" TRUE)
+add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/rc95setup.cmd DESTINATION reactos/system32 NO_CAB FOR livecd)
 add_livecd_shortcut("Install CATV 95"
     "shell:system\\cmd.exe"
-    CMDLINE_ARGS "/D /E:ON /C \"start ${envvar_systemdrive}\\${envvar_archdir}\\rc95sup.exe\""
+    CMDLINE_ARGS "/D /E:ON /C \"%SystemRoot%\\system32\\rc95setup.cmd\""
     ICON "${envvar_systemroot}\\system32\\msiexec.exe"
     MINIMIZE
     DESTINATION "${dir_allusers_desktop}")

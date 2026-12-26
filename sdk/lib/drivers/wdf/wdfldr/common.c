@@ -23,53 +23,65 @@ FxLdrReleaseLoadedModuleLock(VOID)
     KeLeaveCriticalRegion();
 }
 
+BOOLEAN
+FxLdrValidPath(
+    _In_opt_ PCUNICODE_STRING Path)
+{
+    return Path && Path->Buffer &&
+           Path->Length >= sizeof(WCHAR) &&
+           !(Path->Length % sizeof(WCHAR)) &&
+           Path->Length <= Path->MaximumLength;
+}
+
 VOID
 GetNameFromPath(
     _In_ PCUNICODE_STRING Path,
     _Out_ PUNICODE_STRING Name)
 {
-    PWCHAR pNextSym;
-    PWCHAR pCurrSym;
+    USHORT start, count;
 
-    if (Path->Length < sizeof(WCHAR))
-    {
-        Name->Length = 0;
-        Name->Buffer = NULL;
-        return;
-    }
+    if (!Name) return;
+    RtlZeroMemory(Name, sizeof(*Name));
+    if (!FxLdrValidPath(Path)) return;
 
-    Name->Buffer = Path->Buffer + (Path->Length / 2) - 1;
-    Name->Length = sizeof(WCHAR);
+    count = Path->Length / sizeof(WCHAR);
+    start = count;
+    while (start && Path->Buffer[start - 1] != L'\\')
+        --start;
 
-    for (pNextSym = Name->Buffer; ; Name->Buffer = pNextSym)
-    {
-        if (pNextSym < Path->Buffer)
-        {
-            Name->Length -= sizeof(WCHAR);
-            ++Name->Buffer;
-            goto end;
-        }
-        pCurrSym = Name->Buffer;
+    if (start == count) return;
+    Name->Buffer = Path->Buffer + start;
+    Name->Length = Name->MaximumLength = (count - start) * sizeof(WCHAR);
+}
 
-        if (*pCurrSym == '\\')
-        {
-            break;
-        }
-        pNextSym = pCurrSym - 1;
-        Name->Length += sizeof(WCHAR);
-    }
+/* Registry string lengths include a trailing NUL when one is present.
+ * Never inspect beyond DataLength or truncate an odd byte count. */
+NTSTATUS
+FxLdrRegistryString(
+    _In_ PKEY_VALUE_PARTIAL_INFORMATION Value,
+    _Out_ PUNICODE_STRING String)
+{
+    USHORT count, i;
 
-    ++Name->Buffer;
-    Name->Length -= sizeof(WCHAR);
+    RtlZeroMemory(String, sizeof(*String));
+    if (!Value) return STATUS_INVALID_PARAMETER;
+    if (Value->Type != REG_SZ && Value->Type != REG_EXPAND_SZ)
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    if (!Value->DataLength || Value->DataLength > MAXUSHORT ||
+        Value->DataLength % sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
 
-    if (Name->Length == sizeof(WCHAR))
-    {
-        Name->Buffer = NULL;
-        Name->Length = 0;
-    }
+    count = (USHORT)(Value->DataLength / sizeof(WCHAR));
+    if (((PWCHAR)Value->Data)[count - 1] == UNICODE_NULL)
+        --count;
+    if (!count) return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < count; ++i)
+        if (((PWCHAR)Value->Data)[i] == UNICODE_NULL)
+            return STATUS_INVALID_PARAMETER;
 
-end:
-    Name->MaximumLength = Name->Length;
+    String->Buffer = (PWCHAR)Value->Data;
+    String->Length = String->MaximumLength = count * sizeof(WCHAR);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -81,9 +93,14 @@ GetImageName(
     OBJECT_ATTRIBUTES objectAttributes;
     UNICODE_STRING name;
     UNICODE_STRING path;
+    BOOLEAN defaultImage = FALSE;
     PKEY_VALUE_PARTIAL_INFORMATION pKeyValPartial = NULL;
     HANDLE keyHandle = NULL;
     UNICODE_STRING valueName = RTL_CONSTANT_STRING(L"ImagePath");
+
+    if (!ImageName) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(ImageName, sizeof(*ImageName));
+    if (!FxLdrValidPath(ServicePath)) return STATUS_INVALID_PARAMETER;
 
     InitializeObjectAttributes(&objectAttributes,
                                (PUNICODE_STRING)ServicePath,
@@ -100,37 +117,19 @@ GetImageName(
     }
 
     status = FxLdrQueryData(keyHandle, &valueName, WDFLDR_TAG, &pKeyValPartial);
-    if (!NT_SUCCESS(status))
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
     {
-        __DBGPRINT(("ERROR: GetImageName failed with status 0x%x\n", status));
-        return status;
+        /* The I/O manager defaults an absent ImagePath to service.sys. */
+        defaultImage = TRUE;
+        GetNameFromPath(ServicePath, &name);
     }
-
-    if (pKeyValPartial->Type != REG_SZ &&
-        pKeyValPartial->Type != REG_EXPAND_SZ)
+    else
     {
-        status = STATUS_OBJECT_TYPE_MISMATCH;
-        __DBGPRINT(("ERROR: GetImageName failed with status 0x%x\n", status));
+        if (!NT_SUCCESS(status)) goto clean;
+        status = FxLdrRegistryString(pKeyValPartial, &path);
+        if (!NT_SUCCESS(status)) goto clean;
+        GetNameFromPath(&path, &name);
     }
-
-    if (pKeyValPartial->DataLength == 0 ||
-        pKeyValPartial->DataLength > 0xFFFF)
-    {
-        status = STATUS_INVALID_PARAMETER;
-        __DBGPRINT(("ERROR: GetImageName failed with status 0x%x\n", status));
-    }
-
-    path.Buffer = (PWCH)pKeyValPartial->Data;
-    path.Length = (USHORT)pKeyValPartial->DataLength;
-    path.MaximumLength = (USHORT)pKeyValPartial->DataLength;
-
-    if (pKeyValPartial->DataLength >= sizeof(WCHAR) &&
-        !*(((WCHAR*)&pKeyValPartial->Data) + pKeyValPartial->DataLength / sizeof(WCHAR)))
-    {
-        path.Length = (USHORT)pKeyValPartial->DataLength - sizeof(WCHAR);
-    }
-
-    GetNameFromPath(&path, &name);
 
     if (name.Length == 0)
     {
@@ -139,7 +138,8 @@ GetImageName(
         goto clean;
     }
 
-    status = RtlUShortAdd(name.Length, 2, &ImageName->Length);
+    status = RtlUShortAdd(name.Length, defaultImage ? sizeof(L".sys") : sizeof(WCHAR),
+                          &ImageName->Length);
 
     if (!NT_SUCCESS(status))
     {
@@ -156,6 +156,13 @@ GetImageName(
         ImageName->MaximumLength = ImageName->Length;
         ImageName->Length = 0;
         RtlCopyUnicodeString(ImageName, &name);
+        if (defaultImage)
+            status = RtlAppendUnicodeToString(ImageName, L".sys");
+        if (!NT_SUCCESS(status))
+        {
+            ExFreePoolWithTag(ImageName->Buffer, WDFLDR_TAG);
+            goto clean;
+        }
 
         __DBGPRINT(("Version Image Name \"%wZ\"\n", ImageName));
     }
@@ -166,6 +173,7 @@ GetImageName(
     }
 
 clean:
+    if (!NT_SUCCESS(status)) RtlZeroMemory(ImageName, sizeof(*ImageName));
     if (keyHandle)
     {
         ZwClose(keyHandle);
@@ -187,6 +195,11 @@ GetImageInfo(
     ANSI_STRING ansiImageName;
     NTSTATUS status;
 
+    if (!ImageBase || !ImageSize) return STATUS_INVALID_PARAMETER;
+    *ImageBase = NULL;
+    *ImageSize = 0;
+    if (!FxLdrValidPath(ImageName)) return STATUS_INVALID_PARAMETER;
+
     status = RtlUnicodeStringToAnsiString(&ansiImageName, ImageName, TRUE);
 
     if (!NT_SUCCESS(status))
@@ -196,7 +209,7 @@ GetImageInfo(
     }
 
     PAUX_MODULE_EXTENDED_INFO modulesBuffer;
-    ULONG modulesSize;
+    ULONG modulesSize = 0;
     for (;;)
     {
         status = AuxKlibQueryModuleInformation(&modulesSize,
@@ -204,6 +217,12 @@ GetImageInfo(
                                                NULL);
         if (!NT_SUCCESS(status))
         {
+            goto clean;
+        }
+
+        if (modulesSize < sizeof(AUX_MODULE_EXTENDED_INFO))
+        {
+            status = STATUS_NOT_FOUND;
             goto clean;
         }
 
@@ -232,15 +251,19 @@ GetImageInfo(
 
     if (NT_SUCCESS(status))
     {
+        status = STATUS_NOT_FOUND;
         for (SIZE_T i = 0; i < modulesSize / sizeof(AUX_MODULE_EXTENDED_INFO); i++)
         {
             // Compare our image name to names returned by AuxKlib
             if (modulesBuffer[i].FileNameOffset < AUX_KLIB_MODULE_PATH_LEN &&
+                ansiImageName.Length < AUX_KLIB_MODULE_PATH_LEN - modulesBuffer[i].FileNameOffset &&
+                modulesBuffer[i].FullPathName[modulesBuffer[i].FileNameOffset + ansiImageName.Length] == 0 &&
                 _strnicmp(&modulesBuffer[i].FullPathName[modulesBuffer[i].FileNameOffset],
                           ansiImageName.Buffer, ansiImageName.Length) == 0)
             {
                 *ImageBase = modulesBuffer[i].BasicInfo.ImageBase;
                 *ImageSize = modulesBuffer[i].ImageSize;
+                status = STATUS_SUCCESS;
                 break;
             }
         }

@@ -12,13 +12,33 @@
 #define NDEBUG
 #include <debug.h>
 
+/* ACPI copies are CPU-accessed HAL heap pages, not ISA DMA buffers.
+ * The native WIM loader may already occupy the first 16 MiB. Preserve
+ * the legacy x86 limit, but allow AMD64 phase-zero allocations below 4 GiB. */
+#ifdef _M_AMD64
+#define HALP_ACPI_CACHE_MAX_ADDRESS 0x100000000ULL
+#else
+#define HALP_ACPI_CACHE_MAX_ADDRESS 0x1000000ULL
+#endif
+
 #undef HalSetWakeEnable
 #undef HalSetWakeAlarm
+
+/* The RC95LDR native AMD64 configuration-tree serializer uses these wire
+ * offsets independently of the compiler it was built with. */
+#ifdef _M_AMD64
+C_ASSERT(sizeof(CM_PARTIAL_RESOURCE_LIST) == 28);
+C_ASSERT(FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST, PartialDescriptors) == 8);
+C_ASSERT(FIELD_OFFSET(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.DeviceSpecificData.DataSize) == 4);
+C_ASSERT(FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry) == 16);
+C_ASSERT(sizeof(ACPI_E820_ENTRY) == 24);
+#endif
 
 /* GLOBALS ********************************************************************/
 
 LIST_ENTRY HalpAcpiTableCacheList;
 FAST_MUTEX HalpAcpiTableCacheLock;
+static BOOLEAN HalpAcpiTableCacheInitialized;
 
 BOOLEAN HalpProcessedACPIPhase0;
 BOOLEAN HalpPhysicalMemoryMayAppearAbove4GB;
@@ -84,6 +104,44 @@ HalpAcpiCacheTable(IN PDESCRIPTION_HEADER TableHeader)
     InsertTailList(&HalpAcpiTableCacheList, &CachedTable->Links);
 }
 
+/* A physical ACPI table need not start on a page boundary. Keep the
+ * mapped page count and the byte length passed to Mm in agreement. */
+#define HALP_ACPI_MAX_TABLE_LENGTH (16u * 1024u * 1024u)
+
+static BOOLEAN
+HalpAcpiValidLength(ULONG Length)
+{
+    return Length >= sizeof(DESCRIPTION_HEADER) &&
+           Length <= HALP_ACPI_MAX_TABLE_LENGTH;
+}
+
+static PVOID
+HalpAcpiMapPages(PLOADER_PARAMETER_BLOCK LoaderBlock,
+                PHYSICAL_ADDRESS Address, PFN_COUNT PageCount)
+{
+    if (Address.QuadPart <= 0 || !PageCount ||
+        (ULONG64)Address.QuadPart > 0x000fffffffffffffULL ||
+        (ULONG64)PageCount - 1u >
+        (0x000fffffffffffffULL >> PAGE_SHIFT) -
+        ((ULONG64)Address.QuadPart >> PAGE_SHIFT)) return NULL;
+    if (LoaderBlock)
+        return HalpMapPhysicalMemory64(Address, PageCount);
+    return MmMapIoSpace(Address, ((SIZE_T)PageCount << PAGE_SHIFT) -
+                        BYTE_OFFSET(Address.LowPart), MmNonCached);
+}
+
+static VOID
+HalpAcpiUnmapPages(PLOADER_PARAMETER_BLOCK LoaderBlock,
+                  PVOID Address, PFN_COUNT PageCount)
+{
+    if (!Address || !PageCount) return;
+    if (LoaderBlock)
+        HalpUnmapVirtualAddress(Address, PageCount);
+    else
+        MmUnmapIoSpace(Address, ((SIZE_T)PageCount << PAGE_SHIFT) -
+                        BYTE_OFFSET(Address));
+}
+
 PVOID
 NTAPI
 HalpAcpiCopyBiosTable(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
@@ -96,13 +154,14 @@ HalpAcpiCopyBiosTable(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     PDESCRIPTION_HEADER CopiedTable;
 
     /* Size we'll need for the cached table */
+    if (!HalpAcpiValidLength(TableHeader->Length)) return NULL;
     Size = TableHeader->Length + FIELD_OFFSET(ACPI_CACHED_TABLE, Header);
     if (LoaderBlock)
     {
         /* Phase 0: Convert to pages and use the HAL heap */
         PageCount = BYTES_TO_PAGES(Size);
         PhysAddress.QuadPart = HalpAllocPhysicalMemory(LoaderBlock,
-                                                       0x1000000,
+                                                       HALP_ACPI_CACHE_MAX_ADDRESS,
                                                        PageCount,
                                                        FALSE);
         if (PhysAddress.QuadPart)
@@ -149,242 +208,104 @@ HalpAcpiGetTableFromBios(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     PRSDT Rsdt;
     PFADT Fadt;
     PDESCRIPTION_HEADER Header = NULL;
-    ULONG TableLength;
+    ULONG TableLength, Offset, EntryCount, CurrentEntry;
     CHAR CheckSum = 0;
-    ULONG Offset;
-    ULONG EntryCount, CurrentEntry;
     PCHAR CurrentByte;
     PFN_COUNT PageCount;
 
-    /* Should not query the RSDT/XSDT by itself */
-    if ((Signature == RSDT_SIGNATURE) || (Signature == XSDT_SIGNATURE)) return NULL;
+    /* The root tables are cached separately. */
+    if ((Signature == RSDT_SIGNATURE) || (Signature == XSDT_SIGNATURE))
+        return NULL;
 
-    /* Special case request for DSDT, because the FADT points to it */
     if (Signature == DSDT_SIGNATURE)
     {
-        /* Grab the FADT */
         Fadt = HalpAcpiGetTable(LoaderBlock, FADT_SIGNATURE);
-        if (Fadt)
+        if (!Fadt || Fadt->Header.Length <
+            FIELD_OFFSET(FADT, dsdt) + sizeof(Fadt->dsdt))
+            return NULL;
+        /* ACPI 2.0+ may locate the DSDT above 4 GB. Prefer the
+         * extended pointer when the FADT actually contains it. */
+        PhysicalAddress.QuadPart = Fadt->dsdt;
+        if (Fadt->Header.Length >= FIELD_OFFSET(FADT, x_dsdt) + sizeof(Fadt->x_dsdt) &&
+            Fadt->x_dsdt.QuadPart != 0)
+            PhysicalAddress = Fadt->x_dsdt;
+
+        Header = HalpAcpiMapPages(LoaderBlock, PhysicalAddress, 2);
+        if ((!Header || Header->Signature != Signature) &&
+            Fadt->dsdt && PhysicalAddress.QuadPart != Fadt->dsdt)
         {
-            /* Grab the DSDT address and assume 2 pages */
-            PhysicalAddress.HighPart = 0;
-            PhysicalAddress.LowPart = Fadt->dsdt;
-            TableLength = 2 * PAGE_SIZE;
-
-            /* Map it */
-            if (LoaderBlock)
-            {
-                /* Phase 0, use HAL heap */
-                Header = HalpMapPhysicalMemory64(PhysicalAddress, 2u);
-            }
-            else
-            {
-                /* Phase 1, use Mm */
-                Header = MmMapIoSpace(PhysicalAddress, 2 * PAGE_SIZE, 0);
-            }
-
-            /* Fail if we couldn't map it */
-            if (!Header)
-            {
-                DPRINT1("HAL: Failed to map ACPI table.\n");
-                return NULL;
-            }
-
-            /* Validate the signature */
-            if (Header->Signature != DSDT_SIGNATURE)
-            {
-                /* Fail and unmap */
-                if (LoaderBlock)
-                {
-                    /* Using HAL heap */
-                    HalpUnmapVirtualAddress(Header, 2);
-                }
-                else
-                {
-                    /* Using Mm */
-                    MmUnmapIoSpace(Header, 2 * PAGE_SIZE);
-                }
-
-                /* Didn't find anything */
-                return NULL;
-            }
+            HalpAcpiUnmapPages(LoaderBlock, Header, 2);
+            PhysicalAddress.QuadPart = Fadt->dsdt;
+            Header = HalpAcpiMapPages(LoaderBlock, PhysicalAddress, 2);
         }
-        else
+        if (!Header || Header->Signature != Signature)
         {
-            /* Couldn't find it */
+            HalpAcpiUnmapPages(LoaderBlock, Header, 2);
             return NULL;
         }
     }
     else
     {
-        /* To find tables, we need the RSDT */
         Rsdt = HalpAcpiGetTable(LoaderBlock, RSDT_SIGNATURE);
-        if (Rsdt)
-        {
-            /* Won't be using the XSDT */
-            Xsdt = NULL;
-        }
-        else
-        {
-            /* Only other choice is to use the XSDT */
-            Xsdt = HalpAcpiGetTable(LoaderBlock, XSDT_SIGNATURE);
-            if (!Xsdt) return NULL;
+        Xsdt = Rsdt ? NULL : HalpAcpiGetTable(LoaderBlock, XSDT_SIGNATURE);
+        if (!Rsdt && !Xsdt) return NULL;
 
-            /* Won't be using the RSDT */
-            Rsdt = NULL;
-        }
-
-        /* Smallest RSDT/XSDT is one without table entries */
         Offset = FIELD_OFFSET(RSDT, Tables);
-        if (Xsdt)
-        {
-            /* Figure out total size of table and the offset */
-            TableLength = Xsdt->Header.Length;
-            if (TableLength < Offset) Offset = Xsdt->Header.Length;
+        TableLength = Rsdt ? Rsdt->Header.Length : Xsdt->Header.Length;
+        if (!HalpAcpiValidLength(TableLength) || TableLength < Offset)
+            return NULL;
+        EntryCount = (TableLength - Offset) /
+            (Rsdt ? sizeof(ULONG) : sizeof(PHYSICAL_ADDRESS));
 
-            /* The entries are each 64-bits, so count them */
-            EntryCount = (TableLength - Offset) / sizeof(PHYSICAL_ADDRESS);
-        }
-        else
-        {
-            /* Figure out total size of table and the offset */
-            TableLength = Rsdt->Header.Length;
-            if (TableLength < Offset) Offset = Rsdt->Header.Length;
-
-            /* The entries are each 32-bits, so count them */
-            EntryCount = (TableLength - Offset) / sizeof(ULONG);
-        }
-
-        /* Start at the beginning of the array and loop it */
         for (CurrentEntry = 0; CurrentEntry < EntryCount; CurrentEntry++)
         {
-            /* Are we using the XSDT? */
-            if (!Xsdt)
-            {
-                /* Read the 32-bit physical address */
-                PhysicalAddress.LowPart = Rsdt->Tables[CurrentEntry];
-                PhysicalAddress.HighPart = 0;
-            }
+            if (Rsdt)
+                PhysicalAddress.QuadPart = Rsdt->Tables[CurrentEntry];
             else
-            {
-                /* Read the 64-bit physical address */
                 PhysicalAddress = Xsdt->Tables[CurrentEntry];
-            }
 
-            /* Had we already mapped a table? */
-            if (Header)
-            {
-                /* Yes, unmap it */
-                if (LoaderBlock)
-                {
-                    /* Using HAL heap */
-                    HalpUnmapVirtualAddress(Header, 2);
-                }
-                else
-                {
-                    /* Using Mm */
-                    MmUnmapIoSpace(Header, 2 * PAGE_SIZE);
-                }
-            }
-
-            /* Now map this table */
-            if (!LoaderBlock)
-            {
-                /* Phase 1: Use HAL heap */
-                Header = MmMapIoSpace(PhysicalAddress, 2 * PAGE_SIZE, MmNonCached);
-            }
-            else
-            {
-                /* Phase 0: Use Mm */
-                Header = HalpMapPhysicalMemory64(PhysicalAddress, 2);
-            }
-
-            /* Check if we mapped it */
-            if (!Header)
-            {
-                /* Game over */
-                DPRINT1("HAL: Failed to map ACPI table.\n");
-                return NULL;
-            }
-
-            /* We found it, break out */
-            DPRINT("Found ACPI table %c%c%c%c at 0x%p\n",
-                    Header->Signature & 0xFF,
-                    (Header->Signature & 0xFF00) >> 8,
-                    (Header->Signature & 0xFF0000) >> 16,
-                    (Header->Signature & 0xFF000000) >> 24,
-                    Header);
+            /* Null entries are not firmware tables. Inspect only a bounded
+             * header before trusting the table's own length. */
+            if (!PhysicalAddress.QuadPart) continue;
+            Header = HalpAcpiMapPages(LoaderBlock, PhysicalAddress, 2);
+            if (!Header) continue;
             if (Header->Signature == Signature) break;
+            HalpAcpiUnmapPages(LoaderBlock, Header, 2);
+            Header = NULL;
         }
+        if (!Header) return NULL;
+    }
 
-        /* Did we end up here back at the last entry? */
-        if (CurrentEntry == EntryCount)
+    TableLength = Header->Length;
+    if (!HalpAcpiValidLength(TableLength))
+    {
+        HalpAcpiUnmapPages(LoaderBlock, Header, 2);
+        return NULL;
+    }
+    /* BYTES_TO_PAGES(Length) alone loses a page for a table that crosses
+     * an unaligned physical boundary (including a small FADT or MADT). */
+    PageCount = ADDRESS_AND_SIZE_TO_SPAN_PAGES(PhysicalAddress.LowPart,
+                                              TableLength);
+    if (PageCount != 2)
+    {
+        HalpAcpiUnmapPages(LoaderBlock, Header, 2);
+        Header = HalpAcpiMapPages(LoaderBlock, PhysicalAddress, PageCount);
+        if (!Header) return NULL;
+        if (Header->Signature != Signature || Header->Length != TableLength)
         {
-            /* Yes, unmap the last table we processed */
-            if (LoaderBlock)
-            {
-                /* Using HAL heap */
-                HalpUnmapVirtualAddress(Header, 2);
-            }
-            else
-            {
-                /* Using Mm */
-                MmUnmapIoSpace(Header, 2 * PAGE_SIZE);
-            }
-
-            /* Didn't find anything */
+            HalpAcpiUnmapPages(LoaderBlock, Header, PageCount);
             return NULL;
         }
     }
 
-    /* Past this point, we assume something was found */
-    ASSERT(Header);
-
-    /* How many pages do we need? */
-    PageCount = BYTES_TO_PAGES(Header->Length);
-    if (PageCount != 2)
-    {
-        /* We assumed two, but this is not the case, free the current mapping */
-        if (LoaderBlock)
-        {
-            /* Using HAL heap */
-            HalpUnmapVirtualAddress(Header, 2);
-        }
-        else
-        {
-            /* Using Mm */
-            MmUnmapIoSpace(Header, 2 * PAGE_SIZE);
-        }
-
-        /* Now map this table using its correct size */
-        if (!LoaderBlock)
-        {
-            /* Phase 1: Use HAL heap */
-            Header = MmMapIoSpace(PhysicalAddress, PageCount << PAGE_SHIFT, MmNonCached);
-        }
-        else
-        {
-            /* Phase 0: Use Mm */
-            Header = HalpMapPhysicalMemory64(PhysicalAddress, PageCount);
-        }
-    }
-
-    /* Fail if the remapped failed */
-    if (!Header) return NULL;
-
-    /* All tables in ACPI 3.0 other than the FACP should have correct checksum */
+    /* All tables other than older FADTs should have a valid checksum.
+     * Keep the existing diagnostic policy for firmware compatibility. */
     if ((Header->Signature != FADT_SIGNATURE) || (Header->Revision > 2))
     {
-        /* Go to the end of the table */
-        CheckSum = 0;
-        CurrentByte = (PCHAR)Header + Header->Length;
-        while (CurrentByte-- != (PCHAR)Header)
-        {
-            /* Add this byte */
-            CheckSum += *CurrentByte;
-        }
+        CurrentByte = (PCHAR)Header + TableLength;
+        while (CurrentByte != (PCHAR)Header)
+            CheckSum += *--CurrentByte;
 
-        /* The correct checksum is always 0, anything else is illegal */
         if (CheckSum)
         {
             HalpInvalidAcpiTable = Header->Signature;
@@ -395,8 +316,6 @@ HalpAcpiGetTableFromBios(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
                     (Signature & 0xFF000000) >> 24);
         }
     }
-
-    /* Return the table */
     return Header;
 }
 
@@ -420,17 +339,9 @@ HalpAcpiGetTable(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
             BiosCopy = HalpAcpiCopyBiosTable(LoaderBlock, TableAddress);
 
             /* Get the pages, and unmap the BIOS copy */
-            PageCount = BYTES_TO_PAGES(TableAddress->Length);
-            if (LoaderBlock)
-            {
-                /* Phase 0, use the HAL heap */
-                HalpUnmapVirtualAddress(TableAddress, PageCount);
-            }
-            else
-            {
-                /* Phase 1, use Mm */
-                MmUnmapIoSpace(TableAddress, PageCount << PAGE_SHIFT);
-            }
+            PageCount = ADDRESS_AND_SIZE_TO_SPAN_PAGES(TableAddress,
+                                                       TableAddress->Length);
+            HalpAcpiUnmapPages(LoaderBlock, TableAddress, PageCount);
 
             /* Cache the bios copy */
             TableAddress = BiosCopy;
@@ -577,7 +488,8 @@ HalpAcpiFindRsdtPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     while (ComponentEntry)
     {
         /* Find the ACPI BIOS key */
-        if (!_stricmp(ComponentEntry->ComponentEntry.Identifier, "ACPI BIOS"))
+        if (ComponentEntry->ComponentEntry.Identifier &&
+            !_stricmp(ComponentEntry->ComponentEntry.Identifier, "ACPI BIOS"))
         {
             /* Found it */
             break;
@@ -605,7 +517,7 @@ HalpAcpiFindRsdtPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
         (ComponentEntry->ComponentEntry.ConfigurationDataLength <
          sizeof(CM_PARTIAL_RESOURCE_LIST) +
          FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry)) ||
-        (ResourceList->Count < 1) ||
+        (ResourceList->Count != 1) ||
         (ResourceList->PartialDescriptors[0].Type != CmResourceTypeDeviceSpecific) ||
         (ResourceList->PartialDescriptors[0].u.DeviceSpecificData.DataSize <
          FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry)) ||
@@ -620,11 +532,10 @@ HalpAcpiFindRsdtPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     NodeData = (PACPI_BIOS_MULTI_NODE)(ResourceList + 1);
 
     /* Count may be zero; validate the variable-length array and its bounds. */
-    if ((NodeData->Count == 0) ||
-        (NodeData->Count >
+    if (NodeData->Count >
          (ResourceList->PartialDescriptors[0].u.DeviceSpecificData.DataSize -
           FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry)) /
-             sizeof(ACPI_E820_ENTRY)))
+             sizeof(ACPI_E820_ENTRY))
     {
         DPRINT1("HAL: Invalid ACPI BIOS E820 entry count\n");
         return STATUS_INVALID_PARAMETER;
@@ -638,7 +549,7 @@ HalpAcpiFindRsdtPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
 
     /* Allocate the memory */
     PhysicalAddress.QuadPart = HalpAllocPhysicalMemory(LoaderBlock,
-                                                       0x1000000,
+                                                       HALP_ACPI_CACHE_MAX_ADDRESS,
                                                        PageCount,
                                                        FALSE);
     if (PhysicalAddress.QuadPart)
@@ -672,12 +583,14 @@ HalpAcpiTableCacheInit(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     NTSTATUS Status = STATUS_SUCCESS;
     PHYSICAL_ADDRESS PhysicalAddress;
     PVOID MappedAddress;
-    ULONG TableLength;
+    ULONG TableLength, RootLength, RootSignature;
     PRSDT Rsdt;
     PLOADER_PARAMETER_EXTENSION LoaderExtension;
 
-    /* Only initialize once */
-    if (HalpAcpiTableCacheList.Flink) return Status;
+    /* An initialized list head is not evidence of a cached root table.
+       A failed phase-zero discovery must not be reported as success. */
+    if (HalpAcpiTableCacheInitialized) return Status;
+    if (!LoaderBlock) return STATUS_NOT_FOUND;
 
     /* Setup the lock and table */
     ExInitializeFastMutex(&HalpAcpiTableCacheLock);
@@ -689,94 +602,45 @@ HalpAcpiTableCacheInit(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     PhysicalAddress.QuadPart = AcpiMultiNode->RsdtAddress.QuadPart;
 
-    /* Map the RSDT */
-    if (LoaderBlock)
-    {
-        /* Phase0: Use HAL Heap to map the RSDT, we assume it's about 2 pages */
-        MappedAddress = HalpMapPhysicalMemory64(PhysicalAddress, 2);
-    }
-    else
-    {
-        /* Use an I/O map */
-        MappedAddress = MmMapIoSpace(PhysicalAddress, PAGE_SIZE * 2, MmNonCached);
-    }
-
-    /* Get the RSDT */
+    /* Map the root header; require a valid bounded root before copying it. */
+    MappedAddress = HalpAcpiMapPages(LoaderBlock, PhysicalAddress, 2);
+    if (!MappedAddress) return STATUS_INSUFFICIENT_RESOURCES;
     Rsdt = MappedAddress;
-    if (!MappedAddress)
+    RootLength = Rsdt->Header.Length;
+    RootSignature = Rsdt->Header.Signature;
+    if ((RootSignature != RSDT_SIGNATURE && RootSignature != XSDT_SIGNATURE) ||
+        !HalpAcpiValidLength(RootLength) ||
+        ((RootLength - sizeof(DESCRIPTION_HEADER)) %
+         (RootSignature == XSDT_SIGNATURE ? sizeof(PHYSICAL_ADDRESS) : sizeof(ULONG))) != 0)
     {
-        /* Fail, no memory */
-        DPRINT1("HAL: Failed to map RSDT\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
+        HalpAcpiUnmapPages(LoaderBlock, MappedAddress, 2);
+        return STATUS_INVALID_PARAMETER;
     }
 
-    /* Validate it */
-    if ((Rsdt->Header.Signature != RSDT_SIGNATURE) &&
-        (Rsdt->Header.Signature != XSDT_SIGNATURE))
-    {
-        /* Very bad: crash */
-        HalDisplayString("Bad RSDT pointer\r\n");
-        KeBugCheckEx(MISMATCHED_HAL, 4, __LINE__, 0, 0);
-    }
-
-    /* We assumed two pages -- do we need less or more? */
     TableLength = ADDRESS_AND_SIZE_TO_SPAN_PAGES(PhysicalAddress.LowPart,
-                                                 Rsdt->Header.Length);
+                                                RootLength);
     if (TableLength != 2)
     {
-        /* Are we in phase 0 or 1? */
-        if (!LoaderBlock)
-        {
-            /* Unmap the old table, remap the new one, using Mm I/O space */
-            MmUnmapIoSpace(MappedAddress, 2 * PAGE_SIZE);
-            MappedAddress = MmMapIoSpace(PhysicalAddress,
-                                         TableLength << PAGE_SHIFT,
-                                         MmNonCached);
-        }
-        else
-        {
-            /* Unmap the old table, remap the new one, using HAL heap */
-            HalpUnmapVirtualAddress(MappedAddress, 2);
-            MappedAddress = HalpMapPhysicalMemory64(PhysicalAddress, TableLength);
-        }
-
-        /* Get the remapped table */
+        HalpAcpiUnmapPages(LoaderBlock, MappedAddress, 2);
+        MappedAddress = HalpAcpiMapPages(LoaderBlock, PhysicalAddress, TableLength);
+        if (!MappedAddress) return STATUS_INSUFFICIENT_RESOURCES;
         Rsdt = MappedAddress;
-        if (!MappedAddress)
+        if (Rsdt->Header.Signature != RootSignature || Rsdt->Header.Length != RootLength)
         {
-            /* Fail, no memory */
-            DPRINT1("HAL: Couldn't remap RSDT\n");
-            return STATUS_INSUFFICIENT_RESOURCES;
+            HalpAcpiUnmapPages(LoaderBlock, MappedAddress, TableLength);
+            return STATUS_INVALID_PARAMETER;
         }
     }
 
-    /* Now take the BIOS copy and make our own local copy */
     Rsdt = HalpAcpiCopyBiosTable(LoaderBlock, &Rsdt->Header);
-    if (!Rsdt)
-    {
-        /* Fail, no memory */
-        DPRINT1("HAL: Couldn't remap RSDT\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    HalpAcpiUnmapPages(LoaderBlock, MappedAddress, TableLength);
+    if (!Rsdt) return STATUS_INSUFFICIENT_RESOURCES;
 
-    /* Get rid of the BIOS mapping */
-    if (LoaderBlock)
-    {
-        /* Use HAL heap */
-        HalpUnmapVirtualAddress(MappedAddress, TableLength);
-
-        LoaderExtension = LoaderBlock->Extension;
-    }
-    else
-    {
-        /* Use Mm */
-        MmUnmapIoSpace(MappedAddress, TableLength << PAGE_SHIFT);
-
-        LoaderExtension = NULL;
-    }
+    LoaderExtension = LoaderBlock->Extension;
 
     /* Cache the RSDT */
     HalpAcpiCacheTable(&Rsdt->Header);
+    HalpAcpiTableCacheInitialized = TRUE;
 
     /* Check for compatible loader block extension */
     if (LoaderExtension && (LoaderExtension->Size >= 0x58))
@@ -832,7 +696,7 @@ HalpSetupAcpiPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Grab the FADT */
     Fadt = HalAcpiGetTable(LoaderBlock, FADT_SIGNATURE);
-    if (!Fadt)
+    if (!Fadt || Fadt->Header.Length < FIELD_OFFSET(FADT, flags) + sizeof(Fadt->flags))
     {
         /* Fail */
         DPRINT1("HAL: Didn't find the FACP\n");
@@ -878,6 +742,7 @@ HalpSetupAcpiPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Grab a page for flushes */
     PhysicalAddress.QuadPart = 0x100000;
     HalpVirtAddrForFlush = HalpMapPhysicalMemory64(PhysicalAddress, 1);
+    if (!HalpVirtAddrForFlush) return STATUS_INSUFFICIENT_RESOURCES;
     HalpPteForFlush = HalAddressToPte(HalpVirtAddrForFlush);
 
     /* Don't do this again */
@@ -1065,7 +930,9 @@ HalpBuildAcpiResourceList(IN PIO_RESOURCE_REQUIREMENTS_LIST ResourceList)
         ResourceList->List[0].Descriptors[0].ShareDisposition = CmResourceShareShared;
 
         /* Get the interrupt number */
-        Interrupt = HalpPicVectorRedirect[HalpFixedAcpiDescTable.sci_int_vector];
+        Interrupt = HalpFixedAcpiDescTable.sci_int_vector;
+        if (Interrupt < RTL_NUMBER_OF(HalpPicVectorRedirect))
+            Interrupt = HalpPicVectorRedirect[Interrupt];
         ResourceList->List[0].Descriptors[0].u.Interrupt.MinimumVector = Interrupt;
         ResourceList->List[0].Descriptors[0].u.Interrupt.MaximumVector = Interrupt;
 
@@ -1180,3 +1047,6 @@ HalReportResourceUsage(VOID)
 }
 
 /* EOF */
+
+
+

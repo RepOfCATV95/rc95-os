@@ -1996,7 +1996,7 @@ IoFlushAdapterBuffers(IN PADAPTER_OBJECT AdapterObject,
             MdlPagesPtr = MmGetMdlPfnArray(Mdl);
             MdlPagesPtr += ((ULONG_PTR)CurrentVa - (ULONG_PTR)Mdl->StartVa) >> PAGE_SHIFT;
 
-            PhysicalAddress.QuadPart = *MdlPagesPtr << PAGE_SHIFT;
+            PhysicalAddress.QuadPart = (ULONGLONG)*MdlPagesPtr << PAGE_SHIFT;
             PhysicalAddress.QuadPart += BYTE_OFFSET(CurrentVa);
 
             HighestAcceptableAddress = HalpGetAdapterMaximumPhysicalAddress(AdapterObject);
@@ -2088,7 +2088,7 @@ IoMapTransfer(IN PADAPTER_OBJECT AdapterObject,
     MdlPagesPtr = MmGetMdlPfnArray(Mdl);
     MdlPagesPtr += ((ULONG_PTR)CurrentVa - (ULONG_PTR)Mdl->StartVa) >> PAGE_SHIFT;
 
-    PhysicalAddress.QuadPart = *MdlPagesPtr << PAGE_SHIFT;
+    PhysicalAddress.QuadPart = (ULONGLONG)*MdlPagesPtr << PAGE_SHIFT;
     PhysicalAddress.QuadPart += ByteOffset;
 
     TransferLength = PAGE_SIZE - ByteOffset;

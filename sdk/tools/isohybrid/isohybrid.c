@@ -78,6 +78,11 @@ uint32_t c = 0, cc = 0, cs = 0;
 
 uint32_t psize = 0, isosize = 0;
 
+/* RC95LDR CD resident prefix and matching native MBR template. */
+#define RC95LDR_LOAD_SECTORS 68u
+#define RC95LDR_MBR_TAG_OFFSET 428u
+#define RC95LDR_MBR_TAG "R95H"
+
 /* boot catalogue parameters */
 uint32_t de_lba = 0;
 uint16_t de_seg = 0, de_count = 0, de_mbz2 = 0;
@@ -541,7 +546,9 @@ read_catalogue(const uint8_t *buf)
     buf += 2;
 
     if (de_boot != 0x88 || de_media != 0
-        || (de_seg != 0 && de_seg != 0x7C0) || de_count != 4)
+        || (de_seg != 0 && de_seg != 0x7C0) ||
+        (de_count != 4 && de_count != RC95LDR_LOAD_SECTORS) ||
+        !de_lba || de_lba > 0xffffffffu / 4u)
         return 1;
 
     return 0;
@@ -646,6 +653,11 @@ initialise_mbr(uint8_t *mbr)
 #endif /* ! ISOHYBRID_C_STANDALONE */
 
     }
+
+    /* Only pair the native resident image with the native MBR. */
+    if ((de_count == RC95LDR_LOAD_SECTORS) !=
+        (memcmp(mbr + RC95LDR_MBR_TAG_OFFSET, RC95LDR_MBR_TAG, 4) == 0))
+        errx(1, "boot image and MBR template are incompatible (RC95LDR vs ISOLINUX)");
 
 #ifdef REACTOS_ISOHYBRID_EFI_MAC_SUPPORT
     if (mode & MAC) {
@@ -1036,7 +1048,8 @@ main(int argc, char *argv[])
 
     buf += sizeof(ve);
     if (read_catalogue(buf))
-        errx(1, "%s: unexpected boot catalogue parameters", argv[0]);
+        errx(1, "%s: unexpected boot catalogue parameters (boot=0x%02x, media=0x%02x, segment=0x%04x, sectors=%u)",
+             argv[0], de_boot, de_media, de_seg, de_count);
 
     if (mode & VERBOSE)
         display_catalogue();
@@ -1077,21 +1090,49 @@ main(int argc, char *argv[])
     }
 #endif
 
-    if (fseeko(fp, (((off_t) de_lba) * 2048 + 0x40), SEEK_SET))
-        err(1, "%s: seek error - 3", argv[0]);
-
-    buf = bufz;
-    memset(buf, 0, BUFSIZE);
-    if (fread(buf, sizeof(char), 4, fp) != 4)
-        err(1, "%s", argv[0]);
-
-    if (memcmp(buf, "\xFB\xC0\x78\x70", 4))
-        errx(1, "%s: boot loader does not have an isolinux.bin hybrid " \
-                 "signature. Note that isolinux-debug.bin does not support " \
-                 "hybrid booting", argv[0]);
-
     if (stat(argv[0], &isostat))
         err(1, "%s", argv[0]);
+
+    if ((uint64_t)de_lba * 2048u + (uint64_t)de_count * 512u >
+        (uint64_t)isostat.st_size)
+        errx(1, "%s: boot image extends beyond the ISO", argv[0]);
+
+    if (de_count == RC95LDR_LOAD_SECTORS)
+    {
+        /* The native image starts with Stage 0, then a padded B95S header,
+           then the exact Stage 1 bytes. Do not accept the count alone. */
+        uint8_t *image = malloc(RC95LDR_LOAD_SECTORS * 512u);
+        uint32_t header[8], length, entry_offset;
+        if (!image)
+            errx(1, "out of memory");
+        if (fseeko(fp, (uint64_t)de_lba * 2048u, SEEK_SET) ||
+            fread(image, 1, RC95LDR_LOAD_SECTORS * 512u, fp) !=
+                 RC95LDR_LOAD_SECTORS * 512u)
+            errx(1, "%s: could not read RC95LDR boot image", argv[0]);
+
+        memcpy(header, image + 512, sizeof(header));
+        length = lendian_int(header[3]);
+        entry_offset = lendian_int(header[4]);
+        if (image[510] != 0x55 || image[511] != 0xaa ||
+            lendian_int(header[0]) != 0x53353942u ||
+            lendian_int(header[1]) != 0x00200001u ||
+            lendian_int(header[2]) != 0x8000u ||
+            !length || length > 0x8000u || entry_offset >= length ||
+            header[6] || header[7] ||
+            chksum_crc32(image + 1024, length) != lendian_int(header[5]))
+            errx(1, "%s: invalid RC95LDR B95S boot image", argv[0]);
+        free(image);
+    }
+    else
+    {
+        if (fseeko(fp, (uint64_t)de_lba * 2048u + 0x40, SEEK_SET))
+            err(1, "%s: seek error - 3", argv[0]);
+        buf = bufz;
+        if (fread(buf, 1, 4, fp) != 4)
+            err(1, "%s", argv[0]);
+        if (memcmp(buf, "\xFB\xC0\x78\x70", 4))
+            errx(1, "%s: boot loader does not have an isolinux.bin hybrid signature", argv[0]);
+    }
 
     isosize = lendian_int(descriptor.size) * lendian_short(descriptor.block_size);
 #ifdef REACTOS_ISOHYBRID_EFI_MAC_SUPPORT

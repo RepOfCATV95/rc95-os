@@ -1,10 +1,11 @@
 /*
- * PROJECT:     ReactOS GUI first stage setup application
+ * PROJECT:     CATV 95 Setup
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Precompiled header
  * COPYRIGHT:   Copyright 2008-2010 Matthias Kupfer <mkupfer@reactos.org>
  *              Copyright 2008-2009 Dmitry Chapyshev <dmitry@reactos.org>
  *              Copyright 2018-2026 Hermès Bélusca-Maïto <hermes.belusca-maito@reactos.org>
+ *              Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #ifndef _RC95SUP_HEADER_PCH_
@@ -63,6 +64,11 @@
 // #include <reactos/rosioctl.h>
 #include <../lib/setuplib.h>
 
+
+/* GUI-only choice values; preserve the shared setup library's BIOS codes. */
+#define GUI_BOOT_SYSTEM 4
+#define GUI_BOOT_MBRVBR 2
+#define GUI_BOOT_VBRONLY 3
 
 /* UI elements */
 typedef struct _UI_CONTEXT
@@ -133,6 +139,7 @@ typedef struct _SETUPDATA
 
     HANDLE hInstallThread;
     HANDLE hHaltInstallEvent;
+    volatile LONG InstallPhase; /* Interlocked cancellation/finalization gate. */
     union
     {
         struct
@@ -158,6 +165,8 @@ typedef struct _SETUPDATA
     BOOLEAN RepairUpdateFlag; // flag for update/repair an installed reactos
 
     PPARTLIST PartitionList;
+    PDISKENTRY AuthorizedRawDisk;
+    PPARTLIST PreviousPartitionList; /* Retained for existing wizard references. */
     PNTOS_INSTALLATION CurrentInstallation;
     PGENERIC_LIST NtOsInstallsList;
 
@@ -200,6 +209,11 @@ typedef struct _VOL_CREATE_INFO
 } VOL_CREATE_INFO, *PVOL_CREATE_INFO;
 
 /* See drivepage.c */
+/* MAXULONG means unresolved; SETUP_SOURCE_OPTICAL_DISK means verified CD/DVD. */
+ULONG ResolveSetupSourceDisk(PSETUPDATA Data);
+BOOLEAN IsProtectedSourceDisk(PSETUPDATA Data, PDISKENTRY Disk);
+PPARTENTRY ResolveAnswerTarget(PPARTLIST List, const RC95_ANSWER *Answer);
+BOOLEAN ValidateLiveAnswerTarget(PSETUPDATA Data, PPARTENTRY Target);
 PVOL_CREATE_INFO
 FindVolCreateInTreeByVolume(
     _In_ HWND hTreeList,

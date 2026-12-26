@@ -883,8 +883,13 @@ typedef struct _MMWSL
     ULONG NumberOfImageWaiters;
     ULONG VadBitMapHint;
 #ifndef _M_AMD64
+#ifdef _X86PAE_
+    USHORT UsedPageTableEntries[1536];
+    ULONG CommittedPageTables[48];
+#else
     USHORT UsedPageTableEntries[768];
     ULONG CommittedPageTables[24];
+#endif
 #else
     VOID* HighestUserAddress;
     ULONG MaximumUserPageTablePages;

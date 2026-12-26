@@ -374,79 +374,71 @@ NTAPI
 VidInitialize(
     _In_ BOOLEAN SetMode)
 {
+#ifdef _M_AMD64
+    PHYSICAL_ADDRESS VgaAddress;
+
+    /* On PC-compatible AMD64, legacy VGA has fixed port and memory
+     * decoding. Probe the registers before mapping the aperture. This
+     * avoids depending on an optional legacy HAL bus enumerator and
+     * real-mode video BIOS emulation during executive startup. */
+    VgaRegisterBase = 0;
+    VgaBase = 0;
+    if (!VgaIsPresent()) return FALSE;
+    VgaAddress.QuadPart = MEM_VGA;
+    VgaBase = (ULONG_PTR)MmMapIoSpace(VgaAddress, MEM_VGA_SIZE, MmNonCached);
+    if (!VgaBase) return FALSE;
+#else
     ULONG_PTR Context = 0;
     PHYSICAL_ADDRESS TranslatedAddress;
     PHYSICAL_ADDRESS NullAddress = {{0, 0}}, VgaAddress;
-    ULONG AddressSpace;
-    BOOLEAN Result;
+    ULONG AddressSpace, Attempt;
+    BOOLEAN Result, RegisterMapped;
 
-    /* Make sure a bus translation function is available */
-    if (!HalFindBusAddressTranslation)
-        return FALSE;
+    if (!HalFindBusAddressTranslation) return FALSE;
 
-    /* Loop trying to find possible VGA base addresses */
-    while (TRUE)
+    VgaRegisterBase = VgaBase = 0;
+    for (Attempt = 0; Attempt < 256; ++Attempt)
     {
-        /* Get the VGA register address */
         AddressSpace = 1;
-        Result = HalFindBusAddressTranslation(NullAddress,
-                                              &AddressSpace,
-                                              &TranslatedAddress,
-                                              &Context,
-                                              TRUE);
-        if (!Result)
-            return FALSE;
+        Result = HalFindBusAddressTranslation(NullAddress, &AddressSpace,
+                                              &TranslatedAddress, &Context, TRUE);
+        if (!Result) return FALSE;
 
-        if (!AddressSpace)
+        RegisterMapped = (AddressSpace == 0);
+        if (RegisterMapped)
         {
-            /* This is I/O space, we need to map it */
             VgaRegisterBase = (ULONG_PTR)MmMapIoSpace(TranslatedAddress,
                                                       BVID_REGISTER_BASE, MmNonCached);
+            if (!VgaRegisterBase) continue;
         }
         else
         {
-            /* The base is the translated address, no need to map I/O space */
             VgaRegisterBase = TranslatedAddress.LowPart;
         }
 
-        /* Verify whether this is VGA space */
         if (VgaIsPresent())
         {
-            /* Translate the VGA memory address */
-            VgaAddress.LowPart = MEM_VGA;
-            VgaAddress.HighPart = 0;
+            VgaAddress.QuadPart = MEM_VGA;
             AddressSpace = 0;
-            Result = HalFindBusAddressTranslation(VgaAddress,
-                                                  &AddressSpace,
-                                                  &TranslatedAddress,
-                                                  &Context,
-                                                  FALSE);
+            Result = HalFindBusAddressTranslation(VgaAddress, &AddressSpace,
+                                                  &TranslatedAddress, &Context, FALSE);
             if (Result)
-                break;
-        }
-        else
-        {
-            /* It's not, so unmap the I/O space if we mapped it */
-            if (!AddressSpace)
-                MmUnmapIoSpace((PVOID)VgaRegisterBase, BVID_REGISTER_BASE);
+            {
+                if (!AddressSpace)
+                    VgaBase = (ULONG_PTR)MmMapIoSpace(TranslatedAddress,
+                                                      MEM_VGA_SIZE, MmNonCached);
+                else
+                    VgaBase = TranslatedAddress.LowPart;
+                if (VgaBase) break;
+            }
         }
 
-        /* Continue searching for another valid address */
+        if (RegisterMapped)
+            MmUnmapIoSpace((PVOID)VgaRegisterBase, BVID_REGISTER_BASE);
+        VgaRegisterBase = 0;
     }
-
-    /* Success, set the VGA memory base */
-    if (!AddressSpace)
-    {
-        /* This is I/O space, we need to map it */
-        VgaBase = (ULONG_PTR)MmMapIoSpace(TranslatedAddress,
-                                          MEM_VGA_SIZE,
-                                          MmNonCached);
-    }
-    else
-    {
-        /* The base is the translated address, no need to map I/O space */
-        VgaBase = TranslatedAddress.LowPart;
-    }
+    if (!VgaBase) return FALSE;
+#endif
 
     VgaGCState = VGA_GC_STATE_UNINITIALIZED;
 
@@ -457,8 +449,19 @@ VidInitialize(
         VidpCurrentX = 0;
         VidpCurrentY = 0;
 
+        /* AMD64 can program the standard VGA mode directly. Never invoke
+         * an emulated INT 10h just to set mode 12h. */
+#ifdef _M_AMD64
+        if (!VgaInterpretCmdStream(VGA_640x480))
+        {
+            MmUnmapIoSpace((PVOID)VgaBase, MEM_VGA_SIZE);
+            VgaBase = 0;
+            return FALSE;
+        }
+        InitializePalette();
+#else
         /* Reset the display and initialize it */
-        if (HalResetDisplay())
+        if (HalResetDisplay && HalResetDisplay())
         {
             /* The HAL handled the display, re-initialize only the AC registers */
             VgaInterpretCmdStream(AT_Initialization);
@@ -468,6 +471,7 @@ VidInitialize(
             /* The HAL didn't handle the display, fully re-initialize the VGA */
             VgaInterpretCmdStream(VGA_640x480);
         }
+#endif
     }
 
     return TRUE;
@@ -479,12 +483,18 @@ ResetDisplay(
 {
     VgaGCState = VGA_GC_STATE_UNINITIALIZED;
 
+    /* Avoid real-mode BIOS execution on AMD64, including bugcheck reset. */
+#ifdef _M_AMD64
+    if (SetMode)
+        VgaInterpretCmdStream(VGA_640x480);
+#else
     /* Reset the video mode with HAL if requested */
-    if (SetMode && !HalResetDisplay())
+    if (SetMode && (!HalResetDisplay || !HalResetDisplay()))
     {
         /* The HAL didn't handle the display, fully re-initialize the VGA */
         VgaInterpretCmdStream(VGA_640x480);
     }
+#endif
 
     /* Always re-initialize the AC registers */
     VgaInterpretCmdStream(AT_Initialization);

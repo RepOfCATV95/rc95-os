@@ -107,6 +107,7 @@ i8042KbdStartIo(
 	PIO_STACK_LOCATION Stack;
 	PI8042_KEYBOARD_EXTENSION DeviceExtension;
 	PPORT_DEVICE_EXTENSION PortDeviceExtension;
+	UCHAR Packet[2];
 
 	Stack = IoGetCurrentIrpStackLocation(Irp);
 	DeviceExtension = (PI8042_KEYBOARD_EXTENSION)DeviceObject->DeviceExtension;
@@ -116,75 +117,62 @@ i8042KbdStartIo(
 	{
 		case IOCTL_KEYBOARD_SET_INDICATORS:
 		{
+			PKEYBOARD_INDICATOR_PARAMETERS Parameters = Irp->AssociatedIrp.SystemBuffer;
 			TRACE_(I8042PRT, "IOCTL_KEYBOARD_SET_INDICATORS\n");
 			INFO_(I8042PRT, "Leds: {%s%s%s }\n",
-				DeviceExtension->KeyboardIndicators.LedFlags & KEYBOARD_CAPS_LOCK_ON ? " CAPSLOCK" : "",
-				DeviceExtension->KeyboardIndicators.LedFlags & KEYBOARD_NUM_LOCK_ON ? " NUMLOCK" : "",
-				DeviceExtension->KeyboardIndicators.LedFlags & KEYBOARD_SCROLL_LOCK_ON ? " SCROLLLOCK" : "");
+				Parameters->LedFlags & KEYBOARD_CAPS_LOCK_ON ? " CAPSLOCK" : "",
+				Parameters->LedFlags & KEYBOARD_NUM_LOCK_ON ? " NUMLOCK" : "",
+				Parameters->LedFlags & KEYBOARD_SCROLL_LOCK_ON ? " SCROLLLOCK" : "");
 
-			PortDeviceExtension->PacketBuffer[0] = KBD_CMD_SET_LEDS;
-			PortDeviceExtension->PacketBuffer[1] = 0;
-			if (DeviceExtension->KeyboardIndicators.LedFlags & KEYBOARD_CAPS_LOCK_ON)
-				PortDeviceExtension->PacketBuffer[1] |= KBD_LED_CAPS;
+			Packet[0] = KBD_CMD_SET_LEDS;
+			Packet[1] = 0;
+			if (Parameters->LedFlags & KEYBOARD_CAPS_LOCK_ON)
+				Packet[1] |= KBD_LED_CAPS;
 
-			if (DeviceExtension->KeyboardIndicators.LedFlags & KEYBOARD_NUM_LOCK_ON)
-				PortDeviceExtension->PacketBuffer[1] |= KBD_LED_NUM;
+			if (Parameters->LedFlags & KEYBOARD_NUM_LOCK_ON)
+				Packet[1] |= KBD_LED_NUM;
 
-			if (DeviceExtension->KeyboardIndicators.LedFlags & KEYBOARD_SCROLL_LOCK_ON)
-				PortDeviceExtension->PacketBuffer[1] |= KBD_LED_SCROLL;
+			if (Parameters->LedFlags & KEYBOARD_SCROLL_LOCK_ON)
+				Packet[1] |= KBD_LED_SCROLL;
 
 			i8042StartPacket(
 				PortDeviceExtension,
 				&DeviceExtension->Common,
-				PortDeviceExtension->PacketBuffer,
+				Packet,
 				2,
 				Irp);
+			break;
+		}
+		case IOCTL_KEYBOARD_SET_TYPEMATIC:
+		{
+			PKEYBOARD_TYPEMATIC_PARAMETERS Parameters = Irp->AssociatedIrp.SystemBuffer;
+			ULONG Code, BestCode = 0, BestError = MAXULONG, Rate, Error;
+
+			for (Code = 0; Code < 32; Code++)
+			{
+				Rate = 240000 / ((8 + (Code & 7)) << (Code >> 3));
+				Error = Rate > Parameters->Rate * 1000 ?
+				        Rate - Parameters->Rate * 1000 :
+				        Parameters->Rate * 1000 - Rate;
+				if (Error < BestError)
+				{
+					BestError = Error;
+					BestCode = Code;
+				}
+			}
+			Packet[0] = 0xF3; /* Set typematic rate and delay */
+			Packet[1] = (UCHAR)(BestCode | ((Parameters->Delay / 250 - 1) << 5));
+			i8042StartPacket(PortDeviceExtension, &DeviceExtension->Common,
+			                 Packet, sizeof(Packet), Irp);
 			break;
 		}
 		default:
 		{
 			ERR_(I8042PRT, "Unknown ioctl code 0x%lx\n",
 				Stack->Parameters.DeviceIoControl.IoControlCode);
-			ASSERT(FALSE);
+			Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+			IoCompleteRequest(Irp, IO_NO_INCREMENT);
 		}
-	}
-}
-
-static VOID
-i8042PacketDpc(
-	IN PPORT_DEVICE_EXTENSION DeviceExtension)
-{
-	BOOLEAN FinishIrp = FALSE;
-	KIRQL Irql;
-	NTSTATUS Result = STATUS_INTERNAL_ERROR; /* Shouldn't happen */
-
-	/* If the interrupt happens before this is setup, the key
-	 * was already in the buffer. Too bad! */
-	if (!DeviceExtension->HighestDIRQLInterrupt)
-		return;
-
-	Irql = KeAcquireInterruptSpinLock(DeviceExtension->HighestDIRQLInterrupt);
-
-	if (DeviceExtension->Packet.State == Idle
-	 && DeviceExtension->PacketComplete)
-	{
-		FinishIrp = TRUE;
-		Result = DeviceExtension->PacketResult;
-		DeviceExtension->PacketComplete = FALSE;
-	}
-
-	KeReleaseInterruptSpinLock(DeviceExtension->HighestDIRQLInterrupt, Irql);
-
-	if (!FinishIrp)
-		return;
-
-	if (DeviceExtension->CurrentIrp)
-	{
-		DeviceExtension->CurrentIrp->IoStatus.Status = Result;
-		IoCompleteRequest(DeviceExtension->CurrentIrp, IO_NO_INCREMENT);
-		IoStartNextPacket(DeviceExtension->CurrentIrpDevice, FALSE);
-		DeviceExtension->CurrentIrp = NULL;
-		DeviceExtension->CurrentIrpDevice = NULL;
 	}
 }
 
@@ -282,6 +270,9 @@ HandlePowerKeys(
 	PKEYBOARD_INPUT_DATA InputData;
 	ULONG KeyPress;
 
+	if (!DeviceExtension->KeysInBuffer)
+		return FALSE;
+
 	InputData = DeviceExtension->KeyboardBuffer + DeviceExtension->KeysInBuffer - 1;
 	if (!(InputData->Flags & KEY_E0))
 		return FALSE;
@@ -328,6 +319,7 @@ i8042KbdDpcRoutine(
 	ULONG KeysTransferred = 0;
 	ULONG KeysInBufferCopy;
 	KIRQL Irql;
+	PKINTERRUPT Interrupt;
 
 	UNREFERENCED_PARAMETER(Dpc);
 	UNREFERENCED_PARAMETER(SystemArgument1);
@@ -336,26 +328,30 @@ i8042KbdDpcRoutine(
 	__analysis_assume(DeferredContext != NULL);
 	DeviceExtension = DeferredContext;
 	PortDeviceExtension = DeviceExtension->Common.PortDeviceExtension;
+	if (DeviceExtension->Common.PnpState == dsRemoved)
+		return;
+	Interrupt = PortDeviceExtension->HighestDIRQLInterrupt;
+
+	/* This DPC also completes command packets, such as setting the LEDs */
+	i8042PacketDpc(PortDeviceExtension);
+	if (!DeviceExtension->KeyComplete)
+		return;
 
 	if (HandlePowerKeys(DeviceExtension))
 	{
 		DeviceExtension->KeyComplete = FALSE;
 		return;
 	}
-
-	i8042PacketDpc(PortDeviceExtension);
-	if (!DeviceExtension->KeyComplete)
-		return;
 	/* We got the interrupt as it was being enabled, too bad */
-	if (!PortDeviceExtension->HighestDIRQLInterrupt)
+	if (!Interrupt)
 		return;
 
-	Irql = KeAcquireInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt);
+	Irql = KeAcquireInterruptSpinLock(Interrupt);
 
 	DeviceExtension->KeyComplete = FALSE;
 	KeysInBufferCopy = DeviceExtension->KeysInBuffer;
 
-	KeReleaseInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt, Irql);
+	KeReleaseInterruptSpinLock(Interrupt, Irql);
 
 	TRACE_(I8042PRT, "Send a key\n");
 
@@ -372,14 +368,18 @@ i8042KbdDpcRoutine(
 	/* Validate that the callback didn't change the Irql. */
 	ASSERT(KeGetCurrentIrql() == Irql);
 
-	Irql = KeAcquireInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt);
+	Irql = KeAcquireInterruptSpinLock(Interrupt);
 	/* Bound the callback's consumed count to the offered snapshot. */
 	if (KeysTransferred > KeysInBufferCopy)
 		KeysTransferred = KeysInBufferCopy;
 	if (KeysTransferred > DeviceExtension->KeysInBuffer)
 		KeysTransferred = DeviceExtension->KeysInBuffer;
 	DeviceExtension->KeysInBuffer -= KeysTransferred;
-	KeReleaseInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt, Irql);
+	if (KeysTransferred && DeviceExtension->KeysInBuffer)
+		RtlMoveMemory(DeviceExtension->KeyboardBuffer,
+		              DeviceExtension->KeyboardBuffer + KeysTransferred,
+		              DeviceExtension->KeysInBuffer * sizeof(KEYBOARD_INPUT_DATA));
+	KeReleaseInterruptSpinLock(Interrupt, Irql);
 }
 
 /*
@@ -665,14 +665,35 @@ cleanup:
 		}
 		case IOCTL_KEYBOARD_QUERY_TYPEMATIC:
 		{
-			DPRINT1("IOCTL_KEYBOARD_QUERY_TYPEMATIC not implemented\n");
-			Status = STATUS_NOT_IMPLEMENTED;
+			if (Stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(KEYBOARD_TYPEMATIC_PARAMETERS))
+				Status = STATUS_BUFFER_TOO_SMALL;
+			else if (!DeviceExtension->KeyboardTypematicValid)
+				Status = STATUS_DEVICE_NOT_READY;
+			else
+			{
+				RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer,
+				              &DeviceExtension->KeyboardTypematic,
+				              sizeof(KEYBOARD_TYPEMATIC_PARAMETERS));
+				Irp->IoStatus.Information = sizeof(KEYBOARD_TYPEMATIC_PARAMETERS);
+				Status = STATUS_SUCCESS;
+			}
 			break;
 		}
 		case IOCTL_KEYBOARD_SET_TYPEMATIC:
 		{
-			DPRINT1("IOCTL_KEYBOARD_SET_TYPEMATIC not implemented\n");
-			Status = STATUS_NOT_IMPLEMENTED;
+			PKEYBOARD_TYPEMATIC_PARAMETERS Parameters = Irp->AssociatedIrp.SystemBuffer;
+			if (Stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(*Parameters))
+				Status = STATUS_BUFFER_TOO_SMALL;
+			else if (Parameters->Rate < 2 || Parameters->Rate > 30 ||
+			         Parameters->Delay < 250 || Parameters->Delay > 1000 ||
+			         Parameters->Delay % 250)
+				Status = STATUS_INVALID_PARAMETER;
+			else
+			{
+				Status = STATUS_PENDING;
+				IoMarkIrpPending(Irp);
+				i8042StartIo(DeviceObject, Irp);
+			}
 			break;
 		}
 		case IOCTL_KEYBOARD_QUERY_INDICATOR_TRANSLATION:
@@ -726,13 +747,9 @@ cleanup:
 			}
 			else
 			{
-				RtlCopyMemory(
-					&DeviceExtension->KeyboardIndicators,
-					Irp->AssociatedIrp.SystemBuffer,
-					sizeof(KEYBOARD_INDICATOR_PARAMETERS));
 				Status = STATUS_PENDING;
 				IoMarkIrpPending(Irp);
-				IoStartPacket(DeviceObject, Irp, NULL, NULL);
+				i8042StartIo(DeviceObject, Irp);
 			}
 			break;
 		}
@@ -809,15 +826,6 @@ i8042KbdInterruptService(
 	DeviceExtension = Context;
 	PortDeviceExtension = DeviceExtension->Common.PortDeviceExtension;
 
-	/* Do not form a slot pointer when the configured queue is full. */
-	if (DeviceExtension->KeysInBuffer >=
-	    PortDeviceExtension->Settings.KeyboardDataQueueSize)
-	{
-		WARN_(I8042PRT, "Keyboard input queue is full; dropping scan code\n");
-		return TRUE;
-	}
-
-	InputData = DeviceExtension->KeyboardBuffer + DeviceExtension->KeysInBuffer;
 	Counter = PortDeviceExtension->Settings.PollStatusIterations;
 
 	while (Counter)
@@ -841,6 +849,27 @@ i8042KbdInterruptService(
 	}
 
 	INFO_(I8042PRT, "Got: 0x%02x\n", Output);
+
+	if (DeviceExtension->Common.PnpState == dsRemoved)
+		return TRUE;
+
+	/* Command replies must not be consumed by scan-code processing or hooks. */
+	if (PortDeviceExtension->PacketPort == 0 &&
+	    i8042PacketIsr(PortDeviceExtension, Output))
+	{
+		if (PortDeviceExtension->PacketComplete)
+			i8042KickCommands(PortDeviceExtension);
+		return TRUE;
+	}
+
+	if (DeviceExtension->KeysInBuffer >=
+	    PortDeviceExtension->Settings.KeyboardDataQueueSize)
+	{
+		DeviceExtension->KeyboardScanState = Normal;
+		return TRUE;
+	}
+
+	InputData = DeviceExtension->KeyboardBuffer + DeviceExtension->KeysInBuffer;
 
 	if (PortDeviceExtension->Settings.CrashOnCtrlScroll)
 	{
@@ -897,17 +926,6 @@ i8042KbdInterruptService(
 
 	if (i8042KbdCallIsrHook(DeviceExtension, PortStatus, Output, &ToReturn))
 		return ToReturn;
-
-	if (i8042PacketIsr(PortDeviceExtension, Output))
-	{
-		if (PortDeviceExtension->PacketComplete)
-		{
-			TRACE_(I8042PRT, "Packet complete\n");
-			KeInsertQueueDpc(&DeviceExtension->DpcKeyboard, NULL, NULL);
-		}
-		TRACE_(I8042PRT, "Irq eaten by packet\n");
-		return TRUE;
-	}
 
 	TRACE_(I8042PRT, "Irq is keyboard input\n");
 

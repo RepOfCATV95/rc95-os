@@ -106,8 +106,8 @@ BEGIN
     LTEXT "Choose the &directory where you want to install ReactOS:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Oppstartslaster", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Select the location where the FreeLoader\nbootloader should be installed.\n\nBy default, it is installed on the system partition of the boot disk (and either in the Master or the Volume Boot Record for BIOS-based computers).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Select the location where the Republic of CATV 95 OS Loader\nbootloader should be installed.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Avbryt", IDCANCEL, 248, 113, 50, 14
 END
@@ -215,10 +215,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "No installation"
-    IDS_BOOTLOADER_REMOVABLE "Removable media"
     IDS_BOOTLOADER_SYSTEM "System partition (Default)"
-    IDS_BOOTLOADER_MBRVBR "MBR og VBR (Default)"
+    IDS_BOOTLOADER_MBRVBR "MBR og VBR"
     IDS_BOOTLOADER_VBRONLY "Bare VBR"
 END
 
@@ -310,4 +308,30 @@ the Setup program cannot install ReactOS.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Setup does not currently support installing the bootloader on the computer you are using.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Kontrollerer gjenopprettingsjournaler fra tidligere installasjoner..."
+    IDS_ERROR_RECOVERY_STARTUP "Gjenoppretting av forrige installasjon mislyktes (0x%08lx). Installasjonen kan ikke fortsette trygt. Ingen partisjoner er endret."
+    IDS_ERROR_RECOVERY_PARTITIONS "Oppstartsgjenoppretting mislyktes (0x%08lx). Endring og formatering av partisjoner er blokkert. Behold gjenopprettingsjournalen."
+    IDS_ERROR_RECOVERY_CLEANUP "Noen operasjoner for filgjenoppretting eller opprydding av sikkerhetskopier mislyktes. Sikkerhetskopier kan ligge igjen på disken."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Installasjonen ble ikke fullført. Partisjonsendringer, inkludert formatering, kan ikke angres. Installasjonsprogrammet kan ikke gjenopprette tidligere partisjonsoppsett eller slettede data."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Denne installasjonen kan ikke oppgraderes. En ren installasjon er nødvendig. Sikkerhetskopier personlige filer før du utfører en ren installasjon. Installasjonsprogrammet avbrytes nå."
+    IDS_LEGACY_WIM_TITLE "Forlatt installasjonsarkiv"
+    IDS_LEGACY_WIM_PROMPT "Det valgte installasjonsvolumet inneholder en rc95wim.dir-mappe uten journal. Slette mappen og en eventuell install.wim-fil i den permanent? Velg Ja bare hvis du vet at filene tilhører en forlatt installasjon."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Installasjonsprogrammet kan ikke fjerne den forrige midlertidige WIM-mappen på en sikker måte (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Initialiser GPT-disk"
+    IDS_GPT_CONFIRM "Initialisere disk %lu og formatere nye FAT32 EFI- og NTFS-partisjoner? Endringene kan ikke angres."
+    IDS_GPT_PREPARE_FAILED "Automatisk GPT-klargjøring mislyktes (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - nytt GPT-oppsett"
 END

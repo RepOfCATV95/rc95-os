@@ -313,6 +313,9 @@ IntVideoPortEnumerateChildren(
 extern BOOLEAN VideoPortDisableX86Emulator;
 #endif
 extern KMUTEX VideoPortInt10Mutex;
+#ifdef _M_AMD64
+BOOLEAN Int10IsAvailable(VOID);
+#endif
 
 NTSTATUS
 IntInitializeInt10(VOID);

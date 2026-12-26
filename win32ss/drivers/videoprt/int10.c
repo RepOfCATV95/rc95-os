@@ -39,6 +39,15 @@ static BOOLEAN VDMAddressSpaceInitialized = FALSE;
 #endif
 
 KMUTEX VideoPortInt10Mutex;
+static BOOLEAN Int10EmulatorAvailable;
+
+#ifdef _M_AMD64
+BOOLEAN
+Int10IsAvailable(VOID)
+{
+    return Int10EmulatorAvailable;
+}
+#endif
 
 
 /* X86 EMULATOR & V86 MODE INITIALIZATION *************************************/
@@ -105,6 +114,18 @@ IntInitializeX86Emu(VOID)
 #undef LOAD_IMPORT
 #endif
 
+#ifdef _M_AMD64
+    {
+        ULONG Vector = 0;
+        /* Resolved exports do not imply that the HAL initialized BIOS
+         * emulation. UEFI and failed firmware snapshots must not advertise it. */
+        if (!NT_SUCCESS(x86BiosReadMemory(0, 0x10 * 4, &Vector, sizeof(Vector))) ||
+            !Vector || ((Vector >> 16) << 4) + (Vector & 0xffff) >= 0x100000u)
+            return FALSE;
+    }
+#endif
+
+    Int10EmulatorAvailable = TRUE;
     return TRUE;
 }
 
@@ -351,6 +372,9 @@ IntInt10AllocateBufferEmu(
 
     UNREFERENCED_PARAMETER(Context);
 
+    if (!Int10EmulatorAvailable)
+        return ERROR_INVALID_FUNCTION;
+
     Status = x86BiosAllocateBuffer(Length, Seg, Off);
     return (NT_SUCCESS(Status) ? NO_ERROR : ERROR_NOT_ENOUGH_MEMORY);
 }
@@ -447,6 +471,9 @@ IntInt10FreeBufferEmu(
 
     UNREFERENCED_PARAMETER(Context);
 
+    if (!Int10EmulatorAvailable)
+        return ERROR_INVALID_FUNCTION;
+
     Status = x86BiosFreeBuffer(Seg, Off);
     return (NT_SUCCESS(Status) ? NO_ERROR : ERROR_INVALID_PARAMETER);
 }
@@ -509,6 +536,9 @@ IntInt10ReadMemoryEmu(
     NTSTATUS Status;
 
     UNREFERENCED_PARAMETER(Context);
+
+    if (!Int10EmulatorAvailable)
+        return ERROR_INVALID_FUNCTION;
 
     Status = x86BiosReadMemory(Seg, Off, Buffer, Length);
     return (NT_SUCCESS(Status) ? NO_ERROR : ERROR_INVALID_PARAMETER);
@@ -576,6 +606,9 @@ IntInt10WriteMemoryEmu(
     NTSTATUS Status;
 
     UNREFERENCED_PARAMETER(Context);
+
+    if (!Int10EmulatorAvailable)
+        return ERROR_INVALID_FUNCTION;
 
     Status = x86BiosWriteMemory(Seg, Off, Buffer, Length);
     return (NT_SUCCESS(Status) ? NO_ERROR : ERROR_INVALID_PARAMETER);
@@ -654,6 +687,9 @@ IntInt10CallBiosEmu(
         return ERROR_INVALID_PARAMETER;
     }
 #endif
+
+    if (!Int10EmulatorAvailable)
+        return ERROR_INVALID_FUNCTION;
 
     /* Clear the context and fill out the BIOS arguments */
     RtlZeroMemory(&BiosContext, sizeof(BiosContext));
@@ -839,7 +875,7 @@ IntInitializeInt10(VOID)
 #ifdef _M_IX86
     return IntInitializeVideoAddressSpace();
 #else
-    return STATUS_SUCCESS;
+    return Int10EmulatorAvailable ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 #endif
 }
 

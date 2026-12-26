@@ -21,5 +21,8 @@ add_pch(i8042prt i8042prt.h SOURCE)
 set_module_type(i8042prt kernelmodedriver)
 target_link_libraries(i8042prt dmilib)
 add_importlibs(i8042prt ntoskrnl hal)
-add_cd_file(TARGET i8042prt DESTINATION reactos/system32/drivers NO_CAB FOR all)
+# Include the driver in install.wim as well as boot.wim, retaining the
+# legacy loose boot media entry for compatibility.
+add_cd_file(TARGET i8042prt DESTINATION reactos/system32/drivers NO_CAB FOR bootcd regtest)
+add_cd_file(TARGET i8042prt DESTINATION reactos/system32/drivers FOR all)
 add_registry_inf(i8042prt_reg.inf)

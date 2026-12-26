@@ -614,8 +614,16 @@ static void load_locale_nls(void)
     LARGE_INTEGER dummy;
     const USHORT *map_ptr;
     unsigned int i;
+    NTSTATUS status;
 
-    RtlGetLocaleFileMappingAddress( (void **)&header, &system_lcid, &dummy );
+    status = RtlGetLocaleFileMappingAddress( (void **)&header, &system_lcid, &dummy );
+    if (status != STATUS_SUCCESS)
+    {
+        /* Do not interpret a rejected mapping (or a legacy locale.nls)
+         * as NSDS data. Let process initialization report the NLS error. */
+        RtlRaiseStatus(status);
+        return;
+    }
     locale_table = (const NLS_LOCALE_HEADER *)((char *)header + header->locales);
     lcids_index = (const NLS_LOCALE_LCID_INDEX *)((char *)locale_table + locale_table->lcids_offset);
     lcnames_index = (const NLS_LOCALE_LCNAME_INDEX *)((char *)locale_table + locale_table->lcnames_offset);
@@ -2178,6 +2186,12 @@ void init_locale( HMODULE module )
 
     if (system_lcid == LOCALE_CUSTOM_UNSPECIFIED) system_lcid = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
     system_locale = NlsValidateLocale( &system_lcid, 0 );
+    if (!system_locale)
+    {
+        system_lcid = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
+        system_locale = NlsValidateLocale( &system_lcid, 0 );
+        if (!system_locale) RtlRaiseStatus(STATUS_INVALID_IMAGE_FORMAT);
+    }
 
     if (!RtlLcidToLocaleName( LOCALE_CUSTOM_DEFAULT, &strW, 2, TRUE ))
     {

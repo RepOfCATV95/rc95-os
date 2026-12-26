@@ -15,6 +15,12 @@ list(APPEND SOURCE
 
 add_executable(smss WIN32 ${SOURCE} smss.rc)
 target_link_libraries(smss nt ${PSEH_LIB} smlib)
+
+if(MSVC AND ARCH STREQUAL "i386")
+    # Large native stack frames require the compiler's stack-probing helper.
+    target_link_libraries(smss chkstk)
+endif()
+
 set_module_type(smss nativecui)
 add_importlibs(smss ntdll)
 add_pch(smss smss.h SOURCE)

@@ -18,6 +18,12 @@ HKCU,"Keyboard Layout\Toggle","Hotkey",0x00000000,"1"
 HKCU,"Keyboard Layout\Toggle","Language Hotkey",0x00000000,"1"
 HKCU,"Keyboard Layout\Toggle","Layout Hotkey",0x00000000,"2"
 
+; The boot WIM must have input class and controller services available
+; even before system-start driver enumeration in MiniNT.
+HKLM,"SYSTEM\CurrentControlSet\Services\i8042prt","Start",0x00010001,0x00000000
+HKLM,"SYSTEM\CurrentControlSet\Services\kbdclass","Start",0x00010001,0x00000000
+HKLM,"SYSTEM\CurrentControlSet\Services\mouclass","Start",0x00010001,0x00000000
+
 ; Cdrom class driver
 HKLM,"SYSTEM\CurrentControlSet\Services\Cdrom","Start",0x00010001,0x00000000
 

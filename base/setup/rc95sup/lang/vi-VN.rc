@@ -106,8 +106,8 @@ BEGIN
     LTEXT "Choose the &directory where you want to install ReactOS:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Bootloader", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Select the location where the FreeLoader\nbootloader should be installed.\n\nBy default, it is installed on the system partition of the boot disk (and either in the Master or the Volume Boot Record for BIOS-based computers).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Select the location where the Republic of CATV 95 OS Loader\nbootloader should be installed.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "Đồng ý", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Hủy", IDCANCEL, 248, 113, 50, 14
 END
@@ -215,10 +215,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "No installation"
-    IDS_BOOTLOADER_REMOVABLE "Removable media"
     IDS_BOOTLOADER_SYSTEM "System partition (Default)"
-    IDS_BOOTLOADER_MBRVBR "MBR và VBR (Default)"
+    IDS_BOOTLOADER_MBRVBR "MBR và VBR"
     IDS_BOOTLOADER_VBRONLY "Chỉ VBR"
 END
 
@@ -310,4 +308,30 @@ the Setup program cannot install ReactOS.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Setup does not currently support installing the bootloader on the computer you are using.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Đang kiểm tra nhật ký khôi phục của các lần cài đặt trước..."
+    IDS_ERROR_RECOVERY_STARTUP "Không thể khôi phục lần cài đặt trước (0x%08lx). Trình cài đặt không thể tiếp tục an toàn. Chưa có thay đổi nào đối với phân vùng."
+    IDS_ERROR_RECOVERY_PARTITIONS "Khôi phục khởi động thất bại (0x%08lx). Việc thay đổi và định dạng phân vùng đã bị chặn. Hãy giữ lại nhật ký khôi phục."
+    IDS_ERROR_RECOVERY_CLEANUP "Một số thao tác khôi phục tệp hoặc dọn dẹp bản sao lưu thất bại. Bản sao lưu khôi phục có thể vẫn còn trên đĩa."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Cài đặt chưa hoàn tất. Các thay đổi phân vùng, kể cả định dạng, không thể hoàn tác. Trình cài đặt không thể khôi phục bố cục phân vùng trước đó hoặc dữ liệu đã xóa."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Không thể nâng cấp bản cài đặt này. Cần thực hiện cài đặt sạch. Hãy sao lưu các tệp cá nhân trước khi thực hiện cài đặt sạch. Chương trình cài đặt sẽ dừng ngay bây giờ."
+    IDS_LEGACY_WIM_TITLE "Kho lưu trữ cài đặt bị bỏ dở"
+    IDS_LEGACY_WIM_PROMPT "Ổ đĩa cài đặt đã chọn có thư mục rc95wim.dir không có nhật ký. Xóa vĩnh viễn thư mục và mọi tệp install.wim bên trong? Chỉ chọn Có nếu bạn biết các tệp này thuộc lần cài đặt bị bỏ dở."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Chương trình cài đặt không thể xóa an toàn thư mục WIM tạm thời trước đó (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Khởi tạo đĩa GPT"
+    IDS_GPT_CONFIRM "Khởi tạo đĩa %lu và định dạng các phân vùng EFI FAT32 và NTFS mới? Không thể hoàn tác các thay đổi này."
+    IDS_GPT_PREPARE_FAILED "Chuẩn bị GPT tự động thất bại (0x%08lx)."
+    IDS_GPT_SUMMARY "Đĩa %lu - bố cục GPT mới"
 END

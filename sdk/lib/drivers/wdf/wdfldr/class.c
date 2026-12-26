@@ -593,6 +593,7 @@ FindClassByServiceNameLocked(
     UNICODE_STRING needleName;
 
     GetNameFromPath(ServicePath, &needleName);
+    if (!needleName.Length) goto end;
 
     if (IsListEmpty(&WdfLdrGlobals.LoadedModulesList))
     {
@@ -613,7 +614,7 @@ FindClassByServiceNameLocked(
             pClassModule = CONTAINING_RECORD(classEntry, CLASS_MODULE, LibraryLinkage);
             GetNameFromPath(&pClassModule->Service, &haystackName);
 
-            if (RtlEqualUnicodeString(&needleName, &haystackName, TRUE))
+            if (haystackName.Length && RtlEqualUnicodeString(&needleName, &haystackName, TRUE))
             {
                 if (LibModule != NULL)
                 {

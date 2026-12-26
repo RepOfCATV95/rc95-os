@@ -85,7 +85,14 @@ int main(void)
     CHECK(lookupCount==4); /* metadata, main data, named stream, and sparse logical data */
     for(i=0;i<lookupCount;i++){WIM_LOOKUP_ENTRY entry;CHECK(WimReaderGetLookupEntry(reader,i,&entry)==WIM_READER_OK);if(entry.Resource.Flags&WIM_RESOURCE_FLAG_COMPRESSED)compressed=1;}
     CHECK(compressed);
-    CHECK(WimReaderLoadImageDirectoryTree(reader,0,&root)==WIM_READER_OK);
+    /* Boot selection uses a one-based WIM image number, unlike catalogue indices. */
+    CHECK(WimReaderLoadImageDirectoryTree(reader,1,&root)==WIM_READER_INVALID_ARGUMENT);
+    CHECK(root==NULL);
+    CHECK(WimReaderLoadImageDirectoryTreeByNumber(reader,0,&root)==WIM_READER_INVALID_ARGUMENT);
+    CHECK(root==NULL);
+    CHECK(WimReaderLoadImageDirectoryTreeByNumber(reader,2,&root)==WIM_READER_INVALID_ARGUMENT);
+    CHECK(root==NULL);
+    CHECK(WimReaderLoadImageDirectoryTreeByNumber(reader,1,&root)==WIM_READER_OK);
     CHECK(root->ChildCount==5);
     for(i=0;i<root->ChildCount;i++) {
         if(root->Children[i]->Name&&strcmp(root->Children[i]->Name,"a.txt")==0)file=root->Children[i];

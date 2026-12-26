@@ -106,8 +106,8 @@ BEGIN
     LTEXT "Choose the &directory where you want to install CATV 95:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Bootloader", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Select the location where the FreeLoader\nbootloader should be installed.\n\nBy default, it is installed on the system partition of the boot disk (and either in the Master or the Volume Boot Record for BIOS-based computers).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Select the location where the Republic of CATV 95 OS Loader\nbootloader should be installed.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "Olgu", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Tühista", IDCANCEL, 248, 113, 50, 14
 END
@@ -215,10 +215,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "No installation"
-    IDS_BOOTLOADER_REMOVABLE "Removable media"
     IDS_BOOTLOADER_SYSTEM "System partition (Default)"
-    IDS_BOOTLOADER_MBRVBR "MBR ja VBR (Default)"
+    IDS_BOOTLOADER_MBRVBR "MBR ja VBR"
     IDS_BOOTLOADER_VBRONLY "Ainult VBR"
 END
 
@@ -310,4 +308,30 @@ the Setup program cannot install CATV 95.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Setup does not currently support installing the bootloader on the computer you are using.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Eelmiste installide taastepäevikute kontrollimine..."
+    IDS_ERROR_RECOVERY_STARTUP "Eelmise installi taastamine nurjus (0x%08lx). Installimist ei saa ohutult jätkata. Partitsioone pole muudetud."
+    IDS_ERROR_RECOVERY_PARTITIONS "Alglaadimise taastamine nurjus (0x%08lx). Partitsioonide muutmine ja vormindamine on blokeeritud. Säilitage taastepäevik."
+    IDS_ERROR_RECOVERY_CLEANUP "Mõned failide taastamise või varukoopiate puhastamise toimingud nurjusid. Kettale võib jääda varukoopiaid."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Installimine ei lõppenud. Partitsioonide muudatused, sealhulgas vormindamine, on pöördumatud. Installiprogramm ei saa taastada varasemat paigutust ega kustutatud andmeid."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Seda installi ei saa täiendada. Vajalik on puhas install. Enne puhast installi varundage oma isiklikud failid. Installiprogramm katkestab nüüd töö."
+    IDS_LEGACY_WIM_TITLE "Pooleli jäänud paigaldusarhiiv"
+    IDS_LEGACY_WIM_PROMPT "Valitud paigaldusköitel on päevikuta kaust rc95wim.dir. Kas kustutada jäädavalt kaust ja selles leiduv fail install.wim? Valige Jah ainult siis, kui teate, et failid kuuluvad pooleli jäänud paigaldusele."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Paigaldusprogramm ei saa eelmist ajutist WIM-kausta ohutult eemaldada (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT-ketta lähtestamine"
+    IDS_GPT_CONFIRM "Kas lähtestada ketas %lu ning vormindada uued EFI FAT32 ja NTFS partitsioonid? Neid muudatusi ei saa tagasi võtta."
+    IDS_GPT_PREPARE_FAILED "GPT automaatne ettevalmistamine nurjus (0x%08lx)."
+    IDS_GPT_SUMMARY "Ketas %lu - uus GPT-paigutus"
 END

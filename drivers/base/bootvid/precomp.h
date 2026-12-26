@@ -125,13 +125,5 @@ DisplayCharacter(
     _In_ ULONG BackColor);
 
 VOID
-DisplayStringXY(
-    _In_ PCSTR String,
-    _In_ ULONG Left,
-    _In_ ULONG Top,
-    _In_ ULONG TextColor,
-    _In_ ULONG BackColor);
-
-VOID
 ResetDisplay(
     _In_ BOOLEAN SetMode);

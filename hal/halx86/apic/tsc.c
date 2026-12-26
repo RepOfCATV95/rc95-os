@@ -50,10 +50,120 @@ DoLinearRegression(
     return (SumXY + (SumXX/2)) / SumXX;
 }
 
+#ifdef _M_AMD64
+/* The BSP has an IDT at this point, but normal clock delivery and the
+ * executive are not initialized. Poll RTC periodic status instead of
+ * waiting indefinitely for an interrupt from the IOAPIC. */
+#define RTC_PERIODIC_FLAG 0x40
+#define RTC_POLL_BUDGET   250000u
+
+static BOOLEAN
+HalpSampleTscWithRtc(ULONG64 *Frequency)
+{
+    ULONG_PTR Flags;
+    UCHAR RegisterA, RegisterB;
+    ULONG Polls = RTC_POLL_BUDGET, Sample = 0;
+    ULONG64 Samples[NUM_SAMPLES];
+    BOOLEAN Success = FALSE;
+
+    Flags = __readeflags();
+    _disable();
+    HalpAcquireCmosSpinLock();
+    RegisterA = HalpReadCmos(RTC_REGISTER_A);
+    RegisterB = HalpReadCmos(RTC_REGISTER_B);
+
+    /* The IOAPIC RTC input is still masked by HalpInitializePICs and IF
+     * is clear. Enable PIE so virtual RTCs that suppress periodic events
+     * without it also provide samples. Poll/acknowledge register C. */
+    HalpWriteCmos(RTC_REGISTER_A, (RegisterA & 0x70) | RTC_MODE);
+    HalpWriteCmos(RTC_REGISTER_B, RegisterB | RTC_REG_B_PI);
+    (void)HalpReadCmos(RTC_REGISTER_C);
+
+    /* The first event synchronizes with the oscillator. Every subsequent
+     * sample must come from a separately acknowledged tick. The I/O
+     * budget also bounds the wait if the oscillator or VM RTC is broken. */
+    while (Sample < NUM_SAMPLES && Polls != 0)
+    {
+        --Polls;
+        if (HalpReadCmos(RTC_REGISTER_C) & RTC_PERIODIC_FLAG)
+            Samples[Sample++] = __rdtsc();
+    }
+
+    HalpWriteCmos(RTC_REGISTER_A, RegisterA & 0x7f);
+    (void)HalpReadCmos(RTC_REGISTER_C);
+    HalpWriteCmos(RTC_REGISTER_B, RegisterB);
+    HalpReleaseCmosSpinLock();
+    __writeeflags(Flags);
+
+    if (Sample == NUM_SAMPLES)
+    {
+        ULONG i;
+        for (i = 1; i < NUM_SAMPLES; i++)
+        {
+            /* Reject a discontinuity or a badly delayed/missed sample.
+             * Even a 20 GHz TSC is well below this bound per RTC tick. */
+            if (Samples[i] <= Samples[i - 1] ||
+                Samples[i] - Samples[i - 1] > 100000000ULL)
+                return FALSE;
+        }
+        *Frequency = DoLinearRegression(NUM_SAMPLES - 1, Samples);
+        Success = *Frequency >= 1000000ULL && *Frequency <= 100000000000ULL;
+    }
+    return Success;
+}
+
+static ULONG64
+HalpTscFrequencyFromCpuid(BOOLEAN AllowNominal)
+{
+    int Cpu[4];
+    ULONG MaxLeaf;
+    ULONG64 Frequency;
+
+    __cpuid(Cpu, 0);
+    MaxLeaf = (ULONG)Cpu[0];
+    if (MaxLeaf >= 0x15)
+    {
+        __cpuid(Cpu, 0x15);
+        if (Cpu[0] && Cpu[1] && Cpu[2])
+        {
+            Frequency = ((ULONG64)(ULONG)Cpu[2] * (ULONG)Cpu[1]) / (ULONG)Cpu[0];
+            if (Frequency >= 1000000ULL && Frequency <= 100000000000ULL)
+                return Frequency;
+        }
+    }
+    if (AllowNominal && MaxLeaf >= 0x16)
+    {
+        __cpuid(Cpu, 0x16);
+        Frequency = (ULONG64)(Cpu[0] & 0xffff) * 1000000ULL;
+        if (Frequency >= 1000000ULL && Frequency <= 100000000000ULL)
+            return Frequency;
+    }
+    return 0;
+}
+#endif
+
 VOID
 NTAPI
 HalpInitializeTsc(VOID)
 {
+#ifdef _M_AMD64
+    ULONG64 Frequency;
+    if (!(KeGetCurrentPrcb()->FeatureBits & KF_RDTSC))
+        KeBugCheck(HAL_INITIALIZATION_FAILED);
+
+    /* An enumerated crystal ratio is preferable to emulated RTC timing;
+     * otherwise poll with a bounded timeout. Never reset the running TSC. */
+    Frequency = HalpTscFrequencyFromCpuid(FALSE);
+    if (!Frequency && !HalpSampleTscWithRtc(&Frequency))
+    {
+        Frequency = HalpTscFrequencyFromCpuid(TRUE);
+        if (!Frequency)
+            Frequency = HalpCpuClockFrequency.QuadPart;
+        DPRINT1("HAL: RTC TSC calibration unavailable; using fallback frequency %I64u\n",
+                Frequency);
+    }
+    HalpCpuClockFrequency.QuadPart = Frequency;
+#else
     ULONG_PTR Flags;
     PVOID PreviousHandler;
     UCHAR RegisterA, RegisterB;
@@ -112,7 +222,7 @@ HalpInitializeTsc(VOID)
 
     /* Restore flags */
     __writeeflags(Flags);
-
+#endif
 }
 
 CODE_SEG("INIT")
@@ -161,10 +271,10 @@ KeStallExecutionProcessor(ULONG MicroSeconds)
     StartTime = __rdtsc();
 
     /* Calculate the ending time */
-    EndTime = StartTime + KeGetPcr()->StallScaleFactor * MicroSeconds;
+    EndTime = (ULONG64)KeGetPcr()->StallScaleFactor * MicroSeconds;
 
-    /* Loop until time is elapsed */
-    while (__rdtsc() < EndTime);
+    /* Compare elapsed ticks, not an absolute endpoint that can overflow. */
+    while (__rdtsc() - StartTime < EndTime);
 }
 
 VOID
@@ -176,4 +286,5 @@ HalCalibratePerformanceCounter(
     UNIMPLEMENTED;
     ASSERT(FALSE);
 }
+
 

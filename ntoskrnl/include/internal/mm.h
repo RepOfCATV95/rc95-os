@@ -220,7 +220,51 @@ typedef ULONG_PTR SWAPENTRY;
 #error Unsupported architecture!
 #endif
 
-#ifdef _M_AMD64
+#if defined(_X86PAE_)
+#define InterlockedCompareExchangePte(PointerPte, Exchange, Comperand) \
+    InterlockedCompareExchange64((PLONG64)(PointerPte), Exchange, Comperand)
+FORCEINLINE
+LONG64
+InterlockedExchangePte(PMMPTE PointerPte, LONG64 Value)
+{
+    LONG64 Old, Observed;
+    Old = InterlockedCompareExchangePte(PointerPte, 0, 0);
+    do {
+        Observed = InterlockedCompareExchangePte(PointerPte, Value, Old);
+        if (Observed == Old) return Old;
+        Old = Observed;
+    } while (TRUE);
+}
+/* Atomic snapshots are necessary for PAE on a 32-bit compiler. */
+FORCEINLINE
+MMPTE
+MiPaeReadPte(PMMPTE PointerPte)
+{
+    MMPTE Value;
+    Value.u.Long = InterlockedCompareExchangePte(PointerPte, 0, 0);
+    return Value;
+}
+
+/* Replace software-controlled bits without dropping A/D updates made by
+ * another CPU's page walker between the read and the CAS. Clear A/D only
+ * through an explicit masked update followed by a TLB invalidation. */
+FORCEINLINE
+MMPTE
+MiPaeUpdatePteBits(PMMPTE PointerPte, ULONGLONG Mask, ULONGLONG Value)
+{
+    MMPTE Old, New, Observed;
+    Old = MiPaeReadPte(PointerPte);
+    do
+    {
+        New.u.Long = (Old.u.Long & ~Mask) | (Value & Mask);
+        Observed.u.Long = InterlockedCompareExchangePte(PointerPte,
+                                                        New.u.Long,
+                                                        Old.u.Long);
+        if (Observed.u.Long == Old.u.Long) return Old;
+        Old = Observed;
+    } while (TRUE);
+}
+#elif defined(_M_AMD64)
 #define InterlockedCompareExchangePte(PointerPte, Exchange, Comperand) \
     InterlockedCompareExchange64((PLONG64)(PointerPte), Exchange, Comperand)
 

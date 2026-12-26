@@ -2186,6 +2186,7 @@ IopCloseFile(IN PEPROCESS Process OPTIONAL,
     PIO_STACK_LOCATION StackPtr;
     NTSTATUS Status;
     PDEVICE_OBJECT DeviceObject;
+    PFAST_IO_DISPATCH FastIoDispatch;
     KIRQL OldIrql;
     IO_STATUS_BLOCK IoStatusBlock;
     IOTRACE(IO_FILE_DEBUG, "ObjectBody: %p\n", ObjectBody);
@@ -2215,9 +2216,9 @@ IopCloseFile(IN PEPROCESS Process OPTIONAL,
         }
 
         /* Go the FastIO path if possible, otherwise fall back to IRP */
-        if (DeviceObject->DriverObject->FastIoDispatch == NULL ||
-            DeviceObject->DriverObject->FastIoDispatch->FastIoUnlockAll == NULL ||
-            !DeviceObject->DriverObject->FastIoDispatch->FastIoUnlockAll(FileObject, PsGetCurrentProcess(), &IoStatusBlock, DeviceObject))
+        FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
+        if (!IopFastIoRoutineAvailable(FastIoDispatch, FastIoUnlockAll) ||
+            !FastIoDispatch->FastIoUnlockAll(FileObject, PsGetCurrentProcess(), &IoStatusBlock, DeviceObject))
         {
             /* Clear and set up Events */
             KeClearEvent(&FileObject->Event);

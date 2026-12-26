@@ -31,7 +31,7 @@ extern "C" {
 /* Size of all page directories for a process */
 #define SYSTEM_PD_SIZE (PPE_PER_PAGE * PD_SIZE)
 #ifdef _M_IX86
-C_ASSERT(SYSTEM_PD_SIZE == PAGE_SIZE);
+C_ASSERT(SYSTEM_PD_SIZE == PD_COUNT * PAGE_SIZE);
 #endif
 
 //
@@ -83,6 +83,15 @@ C_ASSERT(SYSTEM_PD_SIZE == PAGE_SIZE);
 //
 // Access Flags
 //
+#ifdef _X86PAE_
+#define PTE_READONLY            0x8000000000000000ULL
+#define PTE_EXECUTE             0ULL
+#define PTE_EXECUTE_READ        0ULL
+#define PTE_READWRITE           0x8000000000000002ULL
+#define PTE_WRITECOPY           0x8000000000000200ULL
+#define PTE_EXECUTE_READWRITE   0x2ULL
+#define PTE_EXECUTE_WRITECOPY   0x200ULL
+#else
 #define PTE_READONLY            0 // Doesn't exist on x86
 #define PTE_EXECUTE             0 // Not worrying about NX yet
 #define PTE_EXECUTE_READ        0 // Not worrying about NX yet
@@ -90,6 +99,7 @@ C_ASSERT(SYSTEM_PD_SIZE == PAGE_SIZE);
 #define PTE_WRITECOPY           0x200
 #define PTE_EXECUTE_READWRITE   0x2 // Not worrying about NX yet
 #define PTE_EXECUTE_WRITECOPY   0x200
+#endif
 #define PTE_PROTOTYPE           0x400
 
 //
@@ -105,7 +115,11 @@ C_ASSERT(SYSTEM_PD_SIZE == PAGE_SIZE);
 #define PTE_ENABLE_CACHE        0
 #define PTE_DISABLE_CACHE       0x18
 #define PTE_WRITECOMBINED_CACHE 0x08
+#ifdef _X86PAE_
+#define PTE_PROTECT_MASK        0x800000000000061AULL
+#else
 #define PTE_PROTECT_MASK        0x61A
+#endif
 #elif defined(_M_AMD64)
 //
 // Access Flags
@@ -173,7 +187,15 @@ C_ASSERT(SYSTEM_PD_SIZE == PAGE_SIZE);
 //
 #define IMAGE_SCN_PROTECTION_MASK (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE)
 
-extern const ULONG_PTR MmProtectToPteMask[32];
+#ifdef _X86PAE_
+typedef ULONGLONG MI_PTE_VALUE;
+#else
+typedef ULONG_PTR MI_PTE_VALUE;
+#endif
+extern const MI_PTE_VALUE MmProtectToPteMask[32];
+#ifdef _X86PAE_
+PFN_NUMBER MiRemovePaePageBelow(PFN_NUMBER Limit);
+#endif
 extern const ULONG MmProtectToValue[32];
 
 //
@@ -239,7 +261,7 @@ extern const ULONG MmProtectToValue[32];
 //
 // Prototype PTEs that don't yet have a pagefile association
 //
-#ifdef _WIN64
+#if defined(_WIN64) || defined(_X86PAE_)
 #define MI_PTE_LOOKUP_NEEDED 0xffffffffULL
 #else
 #define MI_PTE_LOOKUP_NEEDED 0xFFFFF
@@ -824,6 +846,11 @@ MI_MAKE_HARDWARE_PTE(IN PMMPTE NewPte,
     NewPte->u.Long = MiDetermineUserGlobalPteMask(MappingPte);
     NewPte->u.Long |= MmProtectToPteMask[ProtectionMask];
     NewPte->u.Hard.PageFrameNumber = PageFrameNumber;
+#ifdef _X86PAE_
+    /* NX on a directory entry disables execution in its entire subtree. */
+    if ((ULONG_PTR)MappingPte >= PDE_BASE && (ULONG_PTR)MappingPte <= PDE_TOP)
+        NewPte->u.Hard.NoExecute = 0;
+#endif
 }
 
 //
@@ -862,6 +889,11 @@ VOID
 MI_MAKE_PROTOTYPE_PTE(IN PMMPTE NewPte,
                       IN PMMPTE PointerPte)
 {
+#ifdef _X86PAE_
+    NewPte->u.Long = 0;
+    NewPte->u.Proto.Prototype = 1;
+    NewPte->u.Proto.ProtoAddress = (ULONG_PTR)PointerPte;
+#else
     ULONG_PTR Offset;
 
     /* Mark this as a prototype */
@@ -881,6 +913,7 @@ MI_MAKE_PROTOTYPE_PTE(IN PMMPTE NewPte,
      */
     NewPte->u.Proto.ProtoAddressLow = (Offset & 0x1FC) >> 2;
     NewPte->u.Proto.ProtoAddressHigh = (Offset & 0x3FFFFE00) >> 9;
+#endif
 }
 
 //
@@ -891,6 +924,11 @@ VOID
 MI_MAKE_SUBSECTION_PTE(IN PMMPTE NewPte,
                        IN PVOID Segment)
 {
+#ifdef _X86PAE_
+    NewPte->u.Long = 0;
+    NewPte->u.Subsect.Prototype = 1;
+    NewPte->u.Subsect.SubsectionAddress = (ULONG_PTR)Segment;
+#else
     ULONG_PTR Offset;
 
     /* Mark this as a prototype */
@@ -920,6 +958,7 @@ MI_MAKE_SUBSECTION_PTE(IN PMMPTE NewPte,
      */
     NewPte->u.Subsect.SubsectionAddressLow = (Offset & 0x78) >> 3;
     NewPte->u.Subsect.SubsectionAddressHigh = (Offset & 0xFFFFF80) >> 7;
+#endif
 }
 
 FORCEINLINE
@@ -927,7 +966,13 @@ BOOLEAN
 MI_IS_MAPPED_PTE(PMMPTE PointerPte)
 {
     /// \todo Make this reasonable code, this is UGLY!
+#ifdef _X86PAE_
+    return (PointerPte->u.Hard.Valid || PointerPte->u.Soft.Prototype ||
+            PointerPte->u.Soft.Transition || PointerPte->u.Soft.PageFileHigh ||
+            PointerPte->u.Soft.PageFileLow);
+#else
     return ((PointerPte->u.Long & 0xFFFFFC01) != 0);
+#endif
 }
 
 #endif
@@ -974,7 +1019,11 @@ MI_WRITE_VALID_PTE(IN PMMPTE PointerPte,
     ASSERT(!MI_IS_PAGE_TABLE_ADDRESS(MiPteToAddress(PointerPte)) ||
            (TempPte.u.Hard.NoExecute == 0));
 #endif
+#ifdef _X86PAE_
+    InterlockedExchangePte(PointerPte, TempPte.u.Long);
+#else
     *PointerPte = TempPte;
+#endif
 }
 
 //
@@ -989,7 +1038,12 @@ MI_UPDATE_VALID_PTE(IN PMMPTE PointerPte,
     ASSERT(PointerPte->u.Hard.Valid == 1);
     ASSERT(TempPte.u.Hard.Valid == 1);
     ASSERT(PointerPte->u.Hard.PageFrameNumber == TempPte.u.Hard.PageFrameNumber);
+#ifdef _X86PAE_
+    MiPaeUpdatePteBits(PointerPte, ~(ULONGLONG)(PTE_ACCESSED | PTE_DIRTY),
+                       TempPte.u.Long);
+#else
     *PointerPte = TempPte;
+#endif
 }
 
 //
@@ -1002,7 +1056,11 @@ MI_WRITE_INVALID_PTE(IN PMMPTE PointerPte,
 {
     /* Write the invalid PTE */
     ASSERT(InvalidPte.u.Hard.Valid == 0);
+#ifdef _X86PAE_
+    InterlockedExchangePte(PointerPte, InvalidPte.u.Long);
+#else
     *PointerPte = InvalidPte;
+#endif
 }
 
 //
@@ -1014,7 +1072,11 @@ MI_ERASE_PTE(IN PMMPTE PointerPte)
 {
     /* Zero out the PTE */
     ASSERT(PointerPte->u.Long != 0);
+#ifdef _X86PAE_
+    InterlockedExchangePte(PointerPte, 0);
+#else
     PointerPte->u.Long = 0;
+#endif
 }
 
 //
@@ -1031,7 +1093,13 @@ MI_WRITE_VALID_PDE(IN PMMPDE PointerPde,
     ASSERT(PointerPde->u.Hard.NoExecute == 0);
 #endif
     ASSERT(TempPde.u.Hard.Valid == 1);
+#ifdef _X86PAE_
+    if (!TempPde.u.Hard.LargePage)
+        TempPde.u.Hard.NoExecute = 0;
+    InterlockedExchangePte(PointerPde, TempPde.u.Long);
+#else
     *PointerPde = TempPde;
+#endif
 }
 
 //
@@ -1048,7 +1116,11 @@ MI_WRITE_INVALID_PDE(IN PMMPDE PointerPde,
 #ifdef _M_AMD64
     ASSERT(InvalidPde.u.Soft.Protection == MM_EXECUTE_READWRITE);
 #endif
+#ifdef _X86PAE_
+    InterlockedExchangePte(PointerPde, InvalidPde.u.Long);
+#else
     *PointerPde = InvalidPde;
+#endif
 }
 
 //
@@ -2423,6 +2495,38 @@ MiSynchronizeSystemPde(PMMPDE PointerPde)
 {
     ULONG Index;
 
+#ifdef _X86PAE_
+    MMPDE Current, Master;
+
+    /* Recursive and hyperspace entries are local to each process and must
+       never be copied from the system address space. */
+    if (PointerPde >= MiAddressToPde(PTE_BASE) &&
+        PointerPde <= MiAddressToPde(HYPER_SPACE_END))
+        return MiPaeReadPte(PointerPde).u.Hard.Valid != 0;
+
+    Index = ((ULONG_PTR)PointerPde & (SYSTEM_PD_SIZE - 1)) / sizeof(MMPTE);
+    Current = MiPaeReadPte(PointerPde);
+    if (!MmSystemPagePtes)
+        return Current.u.Hard.Valid != 0;
+    Master = MiPaeReadPte(&MmSystemPagePtes[Index]);
+    if (Current.u.Hard.Valid)
+    {
+        /* Accessed/dirty bits may differ between hardware walkers. */
+        NT_ASSERT(((Current.u.Long ^ Master.u.Long) &
+                   ~(ULONGLONG)(PTE_ACCESSED | PTE_DIRTY)) == 0);
+        return TRUE;
+    }
+    if (!Master.u.Hard.Valid) return FALSE;
+    /* Another CPU may have already installed the same PDE. */
+    while (InterlockedCompareExchangePte(PointerPde, Master.u.Long,
+                                         Current.u.Long) != Current.u.Long)
+    {
+        Current = MiPaeReadPte(PointerPde);
+        if (Current.u.Hard.Valid) return TRUE;
+    }
+    KeMemoryBarrierWithoutFence();
+    return TRUE;
+#else
     /* Get the Index from the PDE */
     Index = ((ULONG_PTR)PointerPde & (SYSTEM_PD_SIZE - 1)) / sizeof(MMPTE);
     if (PointerPde->u.Hard.Valid != 0)
@@ -2444,6 +2548,7 @@ MiSynchronizeSystemPde(PMMPDE PointerPde)
 
     /* Return success */
     return TRUE;
+#endif
 }
 #endif
 

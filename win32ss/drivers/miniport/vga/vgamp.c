@@ -191,7 +191,8 @@ VGAStartIO(PVOID DeviceExtension,
 {
   BOOLEAN Result;
 
-  RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
+  RequestPacket->StatusBlock->Status = NO_ERROR;
+  RequestPacket->StatusBlock->Information = 0;
 
   switch (RequestPacket->IoControlCode)
     {
@@ -353,8 +354,10 @@ VGAStartIO(PVOID DeviceExtension,
       return FALSE;
     }
 
-  if (Result)
-    RequestPacket->StatusBlock->Status = NO_ERROR;
+  /* A handled request can still fail (e.g. VideoPortMapMemory).
+   * Do not convert its explicit failure into a successful IOCTL. */
+  if (!Result && RequestPacket->StatusBlock->Status == NO_ERROR)
+    RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
 
   return TRUE;
 }
@@ -438,7 +441,8 @@ BOOLEAN  VGAMapVideoMemory(IN PVOID DeviceExtension,
   ULONG IoSpace;
   PHYSICAL_ADDRESS FrameBufferBase;
   ReturnedAddress = RequestedAddress->RequestedVirtualAddress;
-  ReturnedLength = 256 * 1024;
+  /* Mode 12h uses a 64 KiB CPU aperture, not a linear 256 KiB BAR. */
+  ReturnedLength = 0x10000;
   FrameBufferBase.QuadPart = 0xA0000;
   IoSpace = VIDEO_MEMORY_SPACE_MEMORY;
   StatusBlock->Status = VideoPortMapMemory(DeviceExtension,
@@ -446,8 +450,14 @@ BOOLEAN  VGAMapVideoMemory(IN PVOID DeviceExtension,
 					   &ReturnedLength,
 					   &IoSpace,
 					   &ReturnedAddress);
-  if (StatusBlock->Status != 0)
+  if (StatusBlock->Status != NO_ERROR || !ReturnedAddress || ReturnedLength < 0x10000)
     {
+      if (StatusBlock->Status == NO_ERROR)
+        {
+          if (ReturnedAddress)
+            VideoPortUnmapMemory(DeviceExtension, ReturnedAddress, 0);
+          StatusBlock->Status = ERROR_INVALID_PARAMETER;
+        }
       StatusBlock->Information = 0;
       return TRUE;
     }
@@ -563,11 +573,18 @@ BOOLEAN  VGASetPaletteRegisters(IN PUSHORT  PaletteRegisters,
 BOOLEAN  VGASetColorRegisters(IN PVIDEO_CLUT  ColorLookUpTable,
                            OUT PSTATUS_BLOCK  StatusBlock)
 {
-  int i;
+  ULONG i;
 
-  for (i=ColorLookUpTable->FirstEntry; i<ColorLookUpTable->NumEntries; i++)
+  if (ColorLookUpTable->FirstEntry > 256 ||
+      ColorLookUpTable->NumEntries > 256 - ColorLookUpTable->FirstEntry)
   {
-    VideoPortWritePortUchar((PUCHAR)0x03c8, i);
+    StatusBlock->Status = ERROR_INVALID_PARAMETER;
+    return FALSE;
+  }
+
+  for (i = 0; i < ColorLookUpTable->NumEntries; i++)
+  {
+    VideoPortWritePortUchar((PUCHAR)0x03c8, (UCHAR)(ColorLookUpTable->FirstEntry + i));
     VideoPortWritePortUchar((PUCHAR)0x03c9, ColorLookUpTable->LookupTable[i].RgbArray.Red);
     VideoPortWritePortUchar((PUCHAR)0x03c9, ColorLookUpTable->LookupTable[i].RgbArray.Green);
     VideoPortWritePortUchar((PUCHAR)0x03c9, ColorLookUpTable->LookupTable[i].RgbArray.Blue);
@@ -622,7 +639,9 @@ VGAShareVideoMemory(
     PHYSICAL_ADDRESS FrameBufferBase;
 
     /* Requested view must fall in the 64K VGA gap at 0xA0000 */
-    if (RequestedMemory->ViewOffset + RequestedMemory->ViewSize > 0x10000)
+    if (RequestedMemory->ViewOffset >= 0x10000 ||
+        RequestedMemory->ViewSize == 0 ||
+        RequestedMemory->ViewSize > 0x10000 - RequestedMemory->ViewOffset)
     {
         StatusBlock->Status = ERROR_INVALID_PARAMETER;
         StatusBlock->Information = 0;
