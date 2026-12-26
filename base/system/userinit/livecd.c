@@ -881,12 +881,19 @@ ExpandInstallerPath(
             if (Attributes == INVALID_FILE_ATTRIBUTES || (Attributes & FILE_ATTRIBUTE_DIRECTORY))
                 continue;
         }
-        if (FAILED(StringCchPrintfW(Candidate, ARRAYSIZE(Candidate), L"%s%s\\%s",
-                                    Drive, Architecture, pInstallerName)))
+        if (FAILED(StringCchPrintfW(Candidate, ARRAYSIZE(Candidate), L"%ssources\\setup.exe", Drive)))
             continue;
         Attributes = GetFileAttributesW(Candidate);
         if (Attributes == INVALID_FILE_ATTRIBUTES || (Attributes & FILE_ATTRIBUTE_DIRECTORY))
-            continue;
+        {
+            /* Compatibility with older installation media. */
+            if (FAILED(StringCchPrintfW(Candidate, ARRAYSIZE(Candidate), L"%s%s\\%s",
+                                        Drive, Architecture, pInstallerName)))
+                continue;
+            Attributes = GetFileAttributesW(Candidate);
+            if (Attributes == INVALID_FILE_ATTRIBUTES || (Attributes & FILE_ATTRIBUTE_DIRECTORY))
+                continue;
+        }
         if (Found)
         {
             WARN("More than one installation medium found; explicit selection required\n");

@@ -11,10 +11,10 @@ endif()
 file(READ "${_bootsup}" _contents)
 
 foreach(_needle IN ITEMS
-        "InstallBootloaderFiles(SystemRootPath, SourceRootPath)"
+        "InstallBootloaderFiles(SystemRootPath, SourceRootPath, OsPath)"
         "InstallBcdBootEntry(SystemRootPath, SourceRootPath, *SystemVolumeHandle"
         "InstallBcdTemplate("
-        "Boot\\BCD"
+        "Boot\\\\BCD"
         "OpenBootStore(&BootStoreHandle, SystemRootPath->Buffer"
         "BootMgr, Efi ? BS_OpenAlwaysEfi : BS_OpenAlways, BS_ReadWriteAccess"
         "EFI\\\\catv95\\\\Boot\\\\BCD"
@@ -36,7 +36,7 @@ foreach(_needle IN ITEMS
         "InstallRc95Fat32BootCode"
         "InstallBtrfsBootCode"
         "InstallNtfsBootCode"
-        "loader\\\\veneer.exe")
+        "GetMediaBootFile(")
     string(FIND "${_contents}" "${_needle}" _found)
     if(_found EQUAL -1)
         message(FATAL_ERROR "BIOS Setup BCD deployment is missing required operation: ${_needle}")
@@ -47,10 +47,11 @@ if(_contents MATCHES "dosmbr\\.bin")
     message(FATAL_ERROR "Setup still installs the legacy DOS MBR instead of the RC95LDR MBR")
 endif()
 
-string(FIND "${_contents}" "InstallBootloaderFiles(SystemRootPath, SourceRootPath)" _payload)
-string(FIND "${_contents}" "InstallBcdBootEntry(SystemRootPath, SystemVolumeHandle, DiskNumber)" _bcd)
+string(FIND "${_contents}" "InstallBootloaderFiles(SystemRootPath, SourceRootPath, OsPath)" _payload)
+string(FIND "${_contents}" "InstallBcdBootEntry(SystemRootPath, SourceRootPath, *SystemVolumeHandle" _bcd)
 string(FIND "${_contents}" "InstallVBRToPartition(SystemRootPath" _vbr)
-if(_payload GREATER _bcd OR _bcd GREATER _vbr)
+if(_payload LESS 0 OR _bcd LESS 0 OR _vbr LESS 0 OR
+   _payload GREATER _bcd OR _bcd GREATER _vbr)
     message(FATAL_ERROR "BIOS Setup must copy RC95LDR/WINLOAD, update BCD, then install the VBR")
 endif()
 

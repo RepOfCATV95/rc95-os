@@ -258,6 +258,23 @@ ReadVeneerBootImage(PCWSTR Path, BOOTCODE *Image)
     return Status;
 }
 
+/* New WIM installation media keeps PCAT boot assets in boot/. Older media
+ * used loader/. Resolve the path before inspecting or modifying a disk. */
+static NTSTATUS
+GetMediaBootFile(
+    _Out_writes_(Capacity) PWSTR Path,
+    _In_ SIZE_T Capacity,
+    _In_ PCUNICODE_STRING SourceRootPath,
+    _In_ PCWSTR FileName)
+{
+    NTSTATUS Status = CombinePaths(Path, Capacity, 3,
+                                  SourceRootPath->Buffer, L"boot", FileName);
+    if (!NT_SUCCESS(Status) || DoesFileExist_2(NULL, Path))
+        return Status;
+    return CombinePaths(Path, Capacity, 3,
+                        SourceRootPath->Buffer, L"loader", FileName);
+}
+
 static
 NTSTATUS
 InstallVeneerImageInMbrGap(
@@ -280,8 +297,7 @@ InstallVeneerImageInMbrGap(
     DISK_GEOMETRY Geometry;
     SIZE_T PartitionArrayBytes;
 
-    Status = CombinePaths(SourcePath, ARRAYSIZE(SourcePath), 2,
-                          SourceRootPath->Buffer, L"\\loader\\veneer.exe");
+    Status = GetMediaBootFile(SourcePath, ARRAYSIZE(SourcePath), SourceRootPath, L"veneer.exe");
     if (!NT_SUCCESS(Status))
         goto Cleanup;
     RtlInitUnicodeString(&DeviceName, DestinationDevicePathBuffer);
@@ -516,14 +532,14 @@ InstallMbrBootCodeToDisk(
         if (!NT_SUCCESS(Status))
             return Status;
 
-        CombinePaths(SourceMbrPathBuffer, ARRAYSIZE(SourceMbrPathBuffer), 2,
-                     SourceRootPath->Buffer, L"\\loader\\veneer_mbr.bin");
+        Status = GetMediaBootFile(SourceMbrPathBuffer, ARRAYSIZE(SourceMbrPathBuffer), SourceRootPath, L"veneer_mbr.bin");
+        if (!NT_SUCCESS(Status)) return Status;
         InstallMbrCallback = InstallVeneerMbrBootCode;
     }
     else
     {
-        CombinePaths(SourceMbrPathBuffer, ARRAYSIZE(SourceMbrPathBuffer), 2,
-                     SourceRootPath->Buffer, L"\\loader\\regular_mbr.bin");
+        Status = GetMediaBootFile(SourceMbrPathBuffer, ARRAYSIZE(SourceMbrPathBuffer), SourceRootPath, L"regular_mbr.bin");
+        if (!NT_SUCCESS(Status)) return Status;
     }
 
     if (IsThereAValidBootSector(DestinationDevicePathBuffer))
@@ -569,9 +585,10 @@ InstallBootloaderFiles(
      * already deployed to the OS system32, not the system partition. */
     if (OsPath && !DoesFileExist_2(OsPath->Buffer, L"system32\\winload.exe"))
         return STATUS_OBJECT_NAME_NOT_FOUND;
-    Status = CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
-                          OsPath ? OsPath->Buffer : SourceRootPath->Buffer,
-                          OsPath ? L"Boot\\PCAT\\rc95ldr.sys" : L"loader\\rc95ldr.sys");
+    Status = OsPath ? CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
+                                   OsPath->Buffer, L"Boot\\PCAT\\rc95ldr.sys") :
+                      GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath),
+                                       SourceRootPath, L"rc95ldr.sys");
     if (!NT_SUCCESS(Status)) return Status;
     CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, L"rc95ldr.sys");
 
@@ -587,7 +604,8 @@ InstallBootloaderFiles(
     if (OsPath) return STATUS_SUCCESS;
 
     /* Legacy removable-media caller. */
-    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\winload.exe");
+    Status = GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath), SourceRootPath, L"winload.exe");
+    if (!NT_SUCCESS(Status)) return Status;
     CombinePaths(DstPath, ARRAYSIZE(DstPath), 3, SystemRootPath->Buffer, L"system32", L"winload.exe");
 
     DPRINT("Copy: %S ==> %S\n", SrcPath, DstPath);
@@ -1083,16 +1101,16 @@ InstallFatBootcodeToPartition(
 
     if (_wcsicmp(FileSystemName, L"FAT32") == 0)
     {
-        CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
-                     SourceRootPath->Buffer, L"\\loader\\fat_mbr.bin");
+        NTSTATUS Status = GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath), SourceRootPath, L"fat_mbr.bin");
+        if (!NT_SUCCESS(Status)) return Status;
         return InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer,
                                      InstallRc95Fat32BootCode);
     }
 
     if (_wcsicmp(FileSystemName, L"FAT") == 0)
     {
-        CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
-                     SourceRootPath->Buffer, L"\\loader\\fat16_mbr.bin");
+        NTSTATUS Status = GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath), SourceRootPath, L"fat16_mbr.bin");
+        if (!NT_SUCCESS(Status)) return Status;
         return InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer,
                                      InstallRc95Fat16BootCode);
     }
@@ -1117,8 +1135,7 @@ InstallBtrfsBootcodeToPartition(
        is not the one-sector real-mode VNR1 shim consumed by the VBR. */
     {
         BOOTCODE Veneer = {0};
-        Status = CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
-                              SourceRootPath->Buffer, L"\\loader\\veneer.exe");
+        Status = GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath), SourceRootPath, L"veneer.exe");
         if (!NT_SUCCESS(Status)) return Status;
         Status = CombinePaths(DstPath, ARRAYSIZE(DstPath), 2,
                               SystemRootPath->Buffer, L"veneer.exe");
@@ -1136,8 +1153,7 @@ InstallBtrfsBootcodeToPartition(
         if (!NT_SUCCESS(Status)) return Status;
     }
 
-    Status = CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
-                          SourceRootPath->Buffer, L"\\loader\\btrfs_mbr.bin");
+    Status = GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath), SourceRootPath, L"btrfs_mbr.bin");
     if (!NT_SUCCESS(Status)) return Status;
     return InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer,
                                  InstallBtrfsBootCode);
@@ -1151,11 +1167,12 @@ InstallNtfsBootcodeToPartition(
     _In_ PCUNICODE_STRING DestinationArcPath)
 {
     WCHAR SrcPath[MAX_PATH];
+    NTSTATUS Status;
 
     UNREFERENCED_PARAMETER(DestinationArcPath);
 
-    CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2,
-                 SourceRootPath->Buffer, L"\\loader\\ntfs_mbr.bin");
+    Status = GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath), SourceRootPath, L"ntfs_mbr.bin");
+    if (!NT_SUCCESS(Status)) return Status;
     return InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer,
                                  InstallNtfsBootCode);
 }

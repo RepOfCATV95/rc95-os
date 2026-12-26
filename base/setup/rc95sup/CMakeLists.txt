@@ -23,6 +23,6 @@ set_module_type(rc95sup win32gui UNICODE)
 target_link_libraries(rc95sup uuid)
 add_delay_importlibs(rc95sup setuplib)
 add_importlibs(rc95sup advapi32 version gdi32 user32 comctl32 shlwapi setupapi msvcrt kernel32 ntdll)
-add_cd_file(TARGET rc95sup DESTINATION reactos NO_CAB FOR bootcd regtest)
+add_cd_file(TARGET rc95sup DESTINATION sources NAME_ON_CD setup.exe NO_CAB FOR bootcd regtest)
 
 target_link_libraries(rc95sup rc95unattend)

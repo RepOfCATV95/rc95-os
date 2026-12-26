@@ -835,7 +835,7 @@ function(create_registry_hives)
     add_custom_target(registry_inf DEPENDS ${_registry_inf})
     add_cd_file(TARGET registry_inf
                 FILE ${_registry_inf}
-                DESTINATION reactos
+                DESTINATION sources
                 NO_CAB FOR bootcd regtest)
 
     # BootCD setup system hive
@@ -900,8 +900,8 @@ function(create_registry_hives)
     # swapping the one WINLOAD image name. Anything else that must differ
     # between firmwares has to be made explicit here, not copied by hand.
     #   BIOS : <bootdata>/bios/BCD  -> boot/BCD (winload.exe)
-    #   UEFI : <bootdata>/uefi/BCD  -> efi/microsoft/boot/BCD and efi/boot/BCD
-    #          (and EFI/Microsoft/Boot/BCD inside efisys.bin, see boot_images.cmake)
+    #   UEFI : <bootdata>/uefi/BCD  -> efi/catv95/Boot/BCD
+    #          (and EFI/catv95/Boot/BCD inside efisys.bin, see boot_images.cmake)
     if(NOT ARCH STREQUAL "i386" OR NOT (SARCH STREQUAL "pc98" OR SARCH STREQUAL "xbox"))
         get_property(_bcd_source GLOBAL PROPERTY RC95LDR_BCD_TEMPLATE)
         if(NOT _bcd_source OR NOT EXISTS "${_bcd_source}")
@@ -972,21 +972,13 @@ function(create_registry_hives)
         add_custom_target(bcd_hive)
         add_dependencies(bcd_hive bcd_hive_uefi)
 
-        add_cd_file(
-            FILE ${_bcd_uefi_dir}/BCD
-            TARGET bcd_hive_uefi
-            DESTINATION efi/boot
-            NO_CAB FOR bootcd regtest)
-        add_cd_file(
-            FILE ${_bcd_uefi_dir}/BCD
-            TARGET bcd_hive_uefi
-            DESTINATION efi/catv95/Boot
-            NO_CAB FOR bootcd regtest)
-        add_cd_file(
-            FILE ${_bcd_uefi_dir}/BCD
-            TARGET bcd_hive_uefi
-            DESTINATION efi/microsoft/boot
-            NO_CAB FOR bootcd regtest)
+        if(TARGET rc95ldr_uefi)
+            add_cd_file(
+                FILE ${_bcd_uefi_dir}/BCD
+                TARGET bcd_hive_uefi
+                DESTINATION efi/catv95/Boot
+                NO_CAB FOR bootcd regtest)
+        endif()
         if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
             add_cd_file(
                 FILE ${_bcd_bios_dir}/BCD

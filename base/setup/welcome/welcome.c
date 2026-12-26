@@ -227,7 +227,7 @@ ExpandInstallerPath(
     DWORD dwAttribs;
 
     cchInstallerNameLen = _tcslen(pInstallerName);
-    if (PathSize < cchInstallerNameLen)
+    if (PathSize <= cchInstallerNameLen + 1)
     {
         /* The buffer is not large enough to contain the installer file name */
         *pInstallerPath = 0;
@@ -246,6 +246,19 @@ ExpandInstallerPath(
     ptr = _tcschr(pInstallerPath, _T('\\'));
     if (ptr)
         *++ptr = 0;
+    else
+        *pInstallerPath = 0;
+
+    /* Prefer the WIM media Setup, never the root welcome executable. */
+    if (ptr && SUCCEEDED(StringCchCat(pInstallerPath, PathSize, TEXT("sources\\setup.exe"))))
+    {
+        dwAttribs = GetFileAttributes(pInstallerPath);
+        if (dwAttribs != INVALID_FILE_ATTRIBUTES && !(dwAttribs & FILE_ATTRIBUTE_DIRECTORY))
+            return TRUE;
+    }
+    /* Restore the media root for older architecture-specific media. */
+    if (ptr)
+        *ptr = 0;
     else
         *pInstallerPath = 0;
 

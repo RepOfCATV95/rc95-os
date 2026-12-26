@@ -3,7 +3,7 @@ add_subdirectory(packages)
 
 add_custom_target(converted_caroots_inf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf)
 utf16le_convert(${CMAKE_CURRENT_SOURCE_DIR}/caroots.inf ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf)
-add_cd_file(TARGET converted_caroots_inf FILE ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf DESTINATION reactos NO_CAB FOR bootcd regtest)
+add_cd_file(TARGET converted_caroots_inf FILE ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf DESTINATION sources NO_CAB FOR bootcd regtest)
 
 # Common hives
 add_registry_inf(
@@ -46,7 +46,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/welcome_config/)
 endif()
 
 # Internal Setup hardware/registry metadata (answers use sources/unattend.xml).
-add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/setupdata.inf DESTINATION reactos NO_CAB FOR bootcd regtest)
+add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/setupdata.inf DESTINATION sources NO_CAB FOR bootcd regtest)
 
 # LiveImage shortcuts
 add_custom_target(livecd_links)

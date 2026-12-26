@@ -61,9 +61,14 @@ Rc95LdrDiscoverUefiWindows(
         if (Status != Rc95LdrSuccess) { LastStatus = Status; continue; }
 
         ImageSize = 0;
+        /* RC95-OS owns this store; retain Windows ESP discovery when absent. */
         Status = Rc95BcdLoadFromVolume(&EspVolume,
-            "\\EFI\\Microsoft\\Boot\\BCD",
+            "\\EFI\\catv95\\Boot\\BCD",
             HiveBuffer, HiveCapacity, &ImageSize, &Hive);
+        if (Status == Rc95LdrNotFound)
+            Status = Rc95BcdLoadFromVolume(&EspVolume,
+                "\\EFI\\Microsoft\\Boot\\BCD",
+                HiveBuffer, HiveCapacity, &ImageSize, &Hive);
         if (Status == Rc95LdrSuccess)
         {
             BcdStoreFound = 1;

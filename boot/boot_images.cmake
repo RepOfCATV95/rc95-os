@@ -26,10 +26,10 @@ set(_efisys_bcd_file ${CMAKE_BINARY_DIR}/boot/bootdata/uefi/BCD)
 if(DEFINED EFI_PLATFORM_ID AND TARGET rc95ldr_uefi)
     add_custom_target(efisys
         COMMAND native-fatten ${CMAKE_CURRENT_BINARY_DIR}/efisys.bin -format 2880 EFIBOOT
-            -mkdir EFI -mkdir EFI/BOOT -mkdir EFI/rc95ldr
+            -mkdir EFI -mkdir EFI/BOOT
             -mkdir EFI/catv95 -mkdir EFI/catv95/Boot
             -add $<TARGET_FILE:rc95ldr_uefi> EFI/BOOT/boot${EFI_PLATFORM_ID}.efi
-            -add $<TARGET_FILE:rc95ldr_uefi> EFI/rc95ldr/rc95ldr.efi
+            -add $<TARGET_FILE:rc95ldr_uefi> EFI/catv95/Boot/rc95ldr.efi
             -add ${_efisys_bcd_file} EFI/catv95/Boot/BCD
         DEPENDS native-fatten rc95ldr_uefi
         VERBATIM)
@@ -148,7 +148,7 @@ endif()
 # EFI boot entry
 if(TARGET efisys)
     set(ISO_BOOT_EFI_OPTIONS
-        -eltorito-platform efi -eltorito-boot loader/efisys.bin -no-emul-boot)
+        -eltorito-platform efi -eltorito-boot boot/efisys.bin -no-emul-boot)
 
     if(DEFINED ISO_BOOT_OPTIONS)
         list(APPEND ISO_BOOT_OPTIONS -eltorito-alt-boot)
@@ -232,8 +232,8 @@ add_custom_target(livecd)
 
 
 if(TARGET efisys)
-    # For devices such as USB drives, add also the EFI boot image into efi/boot.
-    add_cd_file(TARGET efisys FILE ${CMAKE_CURRENT_BINARY_DIR}/efisys.bin DESTINATION loader NO_CAB FOR bootcd regtest)
+    # Keep the El Torito FAT image with the other boot media assets.
+    add_cd_file(TARGET efisys FILE ${CMAKE_CURRENT_BINARY_DIR}/efisys.bin DESTINATION boot NO_CAB FOR bootcd regtest)
 endif()
 
 # Capture the boot environment file list as the OS filesystem image used by RC95LDR.
