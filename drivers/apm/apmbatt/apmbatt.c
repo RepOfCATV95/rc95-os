@@ -27,6 +27,12 @@ ApmBattQueryTag(
         return STATUS_NO_SUCH_DEVICE;
     }
 
+    if (!Device->Removing && !Status.Valid)
+    {
+        *BatteryTag = BATTERY_TAG_INVALID;
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
     *BatteryTag = Status.BatteryTag;
     return STATUS_SUCCESS;
 }
