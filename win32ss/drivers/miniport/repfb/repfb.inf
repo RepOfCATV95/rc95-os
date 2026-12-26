@@ -2,7 +2,7 @@
 ;
 ; This is a software/manual installation INF for the firmware-provided
 ; framebuffer miniport. The adapter is not enumerated by a PCI or ACPI
-; hardware ID: FreeLoader publishes its UEFI GOP framebuffer as an ARC
+; hardware ID: RC95LDR publishes its BIOS VBE or UEFI GOP framebuffer as an ARC
 ; display-controller resource, which repfb.sys discovers through VideoPort.
 ;
 ; The build-time repfb_reg.inf separately installs the service registry
@@ -55,5 +55,5 @@ HKR,, Attach.PrimaryDevice, 0x00010001, 1
 [Strings]
 ReactOS     = "Republic of CATV 95"
 DeviceDesc  = "Republic of CATV 95 General Framebuffer"
-ServiceDesc = "UEFI GOP firmware framebuffer miniport"
+ServiceDesc = "VBE/GOP firmware framebuffer miniport"
 DiskName    = "Republic of CATV 95 Framebuffer Driver Installation"

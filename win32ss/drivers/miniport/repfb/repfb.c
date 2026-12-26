@@ -5,8 +5,8 @@
  * PURPOSE:     VideoPort miniport consuming the firmware framebuffer handoff
  * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  *
- * The miniport deliberately does not invoke UEFI boot services. FreeLoader
- * has already discovered the GOP framebuffer and published its physical
+ * The miniport deliberately does not invoke firmware services. RC95LDR
+ * has already discovered the VBE or GOP framebuffer and published its physical
  * resource and CM_FRAMEBUF_DEVICE_DATA in the loader ARC configuration tree.
  */
 
@@ -26,16 +26,60 @@ REPFbCountBits(ULONG Mask)
     return Count;
 }
 
-static BOOLEAN
-REPFbMultiplyUlong(ULONG A, ULONG B, PULONG Result)
+/*
+ * Configuration Data in the hardware registry is a full resource descriptor,
+ * whereas VideoPortGetDeviceData supplies just the partial list. The registry
+ * remains available after the kernel releases its loader configuration tree.
+ */
+static NTSTATUS
+NTAPI
+REPFbQueryRegistryController(
+    PVOID Context,
+    PUNICODE_STRING PathName,
+    INTERFACE_TYPE BusType,
+    ULONG BusNumber,
+    PKEY_VALUE_FULL_INFORMATION *BusInformation,
+    CONFIGURATION_TYPE ControllerType,
+    ULONG ControllerNumber,
+    PKEY_VALUE_FULL_INFORMATION *ControllerInformation,
+    CONFIGURATION_TYPE PeripheralType,
+    ULONG PeripheralNumber,
+    PKEY_VALUE_FULL_INFORMATION *PeripheralInformation)
 {
-    if ((A != 0) && (B > (MAXULONG / A)))
-        return FALSE;
+    PREPFb_DEVICE_EXTENSION Extension = Context;
+    PKEY_VALUE_FULL_INFORMATION Value;
+    PCM_FULL_RESOURCE_DESCRIPTOR Resource;
+    ULONG Header = FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR, PartialResourceList);
 
-    *Result = A * B;
-    return TRUE;
+    UNREFERENCED_PARAMETER(PathName);
+    UNREFERENCED_PARAMETER(BusNumber);
+    UNREFERENCED_PARAMETER(BusInformation);
+    UNREFERENCED_PARAMETER(ControllerNumber);
+    UNREFERENCED_PARAMETER(PeripheralType);
+    UNREFERENCED_PARAMETER(PeripheralNumber);
+    UNREFERENCED_PARAMETER(PeripheralInformation);
+
+    if (Extension->AdapterFound || BusType != Internal ||
+        ControllerType != DisplayController || !ControllerInformation)
+        return STATUS_SUCCESS;
+
+    Value = ControllerInformation[IoQueryDeviceConfigurationData];
+    if (!Value || Value->Type != REG_FULL_RESOURCE_DESCRIPTOR ||
+        Value->DataOffset < FIELD_OFFSET(KEY_VALUE_FULL_INFORMATION, Name) ||
+        Value->DataLength < Header ||
+        Value->DataOffset > MAXULONG - Value->DataLength)
+        return STATUS_SUCCESS;
+
+    Resource = (PCM_FULL_RESOURCE_DESCRIPTOR)((PUCHAR)Value + Value->DataOffset);
+    if (Resource->InterfaceType == Internal &&
+        REPFbValidateConfiguration(Extension,
+                                   &Resource->PartialResourceList,
+                                   Value->DataLength - Header))
+        Extension->AdapterFound = TRUE;
+
+    /* Continue past unrelated or malformed display controllers. */
+    return STATUS_SUCCESS;
 }
-
 
 ULONG
 NTAPI
@@ -81,17 +125,26 @@ REPFbFindAdapter(
     VideoPortZeroMemory(DeviceExtension, sizeof(*DeviceExtension));
 
     /*
-     * The UEFI loader publishes the display controller below its internal
-     * adapter node. VpControllerData gives the miniport the controller's
-     * ARC configuration resource list, including the device-specific
-     * framebuffer metadata appended by FreeLoader.
+     * RC95LDR publishes the VBE/GOP display controller below its internal
+     * adapter node. Use the ARC tree while it exists, then the persistent
+     * hardware-description registry snapshot for later driver starts.
      */
     Status = VideoPortGetDeviceData(HwDeviceExtension,
                                     VpControllerData,
                                     REPFbGetControllerData,
                                     DeviceExtension);
     if (Status != NO_ERROR || !DeviceExtension->AdapterFound)
-        return ERROR_DEV_NOT_EXIST;
+    {
+        INTERFACE_TYPE BusType = Internal;
+        CONFIGURATION_TYPE ControllerType = DisplayController;
+        ULONG BusNumber = ConfigInfo->SystemIoBusNumber;
+
+        IoQueryDeviceDescription(&BusType, &BusNumber, &ControllerType,
+                                 NULL, NULL, NULL,
+                                 REPFbQueryRegistryController, DeviceExtension);
+        if (!DeviceExtension->AdapterFound)
+            return ERROR_DEV_NOT_EXIST;
+    }
 
     ConfigInfo->VdmPhysicalVideoMemoryAddress =
         DeviceExtension->VideoRamPhysicalAddress;
@@ -141,150 +194,6 @@ REPFbGetControllerData(
 
     DeviceExtension->AdapterFound = TRUE;
     return NO_ERROR;
-}
-
-BOOLEAN
-REPFbValidateConfiguration(
-    PREPFb_DEVICE_EXTENSION DeviceExtension,
-    PVOID ConfigurationData,
-    ULONG ConfigurationDataLength)
-{
-    PCM_PARTIAL_RESOURCE_LIST ResourceList;
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR MemoryDescriptor = NULL;
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR DeviceSpecificDescriptor = NULL;
-    PCM_FRAMEBUF_DEVICE_DATA FrameBufferData;
-    ULONG HeaderLength;
-    ULONG DescriptorBytes;
-    ULONG RequiredLength;
-    ULONG Index;
-    ULONG BytesPerPixel;
-    ULONG Stride;
-    ULONG FrameBufferLength;
-
-    if (!DeviceExtension || !ConfigurationData ||
-        ConfigurationDataLength < FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST,
-                                                 PartialDescriptors))
-    {
-        return FALSE;
-    }
-
-    ResourceList = (PCM_PARTIAL_RESOURCE_LIST)ConfigurationData;
-
-    /* The UEFI handoff currently uses resource-list version 1, revision 2. */
-    if ((ResourceList->Version < 1) ||
-        ((ResourceList->Version == 1) && (ResourceList->Revision < 2)) ||
-        (ResourceList->Count == 0))
-    {
-        return FALSE;
-    }
-
-    HeaderLength = FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST, PartialDescriptors);
-    if (ResourceList->Count > ((MAXULONG - HeaderLength) /
-                               sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR)))
-    {
-        return FALSE;
-    }
-
-    DescriptorBytes = ResourceList->Count *
-                      sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR);
-    RequiredLength = HeaderLength + DescriptorBytes;
-    if (RequiredLength > ConfigurationDataLength)
-        return FALSE;
-
-    for (Index = 0; Index < ResourceList->Count; ++Index)
-    {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor =
-            &ResourceList->PartialDescriptors[Index];
-
-        if ((Descriptor->Type == CmResourceTypeMemory) && !MemoryDescriptor)
-            MemoryDescriptor = Descriptor;
-
-        if (Descriptor->Type == CmResourceTypeDeviceSpecific)
-        {
-            if (Index != ResourceList->Count - 1)
-                return FALSE;
-
-            DeviceSpecificDescriptor = Descriptor;
-            break;
-        }
-    }
-
-    if (!MemoryDescriptor || !DeviceSpecificDescriptor ||
-        DeviceSpecificDescriptor->u.DeviceSpecificData.DataSize <
-            sizeof(CM_FRAMEBUF_DEVICE_DATA))
-    {
-        return FALSE;
-    }
-
-    if (DeviceSpecificDescriptor->u.DeviceSpecificData.DataSize >
-        (ConfigurationDataLength - RequiredLength))
-    {
-        return FALSE;
-    }
-
-    FrameBufferData =
-        (PCM_FRAMEBUF_DEVICE_DATA)(DeviceSpecificDescriptor + 1);
-
-    if ((MemoryDescriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) ==
-            CM_RESOURCE_MEMORY_READ_ONLY ||
-        MemoryDescriptor->u.Memory.Length == 0 ||
-        FrameBufferData->ScreenWidth == 0 ||
-        FrameBufferData->ScreenHeight == 0 ||
-        FrameBufferData->PixelsPerScanLine < FrameBufferData->ScreenWidth)
-    {
-        return FALSE;
-    }
-
-    if ((FrameBufferData->BitsPerPixel != 8) &&
-        (FrameBufferData->BitsPerPixel != 16) &&
-        (FrameBufferData->BitsPerPixel != 24) &&
-        (FrameBufferData->BitsPerPixel != 32))
-    {
-        return FALSE;
-    }
-
-    BytesPerPixel = (FrameBufferData->BitsPerPixel + 7) / 8;
-    if (!REPFbMultiplyUlong(FrameBufferData->PixelsPerScanLine,
-                            BytesPerPixel,
-                            &Stride))
-    {
-        return FALSE;
-    }
-
-    if (!REPFbMultiplyUlong(Stride,
-                            FrameBufferData->ScreenHeight,
-                            &FrameBufferLength))
-    {
-        return FALSE;
-    }
-
-    if (FrameBufferLength == 0 ||
-        (FrameBufferData->FrameBufferOffset >
-         MemoryDescriptor->u.Memory.Length) ||
-        (FrameBufferLength >
-         (MemoryDescriptor->u.Memory.Length -
-          FrameBufferData->FrameBufferOffset)))
-    {
-        return FALSE;
-    }
-
-    DeviceExtension->VideoRamPhysicalAddress =
-        MemoryDescriptor->u.Memory.Start;
-    DeviceExtension->VideoRamLength = MemoryDescriptor->u.Memory.Length;
-    DeviceExtension->FrameBufferOffset = FrameBufferData->FrameBufferOffset;
-    DeviceExtension->FrameBufferLength = FrameBufferLength;
-    DeviceExtension->Width = FrameBufferData->ScreenWidth;
-    DeviceExtension->Height = FrameBufferData->ScreenHeight;
-    DeviceExtension->PixelsPerScanLine = FrameBufferData->PixelsPerScanLine;
-    DeviceExtension->BitsPerPixel = FrameBufferData->BitsPerPixel;
-    DeviceExtension->BytesPerPixel = BytesPerPixel;
-    DeviceExtension->ScreenStride = Stride;
-    DeviceExtension->RedMask = FrameBufferData->PixelMasks.RedMask;
-    DeviceExtension->GreenMask = FrameBufferData->PixelMasks.GreenMask;
-    DeviceExtension->BlueMask = FrameBufferData->PixelMasks.BlueMask;
-    DeviceExtension->ReservedMask = FrameBufferData->PixelMasks.ReservedMask;
-
-    return TRUE;
 }
 
 BOOLEAN
@@ -373,6 +282,12 @@ REPFbStartIO(
     RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
     RequestPacket->StatusBlock->Information = 0;
 
+    if (!DeviceExtension || !DeviceExtension->Initialized)
+    {
+        RequestPacket->StatusBlock->Status = ERROR_DEV_NOT_EXIST;
+        return TRUE;
+    }
+
     switch (RequestPacket->IoControlCode)
     {
         case IOCTL_VIDEO_QUERY_NUM_AVAIL_MODES:
@@ -437,9 +352,18 @@ REPFbStartIO(
             MemoryInformation =
                 (PVIDEO_MEMORY_INFORMATION)RequestPacket->OutputBuffer;
 
+            /* framebuf uses kernel mappings. VideoPort interprets a non-NULL
+             * address as a process handle, not as a requested virtual address.
+             * Check it before clearing the potentially aliased IOCTL buffer. */
+            if (VideoMemory->RequestedVirtualAddress != NULL)
+            {
+                RequestPacket->StatusBlock->Status = ERROR_INVALID_PARAMETER;
+                return TRUE;
+            }
+
             VideoPortZeroMemory(MemoryInformation, sizeof(*MemoryInformation));
-            MemoryInformation->VideoRamBase = VideoMemory->RequestedVirtualAddress;
-            MappingLength = DeviceExtension->VideoRamLength;
+            MappingLength = DeviceExtension->FrameBufferOffset +
+                            DeviceExtension->FrameBufferLength;
             InIoSpace = VIDEO_MEMORY_SPACE_MEMORY;
 
             Status = VideoPortMapMemory(
@@ -451,22 +375,29 @@ REPFbStartIO(
 
             if (Status != NO_ERROR)
             {
+                VideoPortZeroMemory(MemoryInformation, sizeof(*MemoryInformation));
                 RequestPacket->StatusBlock->Status = Status;
                 return TRUE;
             }
 
-            if (DeviceExtension->FrameBufferOffset > MappingLength ||
+            if (!MemoryInformation->VideoRamBase ||
+                InIoSpace != VIDEO_MEMORY_SPACE_MEMORY ||
+                (ULONG_PTR)MemoryInformation->VideoRamBase >
+                    (ULONG_PTR)-1 - (MappingLength ? MappingLength - 1 : 0) ||
+                DeviceExtension->FrameBufferOffset > MappingLength ||
                 DeviceExtension->FrameBufferLength >
                     (MappingLength - DeviceExtension->FrameBufferOffset))
             {
-                VideoPortUnmapMemory(HwDeviceExtension,
-                                     MemoryInformation->VideoRamBase,
-                                     NULL);
+                if (MemoryInformation->VideoRamBase)
+                    VideoPortUnmapMemory(HwDeviceExtension,
+                                         MemoryInformation->VideoRamBase, NULL);
+                VideoPortZeroMemory(MemoryInformation, sizeof(*MemoryInformation));
                 RequestPacket->StatusBlock->Status = ERROR_INVALID_PARAMETER;
                 return TRUE;
             }
 
-            MemoryInformation->VideoRamLength = MappingLength;
+            MemoryInformation->VideoRamLength = DeviceExtension->FrameBufferOffset +
+                                                DeviceExtension->FrameBufferLength;
             MemoryInformation->FrameBufferBase =
                 (PUCHAR)MemoryInformation->VideoRamBase +
                 DeviceExtension->FrameBufferOffset;
@@ -489,6 +420,11 @@ REPFbStartIO(
             }
 
             VideoMemory = (PVIDEO_MEMORY)RequestPacket->InputBuffer;
+            if (!VideoMemory->RequestedVirtualAddress)
+            {
+                RequestPacket->StatusBlock->Status = ERROR_INVALID_PARAMETER;
+                return TRUE;
+            }
             Status = VideoPortUnmapMemory(
                 HwDeviceExtension,
                 VideoMemory->RequestedVirtualAddress,
@@ -498,7 +434,7 @@ REPFbStartIO(
         }
 
         case IOCTL_VIDEO_RESET_DEVICE:
-            /* Preserve the firmware-programmed GOP mode. */
+            /* Preserve the firmware-programmed VBE/GOP mode. */
             RequestPacket->StatusBlock->Status = NO_ERROR;
             return TRUE;
 
