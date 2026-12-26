@@ -1,3 +1,9 @@
+/*
+ * PROJECT:    RC95-OS loader
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Validate and perform the AMD64 kernel transition
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 #include "rc95ldramd64transfer.h"
 #include "rc95ldrrc95nativeprovider.h"
 #include <stdint.h>
@@ -155,9 +161,9 @@ Rc95Amd64ValidateNativeMappings(const RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff,
 #undef CHECK
 }
 
-RC95LDR_STATUS
-Rc95LdrAmd64TransferKernel(
-    const RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff)
+static RC95LDR_STATUS
+Rc95LdrAmd64TransferInternal(
+    const RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff, int Transfer)
 {
     const RC95LDR_AMD64_REGISTER_FRAME *Frame;
     const RC95LDR_RC95_CPU_STATE *CpuState = NULL;
@@ -301,6 +307,10 @@ Rc95LdrAmd64TransferKernel(
         HighFrame = *Frame;
         if (!Rc95Amd64ValidateNativeMappings(Handoff, &HighFrame, StackEnd))
             return Rc95LdrOutOfBounds;
+        if (!Transfer)
+            return Rc95LdrCanTranslateRc95Amd64LoaderBlock(
+                (void *)(uintptr_t)Handoff->LoaderBlockAddress,
+                Handoff->LoaderBlockSize) ? Rc95LdrSuccess : Rc95LdrInvalidImage;
         if (!Rc95LdrTranslateRc95Amd64LoaderBlock(
                 (void *)(uintptr_t)Handoff->LoaderBlockAddress,
                 Handoff->LoaderBlockSize, &Alias))
@@ -312,6 +322,8 @@ Rc95LdrAmd64TransferKernel(
         HighFrame.Rsp += RC95LDR_RC95_AMD64_BOOT_BASE;
         Frame = &HighFrame;
     }
+    if (!Transfer)
+        return Rc95LdrSuccess;
     Rc95LdrAmd64TransferValidated(Frame, Handoff->PageTableRoot, EnableNx, TextTrace);
 
     /* Returning from the target kernel entry violates the native handoff
@@ -320,4 +332,14 @@ Rc95LdrAmd64TransferKernel(
     return Rc95LdrUnsupported;
 }
 
+RC95LDR_STATUS
+Rc95LdrAmd64PreflightTransfer(const RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff)
+{
+    return Rc95LdrAmd64TransferInternal(Handoff, 0);
+}
 
+RC95LDR_STATUS
+Rc95LdrAmd64TransferKernel(const RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff)
+{
+    return Rc95LdrAmd64TransferInternal(Handoff, 1);
+}

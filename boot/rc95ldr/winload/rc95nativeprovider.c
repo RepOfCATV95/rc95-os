@@ -623,6 +623,11 @@ Rc95LdrPrepareRc95NativeInput(
     if (BaseInput.Architecture == Rc95LdrNtArchAmd64) {
         if (ProviderCheckAmd64Cpu(&Cpu) != Rc95LdrSuccess)
             return Rc95LdrUnsupported;
+        /* CPUID describes the maximum supported virtual-address width,
+           not the active paging format. The native RC95 root is PML4,
+           including on CPUs capable of LA57. UEFI separately rejects
+           firmware that actually entered five-level paging. */
+        Cpu.VirtualAddressBits = 48u;
     } else if (!(Cpu.FeatureFlags & RC95LDR_CPU_FEATURE_TSC)) {
         /* The native IA-32 kernel reads TSC at its first entry point. */
         return Rc95LdrUnsupported;
@@ -1444,6 +1449,44 @@ Rc95LdrRc95NativeBuildPreparation(
             if (HalLoadedHere) Rc95LdrRc95NativeReleaseHalModule(HalLoadContext);
             return Status;
         }
+    }
+    /* The frontend snapshot predates WIM loading, kernel/HAL loading and
+       metadata acquisition. Refresh it after those operations while boot
+       services are still available. Subsequent retained allocations are
+       overlaid by the native allocation ledger; the final raw EFI map is
+       separately acquired by the strict ExitBootServices loop. */
+    if (ProviderInput.Profile->Firmware == Rc95LdrFirmwareUefi &&
+        ProviderInput.WinloadPlatform &&
+        ProviderInput.WinloadPlatform->StructureSize >=
+            offsetof(RC95LDR_WINLOAD_PLATFORM, GetMemoryMap) +
+            sizeof(ProviderInput.WinloadPlatform->GetMemoryMap) &&
+        ProviderInput.WinloadPlatform->GetMemoryMap) {
+        size_t RangeCount = 0, Index;
+        const RC95LDR_WINLOAD_PLATFORM *Platform = ProviderInput.WinloadPlatform;
+        Status = Platform->GetMemoryMap(Platform->Context,
+            Context->FirmwareMapScratch, RC95LDR_MEMORYMAP_MAX_RAW, &RangeCount);
+        if (Status == Rc95LdrSuccess &&
+            (!RangeCount || RangeCount > RC95LDR_MEMORYMAP_MAX_RAW))
+            Status = Rc95LdrCorruptData;
+        if (Status != Rc95LdrSuccess) {
+            Rc95LdrReleaseAcquiredBootMetadata(ProviderInput.PhysicalMemory,
+                &Context->AcquiredMetadata);
+            Rc95LdrRc95NativeReleaseSupportModules(HalLoadContext);
+            if (HalLoadedHere) Rc95LdrRc95NativeReleaseHalModule(HalLoadContext);
+            return Status;
+        }
+        for (Index = 0; Index < RangeCount; ++Index) {
+            const RC95LDR_WINLOAD_MEMORY_RANGE *Source =
+                &Context->FirmwareMapScratch[Index];
+            RC95LDR_FIRMWARE_MEMORY_RANGE *Target =
+                &Context->RefreshedFirmwareRanges[Index];
+            Target->Base = Source->Base;
+            Target->Length = Source->Length;
+            Target->Kind = Source->Type;
+            Target->Attributes = Source->Attributes;
+        }
+        ProviderInput.FirmwareRanges = Context->RefreshedFirmwareRanges;
+        ProviderInput.FirmwareRangeCount = RangeCount;
     }
     Status = Rc95LdrPrepareRc95NativeInput(&ProviderInput, Context->Result);
     if (Status != Rc95LdrSuccess) {

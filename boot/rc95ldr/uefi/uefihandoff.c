@@ -1,3 +1,9 @@
+/*
+ * PROJECT:    RC95-OS loader
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    UEFI firmware exit and AMD64 kernel handoff
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 #include "include/rc95ldruefihandoff.h"
 #include "../winload/include/rc95ldrentry.h"
 #include "include/rc95ldruefimemory.h"
@@ -223,9 +229,15 @@ Rc95LdrUefiAmd64ExitBootServicesAndTransfer(
     RuntimeServicesAddress =
         (uint64_t)(uintptr_t)Image->SystemTable->RuntimeServices;
 
-    /* Reject an incomplete OS-specific loader block before the irreversible
-       firmware transition. The final map is refreshed after ExitBootServices. */
-    if (Rc95LdrValidateKernelHandoff(Handoff) != Rc95LdrSuccess)
+    /* CR4.LA57 cannot be cleared while long-mode paging is active.
+       RC95 installs a four-level root: reject active five-level firmware
+       before ExitBootServices rather than interpreting the root as PML5. */
+    if (Rc95LdrAmd64ReadCr4() & (UINT64_C(1) << 12))
+        return EFI_UNSUPPORTED;
+
+    /* Validate the actual inactive root and frame before the irreversible
+       exit, without translating or mutating any loader-block pointers. */
+    if (Rc95LdrAmd64PreflightTransfer(Handoff) != Rc95LdrSuccess)
         return EFI_INVALID_PARAMETER;
 
     Status = Rc95LdrUefiExitBootServicesEx(Image->SystemTable,

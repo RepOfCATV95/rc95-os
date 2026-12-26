@@ -1,4 +1,10 @@
 /*
+ * PROJECT:    RC95-OS loader
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Native AMD64 cold-boot CPU and paging transition
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * Native AMD64 cold-boot transfer.
  *
  * RCX = validated RC95LDR_AMD64_REGISTER_FRAME
@@ -67,8 +73,17 @@ Amd64NxReady:
     and eax, HEX(FFFFFFF3) /* clear EM and TS */
     or eax, HEX(22)       /* MP and NE */
     mov cr0, rax
+    /* UEFI may have enabled PCID, SMEP or SMAP. PCIDE cannot be
+       cleared with a nonzero current PCID; first select PCID zero using
+       the current root. The target kernel owns these policies. */
     mov rax, cr4
-    and eax, HEX(FFFFFF7F) /* clear PGE, including stale global translations */
+    test eax, HEX(20000)
+    jz Amd64NoPcid
+    mov rcx, cr3
+    and rcx, -4096
+    mov cr3, rcx
+Amd64NoPcid:
+    and eax, HEX(FFCDFF7F) /* clear PGE, PCIDE, SMEP and SMAP */
     or eax, HEX(600)       /* OSFXSR and OSXMMEXCPT */
     mov cr4, rax
     xor eax, eax
@@ -121,6 +136,11 @@ Amd64RestoreRegisters:
     mov rdx, qword ptr [rax + AMD64_FRAME_RDX]
     mov rcx, qword ptr [rax + AMD64_FRAME_RCX]
     mov rax, qword ptr [rax + AMD64_FRAME_RAX]
+    ret
+
+PUBLIC Rc95LdrAmd64ReadCr4
+Rc95LdrAmd64ReadCr4:
+    mov rax, cr4
     ret
 
 PUBLIC Rc95LdrAmd64HaltForever

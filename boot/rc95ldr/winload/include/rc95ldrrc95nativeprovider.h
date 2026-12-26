@@ -1,3 +1,9 @@
+/*
+ * PROJECT:    RC95-OS loader
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Native RC95 loader-block provider declarations
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 #ifndef _RC95LDR_RC95_NATIVE_PROVIDER_H_
 #define _RC95LDR_RC95_NATIVE_PROVIDER_H_
 
@@ -327,6 +333,10 @@ typedef struct _RC95LDR_RC95_NATIVE_PLATFORM_CONTEXT {
     /* HAL staging is too large for the firmware bootstrap stack. */
     RC95LDR_RC95_NATIVE_PROVIDER_RESULT HalScratch;
     char SystemRootPath[RC95LDR_MAX_SYSTEM_ROOT_CHARS + 1u];
+    /* Retain the refreshed UEFI snapshot until native preparation and
+       the late boot-driver page-table rebuild have both completed. */
+    RC95LDR_WINLOAD_MEMORY_RANGE FirmwareMapScratch[RC95LDR_MEMORYMAP_MAX_RAW];
+    RC95LDR_FIRMWARE_MEMORY_RANGE RefreshedFirmwareRanges[RC95LDR_MEMORYMAP_MAX_RAW];
 } RC95LDR_RC95_NATIVE_PLATFORM_CONTEXT;
 
 /* Direct adapters for RC95LDR_WINLOAD_PLATFORM.BuildNativePreparation and

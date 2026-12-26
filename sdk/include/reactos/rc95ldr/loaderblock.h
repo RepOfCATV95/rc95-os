@@ -324,6 +324,8 @@ int Rc95LdrRc95OwnedPhysicalRange(
  * to its kernel alias. This is a one-way, pre-CR3 transfer operation. */
 int Rc95LdrTranslateRc95I386LoaderBlock(void *Buffer, size_t AvailableSize,
                                         uint64_t *KernelAlias);
+/* Check all AMD64 translation preconditions without mutating the graph. */
+int Rc95LdrCanTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize);
 int Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
                                         uint64_t *KernelAlias);
 

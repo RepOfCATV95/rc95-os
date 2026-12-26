@@ -16,6 +16,11 @@
 
 /* The real transfer routines are assembly in the final image; this host test
  * never reaches a kernel handoff, so a call into either is a test failure. */
+static uint64_t MockCr4;
+static unsigned PreflightCalls;
+uint64_t Rc95LdrAmd64ReadCr4(void) { return MockCr4; }
+RC95LDR_STATUS Rc95LdrAmd64PreflightTransfer(const RC95LDR_KERNEL_HANDOFF_CONTEXT *H)
+{ (void)H; ++PreflightCalls; return Rc95LdrInvalidImage; }
 void Rc95LdrAmd64HaltForever(void) { fprintf(stderr, "unexpected halt\n"); abort(); }
 RC95LDR_STATUS Rc95LdrAmd64TransferKernel(const RC95LDR_KERNEL_HANDOFF_CONTEXT *H)
 { (void)H; fprintf(stderr, "unexpected kernel transfer\n"); abort(); }
@@ -151,6 +156,25 @@ int main(void)
       CHECK(P->ReadFileAt(P->Context, &F, 0, Buf, sizeof(Buf)) == Rc95LdrUnsupported);
       P->CloseFile(P->Context, &F); P->CloseFile(P->Context, NULL); }
     CHECK(BusyPages() == RC95LDR_UEFI_AMD64_MEMORY_MAP_CAPACITY / 4096u); /* the handoff's map buffer */
+
+    /* An active PML5 or invalid inactive PML4 must never reach GetMemoryMap
+       or ExitBootServices. The firmware remains available for diagnostics. */
+    {
+        RC95LDR_KERNEL_HANDOFF_CONTEXT H;
+        unsigned Calls = MapCalls;
+        memset(&H, 0, sizeof(H));
+        H.Architecture = Rc95LdrNtArchAmd64;
+        H.Firmware = Rc95LdrFirmwareUefi;
+        MockCr4 = UINT64_C(1) << 12;
+        CHECK(Rc95LdrUefiAmd64ExitBootServicesAndTransfer(&Image, &H,
+            State.Handoff.MemoryMapBuffer, State.Handoff.MemoryMapCapacity) == EFI_UNSUPPORTED);
+        CHECK(MapCalls == Calls && PreflightCalls == 0);
+        MockCr4 = 0;
+        CHECK(Rc95LdrUefiAmd64ExitBootServicesAndTransfer(&Image, &H,
+            State.Handoff.MemoryMapBuffer, State.Handoff.MemoryMapCapacity) == EFI_INVALID_PARAMETER);
+        CHECK(MapCalls == Calls && PreflightCalls == 1);
+    }
+
 
     /* native preparation fails closed and touches nothing */
     CHECK(P->BuildNativePreparation(P->Context, NULL, 0, 0, 0, 0, 0, NULL) == Rc95LdrUnsupported);

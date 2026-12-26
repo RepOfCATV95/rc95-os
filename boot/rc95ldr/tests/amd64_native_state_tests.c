@@ -110,7 +110,9 @@ int main(void)
     /* Both firmware paths require high-half RC95 modules; do not permit
        an otherwise coherent identity-only handoff to reach the stub. */
     assert(Rc95LdrAmd64TransferKernel(&Handoff) == Rc95LdrInvalidImage);
+    assert(Rc95LdrAmd64PreflightTransfer(&Handoff) == Rc95LdrInvalidImage);
     Handoff.Firmware = Rc95LdrFirmwareUefi;
+    assert(Rc95LdrAmd64PreflightTransfer(&Handoff) == Rc95LdrInvalidImage);
     assert(Rc95LdrAmd64TransferKernel(&Handoff) == Rc95LdrInvalidImage);
     return 0;
 }

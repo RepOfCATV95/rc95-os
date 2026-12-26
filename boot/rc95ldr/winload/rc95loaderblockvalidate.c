@@ -1,3 +1,9 @@
+/*
+ * PROJECT:    RC95-OS loader
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Validate and translate native loader blocks
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 #include <reactos/rc95ldr/loaderblock.h>
 #include <limits.h>
 #include <string.h>
@@ -775,7 +781,7 @@ Rc95LowExtent(uint64_t Base, uint64_t Size)
 
 static int
 Rc95TranslateNativeLoaderBlock(void *Buffer, size_t AvailableSize,
-                            uint32_t Architecture, uint64_t *KernelAlias)
+                            uint32_t Architecture, uint64_t *KernelAlias, int Translate)
 {
     RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block = Buffer;
     const void *ValidatedKernel;
@@ -824,6 +830,11 @@ Rc95TranslateNativeLoaderBlock(void *Buffer, size_t AvailableSize,
         const RC95LDR_RC95_CONFIG_NODE *Node = (const void *)Rc95SeenConfigurationNodes[i];
         if (!Node->DataLength && Node->ConfigurationData) return 0;
     }
+
+    /* The same checks can be performed before ExitBootServices without
+       changing even a single pointer in the loader graph. */
+    if (!Translate)
+        return 1;
 
 #define HIGH(Field) ((Field) = Rc95HighPointer(Field))
     for (i = 0; i < Block->ModuleCount; ++i) {
@@ -894,13 +905,20 @@ int
 Rc95LdrTranslateRc95I386LoaderBlock(void *Buffer, size_t AvailableSize,
                                   uint64_t *KernelAlias)
 {
-    return Rc95TranslateNativeLoaderBlock(Buffer, AvailableSize, 1u, KernelAlias);
+    return Rc95TranslateNativeLoaderBlock(Buffer, AvailableSize, 1u, KernelAlias, 1);
 }
 
 int
 Rc95LdrTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize,
                                    uint64_t *KernelAlias)
 {
-    return Rc95TranslateNativeLoaderBlock(Buffer, AvailableSize, 2u, KernelAlias);
+    return Rc95TranslateNativeLoaderBlock(Buffer, AvailableSize, 2u, KernelAlias, 1);
 }
 
+int
+Rc95LdrCanTranslateRc95Amd64LoaderBlock(void *Buffer, size_t AvailableSize)
+{
+    uint64_t UnusedAlias;
+    return Rc95TranslateNativeLoaderBlock(Buffer, AvailableSize, 2u,
+                                         &UnusedAlias, 0);
+}

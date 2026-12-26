@@ -1130,6 +1130,7 @@ static void TestHigherHalfLoaderBlock(void)
     savedLink=k->LoadOrderListHead.Flink; savedRoot=k->ConfigurationRoot;
     /* Wrong/mixed virtual module bases must fail without changing any links. */
     module->ImageBase--;
+    assert(!Rc95LdrCanTranslateRc95Amd64LoaderBlock(b,used));
     assert(!Rc95LdrTranslateRc95Amd64LoaderBlock(b,used,&alias));
     assert(!alias && k->LoadOrderListHead.Flink==savedLink);
     module->ImageBase++;
@@ -1149,6 +1150,10 @@ static void TestHigherHalfLoaderBlock(void)
     assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==
         RC95LDR_RC95_VALIDATION_HEADER);
     b->Flags = RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE;
+    assert(Rc95LdrCanTranslateRc95Amd64LoaderBlock(b,used));
+    assert(k->LoadOrderListHead.Flink==savedLink && k->ConfigurationRoot==savedRoot);
+    assert(module->FullImagePath.Buffer==savedName && driver->ModuleEntry==savedDriver);
+    assert(b->Flags==RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE);
     assert(Rc95LdrTranslateRc95Amd64LoaderBlock(b,used,&alias));
     assert(alias==bias+(uintptr_t)b && b->Flags==
         (RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF |
