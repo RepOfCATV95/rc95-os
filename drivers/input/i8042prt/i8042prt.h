@@ -100,6 +100,12 @@ typedef struct _PORT_DEVICE_EXTENSION
 	NTSTATUS PacketResult;
 	UCHAR PacketBuffer[16];
 	UCHAR PacketPort;
+	ULONGLONG PacketDeadline;
+	ULONG PacketResponseBytes;
+	LIST_ENTRY CommandQueue; /* protected by the cancel spin lock */
+	KTIMER CommandTimer;
+	KDPC CommandDpc;
+	volatile LONG RestorePowerPorts;
 
 	PIRP CurrentIrp;
 	PDEVICE_OBJECT CurrentIrpDevice;
@@ -137,6 +143,8 @@ typedef struct _FDO_DEVICE_EXTENSION
 	DEVICE_STATE PnpState;
 
 	PPORT_DEVICE_EXTENSION PortDeviceExtension;
+	IO_REMOVE_LOCK CommandRemoveLock;
+	PIRP DeferredPowerIrp;
 } FDO_DEVICE_EXTENSION, *PFDO_DEVICE_EXTENSION;
 
 typedef struct _I8042_KEYBOARD_EXTENSION
@@ -151,6 +159,8 @@ typedef struct _I8042_KEYBOARD_EXTENSION
 	KEYBOARD_INDICATOR_PARAMETERS KeyboardIndicators;
 	KEYBOARD_TYPEMATIC_PARAMETERS KeyboardTypematic;
 	BOOLEAN KeyboardTypematicValid;
+	BOOLEAN KeyboardIndicatorsValid;
+	UCHAR SavedTypematicByte;
 
 	KEYBOARD_SCAN_STATE KeyboardScanState;
 	BOOLEAN KeyComplete;
@@ -327,6 +337,12 @@ i8042SynchWritePortKbd(
 	IN BOOLEAN WaitForAck);
 
 DRIVER_STARTIO i8042KbdStartIo;
+DRIVER_STARTIO i8042MouStartIo;
+DRIVER_STARTIO i8042StartIo;
+
+VOID i8042KickCommands(IN PPORT_DEVICE_EXTENSION Port);
+VOID i8042RemoveCommands(IN PFDO_DEVICE_EXTENSION Extension);
+VOID i8042CacheMouseCommand(IN PI8042_MOUSE_EXTENSION Mouse, IN PUCHAR Bytes, IN ULONG Count);
 
 DRIVER_DISPATCH i8042KbdDeviceControl;
 

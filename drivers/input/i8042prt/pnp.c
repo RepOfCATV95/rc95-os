@@ -682,6 +682,7 @@ i8042PnpStartDevice(
         DeviceExtension->PnpState = dsStarted;
         InterlockedOr(&PortDeviceExtension->ActivePowerPorts,
                       DeviceExtension->Type == Keyboard ? KEYBOARD_STARTED : MOUSE_STARTED);
+        i8042KickCommands(PortDeviceExtension);
         PowerState.DeviceState = PowerDeviceD0;
         PoSetPowerState(DeviceObject, DevicePowerState, PowerState);
     }
@@ -810,6 +811,7 @@ i8042Pnp(
         case IRP_MN_REMOVE_DEVICE:
         {
             TRACE_(I8042PRT, "IRP_MJ_PNP / IRP_MN_REMOVE_DEVICE\n");
+            i8042RemoveCommands(FdoExtension);
             Status = ForwardIrpAndForget(DeviceObject, Irp);
             i8042RemoveDevice(DeviceObject);
             return Status;

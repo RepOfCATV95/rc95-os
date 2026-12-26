@@ -144,6 +144,62 @@ ClassRead(
     return HandleReadIrp(DeviceObject, ReadData, Irp);
 }
 
+/* Reference the selected lower device while the class list is locked.
+ * Power suspension does not change PnpState: its commands may still queue. */
+static PDEVICE_OBJECT
+ClassReferencePort(IN PDEVICE_OBJECT DeviceObject)
+{
+    PDEVICE_OBJECT Lower = NULL;
+    PPORT_DEVICE_EXTENSION Port;
+    if (((PCOMMON_DEVICE_EXTENSION)DeviceObject->DeviceExtension)->IsClassDO)
+    {
+        PCLASS_DEVICE_EXTENSION Class = DeviceObject->DeviceExtension;
+        PLIST_ENTRY Entry;
+        KIRQL Irql;
+        KeAcquireSpinLock(&Class->ListSpinLock, &Irql);
+        for (Entry = Class->ListHead.Flink; Entry != &Class->ListHead; Entry = Entry->Flink)
+        {
+            Port = CONTAINING_RECORD(Entry, PORT_DEVICE_EXTENSION, ListEntry);
+            if (Port->PnpState == dsStarted && Port->LowerDevice)
+            {
+                Lower = Port->LowerDevice;
+                ObReferenceObject(Lower);
+                break;
+            }
+        }
+        KeReleaseSpinLock(&Class->ListSpinLock, Irql);
+    }
+    else
+    {
+        Port = DeviceObject->DeviceExtension;
+        if (Port->PnpState == dsStarted && Port->LowerDevice)
+        {
+            Lower = Port->LowerDevice;
+            ObReferenceObject(Lower);
+        }
+    }
+    return Lower;
+}
+
+static NTSTATUS NTAPI
+ClassPortControlCompletion(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp, IN PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    ObDereferenceObject(Context);
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+static NTSTATUS
+ClassForwardPortControl(IN PDEVICE_OBJECT Lower, IN PIRP Irp)
+{
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoGetNextIrpStackLocation(Irp)->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
+    IoSetCompletionRoutine(Irp, ClassPortControlCompletion, Lower, TRUE, TRUE, TRUE);
+    return IoCallDriver(Lower, Irp);
+}
+
 static NTSTATUS NTAPI
 ClassDeviceControl(
     IN PDEVICE_OBJECT DeviceObject,
@@ -157,30 +213,10 @@ ClassDeviceControl(
     {
         case IOCTL_MOUSE_QUERY_ATTRIBUTES:
         {
-            if (((PCOMMON_DEVICE_EXTENSION)DeviceObject->DeviceExtension)->IsClassDO)
-            {
-                /* FIXME: We hope that all devices will return the same result.
-                 * Ask only the first one */
-                PLIST_ENTRY Head = &((PCLASS_DEVICE_EXTENSION)DeviceObject->DeviceExtension)->ListHead;
-                if (Head->Flink != Head)
-                {
-                    /* We have at least one device */
-                    PPORT_DEVICE_EXTENSION DevExt = CONTAINING_RECORD(Head->Flink, PORT_DEVICE_EXTENSION, ListEntry);
-                    DeviceObject = DevExt->LowerDevice;
-                }
-                else
-                    DeviceObject = NULL;
-            }
-            else
-            {
-                DeviceObject = ((PPORT_DEVICE_EXTENSION)DeviceObject->DeviceExtension)->LowerDevice;
-            }
-            if (DeviceObject)
-            {
-                IoCopyCurrentIrpStackLocationToNext(Irp);
-                IoGetNextIrpStackLocation(Irp)->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
-                return IoCallDriver(DeviceObject, Irp);
-            }
+            PDEVICE_OBJECT Lower = ClassReferencePort(DeviceObject);
+            if (Lower)
+                return ClassForwardPortControl(Lower, Irp);
+            Status = STATUS_DEVICE_NOT_READY;
             break;
         }
 
