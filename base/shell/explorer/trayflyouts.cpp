@@ -658,7 +658,7 @@ class CTrayClockFlyout :
         Invalidate(FALSE);
         ShowWindow(SW_SHOWNOACTIVATE);
         SetForegroundWindow(m_hWnd);
-        SetFocus(m_hWnd);
+        ::SetFocus(m_hWnd);
     }
 
     VOID Hide()
@@ -721,11 +721,11 @@ public:
     {
         m_hwndOwner = hwndOwner;
 
-        HDC hScreenDC = GetDC(NULL);
+        HDC hScreenDC = ::GetDC(NULL);
         if (hScreenDC)
         {
             m_dpi = GetDeviceCaps(hScreenDC, LOGPIXELSX);
-            ReleaseDC(NULL, hScreenDC);
+            ::ReleaseDC(NULL, hScreenDC);
         }
         if (m_dpi <= 0)
             m_dpi = 96;
@@ -876,7 +876,7 @@ public:
             if (m_hwndOwner)
             {
                 SetForegroundWindow(m_hwndOwner);
-                SetFocus(m_hwndOwner);
+                ::SetFocus(m_hwndOwner);
             }
             return 0;
         }

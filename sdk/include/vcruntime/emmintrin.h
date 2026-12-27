@@ -1756,7 +1756,9 @@ __INTRIN_INLINE_SSE2 void _mm_stream_si64(long long *p, long long a)
 }
 #endif
 
-#ifdef _M_IX86
+#if defined(__clang__)
+/* Clang provides _mm_clflush as a builtin; the declaration above is sufficient. */
+#elif defined(_M_IX86)
 __INTRIN_INLINE void _mm_clflush(void const *p)
 {
     __asm__ __volatile__("clflush %0" : : "m" (*(const char *)p));
