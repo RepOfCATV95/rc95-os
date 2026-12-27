@@ -11,8 +11,8 @@ list(APPEND SOURCE
     timezone.c
     timedate.h)
 
-file(GLOB timedate_lang_deps lang/*.rc)
-add_rc_deps(timedate.rc ${CMAKE_CURRENT_SOURCE_DIR}/../timedate/resources/applet.ico ${timedate_lang_deps})
+file(GLOB timedate_rc_deps lang/*.rc)
+add_rc_deps(timedate.rc ${timedate_rc_deps})
 
 add_library(timedate MODULE
     ${SOURCE}
