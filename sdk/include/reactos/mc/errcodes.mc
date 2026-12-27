@@ -10342,7 +10342,7 @@ Language=Romanian
 The specified program is not a Windows or MS-DOS program.
 .
 Language=Japanese
-指定されたプログラムは ReactOS または MS-DOS プログラムではありません。
+指定されたプログラムは CATV 95 または MS-DOS プログラムではありません。
 .
 
 MessageId=1152
@@ -10370,19 +10370,19 @@ Severity=Success
 Facility=System
 SymbolicName=ERROR_RMODE_APP
 Language=English
-The specified program was written for an earlier version of ReactOS.
+The specified program was written for an earlier version of CATV 95.
 .
 Language=Russian
-The specified program was written for an earlier version of ReactOS.
+The specified program was written for an earlier version of CATV 95.
 .
 Language=Polish
-Określony program został napisany dla starszej wersji systemu ReactOS.
+Określony program został napisany dla starszej wersji systemu CATV 95.
 .
 Language=Romanian
-The specified program was written for an earlier version of ReactOS.
+The specified program was written for an earlier version of CATV 95.
 .
 Language=Japanese
-指定されたプログラムは以前のバージョンの ReactOS 用に作成されました。
+指定されたプログラムは以前のバージョンの CATV 95 用に作成されました。
 .
 
 MessageId=1154
@@ -11550,19 +11550,19 @@ Severity=Success
 Facility=System
 SymbolicName=ERROR_NETWORK_UNREACHABLE
 Language=English
-The network location cannot be reached. For information about network troubleshooting, see ReactOS Help.
+The network location cannot be reached. For information about network troubleshooting, see CATV 95 Help.
 .
 Language=Russian
-Сетевая папка недоступна. За информацией о разрешении проблем в сети обратитесь к справочной системе ReactOS.
+Сетевая папка недоступна. За информацией о разрешении проблем в сети обратитесь к справочной системе CATV 95.
 .
 Language=Polish
-Lokalizacja sieciowa jest nieosiągalna. Informacje na temat rozwiązywania problemów z siecią można znaleźć w Pomocy systemu ReactOS.
+Lokalizacja sieciowa jest nieosiągalna. Informacje na temat rozwiązywania problemów z siecią można znaleźć w Pomocy systemu CATV 95.
 .
 Language=Romanian
-The network location cannot be reached. For information about network troubleshooting, see ReactOS Help.
+The network location cannot be reached. For information about network troubleshooting, see CATV 95 Help.
 .
 Language=Japanese
-ネットワークの場所にアクセスできません。ネットワークのトラブルシューティングについては、ReactOSヘルプを参照してください。
+ネットワークの場所にアクセスできません。ネットワークのトラブルシューティングについては、CATV 95ヘルプを参照してください。
 .
 
 MessageId=1232
