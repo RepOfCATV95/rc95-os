@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Ezin izan da uneko ordu-zona irakurri."
     IDS_INET_ENABLED "Ordenagailua %s zerbitzariarekin automatikoki sinkronizatzeko konfiguratuta dago."
     IDS_INET_DISABLED "Ordenagailua ez dago Interneteko ordu-zerbitzari batekin sinkronizatzeko konfiguratuta."
-    IDS_INET_SCHEDULED "Windows-en ordu-zerbitzuak ezarpen hauek erabiltzen ditu programatutako sinkronizaziorako."
+    IDS_INET_SCHEDULED "CATV 95-en ordu-zerbitzuak ezarpen hauek erabiltzen ditu programatutako sinkronizaziorako."
     IDS_INET_NOT_SCHEDULED "Programatutako sinkronizazioa desgaituta dago."
     IDS_SYNC_READY "Hautatu edo idatzi ordu-zerbitzaria."
     IDS_SYNC_BUSY "Erlojua sinkronizatzen. Itxaron..."

@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "現在のタイム ゾーンを読み取れませんでした。"
     IDS_INET_ENABLED "このコンピューターは %s と自動的に同期するよう設定されています。"
     IDS_INET_DISABLED "インターネット時刻サーバーと同期する設定になっていません。"
-    IDS_INET_SCHEDULED "Windows Time サービスはこれらの設定で定期的な同期を行います。"
+    IDS_INET_SCHEDULED "CATV 95 Time サービスはこれらの設定で定期的な同期を行います。"
     IDS_INET_NOT_SCHEDULED "定期的な時刻同期は無効です。"
     IDS_SYNC_READY "時刻サーバーを選択または入力してください。"
     IDS_SYNC_BUSY "時刻を同期しています。お待ちください..."

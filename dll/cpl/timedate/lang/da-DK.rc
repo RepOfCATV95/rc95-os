@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Den aktuelle tidszone kunne ikke læses."
     IDS_INET_ENABLED "Denne computer er konfigureret til automatisk at synkronisere med %s."
     IDS_INET_DISABLED "Denne computer er ikke konfigureret til at synkronisere med en tidsserver på internettet."
-    IDS_INET_SCHEDULED "Windows-tidstjenesten bruger disse indstillinger til planlagt synkronisering."
+    IDS_INET_SCHEDULED "CATV 95-tidstjenesten bruger disse indstillinger til planlagt synkronisering."
     IDS_INET_NOT_SCHEDULED "Planlagt synkronisering af internettid er deaktiveret."
     IDS_SYNC_READY "Vælg eller angiv en tidsserver på internettet."
     IDS_SYNC_BUSY "Synkroniserer computerens ur. Vent..."

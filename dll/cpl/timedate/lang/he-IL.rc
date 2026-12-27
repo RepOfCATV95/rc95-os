@@ -109,7 +109,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "לא ניתן לקרוא את אזור הזמן הנוכחי."
     IDS_INET_ENABLED "מחשב זה מוגדר להסתנכרן אוטומטית עם %s."
     IDS_INET_DISABLED "מחשב זה אינו מוגדר להסתנכרן עם שרת זמן באינטרנט."
-    IDS_INET_SCHEDULED "שירות הזמן של Windows משתמש בהגדרות אלה לסנכרון מתוזמן."
+    IDS_INET_SCHEDULED "שירות הזמן של CATV 95 משתמש בהגדרות אלה לסנכרון מתוזמן."
     IDS_INET_NOT_SCHEDULED "סנכרון מתוזמן אינו זמין."
     IDS_SYNC_READY "בחר או הזן שרת זמן באינטרנט."
     IDS_SYNC_BUSY "מסנכרן את השעון. נא להמתין..."

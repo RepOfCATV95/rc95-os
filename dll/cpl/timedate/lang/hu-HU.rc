@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Az aktuális időzóna nem olvasható."
     IDS_INET_ENABLED "A számítógép automatikusan szinkronizál a következővel: %s."
     IDS_INET_DISABLED "A számítógép nincs internetes időszinkronizálásra beállítva."
-    IDS_INET_SCHEDULED "A Windows időszolgáltatás e beállításokat használja az ütemezett szinkronizáláshoz."
+    IDS_INET_SCHEDULED "A CATV 95 időszolgáltatás e beállításokat használja az ütemezett szinkronizáláshoz."
     IDS_INET_NOT_SCHEDULED "Az ütemezett szinkronizálás ki van kapcsolva."
     IDS_SYNC_READY "Válasszon vagy adjon meg időkiszolgálót."
     IDS_SYNC_BUSY "Az óra szinkronizálása folyamatban. Várjon..."

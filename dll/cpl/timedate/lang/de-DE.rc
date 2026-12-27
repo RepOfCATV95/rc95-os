@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Die aktuelle Zeitzone konnte nicht gelesen werden."
     IDS_INET_ENABLED "Dieser Computer synchronisiert sich automatisch mit %s."
     IDS_INET_DISABLED "Dieser Computer ist nicht für die Internetzeitsynchronisierung konfiguriert."
-    IDS_INET_SCHEDULED "Der Windows-Zeitdienst verwendet diese Einstellungen zur geplanten Synchronisierung."
+    IDS_INET_SCHEDULED "Der CATV 95-Zeitdienst verwendet diese Einstellungen zur geplanten Synchronisierung."
     IDS_INET_NOT_SCHEDULED "Geplante Internetzeitsynchronisierung ist deaktiviert."
     IDS_SYNC_READY "Wählen Sie einen Zeitserver oder geben Sie ihn ein."
     IDS_SYNC_BUSY "Uhr wird synchronisiert. Bitte warten..."

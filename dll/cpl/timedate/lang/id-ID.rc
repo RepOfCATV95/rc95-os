@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Zona waktu saat ini tidak dapat dibaca."
     IDS_INET_ENABLED "Komputer ini dikonfigurasi untuk menyinkronkan otomatis dengan %s."
     IDS_INET_DISABLED "Komputer ini tidak dikonfigurasi untuk sinkronisasi dengan server waktu Internet."
-    IDS_INET_SCHEDULED "Layanan Windows Time memakai pengaturan ini untuk sinkronisasi terjadwal."
+    IDS_INET_SCHEDULED "Layanan CATV 95 Time memakai pengaturan ini untuk sinkronisasi terjadwal."
     IDS_INET_NOT_SCHEDULED "Sinkronisasi terjadwal dinonaktifkan."
     IDS_SYNC_READY "Pilih atau masukkan server waktu Internet."
     IDS_SYNC_BUSY "Menyinkronkan jam. Harap tunggu..."

@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Không thể đọc múi giờ hiện tại."
     IDS_INET_ENABLED "Máy tính được cấu hình để tự động đồng bộ với %s."
     IDS_INET_DISABLED "Máy tính chưa được cấu hình để đồng bộ với máy chủ thời gian Internet."
-    IDS_INET_SCHEDULED "Dịch vụ Windows Time dùng các cài đặt này để đồng bộ theo lịch."
+    IDS_INET_SCHEDULED "Dịch vụ CATV 95 Time dùng các cài đặt này để đồng bộ theo lịch."
     IDS_INET_NOT_SCHEDULED "Đã tắt đồng bộ theo lịch."
     IDS_SYNC_READY "Chọn hoặc nhập máy chủ thời gian Internet."
     IDS_SYNC_BUSY "Đang đồng bộ đồng hồ. Vui lòng chờ..."

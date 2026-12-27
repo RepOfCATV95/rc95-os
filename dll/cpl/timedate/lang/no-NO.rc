@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Kan ikke lese gjeldende tidssone."
     IDS_INET_ENABLED "Datamaskinen er konfigurert til automatisk synkronisering med %s."
     IDS_INET_DISABLED "Datamaskinen er ikke konfigurert til å synkronisere med en tidsserver."
-    IDS_INET_SCHEDULED "Windows-tidstjenesten bruker disse innstillingene for planlagt synkronisering."
+    IDS_INET_SCHEDULED "CATV 95-tidstjenesten bruker disse innstillingene for planlagt synkronisering."
     IDS_INET_NOT_SCHEDULED "Planlagt synkronisering er deaktivert."
     IDS_SYNC_READY "Velg eller skriv inn en tidsserver."
     IDS_SYNC_BUSY "Synkroniserer klokken. Vent..."

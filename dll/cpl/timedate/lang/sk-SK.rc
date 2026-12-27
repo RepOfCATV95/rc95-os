@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Aktuálne časové pásmo sa nepodarilo načítať."
     IDS_INET_ENABLED "Počítač je nastavený na automatickú synchronizáciu s %s."
     IDS_INET_DISABLED "Počítač nie je nastavený na synchronizáciu s internetovým serverom času."
-    IDS_INET_SCHEDULED "Služba Windows Time používa tieto nastavenia na plánovanú synchronizáciu."
+    IDS_INET_SCHEDULED "Služba CATV 95 Time používa tieto nastavenia na plánovanú synchronizáciu."
     IDS_INET_NOT_SCHEDULED "Plánovaná synchronizácia je vypnutá."
     IDS_SYNC_READY "Vyberte alebo zadajte server času."
     IDS_SYNC_BUSY "Synchronizácia hodín. Čakajte..."

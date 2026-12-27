@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "The current time zone could not be read."
     IDS_INET_ENABLED "This computer is configured to synchronize automatically with %s."
     IDS_INET_DISABLED "This computer is not configured to synchronize with an Internet time server."
-    IDS_INET_SCHEDULED "The Windows Time service uses these settings for scheduled synchronization."
+    IDS_INET_SCHEDULED "The CATV 95 Time service uses these settings for scheduled synchronization."
     IDS_INET_NOT_SCHEDULED "Scheduled Internet time synchronization is disabled."
     IDS_SYNC_READY "Select or enter an Internet time server."
     IDS_SYNC_BUSY "Synchronizing the computer clock. Please wait..."

@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "De huidige tijdzone kon niet worden gelezen."
     IDS_INET_ENABLED "Deze computer is ingesteld om automatisch te synchroniseren met %s."
     IDS_INET_DISABLED "Deze computer is niet ingesteld om te synchroniseren met een internettijdserver."
-    IDS_INET_SCHEDULED "De Windows Time-service gebruikt deze instellingen voor geplande synchronisatie."
+    IDS_INET_SCHEDULED "De CATV 95 Time-service gebruikt deze instellingen voor geplande synchronisatie."
     IDS_INET_NOT_SCHEDULED "Geplande synchronisatie is uitgeschakeld."
     IDS_SYNC_READY "Selecteer of voer een tijdserver in."
     IDS_SYNC_BUSY "Klok wordt gesynchroniseerd. Even geduld..."

@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Zona kohore aktuale nuk mund të lexohej."
     IDS_INET_ENABLED "Kompjuteri është konfiguruar të sinkronizohet automatikisht me %s."
     IDS_INET_DISABLED "Kompjuteri nuk është konfiguruar të sinkronizohet me një server kohe në internet."
-    IDS_INET_SCHEDULED "Shërbimi Windows Time përdor këto cilësime për sinkronizimin e planifikuar."
+    IDS_INET_SCHEDULED "Shërbimi CATV 95 Time përdor këto cilësime për sinkronizimin e planifikuar."
     IDS_INET_NOT_SCHEDULED "Sinkronizimi i planifikuar është çaktivizuar."
     IDS_SYNC_READY "Zgjidh ose shkruaj një server kohe."
     IDS_SYNC_BUSY "Po sinkronizohet ora. Prit..."

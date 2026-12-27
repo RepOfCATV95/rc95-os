@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Não foi possível ler o fuso horário atual."
     IDS_INET_ENABLED "Este computador está configurado para sincronizar automaticamente com %s."
     IDS_INET_DISABLED "Este computador não está configurado para sincronizar com um servidor de horário na Internet."
-    IDS_INET_SCHEDULED "O serviço de horário do Windows usa estas configurações para sincronização agendada."
+    IDS_INET_SCHEDULED "O serviço de horário do CATV 95 usa estas configurações para sincronização agendada."
     IDS_INET_NOT_SCHEDULED "A sincronização agendada está desativada."
     IDS_SYNC_READY "Selecione ou digite um servidor de horário."
     IDS_SYNC_BUSY "Sincronizando o relógio. Aguarde..."

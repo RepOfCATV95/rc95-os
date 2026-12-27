@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Geçerli saat dilimi okunamadı."
     IDS_INET_ENABLED "Bu bilgisayar %s ile otomatik eşitleme için yapılandırılmıştır."
     IDS_INET_DISABLED "Bu bilgisayar İnternet saat sunucusuyla eşitleme için yapılandırılmamıştır."
-    IDS_INET_SCHEDULED "Windows Saat hizmeti bu ayarları zamanlanmış eşitleme için kullanır."
+    IDS_INET_SCHEDULED "CATV 95 Saat hizmeti bu ayarları zamanlanmış eşitleme için kullanır."
     IDS_INET_NOT_SCHEDULED "Zamanlanmış eşitleme devre dışı."
     IDS_SYNC_READY "Bir İnternet saat sunucusu seçin veya girin."
     IDS_SYNC_BUSY "Saat eşitleniyor. Lütfen bekleyin..."

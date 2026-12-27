@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Impossible de lire le fuseau horaire actuel."
     IDS_INET_ENABLED "Cet ordinateur est configuré pour se synchroniser automatiquement avec %s."
     IDS_INET_DISABLED "Cet ordinateur n’est pas configuré pour se synchroniser avec un serveur de temps Internet."
-    IDS_INET_SCHEDULED "Le service de temps Windows utilise ces paramètres pour la synchronisation planifiée."
+    IDS_INET_SCHEDULED "Le service de temps CATV 95 utilise ces paramètres pour la synchronisation planifiée."
     IDS_INET_NOT_SCHEDULED "La synchronisation Internet planifiée est désactivée."
     IDS_SYNC_READY "Sélectionnez ou saisissez un serveur de temps."
     IDS_SYNC_BUSY "Synchronisation de l’horloge. Veuillez patienter..."

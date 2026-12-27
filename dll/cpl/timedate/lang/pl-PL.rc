@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Nie można odczytać bieżącej strefy czasowej."
     IDS_INET_ENABLED "Komputer jest skonfigurowany do automatycznej synchronizacji z %s."
     IDS_INET_DISABLED "Komputer nie jest skonfigurowany do synchronizacji z internetowym serwerem czasu."
-    IDS_INET_SCHEDULED "Usługa Czas systemu Windows używa tych ustawień do planowej synchronizacji."
+    IDS_INET_SCHEDULED "Usługa Czas systemu CATV 95 używa tych ustawień do planowej synchronizacji."
     IDS_INET_NOT_SCHEDULED "Planowa synchronizacja jest wyłączona."
     IDS_SYNC_READY "Wybierz lub wpisz serwer czasu."
     IDS_SYNC_BUSY "Synchronizacja zegara. Czekaj..."

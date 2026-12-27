@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Fusul orar curent nu a putut fi citit."
     IDS_INET_ENABLED "Computerul este configurat să se sincronizeze automat cu %s."
     IDS_INET_DISABLED "Computerul nu este configurat pentru sincronizare cu un server de oră Internet."
-    IDS_INET_SCHEDULED "Serviciul Windows Time utilizează aceste setări pentru sincronizarea planificată."
+    IDS_INET_SCHEDULED "Serviciul CATV 95 Time utilizează aceste setări pentru sincronizarea planificată."
     IDS_INET_NOT_SCHEDULED "Sincronizarea planificată este dezactivată."
     IDS_SYNC_READY "Selectați sau introduceți un server de oră."
     IDS_SYNC_BUSY "Se sincronizează ceasul. Așteptați..."

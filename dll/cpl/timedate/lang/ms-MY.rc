@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Zon waktu semasa tidak dapat dibaca."
     IDS_INET_ENABLED "Komputer ini dikonfigurasi untuk menyegerak secara automatik dengan %s."
     IDS_INET_DISABLED "Komputer ini tidak dikonfigurasi untuk menyegerak dengan pelayan masa Internet."
-    IDS_INET_SCHEDULED "Perkhidmatan Windows Time menggunakan tetapan ini untuk penyegerakan berjadual."
+    IDS_INET_SCHEDULED "Perkhidmatan CATV 95 Time menggunakan tetapan ini untuk penyegerakan berjadual."
     IDS_INET_NOT_SCHEDULED "Penyegerakan berjadual dinyahdayakan."
     IDS_SYNC_READY "Pilih atau masukkan pelayan masa Internet."
     IDS_SYNC_BUSY "Menyegerakkan jam. Sila tunggu..."

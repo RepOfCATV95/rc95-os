@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "현재 표준 시간대를 읽을 수 없습니다."
     IDS_INET_ENABLED "이 컴퓨터는 %s와 자동으로 동기화하도록 구성되어 있습니다."
     IDS_INET_DISABLED "인터넷 시간 서버와 동기화하도록 설정되어 있지 않습니다."
-    IDS_INET_SCHEDULED "Windows 시간 서비스는 이 설정으로 예약된 동기화를 수행합니다."
+    IDS_INET_SCHEDULED "CATV 95 시간 서비스는 이 설정으로 예약된 동기화를 수행합니다."
     IDS_INET_NOT_SCHEDULED "예약된 인터넷 시간 동기화가 꺼져 있습니다."
     IDS_SYNC_READY "시간 서버를 선택하거나 입력하십시오."
     IDS_SYNC_BUSY "시계를 동기화하는 중입니다. 기다려 주십시오..."

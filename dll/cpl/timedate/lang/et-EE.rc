@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Praegust ajavööndit ei saanud lugeda."
     IDS_INET_ENABLED "Arvuti on seadistatud automaatselt sünkroonima serveriga %s."
     IDS_INET_DISABLED "Arvuti ei ole seadistatud Interneti ajaserveriga sünkroonima."
-    IDS_INET_SCHEDULED "Windowsi ajateenus kasutab neid sätteid ajastatud sünkroonimiseks."
+    IDS_INET_SCHEDULED "CATV 95'ii ajateenus kasutab neid sätteid ajastatud sünkroonimiseks."
     IDS_INET_NOT_SCHEDULED "Ajastatud sünkroonimine on keelatud."
     IDS_SYNC_READY "Valige või sisestage ajaserver."
     IDS_SYNC_BUSY "Kella sünkroonimine. Palun oodake..."

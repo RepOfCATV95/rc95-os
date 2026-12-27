@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Nepavyko perskaityti dabartinės laiko juostos."
     IDS_INET_ENABLED "Kompiuteris sukonfigūruotas automatiškai sinchronizuoti su %s."
     IDS_INET_DISABLED "Kompiuteris nesukonfigūruotas sinchronizuoti su interneto laiko serveriu."
-    IDS_INET_SCHEDULED "Windows laiko tarnyba naudoja šiuos parametrus suplanuotam sinchronizavimui."
+    IDS_INET_SCHEDULED "CATV 95 laiko tarnyba naudoja šiuos parametrus suplanuotam sinchronizavimui."
     IDS_INET_NOT_SCHEDULED "Suplanuotas sinchronizavimas išjungtas."
     IDS_SYNC_READY "Pasirinkite arba įveskite laiko serverį."
     IDS_SYNC_BUSY "Laikrodis sinchronizuojamas. Palaukite..."

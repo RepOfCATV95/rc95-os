@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "Nykyistä aikavyöhykettä ei voitu lukea."
     IDS_INET_ENABLED "Tietokone on määritetty synkronoitumaan automaattisesti palvelimen %s kanssa."
     IDS_INET_DISABLED "Tietokonetta ei ole määritetty synkronoitumaan Internet-aikapalvelimen kanssa."
-    IDS_INET_SCHEDULED "Windowsin aikapalvelu käyttää näitä asetuksia ajoitettuun synkronointiin."
+    IDS_INET_SCHEDULED "CATV 95 in aikapalvelu käyttää näitä asetuksia ajoitettuun synkronointiin."
     IDS_INET_NOT_SCHEDULED "Ajoitettu synkronointi on poistettu käytöstä."
     IDS_SYNC_READY "Valitse tai kirjoita aikapalvelin."
     IDS_SYNC_BUSY "Kelloa synkronoidaan. Odota..."

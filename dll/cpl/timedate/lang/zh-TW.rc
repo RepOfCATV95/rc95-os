@@ -103,7 +103,7 @@ BEGIN
     IDS_ZONE_UNKNOWN "無法讀取目前的時區。"
     IDS_INET_ENABLED "這部電腦已設定為與 %s 自動同步。"
     IDS_INET_DISABLED "這部電腦未設定為與網際網路時間伺服器同步。"
-    IDS_INET_SCHEDULED "Windows 時間服務會使用這些設定進行排程同步。"
+    IDS_INET_SCHEDULED "CATV 95 時間服務會使用這些設定進行排程同步。"
     IDS_INET_NOT_SCHEDULED "已停用排程的網際網路時間同步。"
     IDS_SYNC_READY "選取或輸入網際網路時間伺服器。"
     IDS_SYNC_BUSY "正在同步時鐘，請稍候..."
