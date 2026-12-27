@@ -6,6 +6,7 @@
  */
 
 #include "partmgr.h"
+#include <hibdump/hibdumpif.h>
 
 static const WCHAR PartitionSymLinkFormat[] = L"\\Device\\Harddisk%lu\\Partition%lu";
 
@@ -543,6 +544,33 @@ PartitionHandlePnp(
         case IRP_MN_REMOVE_DEVICE:
         {
             status = PartitionHandleRemove(partExt, TRUE);
+            break;
+        }
+        case IRP_MN_QUERY_INTERFACE:
+        {
+            PFDO_EXTENSION fdoExtension = partExt->LowerDevice->DeviceExtension;
+
+            /* Only forward the private whole-disk DMA contract on a live,
+             * simple partition whose offsets match the dump writer's LBA model.
+             * The lower disk/port must still explicitly grant the interface. */
+            status = STATUS_NOT_SUPPORTED;
+            if (ioStack->Parameters.QueryInterface.InterfaceType &&
+                RtlEqualMemory(ioStack->Parameters.QueryInterface.InterfaceType,
+                               &GUID_PO_HIBER_DMA_INTERFACE, sizeof(GUID)) &&
+                ioStack->Parameters.QueryInterface.Version == PO_HIBER_DMA_VERSION &&
+                ioStack->Parameters.QueryInterface.Size >= sizeof(PO_HIBER_DMA_INTERFACE) &&
+                ioStack->Parameters.QueryInterface.Interface &&
+                partExt->IsEnumerated &&
+                fdoExtension->DiskData.BytesPerSector == PO_HIBER_DMA_SECTOR &&
+                partExt->PartitionLength != 0 &&
+                !(partExt->StartingOffset % PO_HIBER_DMA_SECTOR) &&
+                !(partExt->PartitionLength % PO_HIBER_DMA_SECTOR) &&
+                partExt->StartingOffset <= fdoExtension->DiskData.DiskSize &&
+                partExt->PartitionLength <= fdoExtension->DiskData.DiskSize - partExt->StartingOffset)
+            {
+                IoSkipCurrentIrpStackLocation(Irp);
+                return IoCallDriver(fdoExtension->LowerDevice, Irp);
+            }
             break;
         }
         case IRP_MN_QUERY_ID:

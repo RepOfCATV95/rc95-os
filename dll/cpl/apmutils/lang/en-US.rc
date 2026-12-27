@@ -1,0 +1,78 @@
+/*
+ * PROJECT:    RC95-OS APM Utility
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    English dialogs and messages
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+IDD_APM DIALOGEX 0, 0, 250, 181
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "APM Utility"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    CONTROL         "Enable Advanced Power Management", IDC_APM_ENABLE, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 12, 16, 226, 14
+    PUSHBUTTON      "Advanced...", IDC_ADVANCED, 12, 38, 78, 15
+    PUSHBUTTON      "Status...", IDC_LIVE_STATUS, 94, 38, 65, 15
+    LTEXT           "For supported legacy BIOS systems only. Changes require a restart.",
+                    IDC_STATUS, 12, 68, 226, 50
+    DEFPUSHBUTTON   "OK", IDOK, 82, 159, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 136, 159, 50, 14
+    PUSHBUTTON      "Apply", IDC_APPLY, 190, 159, 50, 14
+END
+
+IDD_ADVANCED DIALOGEX 0, 0, 260, 226
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Advanced APM Settings"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX        "Experimental power states", -1, 8, 7, 244, 73
+    CONTROL         "Enable standby and suspend", IDC_SLEEP, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 15, 19, 230, 12
+    CONTROL         "Enable OS-managed hibernation", IDC_HIBERNATION, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 15, 33, 230, 12
+    LTEXT           "Resume alarm (seconds; 0 = off):", -1, 15, 49, 154, 10
+    EDITTEXT        IDC_ALARM_SECONDS, 174, 46, 65, 14, ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "Alarm applies only to supported standby/suspend.", -1, 15, 63, 230, 10
+    GROUPBOX        "Firmware policies", -1, 8, 84, 244, 98
+    CONTROL         "Disable firmware sleep timer requests", IDC_DISABLE_TIMER, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 15, 96, 230, 11
+    CONTROL         "Enable firmware wake-on-ring", IDC_RING, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 15, 110, 230, 11
+    CONTROL         "Recover firmware management", IDC_RECOVER_MANAGEMENT, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 15, 124, 230, 11
+    CONTROL         "Recover lost firmware connection", IDC_RECOVER_CONNECTION, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 15, 138, 230, 11
+    CONTROL         "Enumerate individual batteries", IDC_INDIVIDUAL_BATTERIES, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 15, 152, 230, 11
+    CONTROL         "Enable advisory CPU idle/busy hints", IDC_CPU_IDLE_HINTS, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 15, 166, 230, 11
+    LTEXT           "Hibernation also requires kernel policy and a supported dump stack.",
+                    -1, 12, 187, 236, 19
+    DEFPUSHBUTTON   "OK", IDOK, 148, 205, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 202, 205, 50, 14
+END
+
+STRINGTABLE
+BEGIN
+    IDS_CPLNAME         "APM Utility"
+    IDS_CPLDESCRIPTION  "Configure legacy Advanced Power Management policies."
+    IDS_RESTART         "Settings saved. Restart the computer to apply the changes."
+    IDS_READONLY        "Settings are read-only. Open the APM Utility with administrative permissions to make changes."
+    IDS_NOT_INSTALLED   "The NTAPM driver is not installed on this computer."
+    IDS_READ_ERROR      "The APM policy settings could not be read."
+    IDS_SAVE_ERROR      "The APM policy settings could not be saved. No settings were changed."
+    IDS_CONFLICT        "APM settings changed outside this window. Close and reopen the utility before making changes."
+    IDS_ROLLBACK_ERROR  "Some settings could not be restored after a write failure. Close and reopen the utility to review them."
+    IDS_ALARM_RANGE     "Enter a whole number of seconds from 0 through 86400."
+    IDS_READY           "For supported legacy BIOS systems only. Changes require a restart."
+    IDS_DISABLED        "Disabling APM stops legacy battery reporting and may require manual power-off. Restart required."
+    IDS_LIVE_TITLE      "Current APM status"
+    IDS_LIVE_FORMAT     "APM enabled at last start: %s\nBIOS connected: %s\nNegotiated version: %s\nFirmware management ready: %s\nEvent polling healthy: %s\nPower-off provider registered: %s\nStandby advertised: %s\nSuspend advertised: %s\nHibernation advertised: %s\nRTC wake advertised: %s\nTransition holds polling: %s\nAlarm owned or cleanup pending: %s\nCPU idle hints configured: %s\nBattery devices: %lu\nConfigured resume alarm: %lu seconds\n\nSaved policy changes require a restart."
+    IDS_LIVE_YES        "Yes"
+    IDS_LIVE_NO         "No"
+    IDS_LIVE_UNKNOWN    "Unknown"
+    IDS_LIVE_UNAVAILABLE "Live NTAPM status is unavailable. The driver may not be started, the platform may be unsupported, or access may be denied."
+END

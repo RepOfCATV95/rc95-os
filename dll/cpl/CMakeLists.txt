@@ -1,5 +1,8 @@
 
 add_subdirectory(access)
+if(ARCH STREQUAL "i386" AND NOT SARCH STREQUAL "pc98" AND NOT SARCH STREQUAL "xbox")
+    add_subdirectory(apmutils)
+endif()
 add_subdirectory(appwiz)
 add_subdirectory(bthprops)
 add_subdirectory(console)

@@ -281,9 +281,9 @@ PortAddDevice(
     DeviceExtension->FlowControl.IsBusy = FALSE;
     DeviceExtension->FlowControl.IsPaused = FALSE;
     DeviceExtension->FlowControl.RemainingBusyRequests = 0;
-    DeviceExtension->FlowControl.RemainingPauseTime = 0;
     DeviceExtension->FlowControl.OutstandingRequestCount = 0;
     InitializeListHead(&DeviceExtension->FlowControl.FdoBlockedRequestsListHead);
+    PortInitializeAdapterDispatch(DeviceExtension);
 
     /* Attach the FDO to the device stack */
     Status = IoAttachDeviceToDeviceStackSafe(Fdo,
@@ -1739,7 +1739,7 @@ StorPortNotification(
 
 
 /*
- * @unimplemented
+ * @implemented
  */
 STORPORT_API
 BOOLEAN
@@ -1748,9 +1748,14 @@ StorPortPause(
     _In_ PVOID HwDeviceExtension,
     _In_ ULONG TimeOut)
 {
-    DPRINT1("StorPortPause()\n");
-    UNIMPLEMENTED;
-    return FALSE;
+    PMINIPORT_DEVICE_EXTENSION MiniportExtension;
+
+    if (!HwDeviceExtension || KeGetCurrentIrql() > DISPATCH_LEVEL)
+        return FALSE;
+
+    MiniportExtension = CONTAINING_RECORD(HwDeviceExtension, MINIPORT_DEVICE_EXTENSION,
+                                          HwDeviceExtension);
+    return PortPauseAdapter(MiniportExtension->Miniport->DeviceExtension, TimeOut);
 }
 
 
@@ -1848,7 +1853,7 @@ StorPortRegistryWrite(
 
 
 /*
- * @unimplemented
+ * @implemented
  */
 STORPORT_API
 BOOLEAN
@@ -1856,9 +1861,14 @@ NTAPI
 StorPortResume(
     _In_ PVOID HwDeviceExtension)
 {
-    DPRINT1("StorPortResume()\n");
-    UNIMPLEMENTED;
-    return FALSE;
+    PMINIPORT_DEVICE_EXTENSION MiniportExtension;
+
+    if (!HwDeviceExtension || KeGetCurrentIrql() > DISPATCH_LEVEL)
+        return FALSE;
+
+    MiniportExtension = CONTAINING_RECORD(HwDeviceExtension, MINIPORT_DEVICE_EXTENSION,
+                                          HwDeviceExtension);
+    return PortResumeAdapter(MiniportExtension->Miniport->DeviceExtension);
 }
 
 

@@ -12,6 +12,9 @@
 
 #include <ntoskrnl.h>
 #include <acpiioct.h>
+#if defined(_M_IX86)
+#include <reactos/drivers/apm/ntapmif.h>
+#endif
 #define NDEBUG
 #include <debug.h>
 
@@ -117,7 +120,24 @@ PopQuerySystemPowerCapabilities(VOID)
     PopCapabilities.DefaultLowLatencyWake = PowerSystemUnspecified;
 
     if (!PopAcpiPresent)
+    {
+#if defined(_M_IX86)
+        SupportedStates = PopQueryLegacyPowerCapabilities();
+        PopCapabilities.SystemS1 = BooleanFlagOn(SupportedStates, NTAPM_CAP_STANDBY);
+        PopCapabilities.SystemS2 = BooleanFlagOn(SupportedStates, NTAPM_CAP_SUSPEND);
+        PopCapabilities.SystemS5 = BooleanFlagOn(SupportedStates, NTAPM_CAP_POWER_OFF);
+        if (SupportedStates & NTAPM_CAP_RTC_SUSPEND)
+            PopCapabilities.RtcWake = PowerSystemSleeping2;
+        else if (SupportedStates & NTAPM_CAP_RTC_STANDBY)
+            PopCapabilities.RtcWake = PowerSystemSleeping1;
+        /* S4 is OS-managed hibernation, not the BIOS suspend state. */
+        PopCapabilities.SystemS4 = PopHiberIsSupported() &&
+                                   BooleanFlagOn(SupportedStates, NTAPM_CAP_HIBERNATE);
+#else
+        PopCapabilities.SystemS4 = FALSE;
+#endif
         return STATUS_SUCCESS;
+    }
 
     Status = IopGetSystemPowerDeviceObject(&DeviceObject);
     if (!NT_SUCCESS(Status))
@@ -694,6 +714,181 @@ PopMustRestoreWorkingPowerState(
            (PowerState != PowerSystemWorking);
 }
 
+#if defined(_M_IX86)
+static volatile LONG PopLegacySleepInProgress;
+
+typedef struct _POP_LEGACY_RESTORE_CONTEXT
+{
+    POWER_STATE_TRAVERSE_CONTEXT PowerContext;
+    NTSTATUS FirstFailure;
+} POP_LEGACY_RESTORE_CONTEXT, *PPOP_LEGACY_RESTORE_CONTEXT;
+
+static
+NTSTATUS
+PopRestoreLegacyDevice(
+    _In_ PDEVICE_NODE DeviceNode,
+    _In_ PVOID Context)
+{
+    PPOP_LEGACY_RESTORE_CONTEXT Restore = Context;
+    NTSTATUS Status;
+
+    Status = PopSetSystemPowerStateTraverse(DeviceNode, &Restore->PowerContext);
+    if (!NT_SUCCESS(Status) && NT_SUCCESS(Restore->FirstFailure))
+        Restore->FirstFailure = Status;
+
+    /* One failed resume must not strand the remaining devices in low power. */
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+PopRestoreLegacyDevices(
+    _In_ POWER_ACTION PowerAction)
+{
+    DEVICETREE_TRAVERSE_CONTEXT Context;
+    POP_LEGACY_RESTORE_CONTEXT Restore;
+    NTSTATUS Status;
+
+    Restore.PowerContext.PowerAction = PowerAction;
+    Restore.PowerContext.SystemPowerState = PowerSystemWorking;
+    Restore.PowerContext.PowerDevice = NULL;
+    Restore.FirstFailure = STATUS_SUCCESS;
+    IopInitDeviceTreeTraverseContext(&Context,
+                                    IopRootDeviceNode,
+                                    PopRestoreLegacyDevice,
+                                    &Restore);
+    Status = IopTraverseDeviceTree(&Context);
+    return NT_SUCCESS(Status) ? Restore.FirstFailure : Status;
+}
+
+/*
+ * APM is the platform transition only. The NT power manager must query,
+ * lower and restore devices around the firmware call, just like ACPI.
+ */
+static
+NTSTATUS
+PopSetLegacySleepState(
+    _In_ SYSTEM_POWER_STATE PowerState)
+{
+    POWER_STATE_TRAVERSE_CONTEXT PowerContext;
+    DEVICETREE_TRAVERSE_CONTEXT Context;
+    ULONG Required, Generation;
+    NTSTATUS Status, RestoreStatus, PollStatus;
+    BOOLEAN PollingHeld = FALSE;
+    BOOLEAN FirmwareResumed = FALSE;
+
+    if (PowerState == PowerSystemSleeping1)
+        Required = NTAPM_CAP_STANDBY;
+    else if (PowerState == PowerSystemSleeping2)
+        Required = NTAPM_CAP_SUSPEND;
+    else
+        return STATUS_NOT_SUPPORTED;
+
+    Status = PopGetLegacySleepGeneration(Required, &Generation);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (InterlockedCompareExchange(&PopLegacySleepInProgress, 1, 0))
+        return STATUS_DEVICE_BUSY;
+
+    PowerContext.PowerAction = PowerActionSleep;
+    PowerContext.SystemPowerState = PowerState;
+    PowerContext.PowerDevice = NULL;
+    IopInitDeviceTreeTraverseContext(&Context,
+                                    IopRootDeviceNode,
+                                    PopQuerySystemPowerStateTraverse,
+                                    &PowerContext);
+    Status = IopTraverseDeviceTree(&Context);
+    if (!NT_SUCCESS(Status))
+        goto Exit;
+
+    /* Pause BIOS polling and battery callbacks before lowering devices. */
+    Status = PopInvokeLegacySleep(PowerSystemUnspecified, Generation);
+    if (!NT_SUCCESS(Status))
+        goto Exit;
+    PollingHeld = TRUE;
+
+    Status = PopTraverseSystemPowerState(PowerState, PowerActionSleep, NULL);
+    if (NT_SUCCESS(Status))
+    {
+        Status = PopInvokeLegacySleep((ULONG)PowerState |
+                                      ((PopAction.Flags & POWER_ACTION_DISABLE_WAKES) ?
+                                       NTAPM_OP_NO_WAKE : 0), Generation);
+        FirmwareResumed = NT_SUCCESS(Status);
+    }
+
+    /* Even a failed device or firmware transition may have lowered devices. */
+    RestoreStatus = PopRestoreLegacyDevices(PowerActionSleep);
+    if (!NT_SUCCESS(RestoreStatus))
+    {
+        DPRINT1("APM device resume failed: 0x%08lx\n", RestoreStatus);
+        if (NT_SUCCESS(Status))
+            Status = RestoreStatus;
+    }
+
+    if (FirmwareResumed)
+        PopResyncSystemTimeAfterResume();
+
+    if (PollingHeld)
+    {
+        /* Release the provider's polling hold only after attempting D0. */
+        PollStatus = PopInvokeLegacySleep(PowerSystemWorking, Generation);
+        if (NT_SUCCESS(Status))
+            Status = PollStatus;
+    }
+
+Exit:
+    InterlockedExchange(&PopLegacySleepInProgress, 0);
+    return Status;
+}
+
+/*
+ * S4 preparation collects driver discard ranges and restores D0 before
+ * serialization. The final pass only occurs after the image is committed;
+ * a returning power-off callback is always failure and requires rollback.
+ */
+static
+NTSTATUS
+PopLegacyHibernateDevices(
+    _In_ BOOLEAN Prepare,
+    _In_ ULONG Generation)
+{
+    POWER_STATE_TRAVERSE_CONTEXT PowerContext;
+    DEVICETREE_TRAVERSE_CONTEXT Context;
+    NTSTATUS Status, RestoreStatus;
+
+    PowerContext.PowerAction = PowerActionHibernate;
+    PowerContext.SystemPowerState = PowerSystemHibernate;
+    PowerContext.PowerDevice = NULL;
+    IopInitDeviceTreeTraverseContext(&Context,
+                                    IopRootDeviceNode,
+                                    PopQuerySystemPowerStateTraverse,
+                                    &PowerContext);
+    Status = IopTraverseDeviceTree(&Context);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = PopTraverseSystemPowerState(PowerSystemHibernate,
+                                         PowerActionHibernate, NULL);
+    if (NT_SUCCESS(Status) && !Prepare)
+    {
+        Status = PopInvokeLegacySleep(PowerSystemHibernate, Generation);
+        if (NT_SUCCESS(Status))
+            Status = STATUS_UNSUCCESSFUL;
+    }
+
+    RestoreStatus = PopRestoreLegacyDevices(PowerActionHibernate);
+    if (!NT_SUCCESS(RestoreStatus))
+    {
+        DPRINT1("APM hibernation device rollback failed: 0x%08lx\n", RestoreStatus);
+        if (NT_SUCCESS(Status))
+            Status = RestoreStatus;
+    }
+
+    return Status;
+}
+#endif
+
 NTSTATUS
 NTAPI
 PopSetSystemPowerState(
@@ -710,8 +905,11 @@ PopSetSystemPowerState(
 
     if (PowerAction == PowerActionSleep && !PopAcpiPresent)
     {
-        DPRINT1("Cannot enter a sleep state without ACPI support\n");
+#if defined(_M_IX86)
+        return PopSetLegacySleepState(PowerState);
+#else
         return STATUS_NOT_SUPPORTED;
+#endif
     }
 
     Status = IopGetSystemPowerDeviceObject(&DeviceObject);
@@ -863,9 +1061,6 @@ PoSleepSystem(
     {
         return STATUS_INVALID_PARAMETER;
     }
-
-    if (!PopAcpiPresent)
-        return STATUS_NOT_SUPPORTED;
 
     Status = PopQuerySystemPowerCapabilities();
     if (!NT_SUCCESS(Status))
@@ -2199,7 +2394,6 @@ NtSetThreadExecutionState(_In_ EXECUTION_STATE esFlags,
  * The system time stood still while the machine was off. Take the time of the
  * RTC, the same way as boot does.
  */
-static
 VOID
 PopResyncSystemTimeAfterResume(VOID)
 {
@@ -2218,9 +2412,9 @@ PopResyncSystemTimeAfterResume(VOID)
     PoNotifySystemTimeSet();
 }
 
+static
 NTSTATUS
-NTAPI
-NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
+PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
                       _In_ SYSTEM_POWER_STATE MinSystemState,
                       _In_ ULONG Flags)
 {
@@ -2228,6 +2422,11 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
     POP_POWER_ACTION Action = {0};
     NTSTATUS Status;
     ULONG Dummy;
+    BOOLEAN LegacyHibernate = FALSE;
+#if defined(_M_IX86)
+    ULONG HiberGeneration = 0;
+    BOOLEAN HiberPollingHeld = FALSE;
+#endif
 
     /* Check for invalid parameter combinations */
     if ((MinSystemState >= PowerSystemMaximum) ||
@@ -2288,11 +2487,28 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
         }
     }
 
-    /* Fail before anything is flushed, disabled or announced */
-    if (SystemAction == PowerActionHibernate && !PopHiberIsSupported())
-        return STATUS_NOT_SUPPORTED;
+    /* Fail before anything is flushed, disabled or announced. */
+    if (SystemAction == PowerActionHibernate)
+    {
+        if (!PopHiberIsSupported())
+            return STATUS_NOT_SUPPORTED;
 
-    if (SystemAction == PowerActionSleep && PopStateCallout != NULL)
+        if (!PopAcpiPresent)
+        {
+#if defined(_M_IX86)
+            Status = PopGetLegacySleepGeneration(NTAPM_CAP_HIBERNATE,
+                                                 &HiberGeneration);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            LegacyHibernate = TRUE;
+#else
+            return STATUS_NOT_SUPPORTED;
+#endif
+        }
+    }
+
+    if ((SystemAction == PowerActionSleep || LegacyHibernate) &&
+        PopStateCallout != NULL)
     {
         WIN32_POWERSTATE_PARAMETERS Parameters = {0};
 
@@ -2386,11 +2602,35 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
         PopAction.IrpMinor = IRP_MN_SET_POWER;
         if (PopAction.Action == PowerActionHibernate)
         {
+#if defined(_M_IX86)
+            if (LegacyHibernate)
+            {
+                Status = PopInvokeLegacySleep(NTAPM_OP_HIBER_PREPARE,
+                                             HiberGeneration);
+                if (!NT_SUCCESS(Status))
+                    break;
+                HiberPollingHeld = TRUE;
+            }
+#endif
             Status = PopHiberOpenFile(0);
             if (!NT_SUCCESS(Status))
             {
                 DPRINT1("Could not open the hibernation file: 0x%lx\n", Status);
                 break;
+            }
+
+            /*
+             * Do not leave an older image marked complete if this attempt
+             * fails before the serializer initializes a new header.
+             */
+            if (LegacyHibernate)
+            {
+                Status = PopHiberInvalidateCommittedImage(PopHiberContext);
+                if (!NT_SUCCESS(Status))
+                {
+                    PopHiberCloseFile();
+                    break;
+                }
             }
 
             /*
@@ -2401,8 +2641,13 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
              * writing the image. Keep the second S4 transition below: that is
              * the actual power-off attempt after the image is complete.
              */
-            Status = PopSetSystemPowerState(PowerSystemHibernate,
-                                            PowerActionHibernate);
+#if defined(_M_IX86)
+            if (LegacyHibernate)
+                Status = PopLegacyHibernateDevices(TRUE, HiberGeneration);
+            else
+#endif
+                Status = PopSetSystemPowerState(PowerSystemHibernate,
+                                                PowerActionHibernate);
             if (!NT_SUCCESS(Status))
             {
                 DPRINT1("Could not prepare devices for hibernation: 0x%lx\n",
@@ -2411,8 +2656,8 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
                 break;
             }
 
-            Status = PopHiberSystemHandler(PopHiberContext);
-            if (!NT_SUCCESS(Status))
+            Status = PopHiberSystemHandler(PopHiberContext, LegacyHibernate);
+            if (!NT_SUCCESS(Status) && !PopHiberContext->ResumeFlag)
             {
                 /*
                  * A failure after the header was committed (the final flush,
@@ -2421,9 +2666,12 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
                 if (PopHiberContext->ImageHeader.Flags &
                     HIBERFILE_FLAG_IMAGE_COMPLETE)
                 {
-                    PopHiberContext->ImageHeader.Flags &=
-                        ~HIBERFILE_FLAG_IMAGE_COMPLETE;
-                    (VOID)PopHiberWriteImageHeader(PopHiberContext);
+                    NTSTATUS InvalidateStatus;
+
+                    InvalidateStatus = PopHiberInvalidateCommittedImage(PopHiberContext);
+                    if (!NT_SUCCESS(InvalidateStatus))
+                        DPRINT1("Could not invalidate a failed hibernation image: 0x%08lx\n",
+                                InvalidateStatus);
                 }
 
                 PopHiberCloseFile();
@@ -2433,18 +2681,24 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
             if (PopHiberContext->ResumeFlag)
             {
                 NTSTATUS InvalidateStatus;
+                NTSTATUS ProcessorStatus = Status;
                 BOOLEAN DeviceRestoreSucceeded;
 
                 PopHiberContext->ResumeFlag = 0;
                 PopResyncSystemTimeAfterResume();
-                Status = PopSetSystemPowerState(PowerSystemWorking,
-                                                PowerActionHibernate);
+#if defined(_M_IX86)
+                if (LegacyHibernate)
+                    Status = PopRestoreLegacyDevices(PowerActionHibernate);
+                else
+#endif
+                    Status = PopSetSystemPowerState(PowerSystemWorking,
+                                                    PowerActionHibernate);
                 DeviceRestoreSucceeded = NT_SUCCESS(Status);
+                if (!NT_SUCCESS(ProcessorStatus))
+                    Status = ProcessorStatus;
 
-                PopHiberContext->ImageHeader.Flags &=
-                    ~HIBERFILE_FLAG_IMAGE_COMPLETE;
                 InvalidateStatus =
-                    PopHiberWriteImageHeader(PopHiberContext);
+                    PopHiberInvalidateCommittedImage(PopHiberContext);
                 if (!NT_SUCCESS(InvalidateStatus))
                 {
                     DPRINT1("Could not invalidate the resumed hibernation image: 0x%lx\n",
@@ -2454,6 +2708,24 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
                 }
 
                 PopHiberCloseFile();
+
+#if defined(_M_IX86)
+                if (LegacyHibernate)
+                {
+                    NTSTATUS FirmwareStatus;
+
+                    FirmwareStatus = PopInvokeLegacySleep(NTAPM_OP_HIBER_RESUME,
+                                                         HiberGeneration);
+                    HiberPollingHeld = FALSE;
+                    if (!NT_SUCCESS(FirmwareStatus))
+                    {
+                        DPRINT1("APM hibernation firmware resume failed: 0x%08lx\n",
+                                FirmwareStatus);
+                        if (NT_SUCCESS(Status))
+                            Status = FirmwareStatus;
+                    }
+                }
+#endif
 
                 /*
                  * Relinquish boot-video ownership only after device power
@@ -2477,8 +2749,13 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
             }
 
             DPRINT("Entering system hibernation state\n");
-            Status = PopSetSystemPowerState(PowerSystemHibernate,
-                                            PowerActionHibernate);
+#if defined(_M_IX86)
+            if (LegacyHibernate)
+                Status = PopLegacyHibernateDevices(FALSE, HiberGeneration);
+            else
+#endif
+                Status = PopSetSystemPowerState(PowerSystemHibernate,
+                                                PowerActionHibernate);
 
             /*
              * Without a power-off device PopHiberFinished asks the user to
@@ -2486,16 +2763,14 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
              * happen while the image is still valid: invalidating it first
              * would leave nothing to resume from.
              */
-            if (Status == STATUS_DEVICE_DOES_NOT_EXIST)
+            if (!LegacyHibernate && Status == STATUS_DEVICE_DOES_NOT_EXIST)
                 (VOID)PopHiberFinished(Status);
 
             /* Reaching this point means the system did not remain in S4. */
-            PopHiberContext->ImageHeader.Flags &=
-                ~HIBERFILE_FLAG_IMAGE_COMPLETE;
             {
                 NTSTATUS InvalidateStatus;
 
-                InvalidateStatus = PopHiberWriteImageHeader(PopHiberContext);
+                InvalidateStatus = PopHiberInvalidateCommittedImage(PopHiberContext);
                 if (!NT_SUCCESS(InvalidateStatus))
                 {
                     DPRINT1("Could not invalidate the hibernation image: 0x%lx\n",
@@ -2505,7 +2780,8 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
                 }
             }
 
-            Status = PopHiberFinished(Status);
+            if (!LegacyHibernate)
+                Status = PopHiberFinished(Status);
             PopHiberCloseFile();
             break;
         }
@@ -2549,6 +2825,16 @@ NtSetSystemPowerState(_In_ POWER_ACTION SystemAction,
     }
 
 Exit:
+#if defined(_M_IX86)
+    if (HiberPollingHeld)
+    {
+        NTSTATUS PollStatus;
+
+        PollStatus = PopInvokeLegacySleep(PowerSystemWorking, HiberGeneration);
+        if (NT_SUCCESS(Status))
+            Status = PollStatus;
+    }
+#endif
     if (SystemAction == PowerActionHibernate)
     {
         /*
@@ -2568,4 +2854,61 @@ Exit:
 
     /* We're done, return */
     return Status;
+}
+
+#if defined(_M_IX86)
+/*
+ * The legacy provider needs the complete system action serialized, including
+ * app/service queries and volume flushing, not just the device traversal.
+ * The firmware event worker reserves this gate before it queues the action.
+ */
+static volatile LONG PopLegacyPowerActionBusy;
+
+BOOLEAN
+PopTryAcquireLegacyPowerAction(VOID)
+{
+    return InterlockedCompareExchange(&PopLegacyPowerActionBusy, 1, 0) == 0;
+}
+
+VOID
+PopReleaseLegacyPowerAction(VOID)
+{
+    InterlockedExchange(&PopLegacyPowerActionBusy, 0);
+}
+
+NTSTATUS
+PopPerformLegacySleepRequest(
+    _In_ SYSTEM_POWER_STATE SystemState)
+{
+    ASSERT(KeGetPreviousMode() == KernelMode);
+    return PopSetSystemPowerAction(PowerActionSleep, SystemState,
+                                   POWER_ACTION_QUERY_ALLOWED);
+}
+#endif
+
+NTSTATUS
+NTAPI
+NtSetSystemPowerState(
+    _In_ POWER_ACTION SystemAction,
+    _In_ SYSTEM_POWER_STATE MinSystemState,
+    _In_ ULONG Flags)
+{
+#if defined(_M_IX86)
+    NTSTATUS Status;
+
+    /*
+     * User requests enter again through Zw after the privilege check. Do not
+     * take the gate until that kernel-mode entry or it would reject itself.
+     */
+    if (!PopAcpiPresent && KeGetPreviousMode() == KernelMode)
+    {
+        if (!PopTryAcquireLegacyPowerAction())
+            return STATUS_DEVICE_BUSY;
+
+        Status = PopSetSystemPowerAction(SystemAction, MinSystemState, Flags);
+        PopReleaseLegacyPowerAction();
+        return Status;
+    }
+#endif
+    return PopSetSystemPowerAction(SystemAction, MinSystemState, Flags);
 }

@@ -553,6 +553,7 @@ PortFdoStartDevice(
 
     /* Change to the 'started' state */
     DeviceExtension->PnpState = dsStarted;
+    PortStartAdapterDispatch(DeviceExtension);
 
     /* Copy the raw and translated resource lists into the device extension */
     if (Stack->Parameters.StartDevice.AllocatedResources != NULL &&
@@ -1547,6 +1548,13 @@ PortFdoPnp(
 
         case IRP_MN_REMOVE_DEVICE: /* 0x02 */
             DPRINT1("IRP_MJ_PNP / IRP_MN_REMOVE_DEVICE\n");
+            Status = PortStopAdapterDispatch(DeviceExtension);
+            if (!NT_SUCCESS(Status))
+            {
+                /* Do not free DMA resources or miniport state while in use. */
+                DPRINT1("StorPort: removal could not drain adapter: 0x%08lx\n", Status);
+                break;
+            }
             PortFdoStopAdapter(DeviceExtension);
             PortFdoDisconnectInterrupt(DeviceExtension);
 
@@ -1562,6 +1570,7 @@ PortFdoPnp(
                 DeviceExtension->RequestReferenceLookasideInitialized = FALSE;
             }
             DeviceExtension->PnpState = dsRemoved;
+            Status = STATUS_SUCCESS;
             break;
 
         case IRP_MN_CANCEL_REMOVE_DEVICE: /* 0x03 */
@@ -1570,10 +1579,17 @@ PortFdoPnp(
 
         case IRP_MN_STOP_DEVICE: /* 0x04 */
             DPRINT1("IRP_MJ_PNP / IRP_MN_STOP_DEVICE\n");
+            Status = PortStopAdapterDispatch(DeviceExtension);
+            if (!NT_SUCCESS(Status))
+            {
+                DPRINT1("StorPort: stop could not drain adapter: 0x%08lx\n", Status);
+                break;
+            }
             PortFdoStopAdapter(DeviceExtension);
             PortFdoDisconnectInterrupt(DeviceExtension);
             MiniportFreeAdapterResources(&DeviceExtension->Miniport);
             DeviceExtension->PnpState = dsStopped;
+            Status = STATUS_SUCCESS;
             break;
 
         case IRP_MN_QUERY_STOP_DEVICE: /* 0x05 */
@@ -1618,6 +1634,9 @@ PortFdoPnp(
 
         case IRP_MN_SURPRISE_REMOVAL: /* 0x17 */
             DPRINT1("IRP_MJ_PNP / IRP_MN_SURPRISE_REMOVAL\n");
+            /* Gate and retire queued work even if the device no longer completes IO. */
+            Status = PortStopAdapterDispatch(DeviceExtension);
+            DeviceExtension->PnpState = dsSurpriseRemoved;
             break;
 
         default:

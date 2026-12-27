@@ -127,8 +127,21 @@ PortDeletePdo(
     _In_ PPDO_DEVICE_EXTENSION PdoExtension)
 {
     STOR_ADDR_BTL8 Address;
+    KLOCK_QUEUE_HANDLE Lock;
+    PFDO_DEVICE_EXTENSION Fdo = PdoExtension->FdoExtension;
 
     DPRINT("PortDeletePdo(%p)\n", PdoExtension);
+
+    KeAcquireInStackQueuedSpinLock(&Fdo->FlowControl.Lock, &Lock);
+    PdoExtension->PnpState = dsRemoved;
+    if (PdoExtension->FlowControl.OutstandingRequestCount)
+    {
+        KeReleaseInStackQueuedSpinLock(&Lock);
+        PortCancelUnitRequests(PdoExtension);
+        return STATUS_DEVICE_BUSY;
+    }
+    KeReleaseInStackQueuedSpinLock(&Lock);
+    PortCancelUnitRequests(PdoExtension);
 
     /* Tell the miniport before the unit goes away under it */
     StorpBuildUnitAddress(PdoExtension, &Address);
@@ -736,6 +749,7 @@ PortPdoPnp(
         {
             DeviceExtension->PnpState = (Stack->MinorFunction == IRP_MN_REMOVE_DEVICE)
                                         ? dsRemoved : dsSurpriseRemoved;
+            PortCancelUnitRequests(DeviceExtension);
             Status = STATUS_SUCCESS;
             break;
         }

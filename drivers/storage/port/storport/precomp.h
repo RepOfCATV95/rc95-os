@@ -222,11 +222,20 @@ typedef struct _FDO_IO_FLOW_CONTROL
     ULONG OutstandingRequestCount;
 
     ULONG RemainingBusyRequests;
-    ULONG RemainingPauseTime;
+    ULONGLONG PauseDeadline; /* interrupt time, zero for an indefinite pause */
+    BOOLEAN DrainHeld;
+    BOOLEAN Stopping;
+    BOOLEAN PumpRunning;
+    ULONG SubmissionCallbacks;
+    ULONG AdmissionCount;
+    KEVENT DrainedEvent;
+    KTIMER PauseTimer;
+    KDPC PauseDpc;
+    KDPC QueueDpc;
 
     /*
-     * If FDO blocks a request from being issued, it'll be queued on both the PDO queue and
-     * this queue. This is used to implement first-come-first-serve when FDO becomes ready again
+     * All waiting requests are linked here and on their LUN's awaiting list.
+     * Only admitted hardware requests count against the adapter and LUN limits.
      */
     LIST_ENTRY FdoBlockedRequestsListHead;
 } FDO_IO_FLOW_CONTROL, *PFDO_IO_FLOW_CONTROL;
@@ -680,11 +689,33 @@ PortPdoIssueRequest(
     _In_ PPDO_DEVICE_EXTENSION PdoExtension,
     _In_ PQUEUED_REQUEST_REFERENCE RequestReference);
 
+VOID
+PortInitializeAdapterDispatch(_Inout_ PFDO_DEVICE_EXTENSION FdoExtension);
+
+VOID
+PortStartAdapterDispatch(_Inout_ PFDO_DEVICE_EXTENSION FdoExtension);
+
+NTSTATUS
+PortStopAdapterDispatch(_Inout_ PFDO_DEVICE_EXTENSION FdoExtension);
+
 BOOLEAN
-PortPdoScheduleRequestFlowControlled(
-    _In_ PPDO_DEVICE_EXTENSION PdoExtension,
-    _In_ PFDO_DEVICE_EXTENSION FdoExtension,
-    _In_ PQUEUED_REQUEST_REFERENCE RequestReference);
+PortPauseAdapter(_Inout_ PFDO_DEVICE_EXTENSION FdoExtension, _In_ ULONG Seconds);
+
+BOOLEAN
+PortResumeAdapter(_Inout_ PFDO_DEVICE_EXTENSION FdoExtension);
+
+/* Internal lease preparation; no hardware reset or interrupt isolation. */
+NTSTATUS
+PortDrainAdapter(_Inout_ PFDO_DEVICE_EXTENSION FdoExtension, _In_ ULONG Milliseconds);
+
+NTSTATUS
+PortTryDrainAdapter(_Inout_ PFDO_DEVICE_EXTENSION FdoExtension);
+
+VOID
+PortReleaseAdapterDrain(_Inout_ PFDO_DEVICE_EXTENSION FdoExtension);
+
+VOID
+PortCancelUnitRequests(_Inout_ PPDO_DEVICE_EXTENSION PdoExtension);
 
 NTSTATUS
 NTAPI

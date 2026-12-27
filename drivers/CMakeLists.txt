@@ -2,6 +2,9 @@
 PROJECT(Drivers)
 
 add_subdirectory(acpi)
+if(ARCH STREQUAL "i386" AND NOT SARCH STREQUAL "pc98" AND NOT SARCH STREQUAL "xbox")
+    add_subdirectory(apm)
+endif()
 add_subdirectory(base)
 add_subdirectory(battery)
 add_subdirectory(bluetooth)

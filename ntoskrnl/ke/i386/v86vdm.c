@@ -36,7 +36,21 @@ KiVdmUnhandledOpcode(INBimm);
 KiVdmUnhandledOpcode(INWimm);
 KiVdmUnhandledOpcode(OUTBimm);
 KiVdmUnhandledOpcode(OUTWimm);
-KiVdmUnhandledOpcode(HLT);
+/* Only an explicit INT 15h/5305h kernel BIOS call may treat HLT as an
+ * immediate (spurious) wake. Never halt the processor inside a V86 trap. */
+static PKTHREAD volatile KiApmIdleBiosThread;
+
+BOOLEAN
+FASTCALL
+KiVdmOpcodeHLT(IN PKTRAP_FRAME TrapFrame,
+               IN ULONG Flags)
+{
+    if (KiApmIdleBiosThread != KeGetCurrentThread())
+        return FALSE;
+
+    TrapFrame->Eip += KiVdmGetInstructionSize(Flags);
+    return TRUE;
+}
 KiVdmUnhandledOpcode(INTO);
 KiVdmUnhandledOpcode(INV);
 
@@ -792,8 +806,15 @@ Ke386CallBios(IN ULONG Int,
     Process->IopmOffset = (USHORT)IOPM_OFFSET;
     Tss->IoMapBase = (USHORT)IOPM_OFFSET;
 
+    /* Scope the advisory APM idle HLT handling to this BIOS invocation. */
+    if (Int == 0x15 && (Context->Eax & 0xffff) == 0x5305)
+        KiApmIdleBiosThread = Thread;
+
     /* Switch stacks and work the magic */
     Ki386SetupAndExitToV86Mode(VdmTeb);
+
+    if (KiApmIdleBiosThread == Thread)
+        KiApmIdleBiosThread = NULL;
 
     /* Restore IOPM */
     RtlCopyMemory(&Tss->IoMaps[0].IoMap, Ki386IopmSaveArea, IOPM_SIZE);

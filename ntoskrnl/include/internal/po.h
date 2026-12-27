@@ -140,7 +140,8 @@ PopHiberInitSystem(
 NTSTATUS
 NTAPI
 PopHiberSystemHandler(
-    _In_ PVOID SystemContext
+    _In_ PVOID SystemContext,
+    _In_ BOOLEAN RequireDumpStack
 );
 
 NTSTATUS
@@ -165,6 +166,11 @@ PopSaveHiberContextState(
 NTSTATUS
 NTAPI
 PopHiberWriteImageHeader(
+    _Inout_ PPOP_HIBER_CONTEXT Context
+);
+
+NTSTATUS
+PopHiberInvalidateCommittedImage(
     _Inout_ PPOP_HIBER_CONTEXT Context
 );
 
@@ -435,6 +441,40 @@ PopAddRemoveSysCapsCallback(
     _In_ PVOID NotificationStructure,
     _In_ PVOID Context
 );
+
+VOID
+PopResyncSystemTimeAfterResume(VOID);
+
+#if defined(_M_IX86)
+ULONG
+PopQueryLegacyPowerCapabilities(
+    VOID
+);
+
+NTSTATUS
+PopGetLegacySleepGeneration(
+    _In_ ULONG Required,
+    _Out_ PULONG Generation
+);
+
+NTSTATUS
+PopInvokeLegacySleep(
+    _In_ ULONG Operation,
+    _In_ ULONG Generation
+);
+
+BOOLEAN
+PopTryAcquireLegacyPowerAction(VOID);
+
+VOID
+PopReleaseLegacyPowerAction(VOID);
+
+/* Called only by the firmware-request work item with the action reserved. */
+NTSTATUS
+PopPerformLegacySleepRequest(
+    _In_ SYSTEM_POWER_STATE SystemState
+);
+#endif
 
 //
 // Notifications

@@ -9,6 +9,7 @@
 
 #include "precomp.h"
 #include "inline.h"
+#include <pseh/pseh2.h>
 
 #define NDEBUG
 #include <debug/driverdbg.h>
@@ -16,6 +17,9 @@
 
 
 /* FUNCTIONS ******************************************************************/
+
+static VOID PortUpdateDrainedLocked(_In_ PFDO_DEVICE_EXTENSION Fdo);
+static VOID PortCompleteRequest(_In_ PQUEUED_REQUEST_REFERENCE RequestReference);
 
 /**
  * @brief Initializes a request reference and sets the SRB => ReqRef link.
@@ -184,6 +188,7 @@ PortPdoAfterBuildingScatterGatherList(
     PSCSI_REQUEST_BLOCK MiniportSrb;
     BOOLEAN CanStartIo = TRUE;
     KIRQL OldIrql;
+    KLOCK_QUEUE_HANDLE FlowLock;
 
     RequestReference = (PQUEUED_REQUEST_REFERENCE)Context;
     FdoExtension = (PFDO_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
@@ -204,8 +209,12 @@ PortPdoAfterBuildingScatterGatherList(
         MiniportSrb = RequestReference->Srb;
     }
 
-    /* BuildIo and StartIo are called on DISPATCH_LEVEL */
+    /* BuildIo and StartIo are called on DISPATCH_LEVEL, outside the queue lock. */
     OldIrql = KfRaiseIrql(DISPATCH_LEVEL);
+    KeAcquireInStackQueuedSpinLock(&FdoExtension->FlowControl.Lock, &FlowLock);
+    ++FdoExtension->FlowControl.SubmissionCallbacks;
+    PortUpdateDrainedLocked(FdoExtension);
+    KeReleaseInStackQueuedSpinLock(&FlowLock);
 
     do {
         /* Call BuildIo, if one is provided */
@@ -224,7 +233,10 @@ PortPdoAfterBuildingScatterGatherList(
     }
     while (0);
 
-    /* Restore IRQL */
+    KeAcquireInStackQueuedSpinLock(&FdoExtension->FlowControl.Lock, &FlowLock);
+    --FdoExtension->FlowControl.SubmissionCallbacks;
+    PortUpdateDrainedLocked(FdoExtension);
+    KeReleaseInStackQueuedSpinLock(&FlowLock);
     KeLowerIrql(OldIrql);
 }
 
@@ -343,19 +355,6 @@ PortPdoIssueRequest(
     /* FIXME: Does this strategy work? */
     if (RequestReference->Irp->MdlAddress)
     {
-        /*
-         * Lock the buffer so that it stays in physical memory.
-         * In the two cases avoided here the memory has already been locked
-         */
-        if (!TEST_FLAG(Irp->MdlAddress->MdlFlags, MDL_SOURCE_IS_NONPAGED_POOL) &&
-            !TEST_FLAG(Irp->MdlAddress->MdlFlags, MDL_MAPPED_TO_SYSTEM_VA) &&
-            !TEST_FLAG(Irp->MdlAddress->MdlFlags, MDL_PAGES_LOCKED) &&
-            !TEST_FLAG(Irp->MdlAddress->MdlFlags, MDL_PARTIAL))
-        {
-            RequestReference->MappedSystemVa = (PVOID)1; /* FIXME: CHANGE ITS NAME */
-            MmProbeAndLockPages(Irp->MdlAddress, KernelMode, IoModifyAccess);
-        }
-
         RequestReference->WriteToDevice =
             TEST_FLAG(RequestReference->Srb->SrbFlags, SRB_FLAGS_DATA_OUT);
 
@@ -377,7 +376,7 @@ PortPdoIssueRequest(
         NT_ASSERT((RequestReference->Srb->SrbFlags & SRB_FLAGS_UNSPECIFIED_DIRECTION) !=
                   SRB_FLAGS_UNSPECIFIED_DIRECTION);
 
-        FdoExtension->DmaAdapter->DmaOperations->
+        Status = FdoExtension->DmaAdapter->DmaOperations->
             GetScatterGatherList(FdoExtension->DmaAdapter,
                                  FdoExtension->Device,
                                  RequestReference->Irp->MdlAddress,
@@ -387,7 +386,12 @@ PortPdoIssueRequest(
                                  (PVOID)RequestReference,
                                  RequestReference->WriteToDevice);
 
-        /* Restore IRQL */
+        if (!NT_SUCCESS(Status))
+        {
+            RequestReference->Srb->SrbStatus = SRB_STATUS_INTERNAL_ERROR;
+            RequestReference->Srb->DataTransferLength = 0;
+            PortCompleteRequest(RequestReference);
+        }
         KeLowerIrql(OldIrql);
     } else {
         /* Otherwise just start the IO with a NULL scatter gather list */
@@ -404,144 +408,535 @@ PortPdoIssueRequest(
 }
 
 
-VOID
-PortPdoScheduleRequestNoFlowControl(
-    _In_ PFDO_DEVICE_EXTENSION FdoExtension,
-    _In_ PQUEUED_REQUEST_REFERENCE RequestReference)
-{
-    /* Ensure outstanding flag is unset */
-    RequestReference->IsOutstanding = FALSE;
-}
-
-
-/**
- * @brief Schedules an outstanding request and return a boolean value to indicate if the request can
- * be immediately issued.
- *
- * @param PdoExtension PDO device extension.
- * @param FdoExtension FDO device extension.
- * @param RequestReference RequestReference must be allocated beforehand.
- * @return BOOLEAN When TRUE, you can call PortPdoIssueRequest to issue request right away;
- *                 When FALSE, the request is already queued in flow control structures and you can
- *                   safely go on without further processing, it will be issued upon completions.
+/*
+ * One cancellable adapter queue, with per-LUN FIFO links. Admission and
+ * completion accounting share the flow lock; no miniport is called under it.
+ * Cancel spin lock precedes the flow lock whenever both are required.
  */
-BOOLEAN
-PortPdoScheduleRequestFlowControlled(
-    _In_ PPDO_DEVICE_EXTENSION PdoExtension,
-    _In_ PFDO_DEVICE_EXTENSION FdoExtension,
-    _In_ PQUEUED_REQUEST_REFERENCE RequestReference)
+static
+VOID
+PortUpdateDrainedLocked(_In_ PFDO_DEVICE_EXTENSION Fdo)
 {
-    PPDO_IO_FLOW_CONTROL FlowControl = &PdoExtension->FlowControl;
-    KLOCK_QUEUE_HANDLE LockHandle;
-    PSCSI_REQUEST_BLOCK Srb = RequestReference->Srb;
-    BOOLEAN StrongOrderedRequest = FALSE;
-    BOOLEAN IssueRequest = TRUE;
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
 
-    /* Set outstanding flag */
-    RequestReference->IsOutstanding = TRUE;
-
-    /* Check if we can issue this request. */
-    /* Acquire the HBA global flow control lock first */
-    KeAcquireInStackQueuedSpinLock(&FdoExtension->FlowControl.Lock, &LockHandle);
-    StorpCheckFlowControl(FdoExtension);
-
-    do
-    {
-        /* Check PDO flow control conditions */
-
-        /* Sanity check */
-        NT_ASSERT(FlowControl->OutstandingRequestCount <= PdoExtension->OutstandingRequestMax);
-
-        /* If PDO is not suitable to receive a request, make it wait */
-        if (FlowControl->IsBusy || FlowControl->IsPaused ||
-            (FlowControl->IsFrozen && !TEST_FLAG(Srb->SrbFlags, SRB_FLAGS_BYPASS_FROZEN_QUEUE)) ||
-            (FlowControl->IsLocked && !TEST_FLAG(Srb->SrbFlags, SRB_FLAGS_BYPASS_LOCKED_QUEUE)) ||
-            FlowControl->StrongOrderedCount ||
-            FlowControl->OutstandingRequestCount == PdoExtension->OutstandingRequestMax ||
-            (!IsListEmpty(&FlowControl->AwaitingRequestsListHead)))
-        {
-            InsertHeadList(&FlowControl->AwaitingRequestsListHead,
-                           &RequestReference->PdoEntry);
-            IssueRequest = FALSE;
-            break;
-        }
-
-        /* Check if this request is strong-ordered */
-        if (!TEST_FLAG(Srb->SrbFlags, SRB_FLAGS_QUEUE_ACTION_ENABLE) ||
-            (Srb->QueueAction == SRB_ORDERED_QUEUE_TAG_REQUEST))
-        {
-            RequestReference->StrongOrdered = TRUE;
-            StrongOrderedRequest = TRUE;
-            ++FlowControl->StrongOrderedCount;
-        }
-
-        /*
-        * If this request is strong ordered and the LUN's active/approved list is not
-        * drained, the request must wait.
-        */
-        if (StrongOrderedRequest && !IsListEmpty(&FlowControl->ActiveRequestsListHead))
-        {
-            InsertHeadList(&FlowControl->AwaitingRequestsListHead,
-                           &RequestReference->PdoEntry);
-            IssueRequest = FALSE;
-            break;
-        }
-
-        /*
-        * If any break's triggered before this point, the request is in PDO waiting queue.
-        * Going past this point meant PDO approves this request. Put it into active list.
-        */
-        if (Srb->QueueAction == SRB_HEAD_OF_QUEUE_TAG_REQUEST)
-        {
-            InsertTailList(&FlowControl->ActiveRequestsListHead,
-                           &RequestReference->PdoEntry);
-        } else {
-            InsertHeadList(&FlowControl->ActiveRequestsListHead,
-                           &RequestReference->PdoEntry);
-        }
-
-        /* A new outstanding request is added to this LUN */
-        ++FlowControl->OutstandingRequestCount;
-
-        /* Check FDO flow control status. */
-
-        /* If the FDO can't handle more requests, then the request should be queued. */
-        if (FlowControl->IsBusy || FlowControl->IsPaused ||
-            FlowControl->OutstandingRequestCount == FdoExtension->OutstandingRequestMax)
-        {
-            /* Put into FDO queue */
-            InsertHeadList(&FdoExtension->FlowControl.FdoBlockedRequestsListHead,
-                           &RequestReference->FdoEntry);
-
-            /*
-            * Now the request is in PDO active list, in FDO awaiting queue, not issued.
-            * Let it wait until another completion event schedules it.
-            */
-            break;
-        }
-
-        /* Seems good, increment FDO request count */
-        ++FdoExtension->FlowControl.OutstandingRequestCount;
-
-        /*
-        * Now the request is counted in FDO & PDO, and is put into PDO active list,
-        * next step we're going to issue it.
-        */
-    } while (0);
-
-    // FIXME: The port driver indicates that an LU-specific queue has been frozen by
-    // returning a request with SRB_STATUS_QUEUE_FROZEN in the SrbStatus member. New
-    // requests from the class driver can be inserted into the queue, but only autosense
-    // requests are sent to the logical unit as long as its queue is frozen.
-    // https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/storage-class-driver-s-releasequeue-routine
-
-    /* We've determined where the request goes. Release the flow control lock */
-    StorpCheckFlowControl(FdoExtension);
-    KeReleaseInStackQueuedSpinLock(&LockHandle);
-
-    return IssueRequest;
+    if (!Flow->OutstandingRequestCount && !Flow->SubmissionCallbacks &&
+        (!Flow->Stopping || !Flow->AdmissionCount) && !Flow->PumpRunning)
+        KeSetEvent(&Flow->DrainedEvent, IO_NO_INCREMENT, FALSE);
+    else
+        KeClearEvent(&Flow->DrainedEvent);
 }
 
+static
+VOID
+PortKickQueueLocked(_In_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+
+    if (!Flow->Stopping && !Flow->IsPaused && !Flow->DrainHeld && !Flow->IsBusy &&
+        !IsListEmpty(&Flow->FdoBlockedRequestsListHead))
+        KeInsertQueueDpc(&Flow->QueueDpc, NULL, NULL);
+}
+
+static
+VOID
+PortFinishAdmission(_In_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    KLOCK_QUEUE_HANDLE Lock;
+
+    KeAcquireInStackQueuedSpinLock(&Fdo->FlowControl.Lock, &Lock);
+    NT_ASSERT(Fdo->FlowControl.AdmissionCount);
+    --Fdo->FlowControl.AdmissionCount;
+    PortUpdateDrainedLocked(Fdo);
+    KeReleaseInStackQueuedSpinLock(&Lock);
+}
+
+static
+VOID
+PortFreeUnissuedRequest(
+    _In_ PQUEUED_REQUEST_REFERENCE Request,
+    _In_ UCHAR SrbStatus,
+    _In_ NTSTATUS Status,
+    _In_ BOOLEAN ReleaseAdmission)
+{
+    PIRP Irp = Request->Irp;
+    PSCSI_REQUEST_BLOCK Srb = Request->Srb;
+    PFDO_DEVICE_EXTENSION Fdo = Request->PdoExtension->FdoExtension;
+
+    if (Request->MappedSystemVa)
+        MmUnlockPages(Irp->MdlAddress);
+
+    if (Srb->SrbExtension && !Request->FromReserve)
+        ExFreePoolWithTag(Srb->SrbExtension, TAG_SRB_EXTENSION);
+    Srb->SrbExtension = NULL;
+    StorpSrbFreeRequestReference(Srb);
+    if (!Fdo->FlowControl.Stopping)
+        PortRetryStarvedRequest(Fdo);
+
+    if (ReleaseAdmission)
+        PortFinishAdmission(Fdo);
+    Srb->DataTransferLength = 0;
+    StorpCompleteRequest(Irp, SrbStatus, Status);
+}
+
+/* Called by IoCancelIrp with the cancel spin lock held. */
+static
+VOID
+NTAPI
+PortCancelQueuedRequest(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Inout_ PIRP Irp)
+{
+    PSCSI_REQUEST_BLOCK Srb = IoGetCurrentIrpStackLocation(Irp)->Parameters.Scsi.Srb;
+    PQUEUED_REQUEST_REFERENCE Request = Srb->OriginalRequest;
+    PFDO_DEVICE_EXTENSION Fdo = Request->PdoExtension->FdoExtension;
+    KLOCK_QUEUE_HANDLE Lock;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    KeAcquireInStackQueuedSpinLock(&Fdo->FlowControl.Lock, &Lock);
+    RemoveEntryList(&Request->FdoEntry);
+    RemoveEntryList(&Request->PdoEntry);
+    ++Fdo->FlowControl.AdmissionCount;
+    PortUpdateDrainedLocked(Fdo);
+    PortKickQueueLocked(Fdo);
+    KeReleaseInStackQueuedSpinLock(&Lock);
+    IoReleaseCancelSpinLock(Irp->CancelIrql);
+    PortFreeUnissuedRequest(Request, SRB_STATUS_ABORTED, STATUS_CANCELLED, TRUE);
+}
+
+static
+VOID
+PortQueueAdapterRequest(
+    _In_ PFDO_DEVICE_EXTENSION Fdo,
+    _In_ PQUEUED_REQUEST_REFERENCE Request)
+{
+    PIRP Irp = Request->Irp;
+    KLOCK_QUEUE_HANDLE Lock;
+    KIRQL CancelIrql;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    /* The later queue pump runs at DISPATCH_LEVEL, so pin unlocked MDLs now. */
+    if (Irp->MdlAddress &&
+        !(Irp->MdlAddress->MdlFlags & (MDL_SOURCE_IS_NONPAGED_POOL |
+          MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED | MDL_PARTIAL)))
+    {
+        if (KeGetCurrentIrql() > APC_LEVEL)
+            Status = STATUS_INVALID_DEVICE_STATE;
+        else
+        {
+            _SEH2_TRY
+            {
+                MmProbeAndLockPages(Irp->MdlAddress, KernelMode, IoModifyAccess);
+                Request->MappedSystemVa = (PVOID)1;
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                Status = _SEH2_GetExceptionCode();
+            }
+            _SEH2_END;
+        }
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        PortFreeUnissuedRequest(Request, SRB_STATUS_INTERNAL_ERROR, Status, FALSE);
+        return;
+    }
+
+    IoAcquireCancelSpinLock(&CancelIrql);
+    KeAcquireInStackQueuedSpinLock(&Fdo->FlowControl.Lock, &Lock);
+    if (Irp->Cancel)
+        Status = STATUS_CANCELLED;
+    else if (Fdo->FlowControl.Stopping ||
+             Request->PdoExtension->PnpState == dsRemoved ||
+             Request->PdoExtension->PnpState == dsSurpriseRemoved)
+        Status = STATUS_NO_SUCH_DEVICE;
+    else
+    {
+        InsertHeadList(&Fdo->FlowControl.FdoBlockedRequestsListHead, &Request->FdoEntry);
+        InsertHeadList(&Request->PdoExtension->FlowControl.AwaitingRequestsListHead,
+                       &Request->PdoEntry);
+        IoSetCancelRoutine(Irp, PortCancelQueuedRequest);
+        PortKickQueueLocked(Fdo);
+    }
+    KeReleaseInStackQueuedSpinLock(&Lock);
+    IoReleaseCancelSpinLock(CancelIrql);
+
+    if (!NT_SUCCESS(Status))
+        PortFreeUnissuedRequest(Request, Status == STATUS_CANCELLED ?
+                                SRB_STATUS_ABORTED : SRB_STATUS_NO_DEVICE, Status, FALSE);
+}
+
+static
+PQUEUED_REQUEST_REFERENCE
+PortSelectRequestLocked(_In_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    PLIST_ENTRY Entry;
+    PQUEUED_REQUEST_REFERENCE Request;
+    PPDO_IO_FLOW_CONTROL Unit;
+    PSCSI_REQUEST_BLOCK Srb;
+    BOOLEAN StrongOrdered;
+
+    if (Flow->Stopping || Flow->IsPaused || Flow->DrainHeld || Flow->IsBusy ||
+        Flow->OutstandingRequestCount >= Fdo->OutstandingRequestMax)
+        return NULL;
+
+    for (Entry = Flow->FdoBlockedRequestsListHead.Blink;
+         Entry != &Flow->FdoBlockedRequestsListHead; Entry = Entry->Blink)
+    {
+        Request = CONTAINING_RECORD(Entry, QUEUED_REQUEST_REFERENCE, FdoEntry);
+        Unit = &Request->PdoExtension->FlowControl;
+        Srb = Request->Srb;
+        StrongOrdered = Srb->Function == SRB_FUNCTION_FLUSH ||
+                        Srb->Function == SRB_FUNCTION_SHUTDOWN ||
+                        !TEST_FLAG(Srb->SrbFlags, SRB_FLAGS_QUEUE_ACTION_ENABLE) ||
+                        Srb->QueueAction == SRB_ORDERED_QUEUE_TAG_REQUEST;
+
+        /* Other LUNs may progress while an earlier request waits on its LUN. */
+        if (Unit->AwaitingRequestsListHead.Blink != &Request->PdoEntry ||
+            Request->PdoExtension->PnpState == dsRemoved ||
+            Request->PdoExtension->PnpState == dsSurpriseRemoved ||
+            Unit->IsBusy || Unit->IsPaused ||
+            Unit->StrongOrderedCount ||
+            (Unit->IsFrozen && !TEST_FLAG(Srb->SrbFlags, SRB_FLAGS_BYPASS_FROZEN_QUEUE)) ||
+            (Unit->IsLocked && !TEST_FLAG(Srb->SrbFlags, SRB_FLAGS_BYPASS_LOCKED_QUEUE)) ||
+            Unit->OutstandingRequestCount >= Request->PdoExtension->OutstandingRequestMax ||
+            (StrongOrdered && Unit->OutstandingRequestCount))
+            continue;
+
+        IoSetCancelRoutine(Request->Irp, NULL);
+        RemoveEntryList(&Request->FdoEntry);
+        RemoveEntryList(&Request->PdoEntry);
+        InsertHeadList(&Unit->ActiveRequestsListHead, &Request->PdoEntry);
+        Request->IsOutstanding = TRUE;
+        Request->StrongOrdered = StrongOrdered;
+        if (StrongOrdered)
+            ++Unit->StrongOrderedCount;
+        ++Unit->OutstandingRequestCount;
+        ++Flow->OutstandingRequestCount;
+        PortUpdateDrainedLocked(Fdo);
+        return Request;
+    }
+    return NULL;
+}
+
+static
+VOID
+NTAPI
+PortQueueDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID Arg1,
+    _In_opt_ PVOID Arg2)
+{
+    PFDO_DEVICE_EXTENSION Fdo = Context;
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    KLOCK_QUEUE_HANDLE Lock;
+    KIRQL CancelIrql;
+    PQUEUED_REQUEST_REFERENCE Request;
+    ULONG Count;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    if (Flow->PumpRunning || Flow->Stopping || Flow->IsPaused ||
+        Flow->DrainHeld || Flow->IsBusy)
+    {
+        KeReleaseInStackQueuedSpinLock(&Lock);
+        return;
+    }
+    Flow->PumpRunning = TRUE;
+    PortUpdateDrainedLocked(Fdo);
+    KeReleaseInStackQueuedSpinLock(&Lock);
+
+    for (Count = 0; Count < 32; ++Count)
+    {
+        IoAcquireCancelSpinLock(&CancelIrql);
+        KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+        Request = PortSelectRequestLocked(Fdo);
+        if (!Request)
+        {
+            /* Clear running under the same lock as the empty-queue decision. */
+            Flow->PumpRunning = FALSE;
+            PortUpdateDrainedLocked(Fdo);
+        }
+        KeReleaseInStackQueuedSpinLock(&Lock);
+        IoReleaseCancelSpinLock(CancelIrql);
+        if (!Request)
+            return;
+
+        /* A pause can race this call, but the already admitted request
+         * remains counted until its DMA mappings are released. */
+        PortPdoIssueRequest(Request->PdoExtension, Request);
+    }
+
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    Flow->PumpRunning = FALSE;
+    PortUpdateDrainedLocked(Fdo);
+    PortKickQueueLocked(Fdo);
+    KeReleaseInStackQueuedSpinLock(&Lock);
+}
+
+static
+VOID
+NTAPI
+PortPauseDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID Arg1,
+    _In_opt_ PVOID Arg2)
+{
+    PFDO_DEVICE_EXTENSION Fdo = Context;
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    KLOCK_QUEUE_HANDLE Lock;
+    ULONGLONG Now;
+    LARGE_INTEGER DueTime;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    if (!Flow->Stopping && Flow->IsPaused && Flow->PauseDeadline)
+    {
+        Now = KeQueryInterruptTime();
+        if (Now >= Flow->PauseDeadline)
+        {
+            Flow->IsPaused = FALSE;
+            Flow->PauseDeadline = 0;
+            PortKickQueueLocked(Fdo);
+        }
+        else
+        {
+            /* An old DPC cannot expire a newer pause. */
+            DueTime.QuadPart = -(LONGLONG)(Flow->PauseDeadline - Now);
+            KeSetTimer(&Flow->PauseTimer, DueTime, &Flow->PauseDpc);
+        }
+    }
+    KeReleaseInStackQueuedSpinLock(&Lock);
+}
+
+VOID
+PortInitializeAdapterDispatch(_Inout_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    KeInitializeEvent(&Fdo->FlowControl.DrainedEvent, NotificationEvent, TRUE);
+    KeInitializeTimer(&Fdo->FlowControl.PauseTimer);
+    KeInitializeDpc(&Fdo->FlowControl.PauseDpc, PortPauseDpc, Fdo);
+    KeInitializeDpc(&Fdo->FlowControl.QueueDpc, PortQueueDpc, Fdo);
+}
+
+BOOLEAN
+PortPauseAdapter(_Inout_ PFDO_DEVICE_EXTENSION Fdo, _In_ ULONG Seconds)
+{
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    KLOCK_QUEUE_HANDLE Lock;
+    LARGE_INTEGER DueTime;
+    BOOLEAN Success = FALSE;
+
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    if (!Flow->Stopping)
+    {
+        Flow->IsPaused = TRUE;
+        KeCancelTimer(&Flow->PauseTimer);
+        Flow->PauseDeadline = 0;
+        if (Seconds)
+        {
+            DueTime.QuadPart = -((LONGLONG)Seconds * 10000000);
+            Flow->PauseDeadline = KeQueryInterruptTime() + (ULONGLONG)(-DueTime.QuadPart);
+            KeSetTimer(&Flow->PauseTimer, DueTime, &Flow->PauseDpc);
+        }
+        Success = TRUE;
+    }
+    KeReleaseInStackQueuedSpinLock(&Lock);
+    return Success;
+}
+
+BOOLEAN
+PortResumeAdapter(_Inout_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    KLOCK_QUEUE_HANDLE Lock;
+    BOOLEAN Success = FALSE;
+
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    if (!Flow->Stopping)
+    {
+        Flow->IsPaused = FALSE;
+        Flow->PauseDeadline = 0;
+        KeCancelTimer(&Flow->PauseTimer);
+        PortKickQueueLocked(Fdo);
+        Success = TRUE;
+    }
+    KeReleaseInStackQueuedSpinLock(&Lock);
+    return Success;
+}
+
+/* A separate lease gate cannot be reopened by StorPortResume or timeout. */
+NTSTATUS
+PortTryDrainAdapter(_Inout_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    KLOCK_QUEUE_HANDLE Lock;
+    NTSTATUS Status = STATUS_DEVICE_BUSY;
+
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    if (Flow->Stopping)
+        Status = STATUS_DEVICE_NOT_CONNECTED;
+    else if (!Flow->DrainHeld && !Flow->OutstandingRequestCount &&
+             !Flow->SubmissionCallbacks && !Flow->PumpRunning)
+    {
+        Flow->DrainHeld = TRUE;
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseInStackQueuedSpinLock(&Lock);
+    return Status;
+}
+
+NTSTATUS
+PortDrainAdapter(_Inout_ PFDO_DEVICE_EXTENSION Fdo, _In_ ULONG Milliseconds)
+{
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    KLOCK_QUEUE_HANDLE Lock;
+    LARGE_INTEGER Timeout;
+    NTSTATUS Status;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    if (Flow->Stopping || Flow->DrainHeld)
+    {
+        Status = Flow->Stopping ? STATUS_DEVICE_NOT_CONNECTED : STATUS_DEVICE_BUSY;
+        KeReleaseInStackQueuedSpinLock(&Lock);
+        return Status;
+    }
+    Flow->DrainHeld = TRUE;
+    PortUpdateDrainedLocked(Fdo);
+    KeReleaseInStackQueuedSpinLock(&Lock);
+
+    Timeout.QuadPart = -((LONGLONG)Milliseconds * 10000);
+    Status = KeWaitForSingleObject(&Flow->DrainedEvent, Executive, KernelMode, FALSE, &Timeout);
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    if (Flow->Stopping)
+        Status = STATUS_DEVICE_NOT_CONNECTED;
+    else if (Status == STATUS_SUCCESS &&
+             (Flow->OutstandingRequestCount || Flow->SubmissionCallbacks || Flow->PumpRunning))
+        Status = STATUS_DEVICE_BUSY;
+    if (Status != STATUS_SUCCESS)
+    {
+        Flow->DrainHeld = FALSE;
+        PortKickQueueLocked(Fdo);
+        if (Status == STATUS_TIMEOUT)
+            Status = STATUS_IO_TIMEOUT;
+    }
+    KeReleaseInStackQueuedSpinLock(&Lock);
+    return Status;
+}
+
+VOID
+PortReleaseAdapterDrain(_Inout_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    KLOCK_QUEUE_HANDLE Lock;
+
+    KeAcquireInStackQueuedSpinLock(&Fdo->FlowControl.Lock, &Lock);
+    Fdo->FlowControl.DrainHeld = FALSE;
+    PortKickQueueLocked(Fdo);
+    KeReleaseInStackQueuedSpinLock(&Lock);
+}
+
+/* Caller has stopped new admissions to the target unit or adapter. */
+static
+VOID
+PortCancelPending(
+    _In_ PFDO_DEVICE_EXTENSION Fdo,
+    _In_opt_ PPDO_DEVICE_EXTENSION Unit)
+{
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    KLOCK_QUEUE_HANDLE Lock;
+    KIRQL CancelIrql;
+    PLIST_ENTRY Entry;
+    PQUEUED_REQUEST_REFERENCE Request;
+
+    for (;;)
+    {
+        Request = NULL;
+        IoAcquireCancelSpinLock(&CancelIrql);
+        KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+        for (Entry = Flow->FdoBlockedRequestsListHead.Flink;
+             Entry != &Flow->FdoBlockedRequestsListHead; Entry = Entry->Flink)
+        {
+            Request = CONTAINING_RECORD(Entry, QUEUED_REQUEST_REFERENCE, FdoEntry);
+            if (!Unit || Request->PdoExtension == Unit)
+                break;
+            Request = NULL;
+        }
+        if (Request)
+        {
+            IoSetCancelRoutine(Request->Irp, NULL);
+            RemoveEntryList(&Request->FdoEntry);
+            RemoveEntryList(&Request->PdoEntry);
+            ++Flow->AdmissionCount;
+            PortUpdateDrainedLocked(Fdo);
+        }
+        KeReleaseInStackQueuedSpinLock(&Lock);
+        IoReleaseCancelSpinLock(CancelIrql);
+        if (!Request)
+            break;
+        PortFreeUnissuedRequest(Request, SRB_STATUS_NO_DEVICE, STATUS_NO_SUCH_DEVICE, TRUE);
+    }
+}
+
+VOID
+PortCancelUnitRequests(_Inout_ PPDO_DEVICE_EXTENSION Unit)
+{
+    PortCancelPending(Unit->FdoExtension, Unit);
+}
+
+VOID
+PortStartAdapterDispatch(_Inout_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    KLOCK_QUEUE_HANDLE Lock;
+
+    KeAcquireInStackQueuedSpinLock(&Fdo->FlowControl.Lock, &Lock);
+    Fdo->FlowControl.Stopping = FALSE;
+    Fdo->FlowControl.IsPaused = FALSE;
+    Fdo->FlowControl.PauseDeadline = 0;
+    PortKickQueueLocked(Fdo);
+    KeReleaseInStackQueuedSpinLock(&Lock);
+}
+
+NTSTATUS
+PortStopAdapterDispatch(_Inout_ PFDO_DEVICE_EXTENSION Fdo)
+{
+    PFDO_IO_FLOW_CONTROL Flow = &Fdo->FlowControl;
+    KLOCK_QUEUE_HANDLE Lock;
+    LARGE_INTEGER Timeout;
+    NTSTATUS Status;
+
+    KeAcquireInStackQueuedSpinLock(&Flow->Lock, &Lock);
+    if (Flow->DrainHeld)
+    {
+        KeReleaseInStackQueuedSpinLock(&Lock);
+        return STATUS_DEVICE_BUSY;
+    }
+    Flow->Stopping = TRUE;
+    PortUpdateDrainedLocked(Fdo);
+    Flow->PauseDeadline = 0;
+    KeCancelTimer(&Flow->PauseTimer);
+    KeReleaseInStackQueuedSpinLock(&Lock);
+
+    KeRemoveQueueDpc(&Flow->PauseDpc);
+    KeRemoveQueueDpc(&Flow->QueueDpc);
+    PortCancelPending(Fdo, NULL);
+    PortFlushStarvedRequests(Fdo);
+
+    Timeout.QuadPart = -50000000LL;
+    Status = KeWaitForSingleObject(&Flow->DrainedEvent, Executive, KernelMode, FALSE, &Timeout);
+    KeFlushQueuedDpcs();
+    PortFlushStarvedRequests(Fdo);
+    return Status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : Status;
+}
 
 NTSTATUS
 NTAPI
@@ -554,8 +949,6 @@ PortPdoScsi(
     PSCSI_REQUEST_BLOCK Srb;
     PPDO_DEVICE_EXTENSION PdoExtension;
     PFDO_DEVICE_EXTENSION FdoExtension;
-    PMINIPORT Miniport;
-
     DPRINT("PortPdoScsi(%p %p)\n", DeviceObject, Irp);
 
     Stack = IoGetCurrentIrpStackLocation(Irp);
@@ -577,84 +970,40 @@ PortPdoScsi(
     NT_ASSERT(PdoExtension);
     FdoExtension = PdoExtension->FdoExtension;
     NT_ASSERT(FdoExtension);
-    Miniport = &FdoExtension->Miniport;
-
     switch (Srb->Function) {
-        /* Both of these should be sent to device and let themselves process this */
+        /* Every SRB reaching the miniport participates in adapter admission. */
         case SRB_FUNCTION_IO_CONTROL:
         case SRB_FUNCTION_EXECUTE_SCSI:
-        {
-            PQUEUED_REQUEST_REFERENCE RequestReference;
-            BOOLEAN IssueRequest;
-
-            /* Mark IRP as pending */
-            IoMarkIrpPending(Irp);
-
-            /* Allocate private contexts */
-            Status = PortPdoSrbAllocatePrivateContexts(Srb, PdoExtension, FdoExtension);
-            if (Status != STATUS_SUCCESS)
-            {
-                break;
-            }
-            RequestReference = (PQUEUED_REQUEST_REFERENCE)Srb->OriginalRequest;
-
-            /* Assign a tag to the SRB if it supports tagging */
-            StorpAssignTagToSrb(PdoExtension, Srb);
-
-            DPRINT("New request (%d:%d:%d) ReqRef %p Srb %p Irp %p Tag %x SrbExt %p(%d)\n",
-                    Srb->PathId, Srb->TargetId, Srb->Lun,
-                    RequestReference, Srb, Irp, Srb->QueueTag,
-                    Srb->SrbExtension, Miniport->PortConfig.SrbExtensionSize);
-
-            /*
-             * Do the scheduling. If returns TRUE, we should issue this request to the hardware.
-             * Otherwise it will keep waiting until next completion schedules it, or be cancelled on
-             * an error, etc.
-             */
-            IssueRequest = PortPdoScheduleRequestFlowControlled(PdoExtension,
-                                                                FdoExtension,
-                                                                RequestReference);
-
-            /* This request is viable to be issued. */
-            if (IssueRequest)
-            {
-                Status = PortPdoIssueRequest(PdoExtension, RequestReference);
-            } else {
-                Status = STATUS_PENDING;
-            }
-
-            break;
-        }
-
-        /*
-         * These requests are actually sent to adapters and are not outstanding requests for devices
-         * so we simply pass them down to miniport
-         */
         case SRB_FUNCTION_FLUSH:
         case SRB_FUNCTION_SHUTDOWN:
         {
+            KLOCK_QUEUE_HANDLE Lock;
             PQUEUED_REQUEST_REFERENCE RequestReference;
 
-            /* Mark IRP as pending */
-            IoMarkIrpPending(Irp);
-
-            /* Allocate private contexts */
-            Status = PortPdoSrbAllocatePrivateContexts(Srb, PdoExtension, FdoExtension);
-            if (Status != STATUS_SUCCESS)
+            KeAcquireInStackQueuedSpinLock(&FdoExtension->FlowControl.Lock, &Lock);
+            if (FdoExtension->FlowControl.Stopping ||
+                PdoExtension->PnpState == dsRemoved ||
+                PdoExtension->PnpState == dsSurpriseRemoved)
             {
+                KeReleaseInStackQueuedSpinLock(&Lock);
+                Status = STATUS_NO_SUCH_DEVICE;
+                StorpCompleteRequest(Irp, SRB_STATUS_NO_DEVICE, Status);
                 break;
             }
-            RequestReference = (PQUEUED_REQUEST_REFERENCE)Srb->OriginalRequest;
+            ++FdoExtension->FlowControl.AdmissionCount;
+            PortUpdateDrainedLocked(FdoExtension);
+            KeReleaseInStackQueuedSpinLock(&Lock);
 
-            /*
-             * Call the non-flow-controlled scheduling function (it does nothing but the model is
-             * preserved for consistency)
-             */
-            PortPdoScheduleRequestNoFlowControl(FdoExtension, RequestReference);
-
-            /* Fire up the request immediately */
-            Status = PortPdoIssueRequest(PdoExtension, RequestReference);
-
+            IoMarkIrpPending(Irp);
+            Status = PortPdoSrbAllocatePrivateContexts(Srb, PdoExtension, FdoExtension);
+            if (Status == STATUS_SUCCESS)
+            {
+                RequestReference = (PQUEUED_REQUEST_REFERENCE)Srb->OriginalRequest;
+                StorpAssignTagToSrb(PdoExtension, Srb);
+                PortQueueAdapterRequest(FdoExtension, RequestReference);
+            }
+            PortFinishAdmission(FdoExtension);
+            Status = STATUS_PENDING;
             break;
         }
 
@@ -692,76 +1041,6 @@ PortPdoScsi(
     }
 
     return Status;
-}
-
-
-static
-VOID
-PortScheduleComingRequestsOnCompletion(
-    _In_ PPDO_DEVICE_EXTENSION PdoExtension,
-    _In_ PFDO_DEVICE_EXTENSION FdoExtension)
-{
-    PLIST_ENTRY Entry;
-    PQUEUED_REQUEST_REFERENCE RequestReference;
-
-    /* Sanity check again whether FDO has resource to handle the request */
-    NT_ASSERT(FdoExtension->FlowControl.OutstandingRequestCount <
-              FdoExtension->OutstandingRequestMax);
-
-    /* If FDO has waiting requests, issue one. */
-    if (!IsListEmpty(&FdoExtension->FlowControl.FdoBlockedRequestsListHead))
-    {
-        /* Sanity check */
-        NT_ASSERT(FdoExtension->FlowControl.OutstandingRequestCount <
-                  FdoExtension->OutstandingRequestMax);
-
-        /* Take it out of FDO list */
-        Entry = RemoveTailList(&FdoExtension->FlowControl.FdoBlockedRequestsListHead);
-        RequestReference = CONTAINING_RECORD(Entry, QUEUED_REQUEST_REFERENCE, FdoEntry);
-
-        /* Increment FDO request counter */
-        ++FdoExtension->FlowControl.OutstandingRequestCount;
-        NT_ASSERT(FdoExtension->FlowControl.OutstandingRequestCount <=
-                  FdoExtension->OutstandingRequestMax);
-
-        /* Call the start routine */
-        PortPdoIssueRequest(PdoExtension, RequestReference);
-
-        /* Our task is done */
-        return;
-    }
-
-    /* FDO's got no request, check the PDO of the just-finished request for awaiting requests */
-    if (!IsListEmpty(&PdoExtension->FlowControl.AwaitingRequestsListHead))
-    {
-        /* Sanity check */
-        NT_ASSERT(PdoExtension->FlowControl.OutstandingRequestCount <
-                  PdoExtension->OutstandingRequestMax);
-
-        /* Take one request */
-        Entry = RemoveTailList(&PdoExtension->FlowControl.AwaitingRequestsListHead);
-        RequestReference = CONTAINING_RECORD(Entry, QUEUED_REQUEST_REFERENCE, PdoEntry);
-
-        /* This one goes to active list */
-        InsertHeadList(&PdoExtension->FlowControl.ActiveRequestsListHead, Entry);
-
-        /* Increment PDO request counter */
-        ++PdoExtension->FlowControl.OutstandingRequestCount;
-        NT_ASSERT(PdoExtension->FlowControl.OutstandingRequestCount <=
-                  PdoExtension->OutstandingRequestMax);
-
-        /* FIXME: should be false. Allocate resource if it is determined required */
-        if (RequestReference->Srb->SrbExtension == NULL)
-        {
-            __debugbreak();
-        }
-
-        /* Call the start routine */
-        PortPdoIssueRequest(PdoExtension, RequestReference);
-
-        /* Our task is done */
-        return;
-    }
 }
 
 
@@ -813,83 +1092,41 @@ PortCompleteRequest(
         RequestReference->MappedSystemVa = NULL;
     }
 
-    /* Check if we need to interact with flow control. */
-    if (RequestReference->IsOutstanding)
+    /* Return the SRB extension before releasing the reserve reference. */
+    if (Srb->SrbExtension && !FromReserve)
+        ExFreePoolWithTag(Srb->SrbExtension, TAG_SRB_EXTENSION);
+    Srb->SrbExtension = NULL;
+
+    KeAcquireInStackQueuedSpinLock(&FdoExtension->FlowControl.Lock, &LockHandle);
+    NT_ASSERT(RequestReference->IsOutstanding);
+    NT_ASSERT(FdoExtension->FlowControl.OutstandingRequestCount &&
+              PdoExtension->FlowControl.OutstandingRequestCount);
+    --FdoExtension->FlowControl.OutstandingRequestCount;
+    --PdoExtension->FlowControl.OutstandingRequestCount;
+    RemoveEntryList(&RequestReference->PdoEntry);
+    if (RequestReference->StrongOrdered)
+        --PdoExtension->FlowControl.StrongOrderedCount;
+
+    if (FdoExtension->FlowControl.RemainingBusyRequests)
     {
-        /* Take the request out of FDO and PDO structures, and update flow control data */
-        KeAcquireInStackQueuedSpinLock(&FdoExtension->FlowControl.Lock, &LockHandle);
-        StorpCheckFlowControl(FdoExtension);
-
-        FdoExtension->FlowControl.OutstandingRequestCount--;
-        if (FdoExtension->FlowControl.RemainingBusyRequests)
-        {
-            --FdoExtension->FlowControl.RemainingBusyRequests;
-
-            /* Clear busy state as needed */
-            if (FdoExtension->FlowControl.OutstandingRequestCount == 0 ||
-                FdoExtension->FlowControl.RemainingBusyRequests == 0)
-            {
-                FdoExtension->FlowControl.IsBusy = FALSE;
-            }
-        }
-
-        RemoveEntryList(&RequestReference->PdoEntry);
-        --PdoExtension->FlowControl.OutstandingRequestCount;
-        if (PdoExtension->FlowControl.RemainingBusyRequests)
-        {
-            --PdoExtension->FlowControl.RemainingBusyRequests;
-
-            /* Clear busy state as needed */
-            if (PdoExtension->FlowControl.OutstandingRequestCount == 0 ||
-                PdoExtension->FlowControl.RemainingBusyRequests == 0)
-            {
-                PdoExtension->FlowControl.IsBusy = FALSE;
-            }
-        }
-
-        /* Decrement strong ordered request count if needed */
-        if (RequestReference->StrongOrdered)
-        {
-            --PdoExtension->FlowControl.StrongOrderedCount;
-        }
-
-        /* Free the private data structure. No one should use it anymore */
-        StorpSrbFreeRequestReference(Srb);
-        RequestReference = NULL;
-
-        /* Schedule next IO before we release flow control lock */
-        PortScheduleComingRequestsOnCompletion(PdoExtension, FdoExtension);
-
-        /* We're done, release flow control lock */
-        StorpCheckFlowControl(FdoExtension);
-        KeReleaseInStackQueuedSpinLock(&LockHandle);
-
+        if (--FdoExtension->FlowControl.RemainingBusyRequests == 0 ||
+            !FdoExtension->FlowControl.OutstandingRequestCount)
+            FdoExtension->FlowControl.IsBusy = FALSE;
+    }
+    if (PdoExtension->FlowControl.RemainingBusyRequests)
+    {
+        if (--PdoExtension->FlowControl.RemainingBusyRequests == 0 ||
+            !PdoExtension->FlowControl.OutstandingRequestCount)
+            PdoExtension->FlowControl.IsBusy = FALSE;
     }
 
-    /*
-     * Free SRB extension as this request will never go back to miniport again. Must free it before
-     * IoCompleteRequest because class driver's completion routine may issue another request. If we
-     * free it after IoCompleteRequest we may zero out the newly-issued SRB's extension, since one
-     * single SRB can be reused between requests, and the SRB issued in completion routine could be
-     * the same one we operating here.
-     */
-    if (Srb->SrbExtension)
-    {
-        /* The reserved one is handed back along with its packet, not freed */
-        if (!FromReserve)
-        {
-            ExFreePoolWithTag(Srb->SrbExtension, TAG_SRB_EXTENSION);
-        }
-        Srb->SrbExtension = NULL;
-    }
+    /* Keep stop teardown from freeing the adapter while retrying starved IO. */
+    ++FdoExtension->FlowControl.AdmissionCount;
+    StorpSrbFreeRequestReference(Srb);
+    PortUpdateDrainedLocked(FdoExtension);
+    PortKickQueueLocked(FdoExtension);
+    KeReleaseInStackQueuedSpinLock(&LockHandle);
 
-    /*
-     * After done with internal accountings, we can finally complete this IO.
-     *
-     * We must not complete the IO before scheduling next IO, because at that point the flow control
-     * lock is still held, and class driver's completion routine may issue another request. This
-     * will cause a recursive lock acquisition in PDO SCSI handler and lead to bugcheck.
-     */
     switch (SRB_STATUS(Srb->SrbStatus))
     {
         case SRB_STATUS_SUCCESS:
@@ -908,7 +1145,9 @@ PortCompleteRequest(
     Irp->IoStatus.Information = Srb->DataTransferLength; /* FIXME: hopefully this is correct */
 
     /* We just gave memory back, so let one request that ran out of it through */
-    PortRetryStarvedRequest(FdoExtension);
+    if (!FdoExtension->FlowControl.Stopping)
+        PortRetryStarvedRequest(FdoExtension);
+    PortFinishAdmission(FdoExtension);
 
     DPRINT("Calling IoCompleteRequest\n");
     IoCompleteRequest(Irp, IO_DISK_INCREMENT);

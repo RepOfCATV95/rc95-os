@@ -17,25 +17,21 @@
  * It has two parts:
  *  - Preparation at PASSIVE_LEVEL: the on-disk extents of hiberfil.sys are
  *    queried (FSCTL_GET_RETRIEVAL_POINTERS) and translated to disk sectors.
- *  - A polled ATA (PIO, LBA28/LBA48) writer for the legacy IDE ports.
+ *  - A polled ATA (PIO, LBA28/LBA48) writer for compatibility or native PCI IDE I/O ports.
  *
- * The dump stack is only for disks on a legacy IDE channel, that is an IDE
- * controller (also a SATA one in IDE mode) in compatibility mode, which
- * decodes the fixed ports 1F0h/3F6h and 170h/376h. This is checked first,
- * from the PCI class code and programming interface of the controllers;
- * without such a channel nothing is touched and the image is written the
- * usual way, at PASSIVE_LEVEL through the file system. The same goes for
- * disks on any other kind of controller (AHCI, NVMe, SCSI, USB, native mode
- * IDE, ...), and for volumes that are not directly on such a disk.
+ * The dump stack supports legacy ISA/PCI IDE compatibility ports and enabled
+ * opt-in PCI IDE native-mode I/O BARs. AHCI, NVMe, SCSI, USB and memory-mapped
+ * controllers are not probed. A participating AHCI/NVMe storage provider
+ * may instead grant an exclusive DMA lease through the private interface.
  *
- * The disk is not taken from the storage stack. Instead, unique test data is
- * written to the file the normal way, flushed, and the devices of the legacy
- * channels are searched for the one that returns the same data at the
+ * For ATA, the disk is not taken from the storage stack. For both paths, unique test data is
+ * written to the file the normal way, flushed, and the devices of the enumerated
+ * channels are searched (ATA) or the leased target is checked (DMA) for the same data at the
  * computed sectors. Only a device that passes this test is ever written to.
  * If anything does not check out (a file system that can't report extents,
  * ...) the dump stack is not used either.
  *
- * Limits: 512-byte sectors, legacy IDE ports, one disk per volume, a file
+ * Limits: 512-byte sectors, IDE I/O ports or a DMA lease, one disk per volume, a file
  * whose clusters are all allocated. Windows' dump stack loads a port and a
  * miniport driver for the disk instead; ReactOS has no such interface yet.
  */
@@ -44,6 +40,7 @@
 
 #include <ntdddisk.h>
 #include "hibdump_ata.h"
+#include "hibdump_dma.h"
 #include "hibdump_btrfs.h"
 #include "hibdump_btrfs_map.h"
 
@@ -110,6 +107,16 @@ typedef struct _PO_DUMP_STACK
     BOOLEAN CacheDirty;
     ULONGLONG CacheSector;
     UCHAR Cache[PO_DUMP_SECTOR_SIZE];
+
+    /* Optional exact-target storage-driver lease, never discovered by MMIO scan. */
+    PO_HIBER_DMA_INTERFACE DmaInterface;
+    PO_DUMP_DMA_STATE Dma;
+    BOOLEAN DmaPrepared;
+    BOOLEAN DmaAcquired;
+    BOOLEAN DmaVerified;
+    ULONG ProbeCount;
+    ULONGLONG ProbeSectors[PO_DUMP_TEST_SECTORS];
+    PUCHAR ProbePatterns;
 } PO_DUMP_STACK, *PPO_DUMP_STACK;
 
 /* ATA ************************************************************************/
@@ -440,44 +447,90 @@ PopAtaIdentify(
     return Stack->TotalSectors != 0 ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
 }
 
-/* Legacy IDE detection *******************************************************/
+/* Polled PCI IDE detection ***************************************************/
 
-#define PO_DUMP_IDE_PRIMARY     0x1
-#define PO_DUMP_IDE_SECONDARY   0x2
 #define PO_DUMP_PCI_MAX_BUS     16
+#define PO_DUMP_MAX_CHANNELS    32
 
-/*
- * Channels of an IDE controller that are in compatibility mode (they use the
- * legacy ports). ProgIf bit 0 and 2 say that the primary/secondary channel
- * is in native PCI mode.
- */
-static
-ULONG
-PopDumpCompatChannels(
-    _In_ UCHAR ProgIf)
+typedef struct _PO_DUMP_CHANNEL
 {
-    ULONG Mask = 0;
+    ULONG Command;
+    ULONG Control; /* alternate status/device control port, BAR + 2 */
+} PO_DUMP_CHANNEL;
 
-    if (!(ProgIf & 0x01))
-        Mask |= PO_DUMP_IDE_PRIMARY;
-    if (!(ProgIf & 0x04))
-        Mask |= PO_DUMP_IDE_SECONDARY;
-    return Mask;
+static
+BOOLEAN
+PopDumpPortOverlap(
+    _In_ ULONG A,
+    _In_ ULONG ALength,
+    _In_ ULONG B,
+    _In_ ULONG BLength)
+{
+    return A < B + BLength && B < A + ALength;
+}
+
+/* Validate I/O BARs without sizing them or changing PCI configuration. */
+static
+BOOLEAN
+PopDumpNativePorts(
+    _In_ ULONG CommandBar,
+    _In_ ULONG ControlBar,
+    _Out_ PO_DUMP_CHANNEL *Channel)
+{
+    ULONG Command = CommandBar & ~3UL;
+    ULONG Control = ControlBar & ~3UL;
+
+    if ((CommandBar & 3) != 1 || (ControlBar & 3) != 1 ||
+        Command < 0x100 || Command > 0xFFF8 || (Command & 7) ||
+        Control < 0x100 || Control > 0xFFFC ||
+        PopDumpPortOverlap(Command, 8, Control, 4))
+        return FALSE;
+
+    Channel->Command = Command;
+    Channel->Control = Control + 2;
+    return TRUE;
+}
+
+static
+BOOLEAN
+PopDumpAddChannel(
+    _Inout_ PO_DUMP_CHANNEL *Channels,
+    _Inout_ PULONG Count,
+    _In_ const PO_DUMP_CHANNEL *Channel)
+{
+    ULONG i;
+
+    if (*Count >= PO_DUMP_MAX_CHANNELS)
+        return FALSE;
+
+    for (i = 0; i < *Count; ++i)
+    {
+        if (PopDumpPortOverlap(Channels[i].Command, 8, Channel->Command, 8) ||
+            PopDumpPortOverlap(Channels[i].Command, 8, Channel->Control - 2, 4) ||
+            PopDumpPortOverlap(Channels[i].Control - 2, 4, Channel->Command, 8) ||
+            PopDumpPortOverlap(Channels[i].Control - 2, 4, Channel->Control - 2, 4))
+            return FALSE; /* ambiguous controller decode: do not probe */
+    }
+
+    Channels[(*Count)++] = *Channel;
+    return TRUE;
 }
 
 /*
- * Legacy channels that exist: those of a PCI IDE controller (class 01h,
- * subclass 01h) that decodes I/O space and is in compatibility mode. On a
- * machine without any PCI device both channels are assumed to be present.
+ * Enumerate enabled PCI IDE channels in compatibility or native I/O mode.
+ * Do not switch modes, program BARs, enable disabled devices or probe
+ * memory-mapped/AHCI controllers. No PCI devices preserves ISA fallback.
  */
 static
 ULONG
-PopDumpLegacyIdeChannels(VOID)
+PopDumpIdeChannels(
+    _Out_writes_(PO_DUMP_MAX_CHANNELS) PO_DUMP_CHANNEL *Channels,
+    _In_ BOOLEAN NativeEnabled)
 {
+    static const PO_DUMP_CHANNEL Legacy[2] = {{0x1F0, 0x3F6}, {0x170, 0x376}};
     PCI_COMMON_HEADER Header;
     PCI_SLOT_NUMBER Slot;
-    ULONG Bus, Device, Function, Functions, Bytes;
-    ULONG Mask = 0;
+    ULONG Bus, Device, Function, Functions, Bytes, Index, Count = 0;
     BOOLEAN PciPresent = FALSE;
 
     for (Bus = 0; Bus < PO_DUMP_PCI_MAX_BUS; Bus++)
@@ -490,35 +543,57 @@ PopDumpLegacyIdeChannels(VOID)
                 Slot.u.AsULONG = 0;
                 Slot.u.bits.DeviceNumber = Device;
                 Slot.u.bits.FunctionNumber = Function;
-
-                Bytes = HalGetBusDataByOffset(PCIConfiguration,
-                                              Bus,
-                                              Slot.u.AsULONG,
-                                              &Header,
-                                              0,
+                Bytes = HalGetBusDataByOffset(PCIConfiguration, Bus,
+                                              Slot.u.AsULONG, &Header, 0,
                                               sizeof(Header));
+
                 if (Bytes < FIELD_OFFSET(PCI_COMMON_HEADER, LatencyTimer) ||
                     Header.VendorID == PCI_INVALID_VENDORID)
                 {
-                    /* Nothing here; the other functions need function 0 */
-                    break;
+                    if (!Function)
+                        break;
+                    continue;
                 }
 
                 PciPresent = TRUE;
-                if (Function == 0 && (Header.HeaderType & PCI_MULTIFUNCTION))
+                if (Bytes < FIELD_OFFSET(PCI_COMMON_HEADER, u))
+                    continue;
+                if (!Function && (Header.HeaderType & PCI_MULTIFUNCTION))
                     Functions = PCI_MAX_FUNCTION;
 
-                if (Header.BaseClass == PCI_CLASS_MASS_STORAGE_CTLR &&
-                    Header.SubClass == PCI_SUBCLASS_MSC_IDE_CTLR &&
-                    (Header.Command & PCI_ENABLE_IO_SPACE))
+                if (Header.BaseClass != PCI_CLASS_MASS_STORAGE_CTLR ||
+                    Header.SubClass != PCI_SUBCLASS_MSC_IDE_CTLR ||
+                    !(Header.Command & PCI_ENABLE_IO_SPACE) ||
+                    (Header.HeaderType & ~PCI_MULTIFUNCTION) != PCI_DEVICE_TYPE)
+                    continue;
+
+                for (Index = 0; Index < 2; ++Index)
                 {
-                    Mask |= PopDumpCompatChannels(Header.ProgIf);
+                    PO_DUMP_CHANNEL Channel = Legacy[Index];
+
+                    if (Header.ProgIf & (1 << (Index * 2)))
+                    {
+                        if (!NativeEnabled || Bytes < sizeof(Header) ||
+                            !PopDumpNativePorts(Header.u.type0.BaseAddresses[Index * 2],
+                                                Header.u.type0.BaseAddresses[Index * 2 + 1],
+                                                &Channel))
+                            continue;
+                    }
+
+                    if (!PopDumpAddChannel(Channels, &Count, &Channel))
+                        return 0;
                 }
             }
         }
     }
 
-    return PciPresent ? Mask : (PO_DUMP_IDE_PRIMARY | PO_DUMP_IDE_SECONDARY);
+    if (!PciPresent)
+    {
+        Channels[0] = Legacy[0];
+        Channels[1] = Legacy[1];
+        Count = 2;
+    }
+    return Count;
 }
 
 /* File to disk mapping *******************************************************/
@@ -602,6 +677,50 @@ PopDumpFileToDisk(
     return STATUS_SUCCESS;
 }
 
+/* Common file mapping and cache call through the selected backend. */
+static
+NTSTATUS
+PopDumpBackendRead(
+    _Inout_ PPO_DUMP_STACK Stack,
+    _In_ ULONGLONG Sector,
+    _In_ ULONG Count,
+    _Out_writes_bytes_(Count * PO_DUMP_SECTOR_SIZE) PUCHAR Buffer)
+{
+    if (!Stack->DmaPrepared)
+        return PopAtaReadSectors(Stack, Sector, Count, Buffer);
+    if (!Stack->DmaAcquired)
+        return STATUS_INVALID_DEVICE_STATE;
+    return PopDumpDmaTransfer(&Stack->Dma, PO_DMA_READ, Sector, Count, Buffer);
+}
+
+static
+NTSTATUS
+PopDumpBackendWrite(
+    _Inout_ PPO_DUMP_STACK Stack,
+    _In_ ULONGLONG Sector,
+    _In_ ULONG Count,
+    _In_reads_bytes_(Count * PO_DUMP_SECTOR_SIZE) const UCHAR *Buffer)
+{
+    if (!Stack->DmaPrepared)
+        return PopAtaWriteSectors(Stack, Sector, Count, Buffer);
+    if (!Stack->DmaAcquired || !Stack->DmaVerified)
+        return STATUS_INVALID_DEVICE_STATE;
+    return PopDumpDmaTransfer(&Stack->Dma, PO_DMA_WRITE, Sector, Count,
+                              (PVOID)Buffer);
+}
+
+static
+NTSTATUS
+PopDumpBackendFlush(
+    _Inout_ PPO_DUMP_STACK Stack)
+{
+    if (!Stack->DmaPrepared)
+        return PopAtaFlushCache(Stack);
+    if (!Stack->DmaAcquired || !Stack->DmaVerified)
+        return STATUS_INVALID_DEVICE_STATE;
+    return PopDumpDmaTransfer(&Stack->Dma, PO_DMA_FLUSH, 0, 0, NULL);
+}
+
 /* Writing ********************************************************************/
 
 static
@@ -620,7 +739,7 @@ PopDumpFlushCacheSector(
     if (!NT_SUCCESS(Status))
         return Status;
 
-    Status = PopAtaWriteSectors(Stack, DiskSector, 1, Stack->Cache);
+    Status = PopDumpBackendWrite(Stack, DiskSector, 1, Stack->Cache);
     if (NT_SUCCESS(Status))
         Stack->CacheDirty = FALSE;
     return Status;
@@ -678,7 +797,7 @@ PopDumpStackWrite(
                 Stack->CacheDirty = FALSE;
             }
 
-            Status = PopAtaWriteSectors(Stack, DiskSector, Run, Data);
+            Status = PopDumpBackendWrite(Stack, DiskSector, Run, Data);
             if (!NT_SUCCESS(Status))
                 return Status;
 
@@ -707,7 +826,7 @@ PopDumpStackWrite(
                     Status = PopDumpFileToDisk(Stack, Sector, &DiskSector, &Run);
                     if (!NT_SUCCESS(Status))
                         return Status;
-                    Status = PopAtaReadSectors(Stack, DiskSector, 1, Stack->Cache);
+                    Status = PopDumpBackendRead(Stack, DiskSector, 1, Stack->Cache);
                     if (!NT_SUCCESS(Status))
                         return Status;
                 }
@@ -749,7 +868,7 @@ PopDumpStackFlush(
     if (!NT_SUCCESS(Status))
         return Status;
 
-    return PopAtaFlushCache(Stack);
+    return PopDumpBackendFlush(Stack);
 }
 
 /*
@@ -937,14 +1056,16 @@ PopDumpIoctl(
 
 static
 BOOLEAN
-PopDumpStackEnabled(VOID)
+PopDumpReadPolicy(
+    _In_ PCWSTR Name,
+    _In_ ULONG Default)
 {
     RTL_QUERY_REGISTRY_TABLE QueryTable[2];
-    ULONG Enabled = 1;
+    ULONG Enabled = Default;
 
     RtlZeroMemory(QueryTable, sizeof(QueryTable));
     QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[0].Name = L"HiberDumpStack";
+    QueryTable[0].Name = (PWSTR)Name;
     QueryTable[0].EntryContext = &Enabled;
     QueryTable[0].DefaultType = REG_DWORD;
     QueryTable[0].DefaultData = &Enabled;
@@ -1215,24 +1336,22 @@ PopDumpFindDisk(
     _In_ ULONG TestCount,
     _In_reads_(TestCount * PO_DUMP_SECTOR_SIZE) const UCHAR *Patterns,
     _Out_writes_bytes_(PO_DUMP_SECTOR_SIZE) PUCHAR ReadBuffer,
-    _In_ ULONG ChannelMask)
+    _In_reads_(ChannelCount) const PO_DUMP_CHANNEL *Channels,
+    _In_ ULONG ChannelCount)
 {
-    static const ULONG Ports[2][2] = { { 0x1F0, 0x3F6 }, { 0x170, 0x376 } };
+    PO_DUMP_STACK MatchedStack;
+    BOOLEAN Found = FALSE;
     ULONG Channel, Device, i;
     ULONGLONG DiskSector;
     ULONG Run;
     BOOLEAN Match;
 
-    for (Channel = 0; Channel < 2; Channel++)
+    for (Channel = 0; Channel < ChannelCount; Channel++)
     {
-        /* Only ports that belong to a controller in compatibility mode */
-        if (!(ChannelMask & (1UL << Channel)))
-            continue;
-
         for (Device = 0; Device < 2; Device++)
         {
-            Stack->CommandBase = (PUCHAR)(ULONG_PTR)Ports[Channel][0];
-            Stack->ControlBase = (PUCHAR)(ULONG_PTR)Ports[Channel][1];
+            Stack->CommandBase = (PUCHAR)(ULONG_PTR)Channels[Channel].Command;
+            Stack->ControlBase = (PUCHAR)(ULONG_PTR)Channels[Channel].Control;
             Stack->Device = Device;
 
             if (!NT_SUCCESS(PopAtaIdentify(Stack)))
@@ -1258,11 +1377,185 @@ PopDumpFindDisk(
             }
 
             if (Match)
-                return STATUS_SUCCESS;
+            {
+                if (Found)
+                    return STATUS_OBJECT_NAME_COLLISION;
+                MatchedStack = *Stack;
+                Found = TRUE;
+            }
         }
     }
 
-    return STATUS_NO_SUCH_DEVICE;
+    if (!Found)
+        return STATUS_NO_SUCH_DEVICE;
+
+    *Stack = MatchedStack;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+NTAPI
+PopDumpInterfaceCompletion(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/*
+ * Obtain a reference on the actual partition stack. Only a participating
+ * driver may grant a lease; a PCI class code or BAR is never sufficient.
+ */
+static
+NTSTATUS
+PopDumpQueryDmaInterface(
+    _In_ PDEVICE_OBJECT Device,
+    _Out_ PO_HIBER_DMA_INTERFACE *Interface)
+{
+    KEVENT Event;
+    PIRP Irp;
+    PIO_STACK_LOCATION Next;
+    NTSTATUS Status;
+
+    RtlZeroMemory(Interface, sizeof(*Interface));
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    Irp = IoAllocateIrp(Device->StackSize, FALSE);
+    if (!Irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    Irp->IoStatus.Information = 0;
+    Next = IoGetNextIrpStackLocation(Irp);
+    Next->MajorFunction = IRP_MJ_PNP;
+    Next->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    Next->Parameters.QueryInterface.InterfaceType = &GUID_PO_HIBER_DMA_INTERFACE;
+    Next->Parameters.QueryInterface.Size = sizeof(*Interface);
+    Next->Parameters.QueryInterface.Version = PO_HIBER_DMA_VERSION;
+    Next->Parameters.QueryInterface.Interface = (PINTERFACE)Interface;
+    Next->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+    IoSetCompletionRoutine(Irp, PopDumpInterfaceCompletion, &Event, TRUE, TRUE, TRUE);
+    IoCallDriver(Device, Irp);
+    KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+    Status = Irp->IoStatus.Status;
+    IoFreeIrp(Irp);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (Interface->Header.Size != sizeof(*Interface) ||
+        Interface->Header.Version != PO_HIBER_DMA_VERSION ||
+        !Interface->Header.InterfaceDereference ||
+        !Interface->Acquire || !Interface->Release || !Interface->Abandon)
+    {
+        if (Interface->Header.InterfaceDereference)
+            Interface->Header.InterfaceDereference(Interface->Header.Context);
+        RtlZeroMemory(Interface, sizeof(*Interface));
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/*
+ * End a live lease before enabling interrupts. A captured lease is abandoned
+ * after cold-boot resume without touching the now-unrelated hardware.
+ */
+static
+NTSTATUS
+PopDumpStackEnd(
+    _Inout_ PPOP_HIBER_CONTEXT Context,
+    _In_ BOOLEAN Resuming)
+{
+    PPO_DUMP_STACK Stack = Context->DumpStack;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (!Stack || !Stack->DmaAcquired)
+        return Status;
+
+    if (Resuming)
+        Stack->DmaInterface.Abandon(Stack->DmaInterface.Header.Context);
+    else
+        Status = Stack->DmaInterface.Release(Stack->DmaInterface.Header.Context,
+                                             &Stack->Dma.Target,
+                                             Stack->Dma.Failed);
+    Stack->DmaAcquired = FALSE;
+    Stack->DmaVerified = FALSE;
+    return Status;
+}
+
+/*
+ * Acquire only at DISPATCH_LEVEL with interrupts already disabled, then
+ * prove that the exact target contains the mapped file's test patterns.
+ * No DMA write is allowed until all these read-only checks pass.
+ */
+static
+NTSTATUS
+PopDumpStackBegin(
+    _Inout_ PPOP_HIBER_CONTEXT Context)
+{
+    PPO_DUMP_STACK Stack = Context->DumpStack;
+    NTSTATUS Status, ReleaseStatus;
+    ULONG i, Run;
+    ULONGLONG Sector;
+    PUCHAR ReadBuffer;
+
+    if (!Stack || !Stack->DmaPrepared)
+        return STATUS_SUCCESS;
+
+    if (Stack->DmaAcquired || !Stack->ProbePatterns ||
+        !Stack->ProbeCount || Stack->ProbeCount > PO_DUMP_TEST_SECTORS)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    Stack->DmaVerified = FALSE;
+    RtlZeroMemory(&Stack->Dma, sizeof(Stack->Dma));
+    Status = Stack->DmaInterface.Acquire(Stack->DmaInterface.Header.Context,
+                                         &Stack->Dma.Target);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Stack->DmaAcquired = TRUE;
+    if (!PopDumpDmaValidate(&Stack->Dma.Target) ||
+        Stack->PartitionStartSector >= Stack->Dma.Target.SectorCount ||
+        Stack->PartitionSectorCount >
+            Stack->Dma.Target.SectorCount - Stack->PartitionStartSector)
+    {
+        Status = STATUS_DEVICE_DATA_ERROR;
+        goto Failed;
+    }
+
+    ReadBuffer = Stack->ProbePatterns + Stack->ProbeCount * PO_DUMP_SECTOR_SIZE;
+    for (i = 0; i < Stack->ProbeCount; ++i)
+    {
+        Status = PopDumpFileToDisk(Stack, Stack->ProbeSectors[i], &Sector, &Run);
+        if (!NT_SUCCESS(Status))
+            goto Failed;
+
+        Status = PopDumpBackendRead(Stack, Sector, 1, ReadBuffer);
+        if (!NT_SUCCESS(Status))
+            goto Failed;
+
+        if (RtlCompareMemory(ReadBuffer,
+                             Stack->ProbePatterns + i * PO_DUMP_SECTOR_SIZE,
+                             PO_DUMP_SECTOR_SIZE) != PO_DUMP_SECTOR_SIZE)
+        {
+            Status = STATUS_DEVICE_DATA_ERROR;
+            goto Failed;
+        }
+    }
+
+    Stack->DmaVerified = TRUE;
+    return STATUS_SUCCESS;
+
+Failed:
+    ReleaseStatus = PopDumpStackEnd(Context, FALSE);
+    if (!NT_SUCCESS(ReleaseStatus))
+        return ReleaseStatus;
+    return Status;
 }
 
 static
@@ -1272,11 +1565,22 @@ PopDumpStackFree(
 {
     PPO_DUMP_STACK Stack = Context->DumpStack;
 
+    if (Stack && Stack->DmaAcquired)
+    {
+        DPRINT1("Hibernation: refusing to free a live DMA lease\n");
+        ASSERT(FALSE);
+        return;
+    }
+
     Context->DumpStackActive = FALSE;
     Context->DumpStack = NULL;
     if (Stack == NULL)
         return;
 
+    if (Stack->DmaPrepared)
+        Stack->DmaInterface.Header.InterfaceDereference(Stack->DmaInterface.Header.Context);
+    if (Stack->ProbePatterns)
+        ExFreePoolWithTag(Stack->ProbePatterns, PO_DUMP_TAG);
     if (Stack->Extents != NULL)
         ExFreePoolWithTag(Stack->Extents, PO_DUMP_TAG);
     Stack->Signature = 0;
@@ -1305,7 +1609,8 @@ PopDumpStackInitialize(
     PUCHAR Patterns = NULL;
     ULONG TestCount = 0, i;
     ULONG ClusterBytes;
-    ULONG ChannelMask;
+    PO_DUMP_CHANNEL Channels[PO_DUMP_MAX_CHANNELS];
+    ULONG ChannelCount;
     ULONGLONG EndOfFile, LastSector;
     KIRQL OldIrql;
     BOOLEAN Interrupts;
@@ -1315,8 +1620,10 @@ PopDumpStackInitialize(
     ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
 
     PopDumpStackFree(Context);
+    if (Context->DumpStack)
+        return STATUS_DEVICE_BUSY;
 
-    if (Context->LinkFileHandle == NULL || !PopDumpStackEnabled())
+    if (Context->LinkFileHandle == NULL || !PopDumpReadPolicy(L"HiberDumpStack", 1))
         return STATUS_NOT_SUPPORTED;
 
     /*
@@ -1334,15 +1641,12 @@ PopDumpStackInitialize(
     }
 
     /*
-     * Legacy IDE only. Without a channel on the legacy ports the dump stack
-     * can't be used, so leave the disk alone and keep the normal path.
+     * Only enabled IDE I/O channels. Without an unambiguous channel list,
+     * leave the disk alone and keep the normal path where permitted.
      */
-    ChannelMask = PopDumpLegacyIdeChannels();
-    if (ChannelMask == 0)
-    {
-        DPRINT1("Hibernation dump stack not used: no legacy IDE channel\n");
-        return STATUS_NOT_SUPPORTED;
-    }
+    ChannelCount = PopDumpIdeChannels(Channels,
+                                      PopDumpReadPolicy(L"HiberNativeIdeDump", 0));
+    /* A participating DMA provider may work even with no IDE channels. */
 
     Status = ObReferenceObjectByHandle(Context->LinkFileHandle,
                                        FILE_READ_DATA,
@@ -1428,6 +1732,16 @@ PopDumpStackInitialize(
     }
     RtlZeroMemory(Stack, sizeof(*Stack));
     Stack->Signature = PO_DUMP_SIGNATURE;
+    if (PopDumpReadPolicy(L"HiberDmaDump", 0))
+        Stack->DmaPrepared = NT_SUCCESS(PopDumpQueryDmaInterface(PartitionDevice,
+                                                               &Stack->DmaInterface));
+
+    if (!Stack->DmaPrepared && !ChannelCount)
+    {
+        Status = STATUS_NOT_SUPPORTED;
+        goto Quit;
+    }
+
     Stack->PartitionStartSector =
         (ULONGLONG)PartitionInfo.StartingOffset.QuadPart / PO_DUMP_SECTOR_SIZE;
     Stack->PartitionSectorCount =
@@ -1520,6 +1834,20 @@ PopDumpStackInitialize(
     if (!NT_SUCCESS(Status))
         goto Quit;
 
+    if (Stack->DmaPrepared)
+    {
+        /* Validate the live lease later, immediately before CPU capture. */
+        Stack->ProbeCount = TestCount;
+        RtlCopyMemory(Stack->ProbeSectors, TestSectors,
+                      TestCount * sizeof(TestSectors[0]));
+        Stack->ProbePatterns = Patterns;
+        Patterns = NULL;
+        Context->DumpStack = Stack;
+        Stack = NULL;
+        Status = STATUS_SUCCESS;
+        goto Quit;
+    }
+
     /* Poll the disk with nobody else touching the controller */
     KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
     Interrupts = KeDisableInterrupts();
@@ -1528,7 +1856,7 @@ PopDumpStackInitialize(
                              TestCount,
                              Patterns,
                              Patterns + TestCount * PO_DUMP_SECTOR_SIZE,
-                             ChannelMask);
+                             Channels, ChannelCount);
     KeRestoreInterrupts(Interrupts);
     KeLowerIrql(OldIrql);
     if (!NT_SUCCESS(Status))

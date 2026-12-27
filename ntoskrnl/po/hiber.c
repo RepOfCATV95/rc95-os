@@ -770,18 +770,20 @@ PopHiberRestoreProcessorState(
 NTSTATUS
 NTAPI
 PopHiberSystemHandler(
-    _In_ PVOID SystemContext
+    _In_ PVOID SystemContext,
+    _In_ BOOLEAN RequireDumpStack
 )
 {
 #if !defined(_M_IX86) && !defined(_M_AMD64)
     UNREFERENCED_PARAMETER(SystemContext);
+    UNREFERENCED_PARAMETER(RequireDumpStack);
     return STATUS_NOT_SUPPORTED;
 #else
     PPOP_HIBER_CONTEXT Context = SystemContext;
     BOOLEAN Interrupts;
     BOOLEAN UseDumpStack;
     KIRQL OldIrql;
-    NTSTATUS Status, FlushStatus;
+    NTSTATUS Status, FlushStatus, ReleaseStatus;
     IO_STATUS_BLOCK FlushIoStatus;
 
     if (Context == NULL)
@@ -824,6 +826,8 @@ PopHiberSystemHandler(
      * reinterpret a member-local LCN as a volume-wide physical address.
      */
     UseDumpStack = NT_SUCCESS(PopDumpStackInitialize(Context));
+    if (RequireDumpStack && !UseDumpStack)
+        return STATUS_NOT_SUPPORTED;
 
     /*
      * Capture the processor and FPU state at DISPATCH_LEVEL with interrupts
@@ -841,6 +845,18 @@ PopHiberSystemHandler(
      */
     KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
     Interrupts = KeDisableInterrupts();
+
+    if (UseDumpStack)
+    {
+        Status = PopDumpStackBegin(Context);
+        if (!NT_SUCCESS(Status))
+        {
+            KeRestoreInterrupts(Interrupts);
+            KeLowerIrql(OldIrql);
+            PopDumpStackFree(Context);
+            return Status;
+        }
+    }
 
     /*
      * The control state is saved once, before the context. The context is
@@ -867,17 +883,19 @@ PopHiberSystemHandler(
          * (allocated before the image was taken) is no longer needed.
          */
         Context->DumpStackActive = FALSE;
-        PopDumpStackFree(Context);
+        (VOID)PopDumpStackEnd(Context, TRUE);
 
         Status = PopHiberRestoreProcessorState(Context);
         KeRestoreInterrupts(Interrupts);
         KeLowerIrql(OldIrql);
+        PopDumpStackFree(Context);
         return Status;
     }
 
 #if defined(_M_IX86)
     if (Context->WakeState->SpecialRegisters.Cr4 & HIBER_CR4_PAE)
     {
+        (VOID)PopDumpStackEnd(Context, FALSE);
         KeRestoreInterrupts(Interrupts);
         KeLowerIrql(OldIrql);
         PopDumpStackFree(Context);
@@ -982,12 +1000,15 @@ PopHiberSystemHandler(
     {
         FlushStatus = PopDumpStackFlush(Context->DumpStack);
         Context->DumpStackActive = FALSE;
+        ReleaseStatus = PopDumpStackEnd(Context, FALSE);
         KeRestoreInterrupts(Interrupts);
         KeLowerIrql(OldIrql);
         PopDumpStackFree(Context);
 
         if (NT_SUCCESS(Status))
             Status = FlushStatus;
+        if (NT_SUCCESS(Status))
+            Status = ReleaseStatus;
     }
 
     if (NT_SUCCESS(Status))
@@ -1106,6 +1127,21 @@ PopHiberWriteImageHeader(
         return STATUS_DEVICE_DATA_ERROR;
 
     return STATUS_SUCCESS;
+}
+
+/* A failed or consumed image must not remain resumable on disk. */
+NTSTATUS
+PopHiberInvalidateCommittedImage(
+    _Inout_ PPOP_HIBER_CONTEXT Context)
+{
+    IO_STATUS_BLOCK IoStatusBlock;
+    NTSTATUS Status;
+
+    Context->ImageHeader.Flags &= ~HIBERFILE_FLAG_IMAGE_COMPLETE;
+    Status = PopHiberWriteImageHeader(Context);
+    if (NT_SUCCESS(Status))
+        Status = ZwFlushBuffersFile(Context->LinkFileHandle, &IoStatusBlock);
+    return Status;
 }
 
 NTSTATUS

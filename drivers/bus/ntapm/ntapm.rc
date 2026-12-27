@@ -1,0 +1,12 @@
+/*
+ * PROJECT:    RC95-OS NT APM Support Driver
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Version resource
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+
+#define REACTOS_VERSION_DLL
+#define REACTOS_STR_FILE_DESCRIPTION  "NT APM Support Driver"
+#define REACTOS_STR_INTERNAL_NAME     "ntapm"
+#define REACTOS_STR_ORIGINAL_FILENAME "ntapm.sys"
+#include <reactos/version.rc>

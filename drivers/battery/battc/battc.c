@@ -73,71 +73,220 @@ BatteryClassQueryWmiDataBlock(PVOID ClassData,
     return STATUS_WMI_GUID_NOT_FOUND;
 }
 
+/* Each synchronous IOCTL owns a waiter until it removes it under Mutex. */
+typedef struct _BATTERY_CLASS_WAITER
+{
+    LIST_ENTRY Entry;
+    KEVENT Event;
+} BATTERY_CLASS_WAITER, *PBATTERY_CLASS_WAITER;
+
+/* Periodic rechecks also cover miniports with a single hardware notify slot. */
+#define BATTERY_CLASS_POLL_INTERVAL 50000000ULL
+
+static
+VOID
+BatteryClassAddWaiter(
+    _In_ PBATTERY_CLASS_DATA BattClass,
+    _Out_ PBATTERY_CLASS_WAITER Waiter)
+{
+    KeInitializeEvent(&Waiter->Event, NotificationEvent, FALSE);
+    ExAcquireFastMutex(&BattClass->Mutex);
+    InsertTailList(&BattClass->Waiters, &Waiter->Entry);
+    ExReleaseFastMutex(&BattClass->Mutex);
+}
+
+static
+VOID
+BatteryClassRemoveWaiter(
+    _In_ PBATTERY_CLASS_DATA BattClass,
+    _In_ PBATTERY_CLASS_WAITER Waiter)
+{
+    ExAcquireFastMutex(&BattClass->Mutex);
+    RemoveEntryList(&Waiter->Entry);
+    ExReleaseFastMutex(&BattClass->Mutex);
+}
+
 BCLASSAPI
 NTSTATUS
 NTAPI
 BatteryClassStatusNotify(
     _In_ PVOID ClassData)
 {
-    PBATTERY_CLASS_DATA BattClass;
-    PBATTERY_WAIT_STATUS BattWait;
-    BATTERY_STATUS BattStatus;
-    ULONG Tag;
+    PBATTERY_CLASS_DATA BattClass = ClassData;
+    PLIST_ENTRY Entry;
+
+    /*
+     * Wake every waiter, including callers whose battery disappeared.
+     * The list lock protects each waiter's lifetime. Do not retain a waiter
+     * after releasing it or call a miniport from this notification path.
+     */
+    ExAcquireFastMutex(&BattClass->Mutex);
+    for (Entry = BattClass->Waiters.Flink;
+         Entry != &BattClass->Waiters;
+         Entry = Entry->Flink)
+    {
+        PBATTERY_CLASS_WAITER Waiter =
+            CONTAINING_RECORD(Entry, BATTERY_CLASS_WAITER, Entry);
+        KeSetEvent(&Waiter->Event, IO_NO_INCREMENT, FALSE);
+    }
+    ExReleaseFastMutex(&BattClass->Mutex);
+    return STATUS_SUCCESS;
+}
+
+/* Wait no longer than the original deadline, even after unrelated events. */
+static
+NTSTATUS
+BatteryClassWait(
+    _In_ PIRP Irp,
+    _In_ PBATTERY_CLASS_WAITER Waiter,
+    _In_ ULONG TimeoutMilliseconds,
+    _In_ ULONGLONG Deadline)
+{
+    ULONGLONG Remaining = BATTERY_CLASS_POLL_INTERVAL;
+    ULONGLONG Now;
+    LARGE_INTEGER Interval;
     NTSTATUS Status;
 
-    DPRINT("Received battery status notification from %p\n", ClassData);
+    if (Irp->Cancel)
+        return STATUS_CANCELLED;
 
-    BattClass = ClassData;
-    BattWait = BattClass->EventTriggerContext;
-
-    ExAcquireFastMutex(&BattClass->Mutex);
-    if (!BattClass->Waiting)
+    if (TimeoutMilliseconds != MAXULONG)
     {
-        ExReleaseFastMutex(&BattClass->Mutex);
+        Now = KeQueryInterruptTime();
+        if (Now >= Deadline)
+            return STATUS_TIMEOUT;
+        if (Deadline - Now < Remaining)
+            Remaining = Deadline - Now;
+    }
+
+    Interval.QuadPart = -(LONGLONG)Remaining;
+    Status = KeWaitForSingleObject(&Waiter->Event, Executive, KernelMode,
+                                   FALSE, &Interval);
+    if (Irp->Cancel)
+        return STATUS_CANCELLED;
+
+    /* A periodic timeout is a recheck, not the caller's final timeout. */
+    if (Status == STATUS_TIMEOUT &&
+        (TimeoutMilliseconds == MAXULONG || KeQueryInterruptTime() < Deadline))
         return STATUS_SUCCESS;
-    }
 
-    switch (BattClass->EventTrigger)
+    return Status;
+}
+
+static
+NTSTATUS
+BatteryClassWaitTag(
+    _In_ PBATTERY_CLASS_DATA BattClass,
+    _In_ PIRP Irp,
+    _In_ ULONG WaitTime,
+    _Out_ PULONG Tag)
+{
+    BATTERY_CLASS_WAITER Waiter;
+    ULONGLONG Deadline = KeQueryInterruptTime() + (ULONGLONG)WaitTime * 10000;
+    NTSTATUS Status, WaitStatus;
+
+    BatteryClassAddWaiter(BattClass, &Waiter);
+    for (;;)
     {
-        case EVENT_BATTERY_TAG:
-            ExReleaseFastMutex(&BattClass->Mutex);
-            Status = BattClass->MiniportInfo.QueryTag(BattClass->MiniportInfo.Context,
-                                                      &Tag);
-            if (!NT_SUCCESS(Status))
-                return Status;
+        /* Clear before the query so a notification during it is not lost. */
+        KeClearEvent(&Waiter.Event);
+        *Tag = BATTERY_TAG_INVALID;
+        Status = BattClass->MiniportInfo.QueryTag(BattClass->MiniportInfo.Context, Tag);
+        if (NT_SUCCESS(Status))
+        {
+            if (*Tag != BATTERY_TAG_INVALID)
+                break;
+            Status = STATUS_NO_SUCH_DEVICE;
+        }
 
-            ExAcquireFastMutex(&BattClass->Mutex);
-            KeSetEvent(&BattClass->WaitEvent, IO_NO_INCREMENT, FALSE);
-            ExReleaseFastMutex(&BattClass->Mutex);
+        if (!WaitTime ||
+            (Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_NOT_CONNECTED))
             break;
 
-        case EVENT_BATTERY_STATUS:
-            ExReleaseFastMutex(&BattClass->Mutex);
+        WaitStatus = BatteryClassWait(Irp, &Waiter, WaitTime, Deadline);
+        if (WaitStatus == STATUS_TIMEOUT)
+            break;
+        if (WaitStatus != STATUS_SUCCESS)
+        {
+            Status = WaitStatus;
+            break;
+        }
+    }
+    BatteryClassRemoveWaiter(BattClass, &Waiter);
+    return Status;
+}
+
+static
+NTSTATUS
+BatteryClassWaitStatus(
+    _In_ PBATTERY_CLASS_DATA BattClass,
+    _In_ PIRP Irp,
+    _In_ const BATTERY_WAIT_STATUS *Request,
+    _Out_ PBATTERY_STATUS StatusBuffer)
+{
+    BATTERY_CLASS_WAITER Waiter;
+    BATTERY_NOTIFY Notify;
+    ULONGLONG Deadline = KeQueryInterruptTime() + (ULONGLONG)Request->Timeout * 10000;
+    BOOLEAN Armed = FALSE;
+    NTSTATUS Status, WaitStatus;
+
+    BatteryClassAddWaiter(BattClass, &Waiter);
+    for (;;)
+    {
+        KeClearEvent(&Waiter.Event);
+        RtlZeroMemory(StatusBuffer, sizeof(*StatusBuffer));
+        Status = BattClass->MiniportInfo.QueryStatus(BattClass->MiniportInfo.Context,
+                                                     Request->BatteryTag, StatusBuffer);
+        if (!NT_SUCCESS(Status) || !Request->Timeout ||
+            Request->PowerState != StatusBuffer->PowerState ||
+            Request->HighCapacity < StatusBuffer->Capacity ||
+            Request->LowCapacity > StatusBuffer->Capacity)
+            break;
+
+        if (!Armed)
+        {
+            Notify.PowerState = Request->PowerState;
+            Notify.HighCapacity = Request->HighCapacity;
+            Notify.LowCapacity = Request->LowCapacity;
+            KeWaitForSingleObject(&BattClass->NotifyMutex, Executive,
+                                  KernelMode, FALSE, NULL);
+            ++BattClass->StatusWaiters;
+            if (BattClass->MiniportInfo.SetStatusNotify)
+                (VOID)BattClass->MiniportInfo.SetStatusNotify(
+                    BattClass->MiniportInfo.Context, Request->BatteryTag, &Notify);
+            KeReleaseMutex(&BattClass->NotifyMutex, FALSE);
+            Armed = TRUE;
+            /* Recheck after arming to close the query-to-registration race. */
+            continue;
+        }
+
+        WaitStatus = BatteryClassWait(Irp, &Waiter, Request->Timeout, Deadline);
+        if (WaitStatus == STATUS_TIMEOUT)
+        {
+            /* On timeout return a final sample, not the earlier snapshot. */
+            RtlZeroMemory(StatusBuffer, sizeof(*StatusBuffer));
             Status = BattClass->MiniportInfo.QueryStatus(BattClass->MiniportInfo.Context,
-                                                         BattWait->BatteryTag,
-                                                         &BattStatus);
-            if (!NT_SUCCESS(Status))
-                return Status;
-
-            ExAcquireFastMutex(&BattClass->Mutex);
-
-            if (BattWait->PowerState != BattStatus.PowerState ||
-                BattWait->HighCapacity < BattStatus.Capacity ||
-                BattWait->LowCapacity > BattStatus.Capacity)
-            {
-                KeSetEvent(&BattClass->WaitEvent, IO_NO_INCREMENT, FALSE);
-            }
-
-            ExReleaseFastMutex(&BattClass->Mutex);
+                                                         Request->BatteryTag, StatusBuffer);
             break;
-
-        default:
-            ExReleaseFastMutex(&BattClass->Mutex);
-            ASSERT(FALSE);
+        }
+        if (WaitStatus != STATUS_SUCCESS)
+        {
+            Status = WaitStatus;
             break;
+        }
     }
 
-    return STATUS_SUCCESS;
+    if (Armed)
+    {
+        KeWaitForSingleObject(&BattClass->NotifyMutex, Executive,
+                              KernelMode, FALSE, NULL);
+        ASSERT(BattClass->StatusWaiters != 0);
+        if (--BattClass->StatusWaiters == 0 && BattClass->MiniportInfo.DisableStatusNotify)
+            (VOID)BattClass->MiniportInfo.DisableStatusNotify(BattClass->MiniportInfo.Context);
+        KeReleaseMutex(&BattClass->NotifyMutex, FALSE);
+    }
+    BatteryClassRemoveWaiter(BattClass, &Waiter);
+    return Status;
 }
 
 BCLASSAPI
@@ -161,9 +310,9 @@ BatteryClassInitializeDevice(PBATTERY_MINIPORT_INFO MiniportInfo,
                   MiniportInfo,
                   sizeof(BattClass->MiniportInfo));
 
-    KeInitializeEvent(&BattClass->WaitEvent, SynchronizationEvent, FALSE);
-
+    InitializeListHead(&BattClass->Waiters);
     ExInitializeFastMutex(&BattClass->Mutex);
+    KeInitializeMutex(&BattClass->NotifyMutex, 0);
 
     if (MiniportInfo->Pdo != NULL)
     {
@@ -205,9 +354,7 @@ BatteryClassIoctl(PVOID ClassData,
     BATTERY_WAIT_STATUS BattWait;
     PBATTERY_QUERY_INFORMATION BattQueryInfo;
     PBATTERY_SET_INFORMATION BattSetInfo;
-    LARGE_INTEGER Timeout;
     PBATTERY_STATUS BattStatus;
-    BATTERY_NOTIFY BattNotify;
     ULONG ReturnedLength;
 
     DPRINT("BatteryClassIoctl(%p %p)\n", ClassData, Irp);
@@ -232,43 +379,10 @@ BatteryClassIoctl(PVOID ClassData,
 
             WaitTime = IrpSp->Parameters.DeviceIoControl.InputBufferLength == sizeof(ULONG) ? *(PULONG)Irp->AssociatedIrp.SystemBuffer : 0;
 
-            Timeout.QuadPart = Int32x32To64(WaitTime, -10000);
-
-            Status = BattClass->MiniportInfo.QueryTag(BattClass->MiniportInfo.Context,
-                                                      (PULONG)Irp->AssociatedIrp.SystemBuffer);
-            if (!NT_SUCCESS(Status))
-            {
-                ExAcquireFastMutex(&BattClass->Mutex);
-                BattClass->EventTrigger = EVENT_BATTERY_TAG;
-                BattClass->Waiting = TRUE;
-                ExReleaseFastMutex(&BattClass->Mutex);
-
-                Status = KeWaitForSingleObject(&BattClass->WaitEvent,
-                                               Executive,
-                                               KernelMode,
-                                               FALSE,
-                                               WaitTime != -1 ? &Timeout : NULL);
-
-                ExAcquireFastMutex(&BattClass->Mutex);
-                BattClass->Waiting = FALSE;
-                ExReleaseFastMutex(&BattClass->Mutex);
-
-                if (Status == STATUS_SUCCESS)
-                {
-                    Status = BattClass->MiniportInfo.QueryTag(BattClass->MiniportInfo.Context,
-                                                              (PULONG)Irp->AssociatedIrp.SystemBuffer);
-                    if (NT_SUCCESS(Status))
-                        Irp->IoStatus.Information = sizeof(ULONG);
-                }
-                else
-                {
-                    Status = STATUS_NO_SUCH_DEVICE;
-                }
-            }
-            else
-            {
+            Status = BatteryClassWaitTag(BattClass, Irp, WaitTime,
+                                         (PULONG)Irp->AssociatedIrp.SystemBuffer);
+            if (NT_SUCCESS(Status))
                 Irp->IoStatus.Information = sizeof(ULONG);
-            }
             break;
 
         case IOCTL_BATTERY_QUERY_STATUS:
@@ -281,55 +395,8 @@ BatteryClassIoctl(PVOID ClassData,
 
             BattWait = *(PBATTERY_WAIT_STATUS)Irp->AssociatedIrp.SystemBuffer;
 
-            if (BattWait.Timeout != 0)
-            {
-                BattNotify.PowerState = BattWait.PowerState;
-                BattNotify.HighCapacity = BattWait.HighCapacity;
-                BattNotify.LowCapacity = BattWait.LowCapacity;
-
-                Status = BattClass->MiniportInfo.SetStatusNotify(BattClass->MiniportInfo.Context,
-                                                                 BattWait.BatteryTag,
-                                                                 &BattNotify);
-                if (!NT_SUCCESS(Status))
-                {
-                    DPRINT("SetStatusNotify failed (0x%x)\n", Status);
-                    // HACK: Continue anyway; the non-zero timeout will limit polling rate.
-                    // FIXME: Hardcoded (wait for 5 seconds) because ACPI notifications don't work...
-                    BattWait.Timeout = 5000;
-                    // FIXME 2: All these IOCTLs handled in BatteryClassIoctl() should actually
-                    // be queued and be serviced by a worker thread that also handles the slow
-                    // battery polling, in case the battery doesn't support status notifications.
-                }
-
-                ExAcquireFastMutex(&BattClass->Mutex);
-                BattClass->EventTrigger = EVENT_BATTERY_STATUS;
-                BattClass->EventTriggerContext = &BattWait;
-                BattClass->Waiting = TRUE;
-                ExReleaseFastMutex(&BattClass->Mutex);
-
-                Timeout.QuadPart = Int32x32To64(BattWait.Timeout, -10000);
-                Status = KeWaitForSingleObject(&BattClass->WaitEvent,
-                                               Executive,
-                                               KernelMode,
-                                               FALSE,
-                                               BattWait.Timeout != -1 ? &Timeout : NULL);
-                if (Status == STATUS_TIMEOUT)
-                    Status = STATUS_SUCCESS;
-
-                ExAcquireFastMutex(&BattClass->Mutex);
-                BattClass->Waiting = FALSE;
-                ExReleaseFastMutex(&BattClass->Mutex);
-
-                BattClass->MiniportInfo.DisableStatusNotify(BattClass->MiniportInfo.Context);
-            }
-
-            /* Zero the output buffer to prevent leakage of kernel data */
             BattStatus = Irp->AssociatedIrp.SystemBuffer;
-            RtlZeroMemory(BattStatus, sizeof(BATTERY_STATUS));
-
-            Status = BattClass->MiniportInfo.QueryStatus(BattClass->MiniportInfo.Context,
-                                                         BattWait.BatteryTag,
-                                                         BattStatus);
+            Status = BatteryClassWaitStatus(BattClass, Irp, &BattWait, BattStatus);
             if (NT_SUCCESS(Status))
             {
                 Irp->IoStatus.Information = sizeof(BATTERY_STATUS);
