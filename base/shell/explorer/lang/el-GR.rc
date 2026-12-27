@@ -1,0 +1,220 @@
+/*
+ * PROJECT:    RC95-OS Explorer
+ * LICENSE:    LGPL-2.1-or-later (https://spdx.org/licenses/LGPL-2.1-or-later)
+ * PURPOSE:    Greek (Greece) resource file
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+
+LANGUAGE LANG_GREEK, SUBLANG_DEFAULT
+
+IDM_TRAYWND MENU
+BEGIN
+    POPUP ""
+    BEGIN
+        MENUITEM SEPARATOR
+        MENUITEM "&Ρύθμιση ημερομηνίας/ώρας", ID_SHELL_CMD_ADJUST_DAT
+        MENUITEM "&Προσαρμογή ειδοποιήσεων...", ID_SHELL_CMD_CUST_NOTIF
+        MENUITEM SEPARATOR
+        MENUITEM "Παράθυρα σε &επικάλυψη", ID_SHELL_CMD_CASCADE_WND
+        MENUITEM "&Οριζόντια παράθεση παραθύρων", ID_SHELL_CMD_TILE_WND_H
+        MENUITEM "&Κατακόρυφη παράθεση παραθύρων", ID_SHELL_CMD_TILE_WND_V
+        MENUITEM "&Εμφάνιση επιφάνειας εργασίας", ID_SHELL_CMD_SHOW_DESKTOP
+        MENUITEM "&Αναίρεση", ID_SHELL_CMD_UNDO_ACTION
+        MENUITEM SEPARATOR
+        MENUITEM "&Διαχείριση εργασιών", ID_SHELL_CMD_OPEN_TASKMGR
+        MENUITEM SEPARATOR
+        MENUITEM "&Κλείδωμα γραμμής εργασιών", ID_LOCKTASKBAR
+        MENUITEM "&Ιδιότητες", ID_SHELL_CMD_PROPERTIES
+    END
+END
+
+IDM_STARTMENU MENUEX
+BEGIN
+    POPUP ""
+    BEGIN
+        MENUITEM "", -1, MFT_SEPARATOR
+        POPUP "&Προγράμματα", IDM_PROGRAMS
+        BEGIN
+            MENUITEM "(Κενό)", -1, MFT_STRING, MFS_GRAYED
+        END
+        POPUP "&Αγαπημένα", IDM_FAVORITES
+        BEGIN
+            MENUITEM "(Κενό)", -1, MFT_STRING, MFS_GRAYED
+        END
+        POPUP "Έ&γγραφα", IDM_DOCUMENTS
+        BEGIN
+            MENUITEM "(Κενό)", -1, MFT_STRING, MFS_GRAYED
+        END
+        POPUP "&Ρυθμίσεις", IDM_SETTINGS
+        BEGIN
+            MENUITEM "&Πίνακας Ελέγχου", IDM_CONTROLPANEL, MFT_STRING, MFS_GRAYED
+            MENUITEM "", -1, MFT_SEPARATOR
+            MENUITEM "&Ασφάλεια...", IDM_SECURITY, MFT_STRING, MFS_ENABLED
+            MENUITEM "&Συνδέσεις δικτύου", IDM_NETWORKCONNECTIONS, MFT_STRING, MFS_ENABLED
+            MENUITEM "&Εκτυπωτές και φαξ", IDM_PRINTERSANDFAXES, MFT_STRING, MFS_ENABLED
+            MENUITEM "&Γραμμή εργασιών και μενού Έναρξη", IDM_TASKBARANDSTARTMENU, MFT_STRING, MFS_ENABLED
+        END
+        MENUITEM "Α&ναζήτηση", IDM_SEARCH, MFT_STRING, MFS_ENABLED
+        MENUITEM "&Βοήθεια και υποστήριξη", IDM_HELPANDSUPPORT, MFT_STRING, MFS_ENABLED
+        MENUITEM "Ε&κτέλεση...", IDM_RUN, MFT_STRING, MFS_ENABLED
+        MENUITEM "", 450, MFT_SEPARATOR, MFS_ENABLED
+        MENUITEM "Σ&υγχρονισμός", IDM_SYNCHRONIZE, MFT_STRING, MFS_ENABLED
+        MENUITEM "&Αποσύνδεση %s...", IDM_LOGOFF, MFT_STRING, MFS_ENABLED
+        MENUITEM "Απο&σύνδεση...", IDM_DISCONNECT, MFT_STRING, MFS_ENABLED
+        MENUITEM "Αποσύνδεση από βάση σύνδεσης", IDM_UNDOCKCOMPUTER, MFT_STRING, MFS_ENABLED
+        MENUITEM "&Τερματισμός λειτουργίας...", IDM_SHUTDOWN, MFT_STRING, MFS_ENABLED
+    END
+END
+
+IDD_TASKBARPROP_TASKBAR DIALOGEX 0, 0, 252, 218
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+CAPTION "Γραμμή εργασιών"
+FONT 8, "MS Shell Dlg", 0, 0, 0x1
+BEGIN
+    GROUPBOX "Εμφάνιση γραμμής εργασιών", IDC_STATIC, 6, 6, 240, 120
+    CONTROL "", IDC_TASKBARPROP_TASKBARBITMAP, "Static", SS_BITMAP | SS_SUNKEN | SS_CENTERIMAGE, 12, 18, 229, 24
+    AUTOCHECKBOX "&Κλείδωμα γραμμής εργασιών", IDC_TASKBARPROP_LOCK, 13, 45, 200, 10
+    AUTOCHECKBOX "&Αυτόματη απόκρυψη γραμμής εργασιών", IDC_TASKBARPROP_HIDE, 13, 58, 200, 10
+    AUTOCHECKBOX "Διατήρηση &γραμμής εργασιών πάνω από άλλα παράθυρα", IDC_TASKBARPROP_ONTOP, 13, 71, 200, 10
+    AUTOCHECKBOX "&Ομαδοποίηση παρόμοιων κουμπιών", IDC_TASKBARPROP_GROUP, 13, 84, 200, 10
+    AUTOCHECKBOX "Εμφάνιση &γρήγορης εκκίνησης", IDC_TASKBARPROP_SHOWQL, 13, 97, 200, 10
+    AUTOCHECKBOX "Χρήση &μικρών εικονιδίων", IDC_TASKBARPROP_SMALLICONS, 13, 110, 200, 10
+END
+
+IDD_TASKBARPROP_STARTMENU DIALOGEX 0, 0, 252, 218
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+CAPTION "Μενού Έναρξη"
+FONT 8, "MS Shell Dlg", 0, 0, 0x1
+BEGIN
+    CONTROL "", IDC_TASKBARPROP_STARTMENU_BITMAP, "Static", SS_BITMAP | SS_SUNKEN,7, 7, 183, 108
+    AUTORADIOBUTTON "Μενού Έ&ναρξη", IDC_TASKBARPROP_STARTMENU, 7, 135, 105, 10
+    LTEXT "Αυτό το στυλ μενού παρέχει εύκολη πρόσβαση σε φακέλους, αγαπημένα προγράμματα και αναζήτηση.", IDC_TASKBARPROP_STARTMENUMODERNTEXT, 20, 145, 150, 24
+    PUSHBUTTON "&Ρύθμιση...", IDC_TASKBARPROP_STARTMENUCUST, 192, 132, 53, 14
+    AUTORADIOBUTTON "&Κλασικό μενού Έναρξη", IDC_TASKBARPROP_STARTMENUCLASSIC, 7, 175, 105, 10
+    LTEXT "Αυτό το στυλ μενού παρέχει την κλασική εμφάνιση και λειτουργικότητα.", IDC_TASKBARPROP_STARTMENUCLASSICTEXT, 20, 185, 150, 24
+    PUSHBUTTON "&Ρύθμιση...", IDC_TASKBARPROP_STARTMENUCLASSICCUST, 192, 172, 53, 14
+END
+
+IDD_TASKBARPROP_NOTIFY DIALOGEX 0, 0, 252, 218
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+CAPTION "Περιοχή ειδοποιήσεων"
+FONT 8, "MS Shell Dlg", 0, 0, 0x1
+BEGIN
+    CONTROL "", IDC_TASKBARPROP_NOTIFICATIONBITMAP, "Static", SS_BITMAP | SS_SUNKEN | SS_CENTERIMAGE, 12, 6, 229, 24
+    GROUPBOX "Εικονίδια", IDC_STATIC, 6, 36, 240, 56
+    LTEXT "Αποκρύψτε εικονίδια που δεν έχετε χρησιμοποιήσει πρόσφατα, ώστε η περιοχή ειδοποιήσεων να παραμένει τακτοποιημένη.", IDC_STATIC, 13, 48, 223, 20
+    AUTOCHECKBOX "&Απόκρυψη ανενεργών εικονιδίων", IDC_TASKBARPROP_HIDEICONS, 13, 70, 125, 10
+    PUSHBUTTON "&Ρύθμιση...", IDC_TASKBARPROP_ICONCUST, 188, 70, 50, 14
+    GROUPBOX "Εικονίδια συστήματος", IDC_STATIC, 6, 99, 240, 56
+    LTEXT "Επιλέξτε τα εικονίδια συστήματος που θα εμφανίζονται πάντα.", IDC_STATIC, 13, 113, 223, 8
+    AUTOCHECKBOX "&Ρολόι", IDC_TASKBARPROP_CLOCK, 13, 127, 80, 10
+    AUTOCHECKBOX "Εμφάνιση δευτερολέπτων", IDC_TASKBARPROP_SECONDS, 120, 127, 116, 10, WS_DISABLED
+    AUTOCHECKBOX "&Επιφάνεια εργασίας", IDC_TASKBARPROP_DESKTOP, 13, 140, 223, 10
+END
+
+IDD_NOTIFICATIONS_CUSTOMIZE DIALOGEX 0, 0, 232, 240
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CONTEXTHELP | WS_POPUPWINDOW | WS_VISIBLE | WS_DLGFRAME
+EXSTYLE WS_EX_CONTEXTHELP
+CAPTION "Προσαρμογή ειδοποιήσεων"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT            "Το σύστημα εμφανίζει εικονίδια για ενεργές και επείγουσες ειδοποιήσεις και αποκρύπτει τα ανενεργά. Μπορείτε να αλλάξετε αυτήν τη συμπεριφορά για τα παρακάτω στοιχεία.", IDC_STATIC, 6, 6, 220, 30
+    LTEXT            "Επιλέξτε ένα στοιχείο και κατόπιν τη συμπεριφορά ειδοποιήσεών του:", IDC_STATIC, 6, 40, 220, 10
+    CONTROL          "", IDC_NOTIFICATION_LIST, "SysListView32", WS_CLIPSIBLINGS | WS_BORDER | 0x00008005, 6, 50, 220, 128
+    COMBOBOX         IDC_NOTIFICATION_BEHAVIOUR, 103, 178, 78, 200, CBS_DROPDOWNLIST | NOT WS_VISIBLE | WS_CLIPSIBLINGS
+    PUSHBUTTON       "&Επαναφορά", IDC_TASKBARPROP_NOTIREST, 164, 188, 62, 14
+    DEFPUSHBUTTON    "OK", IDOK, 122, 220, 50, 14
+    PUSHBUTTON       "Άκυρο", IDCANCEL, 176, 220, 50, 14
+END
+
+IDD_CLASSICSTART_CUSTOMIZE DIALOGEX 0, 0, 232, 240, 0
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CONTEXTHELP | WS_POPUPWINDOW | WS_VISIBLE | WS_DLGFRAME
+CAPTION "Προσαρμογή κλασικού μενού Έναρξη"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX         "Μενού Έναρξη", IDC_STATIC, 8, 7, 218, 114
+    ICON             IDI_STARTMENU2, IDC_STATIC, 19, 17, 20, 20
+    LTEXT            "Μπορείτε να προσαρμόσετε το μενού Έναρξη προσθέτοντας ή αφαιρώντας στοιχεία.", IDC_STATIC, 48, 17, 108, 39
+    PUSHBUTTON       "&Προσθήκη...", IDC_CLASSICSTART_ADD, 162, 18, 53, 14
+    PUSHBUTTON       "&Κατάργηση...", IDC_CLASSICSTART_REMOVE, 162, 33, 53, 14
+    PUSHBUTTON       "&Για προχωρ.", IDC_CLASSICSTART_ADVANCED, 162, 49, 53, 14
+    PUSHBUTTON       "&Ταξινόμηση", IDC_CLASSICSTART_SORT, 162, 65, 53, 14
+    ICON             IDI_RECYCLEBIN, IDC_STATIC, 20, 85, 20, 20
+    LTEXT            "Για να διαγράψετε τις καταχωρήσεις πρόσφατων εγγράφων, προγραμμάτων και ιστοτόπων, πατήστε Εκκαθάριση.", IDC_STATIC, 49, 85, 108, 33
+    PUSHBUTTON       "&Εκκαθάριση", IDC_CLASSICSTART_CLEAR, 162, 94, 53, 14
+    LTEXT            "Επιλογές για προχωρημένους του μενού Έ&ναρξη:", IDC_STATIC, 8, 129, 150, 8
+    CONTROL          "Ρυθμίσεις μενού Έναρξη", IDC_CLASSICSTART_SETTINGS, "SysTreeView32", TVS_HASBUTTONS | WS_BORDER, 8, 139, 218, 72, WS_EX_CLIENTEDGE
+    DEFPUSHBUTTON    "OK", IDOK, 122, 220, 50, 14
+    PUSHBUTTON       "Άκυρο", IDCANCEL, 176, 220, 50, 14
+END
+
+IDD_FILENAME_WARNING DIALOGEX 0, 0, 272, 96, 0
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUPWINDOW | WS_DLGFRAME
+CAPTION "Προειδοποίηση ονόματος αρχείου"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    DEFPUSHBUTTON    "&Παράβλεψη", IDIGNORE, 215, 75, 50, 14
+    PUSHBUTTON       "&Μετονομασία", IDC_FILE_RENAME, 153, 75, 56, 14
+    LTEXT            "", IDC_STATIC, 7, 66, 258, 1, NOT WS_GROUP
+    AUTOCHECKBOX     "Να μη γίνεται έ&λεγχος κατά την εκκίνηση", IDC_NOTCHECK, 7, 71, 142, 20
+    ICON             32515, IDC_STATIC, 7, 7, 21, 20
+    LTEXT            "Υπάρχει ένα αρχείο ή φάκελος στον υπολογιστή σας με το όνομα %s, που ενδέχεται να εμποδίζει τη σωστή λειτουργία ορισμένων εφαρμογών. Η μετονομασία του σε %s θα έλυνε το πρόβλημα. Θέλετε να το μετονομάσετε τώρα;", IDC_STATIC, 34, 7, 224, 53
+END
+
+IDD_MODERNSTART_ADVANCED DIALOGEX 0, 0, 251, 198, 0
+STYLE DS_SETFONT | WS_CAPTION | WS_CHILD | WS_DISABLED
+CAPTION "Για προχωρημένους"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX         "Ρυθμίσεις μενού Έναρξη", IDC_STATIC, 7, 7, 238, 42
+    AUTOCHECKBOX     "&Άνοιγμα υπομενού όταν ο δείκτης του ποντικιού μένει πάνω τους", IDC_AUTOOPEN, 14, 21, 224, 10
+    AUTOCHECKBOX     "Επισήμανση &πρόσφατα εγκατεστημένων προγραμμάτων", IDC_HIGHLIGHT, 14, 35, 224, 10
+    LTEXT            "Στοιχεία του &μενού Έναρξη:", IDC_STATIC, 7, 53, 238, 8
+    CONTROL          "Ρυθμίσεις μενού Έναρξη", IDC_ITEMS, "SysTreeView32", WS_BORDER | 0x00000001, 7, 63, 238, 67, WS_EX_CLIENTEDGE
+    GROUPBOX         "Πρόσφατα έγγραφα", IDC_STATIC, 7, 133, 238, 56
+    LTEXT            "Επιλέξτε αυτήν τη ρύθμιση για γρήγορη πρόσβαση στα έγγραφα που ανοίξατε πιο πρόσφατα. Η εκκαθάριση της λίστας δεν διαγράφει τα έγγραφα.", IDC_STATIC, 14, 144, 224, 21
+    AUTOCHECKBOX     "Εμφάνιση των &πιο πρόσφατων εγγράφων", IDC_RECENTLY, 14, 168, 147, 10
+    PUSHBUTTON       "&Εκκαθάριση", IDC_CLEAR, 182, 168, 55, 14
+END
+
+IDD_MODERNSTART_GENERAL DIALOGEX 0, 0, 251, 198
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUPWINDOW | WS_DLGFRAME
+CAPTION "Γενικά"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX         "Επιλογή μεγέθους εικονιδίων προγραμμάτων", IDC_STATIC, 7, 7, 238, 37
+    ICON             IDC_LARGEICON, 17, 18, 20, 20, SS_CENTERIMAGE
+    ICON             IDC_SMALLICON, 151, 18, 20, 20, SS_CENTERIMAGE
+    AUTORADIOBUTTON  "&Μεγάλα", IDC_CHOOSELARGE, 43, 25, 53, 10
+    AUTORADIOBUTTON  "&Μικρά", IDC_CHOOSESMALL, 177, 25, 51, 10, NOT WS_TABSTOP
+    GROUPBOX         "Προγράμματα", IDC_STATIC, 7, 49, 238, 70
+    LTEXT            "Το μενού Έναρξη περιέχει συντομεύσεις προς τα προγράμματα που χρησιμοποιείτε συχνότερα. Η εκκαθάριση της λίστας δεν διαγράφει τα προγράμματα.", IDC_STATIC, 14, 63, 224, 20
+    LTEXT            "&Αριθμός προγραμμάτων στο μενού Έναρξη:", IDC_STATIC, 14, 81, 112, 17
+    EDITTEXT         IDC_NUMBEROFPROGRAMS, 133, 84, 27, 12, ES_LEFT | ES_RIGHT | ES_NUMBER
+    CONTROL          "", IDC_NUMBERUPDOWN, "msctls_updown32", WS_BORDER | 0x000000B6, 160, 84, 11, 12
+    PUSHBUTTON       "&Εκκαθάριση", IDC_CLEARLIST, 182, 98, 57, 14
+    GROUPBOX         "Εμφάνιση στο μενού Έναρξη", IDC_STATIC, 7, 126, 238, 63
+    AUTOCHECKBOX     "&Internet:", IDC_SHOWINTERNET, 14, 140, 42, 10
+    COMBOBOX         IDC_INTERNETDEFAULTAPP, 98, 138, 140, 200, CBS_DROPDOWNLIST | WS_VSCROLL
+    AUTOCHECKBOX     "&Email:", IDC_SHOWEMAIL, 14, 157, 37, 10
+    COMBOBOX         IDC_EMAILDEFAULTAPP, 98, 155, 140, 200, CBS_DROPDOWNLIST | WS_VSCROLL
+END
+
+STRINGTABLE
+BEGIN
+    IDS_START "Έναρξη"
+    IDS_PROPERTIES "&Ιδιότητες"
+    IDS_OPEN_ALL_USERS "Ά&νοιγμα όλων των χρηστών"
+    IDS_EXPLORE_ALL_USERS "Ε&ξερεύνηση όλων των χρηστών"
+    IDS_STARTUP_ERROR "Το σύστημα δεν μπορεί να εκκινήσει την Εξερεύνηση επειδή το μητρώο είναι κατεστραμμένο ή μη διαθέσιμο."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_TASKBAR_STARTMENU_PROP_CAPTION "Γραμμή εργασιών και μενού Έναρξη"
+    IDS_RESTORE_ALL "&Εμφάνιση ανοιχτών παραθύρων"
+    IDS_TRAYWND_UNDO_CASCADE "&Αναίρεση επικάλυψης"
+    IDS_TRAYWND_UNDO_TILE "&Αναίρεση παράθεσης"
+    IDS_TRAYDESKBTN_TOOLTIP "Εμφάνιση επιφάνειας εργασίας/παραθύρων"
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Αλλαγή ρυθμίσεων ημερομηνίας και ώρας..."
+END

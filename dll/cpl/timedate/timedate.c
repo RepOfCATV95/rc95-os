@@ -1,193 +1,161 @@
 /*
- * PROJECT:     ReactOS Timedate Control Panel
- * LICENSE:     GPL - See COPYING in the top level directory
- * FILE:        dll/cpl/timedate/timedate.c
- * PURPOSE:     ReactOS Timedate Control Panel
- * COPYRIGHT:   Copyright 2004-2005 Eric Kohl
- *              Copyright 2006 Ged Murphy <gedmurphy@gmail.com>
- *
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    CPL entry point and property sheet
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
-
 #include "timedate.h"
-
-#define NUM_APPLETS 1
-
-static LONG APIENTRY Applet(HWND hwnd, UINT uMsg, LPARAM wParam, LPARAM lParam);
 
 HINSTANCE hApplet;
 
-/* Applets */
-APPLET Applets[NUM_APPLETS] =
+VOID TdSetString(HWND hwnd, INT control, UINT id)
 {
-    {IDC_CPLICON, IDS_CPLNAME, IDS_CPLDESCRIPTION, Applet}
-};
+    WCHAR text[512] = L"";
+    LoadStringW(hApplet, id, text, ARRAYSIZE(text));
+    SetDlgItemTextW(hwnd, control, text);
+}
 
-#if DBG
-VOID DisplayWin32ErrorDbg(DWORD dwErrorCode, const char *file, int line)
-#else
-VOID DisplayWin32Error(DWORD dwErrorCode)
-#endif
+VOID TdMessage(HWND hwnd, UINT id, UINT flags)
 {
-    PWSTR lpMsgBuf;
-#if DBG
-    WCHAR szMsg[255];
-#endif
+    WCHAR text[512] = L"", title[80] = L"";
+    LoadStringW(hApplet, id, text, ARRAYSIZE(text));
+    LoadStringW(hApplet, IDS_CPLNAME, title, ARRAYSIZE(title));
+    MessageBoxW(hwnd, text, title, flags);
+}
 
-    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                   FORMAT_MESSAGE_FROM_SYSTEM |
-                   FORMAT_MESSAGE_IGNORE_INSERTS,
-                   NULL,
-                   dwErrorCode,
-                   MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                   (LPWSTR) &lpMsgBuf,
-                   0,
-                   NULL );
-
-#if DBG
-    if (_swprintf(szMsg, L"%hs:%d: %s", file, line, (PWSTR)lpMsgBuf))
+VOID TdError(HWND hwnd, DWORD error)
+{
+    WCHAR text[512] = L"", title[80] = L"";
+    LoadStringW(hApplet, IDS_CPLNAME, title, ARRAYSIZE(title));
+    if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                        NULL, error, 0, text, ARRAYSIZE(text), NULL))
     {
-        MessageBoxW(NULL, szMsg, NULL, MB_OK | MB_ICONERROR);
+        WCHAR format[128] = L"";
+        LoadStringW(hApplet, IDS_ERROR, format, ARRAYSIZE(format));
+        StringCchPrintfW(text, ARRAYSIZE(text), format, error);
     }
-#else
-    MessageBox(NULL, lpMsgBuf, NULL, MB_OK | MB_ICONERROR);
-#endif
-
-    LocalFree(lpMsgBuf);
+    MessageBoxW(hwnd, text, title, MB_OK | MB_ICONERROR);
 }
 
-
-static VOID
-InitPropSheetPage(PROPSHEETPAGEW *psp, WORD idDlg, DLGPROC DlgProc)
+BOOL TdReadString(HKEY key, LPCWSTR name, LPWSTR buffer, DWORD chars)
 {
-    ZeroMemory(psp, sizeof(PROPSHEETPAGEW));
-    psp->dwSize = sizeof(PROPSHEETPAGEW);
-    psp->dwFlags = PSP_DEFAULT;
-    psp->hInstance = hApplet;
-    psp->pszTemplate = MAKEINTRESOURCEW(idDlg);
-    psp->pfnDlgProc = DlgProc;
-}
-
-static int CALLBACK
-PropSheetProc(HWND hwndDlg, UINT uMsg, LPARAM lParam)
-{
-    // NOTE: This callback is needed to set large icon correctly.
-    HICON hIcon;
-    switch (uMsg)
+    DWORD type = 0, size;
+    LONG rc;
+    if (!chars) return FALSE;
+    buffer[0] = 0;
+    size = chars * sizeof(WCHAR);
+    rc = RegQueryValueExW(key, name, NULL, &type, (BYTE *)buffer, &size);
+    if (rc != ERROR_SUCCESS || type != REG_SZ || size < sizeof(WCHAR) ||
+        size % sizeof(WCHAR) || size > chars * sizeof(WCHAR) ||
+        buffer[size / sizeof(WCHAR) - 1] != 0)
     {
-        case PSCB_INITIALIZED:
-        {
-            hIcon = LoadIconW(hApplet, MAKEINTRESOURCEW(IDC_CPLICON));
-            SendMessageW(hwndDlg, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
-            break;
-        }
+        buffer[0] = 0;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL TdEnablePrivilege(LPCWSTR name, PHANDLE token, PTOKEN_PRIVILEGES previous)
+{
+    TOKEN_PRIVILEGES request;
+    DWORD size, error;
+    *token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, token))
+        return FALSE;
+    request.PrivilegeCount = 1;
+    request.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (LookupPrivilegeValueW(NULL, name, &request.Privileges[0].Luid))
+    {
+        SetLastError(ERROR_SUCCESS);
+        if (AdjustTokenPrivileges(*token, FALSE, &request, sizeof(*previous), previous, &size) &&
+            GetLastError() == ERROR_SUCCESS)
+            return TRUE;
+    }
+    error = GetLastError();
+    CloseHandle(*token);
+    *token = NULL;
+    SetLastError(error);
+    return FALSE;
+}
+
+VOID TdRestorePrivilege(HANDLE token, PTOKEN_PRIVILEGES previous)
+{
+    DWORD error = GetLastError();
+    AdjustTokenPrivileges(token, FALSE, previous, 0, NULL, NULL);
+    CloseHandle(token);
+    SetLastError(error);
+}
+
+static VOID OpenApplet(HWND owner, UINT start)
+{
+    static const UINT templates[] = {IDD_DATE_PAGE, IDD_CLOCKS_PAGE, IDD_INET_PAGE};
+    static const DLGPROC procedures[] = {DateTimePageProc, MultiClocksPageProc, InternetTimePageProc};
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_DATE_CLASSES | ICC_WIN95_CLASSES};
+    PROPSHEETPAGEW pages[ARRAYSIZE(templates)];
+    PROPSHEETHEADERW sheet;
+    UINT i;
+    InitCommonControlsEx(&icc);
+    ZeroMemory(pages, sizeof(pages));
+    for (i = 0; i < ARRAYSIZE(pages); ++i)
+    {
+        pages[i].dwSize = sizeof(pages[i]);
+        pages[i].hInstance = hApplet;
+        pages[i].pszTemplate = MAKEINTRESOURCEW(templates[i]);
+        pages[i].pfnDlgProc = procedures[i];
+    }
+    ZeroMemory(&sheet, sizeof(sheet));
+    sheet.dwSize = sizeof(sheet);
+    sheet.dwFlags = PSH_PROPSHEETPAGE | PSH_USEICONID;
+    sheet.hwndParent = owner;
+    sheet.hInstance = hApplet;
+    sheet.pszIcon = MAKEINTRESOURCEW(IDC_CPLICON);
+    sheet.pszCaption = MAKEINTRESOURCEW(IDS_CPLNAME);
+    sheet.nPages = ARRAYSIZE(pages);
+    sheet.nStartPage = start < sheet.nPages ? start : 0;
+    sheet.ppsp = pages;
+    if (PropertySheetW(&sheet) == -1)
+        TdError(owner, GetLastError());
+}
+
+LONG CALLBACK CPlApplet(HWND hwnd, UINT message, LPARAM first, LPARAM second)
+{
+    switch (message)
+    {
+        case CPL_INIT: return TRUE;
+        case CPL_GETCOUNT: return 1;
+        case CPL_INQUIRE:
+            if (first == 0 && second)
+            {
+                LPCPLINFO info = (LPCPLINFO)second;
+                info->idIcon = IDC_CPLICON;
+                info->idName = IDS_CPLNAME;
+                info->idInfo = IDS_CPLDESCRIPTION;
+                info->lData = 0;
+            }
+            return 0;
+        case CPL_DBLCLK:
+            if (first == 0) OpenApplet(hwnd, 0);
+            return 0;
+        case CPL_STARTWPARMSA:
+            if (first != 0) return FALSE;
+            OpenApplet(hwnd, second && lstrcmpA((LPCSTR)second, "2") == 0 ? 2 : 0);
+            return TRUE;
+        case CPL_STARTWPARMSW:
+            if (first != 0) return FALSE;
+            /* The original page indices were Date/Time, Time Zone, Internet Time. */
+            OpenApplet(hwnd, second && wcscmp((LPCWSTR)second, L"2") == 0 ? 2 : 0);
+            return TRUE;
     }
     return 0;
 }
 
-static LONG APIENTRY
-Applet(HWND hwnd, UINT uMsg, LPARAM wParam, LPARAM lParam)
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
-    PROPSHEETHEADER psh;
-    PROPSHEETPAGEW psp[3];
-    LONG Ret = 0;
-
-    UNREFERENCED_PARAMETER(uMsg);
-    UNREFERENCED_PARAMETER(wParam);
-    UNREFERENCED_PARAMETER(lParam);
-
-    if (RegisterMonthCalControl(hApplet) &&
-        RegisterClockControl())
+    UNREFERENCED_PARAMETER(reserved);
+    if (reason == DLL_PROCESS_ATTACH)
     {
-        ZeroMemory(&psh, sizeof(PROPSHEETHEADERW));
-        psh.dwSize = sizeof(PROPSHEETHEADERW);
-        psh.dwFlags =  PSH_PROPSHEETPAGE | PSH_PROPTITLE | PSH_USEICONID | PSH_USECALLBACK;
-        psh.hwndParent = hwnd;
-        psh.hInstance = hApplet;
-        psh.pszIcon = MAKEINTRESOURCEW(IDC_CPLICON);
-        psh.pszCaption = MAKEINTRESOURCEW(IDS_CPLNAME);
-        psh.nPages = sizeof(psp) / sizeof(PROPSHEETPAGEW);
-        psh.nStartPage = 0;
-        psh.ppsp = psp;
-        psh.pfnCallback = PropSheetProc;
-
-        InitPropSheetPage(&psp[0], IDD_DATETIMEPAGE, DateTimePageProc);
-        InitPropSheetPage(&psp[1], IDD_TIMEZONEPAGE, TimeZonePageProc);
-        InitPropSheetPage(&psp[2], IDD_INETTIMEPAGE, InetTimePageProc);
-
-        Ret = (LONG)(PropertySheetW(&psh) != -1);
-
-        UnregisterMonthCalControl(hApplet);
-        UnregisterClockControl();
+        hApplet = instance;
+        DisableThreadLibraryCalls(instance);
     }
-
-    return Ret;
-}
-
-
-/* Control Panel Callback */
-LONG CALLBACK
-CPlApplet(HWND hwndCpl,
-          UINT uMsg,
-          LPARAM lParam1,
-          LPARAM lParam2)
-{
-    UINT i = (UINT)lParam1;
-
-    switch (uMsg)
-    {
-        case CPL_INIT:
-            return TRUE;
-
-        case CPL_GETCOUNT:
-            return NUM_APPLETS;
-
-        case CPL_INQUIRE:
-            if (i < NUM_APPLETS)
-            {
-                CPLINFO *CPlInfo = (CPLINFO*)lParam2;
-                CPlInfo->lData = 0;
-                CPlInfo->idIcon = Applets[i].idIcon;
-                CPlInfo->idName = Applets[i].idName;
-                CPlInfo->idInfo = Applets[i].idDescription;
-            }
-            else
-            {
-                return TRUE;
-            }
-            break;
-
-        case CPL_DBLCLK:
-            if (i < NUM_APPLETS)
-                Applets[i].AppletProc(hwndCpl, uMsg, lParam1, lParam2);
-            else
-                return TRUE;
-            break;
-    }
-    return FALSE;
-}
-
-
-BOOL WINAPI
-DllMain(HINSTANCE hinstDLL,
-        DWORD dwReason,
-        LPVOID lpReserved)
-{
-    UNREFERENCED_PARAMETER(lpReserved);
-
-    switch (dwReason)
-    {
-        case DLL_PROCESS_ATTACH:
-        {
-            INITCOMMONCONTROLSEX InitControls;
-
-            InitControls.dwSize = sizeof(INITCOMMONCONTROLSEX);
-            InitControls.dwICC = ICC_DATE_CLASSES | ICC_PROGRESS_CLASS | ICC_UPDOWN_CLASS;
-            InitCommonControlsEx(&InitControls);
-
-            hApplet = hinstDLL;
-        }
-        break;
-    }
-
     return TRUE;
 }

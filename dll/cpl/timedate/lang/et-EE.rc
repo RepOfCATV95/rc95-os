@@ -1,66 +1,117 @@
 /*
- * PROJECT:     ReactOS Timedate Control Panel
- * LICENSE:     GPL-2.0+ (https://spdx.org/licenses/GPL-2.0+)
- * PURPOSE:     Estonian Language resource file
- * TRANSLATOR:  Joann Mõndresku (joannmondresku at gmail dot com)
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    et-EE dialogs and strings
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
-
 LANGUAGE LANG_ESTONIAN, SUBLANG_DEFAULT
 
-IDD_DATETIMEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+IDD_DATE_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
 CAPTION "Kuupäev ja kellaaeg"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+FONT 8, "MS Shell Dlg"
 BEGIN
-    GROUPBOX "&Kuupäev", -1, 4, 2, 122, 125
-    COMBOBOX IDC_MONTHCB, 11, 17, 50, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    EDITTEXT IDC_YEARTEXT, 65, 17, 55, 12, ES_LEFT | WS_GROUP | ES_READONLY
-    CONTROL "", IDC_YEAR, UPDOWN_CLASS, UDS_SETBUDDYINT | UDS_NOTHOUSANDS |
-            UDS_ALIGNRIGHT | UDS_AUTOBUDDY | UDS_ARROWKEYS | WS_BORDER | WS_GROUP, 120, 17, 50, 12
-    CONTROL "", IDC_MONTHCALENDAR, "MonthCalWnd", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 11, 37, 108, 80, WS_EX_CLIENTEDGE
-    GROUPBOX "&Kellaaeg", -1, 132, 2, 113, 125
-    CONTROL "", IDC_TIMEPICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_CHILD | WS_VISIBLE | WS_TABSTOP, 144, 105, 90, 12
-    LTEXT "", IDC_TIMEZONE, 6, 132, 242, 11
-    CONTROL "", IDC_CLOCKWND, "ClockWndClass", WS_CHILD | WS_VISIBLE, 138, 12, 102, 89
+    CONTROL "", IDC_CLOCK, "Static", SS_OWNERDRAW | WS_VISIBLE, 12, 10, 96, 96
+    LTEXT "Kuupäev:", IDC_STATIC, 120, 13, 150, 10
+    LTEXT "", IDC_DATE_TEXT, 120, 26, 150, 24
+    LTEXT "Kellaaeg:", IDC_STATIC, 120, 53, 150, 10
+    LTEXT "", IDC_TIME_TEXT, 120, 66, 150, 14
+    PUSHBUTTON "Muuda kuupäeva ja kellaaega...", IDC_CHANGE_DATE, 132, 89, 140, 15
+    GROUPBOX "Ajavöönd", IDC_STATIC, 8, 112, 268, 83
+    LTEXT "", IDC_ZONE_TEXT, 16, 126, 250, 24
+    PUSHBUTTON "Muuda ajavööndit...", IDC_CHANGE_ZONE, 132, 151, 140, 15
+    LTEXT "", IDC_DST_TEXT, 16, 174, 250, 19
 END
 
-IDD_TIMEZONEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
-CAPTION "Ajavöönd"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+IDD_DATE_EDIT DIALOGEX 0, 0, 282, 155
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Muuda kuupäeva ja kellaaega"
+FONT 8, "MS Shell Dlg"
 BEGIN
-    COMBOBOX IDC_TIMEZONELIST, 5, 4, 241, 136, CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_VISIBLE | WS_TABSTOP
-    CONTROL "", IDC_WORLD_BACKGROUND, "Static", SS_OWNERDRAW, 5, 20, 240, 110, WS_EX_STATICEDGE
-    AUTOCHECKBOX "&Reguleeri suveajale üleminekul automatselt kella",
-                 IDC_AUTODAYLIGHT, 6, 132, 242, 11, WS_VISIBLE | WS_GROUP | WS_TABSTOP
+    LTEXT "Kuupäev:", IDC_STATIC, 8, 8, 132, 10
+    CONTROL "", IDC_CALENDAR, "SysMonthCal32", WS_TABSTOP | WS_BORDER, 8, 22, 146, 105
+    LTEXT "Kellaaeg:", IDC_STATIC, 166, 8, 100, 10
+    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 22, 106, 14
+    DEFPUSHBUTTON "OK", IDOK, 164, 134, 50, 14
+    PUSHBUTTON "Loobu", IDCANCEL, 222, 134, 50, 14
 END
 
-IDD_INETTIMEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+IDD_ZONE_EDIT DIALOGEX 0, 0, 284, 94
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Muuda ajavööndit"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Valige ajavöönd:", IDC_STATIC, 8, 8, 268, 10
+    COMBOBOX IDC_ZONE_LIST, 8, 22, 268, 120, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX "Kohanda automaatselt suveajale", IDC_AUTO_DST, 8, 45, 268, 12
+    DEFPUSHBUTTON "OK", IDOK, 168, 72, 50, 14
+    PUSHBUTTON "Loobu", IDCANCEL, 226, 72, 50, 14
+END
+
+IDD_INET_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
 CAPTION "Interneti-aeg"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+FONT 8, "MS Shell Dlg"
 BEGIN
-    COMBOBOX IDC_SERVERLIST, 65, 22, 117, 136, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
-    AUTOCHECKBOX "&Sünkrooni automaatselt mõne Interneti-ajaserveriga",
-                 IDC_AUTOSYNC, 11, 7, 241, 10, BS_AUTOCHECKBOX | WS_GROUP | WS_TABSTOP
-    LTEXT "Server:", IDC_SERVERTEXT, 34, 22, 28, 13
-    PUSHBUTTON "&Värskenda kohe", IDC_UPDATEBUTTON, 187, 22, 49, 14
-    LTEXT "", IDC_SUCSYNC, 12, 54, 214, 23
-    LTEXT "", IDC_NEXTSYNC, 12, 96, 137, 12
-    LTEXT "Sünkroonimine saab ainult toimiuda siis, kui teie arvuti on ühendatud Internetti.", -1, 12, 114, 225, 25
+    LTEXT "", IDC_INET_SUMMARY, 12, 16, 260, 55
+    LTEXT "", IDC_INET_SCHEDULE, 12, 82, 260, 40
+    PUSHBUTTON "Muuda sätteid...", IDC_CHANGE_INET, 132, 125, 140, 16
+END
+
+IDD_INET_EDIT DIALOGEX 0, 0, 306, 151
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Interneti-aja sätted"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    AUTOCHECKBOX "Sünkrooni Interneti ajaserveriga", IDC_AUTO_SYNC, 10, 12, 286, 13
+    LTEXT "Server:", IDC_STATIC, 10, 38, 56, 12
+    COMBOBOX IDC_SERVER, 68, 35, 144, 100, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Uuenda kohe", IDC_UPDATE_NOW, 216, 35, 80, 15
+    LTEXT "", IDC_SYNC_STATUS, 10, 63, 286, 49
+    DEFPUSHBUTTON "OK", IDOK, 188, 128, 50, 14
+    PUSHBUTTON "Loobu", IDCANCEL, 246, 128, 50, 14
+END
+
+IDD_CLOCKS_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Lisakellad"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Kell 1", IDC_STATIC, 8, 6, 268, 91
+    AUTOCHECKBOX "Kuva see kell", IDC_CLOCK1_ENABLE, 16, 20, 250, 12
+    LTEXT "Ajavöönd:", IDC_STATIC, 16, 37, 74, 10
+    COMBOBOX IDC_CLOCK1_ZONE, 93, 34, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Nimi:", IDC_STATIC, 16, 59, 74, 10
+    EDITTEXT IDC_CLOCK1_NAME, 93, 56, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK1_TIME, 93, 77, 175, 12
+    GROUPBOX "Kell 2", IDC_STATIC, 8, 105, 268, 91
+    AUTOCHECKBOX "Kuva see kell", IDC_CLOCK2_ENABLE, 16, 119, 250, 12
+    LTEXT "Ajavöönd:", IDC_STATIC, 16, 136, 74, 10
+    COMBOBOX IDC_CLOCK2_ZONE, 93, 133, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Nimi:", IDC_STATIC, 16, 158, 74, 10
+    EDITTEXT IDC_CLOCK2_NAME, 93, 155, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK2_TIME, 93, 176, 175, 12
 END
 
 STRINGTABLE
 BEGIN
     IDS_CPLNAME "Kuupäev ja kellaaeg"
-    IDS_CPLDESCRIPTION "Muudab kuupäeva, aja ja ajavööndi informatsiooni."
-    IDS_TIMEZONETEXT "Praegune ajavöönd: %s"
-    IDS_TIMEZONEINVALID "Ei ole õige"
-    IDS_TIMEZONEUNKNOWN "Tundmatu"
-    IDS_INETTIMESUCSYNC "Kellaaeg on edukalt sünkroonitud serveriga %s kuupäeval %s kell %s"
-    IDS_INETTIMENEXTSYNC "Next synchronization: %s at %s"
-    IDS_INETTIMESYNCING "Palun oodake, kuni ReactOS sünkroonib serveriga %s"
-    IDS_INETTIMEERROR "ReactOSi sünkroonimisel serveriga %s ilmnes tõrge."
-    IDS_INETTIMESUCFILL "Please type an NTP server name in order to synchronize the time"
-    IDS_INETTIMEWELCOME "Select an NTP server from the list or type an NTP server name to synchronize the computer's time"
+    IDS_CPLDESCRIPTION "Muuda kuupäeva, kellaaega, ajavööndit ja Interneti-aega."
+    IDS_DST_NONE "Selles ajavööndis suveaega ei kasutata."
+    IDS_DST_AUTO "Kell kohandub automaatselt suveajale."
+    IDS_DST_OFF "Automaatne suveaja kohandamine on keelatud."
+    IDS_ZONE_UNKNOWN "Praegust ajavööndit ei saanud lugeda."
+    IDS_INET_ENABLED "Arvuti on seadistatud automaatselt sünkroonima serveriga %s."
+    IDS_INET_DISABLED "Arvuti ei ole seadistatud Interneti ajaserveriga sünkroonima."
+    IDS_INET_SCHEDULED "Windowsi ajateenus kasutab neid sätteid ajastatud sünkroonimiseks."
+    IDS_INET_NOT_SCHEDULED "Ajastatud sünkroonimine on keelatud."
+    IDS_SYNC_READY "Valige või sisestage ajaserver."
+    IDS_SYNC_BUSY "Kella sünkroonimine. Palun oodake..."
+    IDS_SYNC_SUCCESS "Kell sünkrooniti edukalt."
+    IDS_SYNC_FAILED "Kella ei saanud sünkroonida."
+    IDS_INVALID_SERVER "Sisestage kehtiv serveri nimi või IPv4-aadress."
+    IDS_SYNC_CONFIRM "Uuendamine salvestab sätted ja proovib kohe süsteemiaega muuta. Kas jätkata?"
+    IDS_INVALID_DATE "Kuupäev või kellaaeg on vigane või valitud ajavööndis puudub."
+    IDS_ERROR "Toiming nurjus (tõrge %lu)."
+    IDS_CLOCK_NAME "Kell"
 END

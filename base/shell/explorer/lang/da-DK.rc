@@ -1,0 +1,220 @@
+/*
+ * PROJECT:    RC95-OS Explorer
+ * LICENSE:    LGPL-2.1-or-later (https://spdx.org/licenses/LGPL-2.1-or-later)
+ * PURPOSE:    Danish (Denmark) resource file
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+
+LANGUAGE LANG_DANISH, SUBLANG_DEFAULT
+
+IDM_TRAYWND MENU
+BEGIN
+    POPUP ""
+    BEGIN
+        MENUITEM SEPARATOR
+        MENUITEM "&Juster dato/klokkeslæt", ID_SHELL_CMD_ADJUST_DAT
+        MENUITEM "&Tilpas meddelelser...", ID_SHELL_CMD_CUST_NOTIF
+        MENUITEM SEPARATOR
+        MENUITEM "Vis vinduer forsk&udt", ID_SHELL_CMD_CASCADE_WND
+        MENUITEM "Vis vinduer &vandret", ID_SHELL_CMD_TILE_WND_H
+        MENUITEM "Vis vinduer &lodret", ID_SHELL_CMD_TILE_WND_V
+        MENUITEM "&Vis skrivebordet", ID_SHELL_CMD_SHOW_DESKTOP
+        MENUITEM "&Fortryd", ID_SHELL_CMD_UNDO_ACTION
+        MENUITEM SEPARATOR
+        MENUITEM "Job&liste", ID_SHELL_CMD_OPEN_TASKMGR
+        MENUITEM SEPARATOR
+        MENUITEM "&Lås proceslinjen", ID_LOCKTASKBAR
+        MENUITEM "E&genskaber", ID_SHELL_CMD_PROPERTIES
+    END
+END
+
+IDM_STARTMENU MENUEX
+BEGIN
+    POPUP ""
+    BEGIN
+        MENUITEM "", -1, MFT_SEPARATOR
+        POPUP "&Programmer", IDM_PROGRAMS
+        BEGIN
+            MENUITEM "(Tom)", -1, MFT_STRING, MFS_GRAYED
+        END
+        POPUP "F&avoritter", IDM_FAVORITES
+        BEGIN
+            MENUITEM "(Tom)", -1, MFT_STRING, MFS_GRAYED
+        END
+        POPUP "&Dokumenter", IDM_DOCUMENTS
+        BEGIN
+            MENUITEM "(Tom)", -1, MFT_STRING, MFS_GRAYED
+        END
+        POPUP "&Indstillinger", IDM_SETTINGS
+        BEGIN
+            MENUITEM "&Kontrolpanel", IDM_CONTROLPANEL, MFT_STRING, MFS_GRAYED
+            MENUITEM "", -1, MFT_SEPARATOR
+            MENUITEM "&Sikkerhed...", IDM_SECURITY, MFT_STRING, MFS_ENABLED
+            MENUITEM "&Netværksforbindelser", IDM_NETWORKCONNECTIONS, MFT_STRING, MFS_ENABLED
+            MENUITEM "&Printere og faxenheder", IDM_PRINTERSANDFAXES, MFT_STRING, MFS_ENABLED
+            MENUITEM "&Proceslinje og menuen Start", IDM_TASKBARANDSTARTMENU, MFT_STRING, MFS_ENABLED
+        END
+        MENUITEM "Sø&g", IDM_SEARCH, MFT_STRING, MFS_ENABLED
+        MENUITEM "&Hjælp og support", IDM_HELPANDSUPPORT, MFT_STRING, MFS_ENABLED
+        MENUITEM "&Kør...", IDM_RUN, MFT_STRING, MFS_ENABLED
+        MENUITEM "", 450, MFT_SEPARATOR, MFS_ENABLED
+        MENUITEM "S&ynkroniser", IDM_SYNCHRONIZE, MFT_STRING, MFS_ENABLED
+        MENUITEM "&Log af %s...", IDM_LOGOFF, MFT_STRING, MFS_ENABLED
+        MENUITEM "A&fbryd forbindelsen...", IDM_DISCONNECT, MFT_STRING, MFS_ENABLED
+        MENUITEM "Frakobl fra dockingstation", IDM_UNDOCKCOMPUTER, MFT_STRING, MFS_ENABLED
+        MENUITEM "L&uk computeren...", IDM_SHUTDOWN, MFT_STRING, MFS_ENABLED
+    END
+END
+
+IDD_TASKBARPROP_TASKBAR DIALOGEX 0, 0, 252, 218
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+CAPTION "Proceslinje"
+FONT 8, "MS Shell Dlg", 0, 0, 0x1
+BEGIN
+    GROUPBOX "Proceslinjens udseende", IDC_STATIC, 6, 6, 240, 120
+    CONTROL "", IDC_TASKBARPROP_TASKBARBITMAP, "Static", SS_BITMAP | SS_SUNKEN | SS_CENTERIMAGE, 12, 18, 229, 24
+    AUTOCHECKBOX "&Lås proceslinjen", IDC_TASKBARPROP_LOCK, 13, 45, 200, 10
+    AUTOCHECKBOX "Skjul proceslinjen &automatisk", IDC_TASKBARPROP_HIDE, 13, 58, 200, 10
+    AUTOCHECKBOX "Hold &proceslinjen foran andre vinduer", IDC_TASKBARPROP_ONTOP, 13, 71, 200, 10
+    AUTOCHECKBOX "&Gruppér lignende knapper på proceslinjen", IDC_TASKBARPROP_GROUP, 13, 84, 200, 10
+    AUTOCHECKBOX "Vis &Hurtig start", IDC_TASKBARPROP_SHOWQL, 13, 97, 200, 10
+    AUTOCHECKBOX "&Brug små ikoner", IDC_TASKBARPROP_SMALLICONS, 13, 110, 200, 10
+END
+
+IDD_TASKBARPROP_STARTMENU DIALOGEX 0, 0, 252, 218
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+CAPTION "Menuen Start"
+FONT 8, "MS Shell Dlg", 0, 0, 0x1
+BEGIN
+    CONTROL "", IDC_TASKBARPROP_STARTMENU_BITMAP, "Static", SS_BITMAP | SS_SUNKEN,7, 7, 183, 108
+    AUTORADIOBUTTON "Menuen &Start", IDC_TASKBARPROP_STARTMENU, 7, 135, 105, 10
+    LTEXT "Denne menutype giver nem adgang til dine mapper, foretrukne programmer og søgning.", IDC_TASKBARPROP_STARTMENUMODERNTEXT, 20, 145, 150, 24
+    PUSHBUTTON "&Tilpas...", IDC_TASKBARPROP_STARTMENUCUST, 192, 132, 53, 14
+    AUTORADIOBUTTON "Klassisk menu &Start", IDC_TASKBARPROP_STARTMENUCLASSIC, 7, 175, 105, 10
+    LTEXT "Denne menutype har det klassiske udseende og de klassiske funktioner.", IDC_TASKBARPROP_STARTMENUCLASSICTEXT, 20, 185, 150, 24
+    PUSHBUTTON "&Tilpas...", IDC_TASKBARPROP_STARTMENUCLASSICCUST, 192, 172, 53, 14
+END
+
+IDD_TASKBARPROP_NOTIFY DIALOGEX 0, 0, 252, 218
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+CAPTION "Meddelelsesområde"
+FONT 8, "MS Shell Dlg", 0, 0, 0x1
+BEGIN
+    CONTROL "", IDC_TASKBARPROP_NOTIFICATIONBITMAP, "Static", SS_BITMAP | SS_SUNKEN | SS_CENTERIMAGE, 12, 6, 229, 24
+    GROUPBOX "Ikoner", IDC_STATIC, 6, 36, 240, 56
+    LTEXT "Du kan holde meddelelsesområdet ryddeligt ved at skjule ikoner, du ikke har klikket på for nylig.", IDC_STATIC, 13, 48, 223, 16
+    AUTOCHECKBOX "&Skjul inaktive ikoner", IDC_TASKBARPROP_HIDEICONS, 13, 70, 125, 10
+    PUSHBUTTON "&Tilpas...", IDC_TASKBARPROP_ICONCUST, 188, 70, 50, 14
+    GROUPBOX "Systemikoner", IDC_STATIC, 6, 99, 240, 56
+    LTEXT "Vælg, hvilke systemikoner der altid skal vises.", IDC_STATIC, 13, 113, 223, 8
+    AUTOCHECKBOX "&Ur", IDC_TASKBARPROP_CLOCK, 13, 127, 80, 10
+    AUTOCHECKBOX "Vis sekunder", IDC_TASKBARPROP_SECONDS, 120, 127, 80, 10, WS_DISABLED
+    AUTOCHECKBOX "&Skrivebord", IDC_TASKBARPROP_DESKTOP, 13, 140, 80, 10
+END
+
+IDD_NOTIFICATIONS_CUSTOMIZE DIALOGEX 0, 0, 232, 240
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CONTEXTHELP | WS_POPUPWINDOW | WS_VISIBLE | WS_DLGFRAME
+EXSTYLE WS_EX_CONTEXTHELP
+CAPTION "Tilpas meddelelser"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT            "Systemet viser ikoner for aktive og vigtige meddelelser og skjuler inaktive ikoner. Du kan ændre denne funktionsmåde for elementerne på listen nedenfor.", IDC_STATIC, 6, 6, 220, 30
+    LTEXT            "Vælg et element, og vælg derefter dets meddelelsesadfærd:", IDC_STATIC, 6, 40, 220, 10
+    CONTROL          "", IDC_NOTIFICATION_LIST, "SysListView32", WS_CLIPSIBLINGS | WS_BORDER | 0x00008005, 6, 50, 220, 128
+    COMBOBOX         IDC_NOTIFICATION_BEHAVIOUR, 103, 178, 78, 200, CBS_DROPDOWNLIST | NOT WS_VISIBLE | WS_CLIPSIBLINGS
+    PUSHBUTTON       "&Gendan standard", IDC_TASKBARPROP_NOTIREST, 164, 188, 62, 14
+    DEFPUSHBUTTON    "OK", IDOK, 122, 220, 50, 14
+    PUSHBUTTON       "Annuller", IDCANCEL, 176, 220, 50, 14
+END
+
+IDD_CLASSICSTART_CUSTOMIZE DIALOGEX 0, 0, 232, 240, 0
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CONTEXTHELP | WS_POPUPWINDOW | WS_VISIBLE | WS_DLGFRAME
+CAPTION "Tilpas klassisk menu Start"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX         "Menuen Start", IDC_STATIC, 8, 7, 218, 114
+    ICON             IDI_STARTMENU2, IDC_STATIC, 19, 17, 20, 20
+    LTEXT            "Du kan tilpasse menuen Start ved at tilføje eller fjerne elementer.", IDC_STATIC, 48, 17, 108, 39
+    PUSHBUTTON       "&Tilføj...", IDC_CLASSICSTART_ADD, 162, 18, 53, 14
+    PUSHBUTTON       "&Fjern...", IDC_CLASSICSTART_REMOVE, 162, 33, 53, 14
+    PUSHBUTTON       "&Avanceret", IDC_CLASSICSTART_ADVANCED, 162, 49, 53, 14
+    PUSHBUTTON       "&Sortér", IDC_CLASSICSTART_SORT, 162, 65, 53, 14
+    ICON             IDI_RECYCLEBIN, IDC_STATIC, 20, 85, 20, 20
+    LTEXT            "Klik på Ryd for at fjerne oplysninger om senest åbnede dokumenter, programmer og websteder.", IDC_STATIC, 49, 85, 108, 33
+    PUSHBUTTON       "&Ryd", IDC_CLASSICSTART_CLEAR, 162, 94, 53, 14
+    LTEXT            "Avancerede &indstillinger for menuen Start:", IDC_STATIC, 8, 129, 150, 8
+    CONTROL          "Indstillinger for menuen Start", IDC_CLASSICSTART_SETTINGS, "SysTreeView32", TVS_HASBUTTONS | WS_BORDER, 8, 139, 218, 72, WS_EX_CLIENTEDGE
+    DEFPUSHBUTTON    "OK", IDOK, 122, 220, 50, 14
+    PUSHBUTTON       "Annuller", IDCANCEL, 176, 220, 50, 14
+END
+
+IDD_FILENAME_WARNING DIALOGEX 0, 0, 272, 81, 0
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUPWINDOW | WS_DLGFRAME
+CAPTION "Advarsel om filnavn"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    DEFPUSHBUTTON    "&Ignorer", IDIGNORE, 215, 60, 50, 14
+    PUSHBUTTON       "&Omdøb", IDC_FILE_RENAME, 159, 60, 50, 14
+    LTEXT            "", IDC_STATIC, 7, 51, 258, 1, NOT WS_GROUP
+    AUTOCHECKBOX     "&Undlad denne kontrol ved start", IDC_NOTCHECK, 7, 62, 139, 10
+    ICON             32515, IDC_STATIC, 7, 7, 21, 20
+    LTEXT            "Der findes en fil eller mappe på computeren med navnet %s, som kan forhindre visse programmer i at fungere korrekt. Hvis den omdøbes til %s, løses problemet. Vil du omdøbe den nu?", IDC_STATIC, 34, 7, 224, 37
+END
+
+IDD_MODERNSTART_ADVANCED DIALOGEX 0, 0, 251, 198, 0
+STYLE DS_SETFONT | WS_CAPTION | WS_CHILD | WS_DISABLED
+CAPTION "Avanceret"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX         "Indstillinger for menuen Start", IDC_STATIC, 7, 7, 238, 42
+    AUTOCHECKBOX     "&Åbn undermenuer, når musemarkøren hviler på dem", IDC_AUTOOPEN, 14, 21, 224, 10
+    AUTOCHECKBOX     "Fremhæv &nyligt installerede programmer", IDC_HIGHLIGHT, 14, 35, 224, 10
+    LTEXT            "&Elementer i menuen Start:", IDC_STATIC, 7, 53, 238, 8
+    CONTROL          "Indstillinger for menuen Start", IDC_ITEMS, "SysTreeView32", WS_BORDER | 0x00000001, 7, 63, 238, 67, WS_EX_CLIENTEDGE
+    GROUPBOX         "Seneste dokumenter", IDC_STATIC, 7, 133, 238, 56
+    LTEXT            "Vælg denne indstilling for nem adgang til de senest åbnede dokumenter. Når listen ryddes, slettes dokumenterne ikke.", IDC_STATIC, 14, 144, 224, 21
+    AUTOCHECKBOX     "Vis mine &senest åbnede dokumenter", IDC_RECENTLY, 14, 168, 147, 10
+    PUSHBUTTON       "&Ryd liste", IDC_CLEAR, 182, 168, 55, 14
+END
+
+IDD_MODERNSTART_GENERAL DIALOGEX 0, 0, 251, 198
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUPWINDOW | WS_DLGFRAME
+CAPTION "Generelt"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX         "Vælg en ikonstørrelse for programmer", IDC_STATIC, 7, 7, 238, 37
+    ICON             IDC_LARGEICON, 17, 18, 20, 20, SS_CENTERIMAGE
+    ICON             IDC_SMALLICON, 151, 18, 20, 20, SS_CENTERIMAGE
+    AUTORADIOBUTTON  "&Store ikoner", IDC_CHOOSELARGE, 43, 25, 53, 10
+    AUTORADIOBUTTON  "&Små ikoner", IDC_CHOOSESMALL, 177, 25, 51, 10, NOT WS_TABSTOP
+    GROUPBOX         "Programmer", IDC_STATIC, 7, 49, 238, 70
+    LTEXT            "Menuen Start indeholder genveje til de programmer, du bruger mest. Når listen over genveje ryddes, slettes programmerne ikke.", IDC_STATIC, 14, 63, 224, 20
+    LTEXT            "&Antal programmer i menuen Start:", IDC_STATIC, 14, 81, 112, 17
+    EDITTEXT         IDC_NUMBEROFPROGRAMS, 133, 84, 27, 12, ES_LEFT | ES_RIGHT | ES_NUMBER
+    CONTROL          "", IDC_NUMBERUPDOWN, "msctls_updown32", WS_BORDER | 0x000000B6, 160, 84, 11, 12
+    PUSHBUTTON       "&Ryd liste", IDC_CLEARLIST, 182, 98, 57, 14
+    GROUPBOX         "Vis i menuen Start", IDC_STATIC, 7, 126, 238, 63
+    AUTOCHECKBOX     "&Internet:", IDC_SHOWINTERNET, 14, 140, 42, 10
+    COMBOBOX         IDC_INTERNETDEFAULTAPP, 98, 138, 140, 200, CBS_DROPDOWNLIST | WS_VSCROLL
+    AUTOCHECKBOX     "&E-mail:", IDC_SHOWEMAIL, 14, 157, 37, 10
+    COMBOBOX         IDC_EMAILDEFAULTAPP, 98, 155, 140, 200, CBS_DROPDOWNLIST | WS_VSCROLL
+END
+
+STRINGTABLE
+BEGIN
+    IDS_START "Start"
+    IDS_PROPERTIES "E&genskaber"
+    IDS_OPEN_ALL_USERS "Å&bn alle brugere"
+    IDS_EXPLORE_ALL_USERS "&Stifinder for alle brugere"
+    IDS_STARTUP_ERROR "Systemet kan ikke starte Stifinder, fordi registreringsdatabasen er beskadiget eller ikke tilgængelig."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_TASKBAR_STARTMENU_PROP_CAPTION "Proceslinje og menuen Start"
+    IDS_RESTORE_ALL "&Vis åbne vinduer"
+    IDS_TRAYWND_UNDO_CASCADE "&Fortryd forskudte vinduer"
+    IDS_TRAYWND_UNDO_TILE "&Fortryd side om side"
+    IDS_TRAYDESKBTN_TOOLTIP "Vis skrivebord/vinduer"
+    IDS_TRAYCLOCK_FLYOUT_SETTINGS "Skift indstillinger for dato og klokkeslæt..."
+END

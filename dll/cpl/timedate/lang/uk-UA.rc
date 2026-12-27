@@ -1,67 +1,117 @@
 /*
- * PROJECT:     Timedate Control Panel Applet
- * LICENSE:     GPL - See COPYING in the top level directory
- * FILE:        dll/cpl/timedate/lang/uk-UA.rc
- * PURPOSE:     Ukraianian Language File
- * PROGRAMMERS: Artem Reznikov
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    uk-UA dialogs and strings
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
-
 LANGUAGE LANG_UKRAINIAN, SUBLANG_DEFAULT
 
-IDD_DATETIMEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+IDD_DATE_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
 CAPTION "Дата й час"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+FONT 8, "MS Shell Dlg"
 BEGIN
-    GROUPBOX "&Дата", -1, 4, 2, 122, 125
-    COMBOBOX IDC_MONTHCB, 11, 17, 50, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    EDITTEXT IDC_YEARTEXT, 65, 17, 55, 12, ES_LEFT | WS_GROUP | ES_READONLY
-    CONTROL "", IDC_YEAR, UPDOWN_CLASS, UDS_SETBUDDYINT | UDS_NOTHOUSANDS |
-            UDS_ALIGNRIGHT | UDS_AUTOBUDDY | UDS_ARROWKEYS | WS_BORDER | WS_GROUP, 120, 17, 50, 12
-    CONTROL "", IDC_MONTHCALENDAR, "MonthCalWnd", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 11, 37, 108, 80, WS_EX_CLIENTEDGE
-    GROUPBOX "&Час", -1, 132, 2, 113, 125
-    CONTROL "", IDC_TIMEPICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_CHILD | WS_VISIBLE | WS_TABSTOP, 144, 105, 90, 12
-    LTEXT "", IDC_TIMEZONE, 6, 132, 242, 11
-    CONTROL "", IDC_CLOCKWND, "ClockWndClass", WS_CHILD | WS_VISIBLE, 138, 12, 102, 89
+    CONTROL "", IDC_CLOCK, "Static", SS_OWNERDRAW | WS_VISIBLE, 12, 10, 96, 96
+    LTEXT "Дата:", IDC_STATIC, 120, 13, 150, 10
+    LTEXT "", IDC_DATE_TEXT, 120, 26, 150, 24
+    LTEXT "Час:", IDC_STATIC, 120, 53, 150, 10
+    LTEXT "", IDC_TIME_TEXT, 120, 66, 150, 14
+    PUSHBUTTON "Змінити дату й час...", IDC_CHANGE_DATE, 132, 89, 140, 15
+    GROUPBOX "Часовий пояс", IDC_STATIC, 8, 112, 268, 83
+    LTEXT "", IDC_ZONE_TEXT, 16, 126, 250, 24
+    PUSHBUTTON "Змінити часовий пояс...", IDC_CHANGE_ZONE, 132, 151, 140, 15
+    LTEXT "", IDC_DST_TEXT, 16, 174, 250, 19
 END
 
-IDD_TIMEZONEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
-CAPTION "Часовий пояс"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+IDD_DATE_EDIT DIALOGEX 0, 0, 282, 155
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Змінити дату й час"
+FONT 8, "MS Shell Dlg"
 BEGIN
-    COMBOBOX IDC_TIMEZONELIST, 5, 4, 241, 136, CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_VISIBLE | WS_TABSTOP
-    CONTROL "", IDC_WORLD_BACKGROUND, "Static", SS_OWNERDRAW, 5, 20, 240, 110, WS_EX_STATICEDGE
-    AUTOCHECKBOX "Автомати&чне переведення годинника на літний/зимовий час",
-                 IDC_AUTODAYLIGHT, 6, 132, 242, 11, WS_VISIBLE | WS_GROUP | WS_TABSTOP
+    LTEXT "Дата:", IDC_STATIC, 8, 8, 132, 10
+    CONTROL "", IDC_CALENDAR, "SysMonthCal32", WS_TABSTOP | WS_BORDER, 8, 22, 146, 105
+    LTEXT "Час:", IDC_STATIC, 166, 8, 100, 10
+    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 22, 106, 14
+    DEFPUSHBUTTON "OK", IDOK, 164, 134, 50, 14
+    PUSHBUTTON "Скасувати", IDCANCEL, 222, 134, 50, 14
 END
 
-IDD_INETTIMEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+IDD_ZONE_EDIT DIALOGEX 0, 0, 284, 94
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Змінити часовий пояс"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Виберіть часовий пояс:", IDC_STATIC, 8, 8, 268, 10
+    COMBOBOX IDC_ZONE_LIST, 8, 22, 268, 120, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX "Автоматично переходити на літній час", IDC_AUTO_DST, 8, 45, 268, 12
+    DEFPUSHBUTTON "OK", IDOK, 168, 72, 50, 14
+    PUSHBUTTON "Скасувати", IDCANCEL, 226, 72, 50, 14
+END
+
+IDD_INET_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
 CAPTION "Час Інтернету"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+FONT 8, "MS Shell Dlg"
 BEGIN
-    COMBOBOX IDC_SERVERLIST, 65, 22, 117, 136, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
-    AUTOCHECKBOX "Автоматично синхронізувати з сервером часу в Інтернеті",
-                 IDC_AUTOSYNC, 11, 7, 241, 10, BS_AUTOCHECKBOX | WS_GROUP | WS_TABSTOP
-    LTEXT "Сервер:", IDC_SERVERTEXT, 34, 22, 28, 13
-    PUSHBUTTON "Оновити", IDC_UPDATEBUTTON, 187, 22, 49, 14
-    LTEXT "", IDC_SUCSYNC, 12, 54, 214, 23
-    LTEXT "", IDC_NEXTSYNC, 12, 96, 137, 12
-    LTEXT "Синхронізація можлива, лише коли комп'ютер підключений до Інтернету.", -1, 12, 114, 225, 25
+    LTEXT "", IDC_INET_SUMMARY, 12, 16, 260, 55
+    LTEXT "", IDC_INET_SCHEDULE, 12, 82, 260, 40
+    PUSHBUTTON "Змінити параметри...", IDC_CHANGE_INET, 132, 125, 140, 16
+END
+
+IDD_INET_EDIT DIALOGEX 0, 0, 306, 151
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Налаштування часу Інтернету"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    AUTOCHECKBOX "Синхронізувати із сервером часу в Інтернеті", IDC_AUTO_SYNC, 10, 12, 286, 13
+    LTEXT "Сервер:", IDC_STATIC, 10, 38, 56, 12
+    COMBOBOX IDC_SERVER, 68, 35, 144, 100, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Оновити зараз", IDC_UPDATE_NOW, 216, 35, 80, 15
+    LTEXT "", IDC_SYNC_STATUS, 10, 63, 286, 49
+    DEFPUSHBUTTON "OK", IDOK, 188, 128, 50, 14
+    PUSHBUTTON "Скасувати", IDCANCEL, 246, 128, 50, 14
+END
+
+IDD_CLOCKS_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Додаткові годинники"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Годинник 1", IDC_STATIC, 8, 6, 268, 91
+    AUTOCHECKBOX "Показувати цей годинник", IDC_CLOCK1_ENABLE, 16, 20, 250, 12
+    LTEXT "Часовий пояс:", IDC_STATIC, 16, 37, 74, 10
+    COMBOBOX IDC_CLOCK1_ZONE, 93, 34, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Назва:", IDC_STATIC, 16, 59, 74, 10
+    EDITTEXT IDC_CLOCK1_NAME, 93, 56, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK1_TIME, 93, 77, 175, 12
+    GROUPBOX "Годинник 2", IDC_STATIC, 8, 105, 268, 91
+    AUTOCHECKBOX "Показувати цей годинник", IDC_CLOCK2_ENABLE, 16, 119, 250, 12
+    LTEXT "Часовий пояс:", IDC_STATIC, 16, 136, 74, 10
+    COMBOBOX IDC_CLOCK2_ZONE, 93, 133, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Назва:", IDC_STATIC, 16, 158, 74, 10
+    EDITTEXT IDC_CLOCK2_NAME, 93, 155, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK2_TIME, 93, 176, 175, 12
 END
 
 STRINGTABLE
 BEGIN
     IDS_CPLNAME "Дата й час"
-    IDS_CPLDESCRIPTION "Установлення дати, часу й часового поясу для цього комп'ютера."
-    IDS_TIMEZONETEXT "Поточний часовий пояс: %s"
-    IDS_TIMEZONEINVALID "Недійсний"
-    IDS_TIMEZONEUNKNOWN "Невідомий"
-    IDS_INETTIMESUCSYNC "Час було успішно синхронізовано з %s на %s в %s"
-    IDS_INETTIMENEXTSYNC "Наступна синхронізація: %s в %s"
-    IDS_INETTIMESYNCING "Будь ласка зачекайте, поки ReactOS синхронізує час з %s"
-    IDS_INETTIMEERROR "Помилка під час синхронізації з %s"
-    IDS_INETTIMESUCFILL "Please type an NTP server name in order to synchronize the time"
-    IDS_INETTIMEWELCOME "Select an NTP server from the list or type an NTP server name to synchronize the computer's time"
+    IDS_CPLDESCRIPTION "Змінити дату, час, часовий пояс і параметри часу Інтернету."
+    IDS_DST_NONE "У цьому часовому поясі літній час не застосовується."
+    IDS_DST_AUTO "Годинник автоматично переходить на літній час."
+    IDS_DST_OFF "Автоматичний перехід на літній час вимкнено."
+    IDS_ZONE_UNKNOWN "Не вдалося прочитати поточний часовий пояс."
+    IDS_INET_ENABLED "Комп’ютер налаштовано на автоматичну синхронізацію з %s."
+    IDS_INET_DISABLED "Комп’ютер не налаштовано на синхронізацію із сервером часу в Інтернеті."
+    IDS_INET_SCHEDULED "Служба часу Windows використовує ці параметри для синхронізації за розкладом."
+    IDS_INET_NOT_SCHEDULED "Синхронізацію за розкладом вимкнено."
+    IDS_SYNC_READY "Виберіть або введіть сервер часу."
+    IDS_SYNC_BUSY "Синхронізація годинника. Зачекайте..."
+    IDS_SYNC_SUCCESS "Годинник успішно синхронізовано."
+    IDS_SYNC_FAILED "Не вдалося синхронізувати годинник."
+    IDS_INVALID_SERVER "Введіть дійсне ім’я сервера або IPv4-адресу."
+    IDS_SYNC_CONFIRM "Оновлення збереже параметри та спробує негайно змінити системний час. Продовжити?"
+    IDS_INVALID_DATE "Дата або час недійсні чи не існують у вибраному часовому поясі."
+    IDS_ERROR "Не вдалося виконати операцію (помилка %lu)."
+    IDS_CLOCK_NAME "Годинник"
 END

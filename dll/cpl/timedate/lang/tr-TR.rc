@@ -1,61 +1,117 @@
-/* TRANSLATOR: 2013, 2014, 2020 Erdem Ersoy (eersoy93) (erdemersoy [at] erdemersoy [dot] net) */
-
+/*
+ * PROJECT:    RC95-OS Time and Date Control Panel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    tr-TR dialogs and strings
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 LANGUAGE LANG_TURKISH, SUBLANG_DEFAULT
 
-IDD_DATETIMEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+IDD_DATE_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
 CAPTION "Tarih ve Saat"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+FONT 8, "MS Shell Dlg"
 BEGIN
-    GROUPBOX "&Tarih", -1, 4, 2, 122, 125
-    COMBOBOX IDC_MONTHCB, 11, 17, 50, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    EDITTEXT IDC_YEARTEXT, 65, 17, 55, 12, ES_LEFT | WS_GROUP | ES_READONLY
-    CONTROL "", IDC_YEAR, UPDOWN_CLASS, UDS_SETBUDDYINT | UDS_NOTHOUSANDS |
-            UDS_ALIGNRIGHT | UDS_AUTOBUDDY | UDS_ARROWKEYS | WS_BORDER | WS_GROUP, 120, 17, 50, 12
-    CONTROL "", IDC_MONTHCALENDAR, "MonthCalWnd", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 11, 37, 108, 80, WS_EX_CLIENTEDGE
-    GROUPBOX "&Saat", -1, 132, 2, 113, 125
-    CONTROL "", IDC_TIMEPICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_CHILD | WS_VISIBLE | WS_TABSTOP, 144, 105, 90, 12
-    LTEXT "", IDC_TIMEZONE, 6, 132, 242, 11
-    CONTROL "", IDC_CLOCKWND, "ClockWndClass", WS_CHILD | WS_VISIBLE, 138, 12, 102, 89
+    CONTROL "", IDC_CLOCK, "Static", SS_OWNERDRAW | WS_VISIBLE, 12, 10, 96, 96
+    LTEXT "Tarih:", IDC_STATIC, 120, 13, 150, 10
+    LTEXT "", IDC_DATE_TEXT, 120, 26, 150, 24
+    LTEXT "Saat:", IDC_STATIC, 120, 53, 150, 10
+    LTEXT "", IDC_TIME_TEXT, 120, 66, 150, 14
+    PUSHBUTTON "Tarih ve saati değiştir...", IDC_CHANGE_DATE, 132, 89, 140, 15
+    GROUPBOX "Saat dilimi", IDC_STATIC, 8, 112, 268, 83
+    LTEXT "", IDC_ZONE_TEXT, 16, 126, 250, 24
+    PUSHBUTTON "Saat dilimini değiştir...", IDC_CHANGE_ZONE, 132, 151, 140, 15
+    LTEXT "", IDC_DST_TEXT, 16, 174, 250, 19
 END
 
-IDD_TIMEZONEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
-CAPTION "Saat Dilimi"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+IDD_DATE_EDIT DIALOGEX 0, 0, 282, 155
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Tarih ve saati değiştir"
+FONT 8, "MS Shell Dlg"
 BEGIN
-    COMBOBOX IDC_TIMEZONELIST, 5, 4, 241, 136, CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_VISIBLE | WS_TABSTOP
-    CONTROL "", IDC_WORLD_BACKGROUND, "Static", SS_OWNERDRAW, 5, 20, 240, 110, WS_EX_STATICEDGE
-    AUTOCHECKBOX "&Gün dönümü değişiklikleri için saati otomatik ayarla.",
-                 IDC_AUTODAYLIGHT, 6, 132, 242, 11, WS_VISIBLE | WS_GROUP | WS_TABSTOP
+    LTEXT "Tarih:", IDC_STATIC, 8, 8, 132, 10
+    CONTROL "", IDC_CALENDAR, "SysMonthCal32", WS_TABSTOP | WS_BORDER, 8, 22, 146, 105
+    LTEXT "Saat:", IDC_STATIC, 166, 8, 100, 10
+    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 22, 106, 14
+    DEFPUSHBUTTON "Tamam", IDOK, 164, 134, 50, 14
+    PUSHBUTTON "İptal", IDCANCEL, 222, 134, 50, 14
 END
 
-IDD_INETTIMEPAGE DIALOGEX 0, 0, 252, 146
-STYLE DS_SHELLFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
-CAPTION "İnternet Zamanı"
-FONT 8, "MS Shell Dlg", 0, 0, 0x0
+IDD_ZONE_EDIT DIALOGEX 0, 0, 284, 94
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Saat dilimini değiştir"
+FONT 8, "MS Shell Dlg"
 BEGIN
-    COMBOBOX IDC_SERVERLIST, 65, 22, 117, 136, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
-    AUTOCHECKBOX "&Bir İnternet zamanı sunucusuyla otomatik senkronize et",
-                 IDC_AUTOSYNC, 11, 7, 241, 10, BS_AUTOCHECKBOX | WS_GROUP | WS_TABSTOP
-    LTEXT "Sunucu:", IDC_SERVERTEXT, 34, 22, 28, 13
-    PUSHBUTTON "Şi&mdi Güncelleştir", IDC_UPDATEBUTTON, 187, 22, 49, 14
-    LTEXT "", IDC_SUCSYNC, 12, 54, 214, 23
-    LTEXT "", IDC_NEXTSYNC, 12, 96, 137, 12
-    LTEXT "Eş zamanlama, sadece bilgisayarınızın İnternet'e bağlı olduğu zaman olabilir.", -1, 12, 114, 225, 25
+    LTEXT "Saat dilimini seçin:", IDC_STATIC, 8, 8, 268, 10
+    COMBOBOX IDC_ZONE_LIST, 8, 22, 268, 120, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX "Yaz saatine otomatik ayarla", IDC_AUTO_DST, 8, 45, 268, 12
+    DEFPUSHBUTTON "Tamam", IDOK, 168, 72, 50, 14
+    PUSHBUTTON "İptal", IDCANCEL, 226, 72, 50, 14
+END
+
+IDD_INET_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "İnternet Saati"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "", IDC_INET_SUMMARY, 12, 16, 260, 55
+    LTEXT "", IDC_INET_SCHEDULE, 12, 82, 260, 40
+    PUSHBUTTON "Ayarları değiştir...", IDC_CHANGE_INET, 132, 125, 140, 16
+END
+
+IDD_INET_EDIT DIALOGEX 0, 0, 306, 151
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "İnternet Saati ayarları"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    AUTOCHECKBOX "İnternet saat sunucusuyla eşitle", IDC_AUTO_SYNC, 10, 12, 286, 13
+    LTEXT "Sunucu:", IDC_STATIC, 10, 38, 56, 12
+    COMBOBOX IDC_SERVER, 68, 35, 144, 100, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Şimdi güncelle", IDC_UPDATE_NOW, 216, 35, 80, 15
+    LTEXT "", IDC_SYNC_STATUS, 10, 63, 286, 49
+    DEFPUSHBUTTON "Tamam", IDOK, 188, 128, 50, 14
+    PUSHBUTTON "İptal", IDCANCEL, 246, 128, 50, 14
+END
+
+IDD_CLOCKS_PAGE DIALOGEX 0, 0, 284, 205
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CAPTION
+CAPTION "Ek saatler"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Saat 1", IDC_STATIC, 8, 6, 268, 91
+    AUTOCHECKBOX "Bu saati göster", IDC_CLOCK1_ENABLE, 16, 20, 250, 12
+    LTEXT "Saat dilimi:", IDC_STATIC, 16, 37, 74, 10
+    COMBOBOX IDC_CLOCK1_ZONE, 93, 34, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Ad:", IDC_STATIC, 16, 59, 74, 10
+    EDITTEXT IDC_CLOCK1_NAME, 93, 56, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK1_TIME, 93, 77, 175, 12
+    GROUPBOX "Saat 2", IDC_STATIC, 8, 105, 268, 91
+    AUTOCHECKBOX "Bu saati göster", IDC_CLOCK2_ENABLE, 16, 119, 250, 12
+    LTEXT "Saat dilimi:", IDC_STATIC, 16, 136, 74, 10
+    COMBOBOX IDC_CLOCK2_ZONE, 93, 133, 175, 100, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Ad:", IDC_STATIC, 16, 158, 74, 10
+    EDITTEXT IDC_CLOCK2_NAME, 93, 155, 175, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", IDC_CLOCK2_TIME, 93, 176, 175, 12
 END
 
 STRINGTABLE
 BEGIN
     IDS_CPLNAME "Tarih ve Saat"
-    IDS_CPLDESCRIPTION "Tarihi, saati ve saat dilimi bilgisini değiştirir."
-    IDS_TIMEZONETEXT "Şimdiki saat dilimi: %s"
-    IDS_TIMEZONEINVALID "Geçersiz"
-    IDS_TIMEZONEUNKNOWN "Bilinmiyor"
-    IDS_INETTIMESUCSYNC "Saat, %s ile başarıyla senkronize edildi: %s.%s"
-    IDS_INETTIMENEXTSYNC "Bir sonraki senkronize edildi: %s.%s"
-    IDS_INETTIMESYNCING "ReactOS, saati %s ile eş zamanlarken lütfen bekleyiniz."
-    IDS_INETTIMEERROR "ReactOS, %s ile senkronize edilirken bir hata oldu."
-    IDS_INETTIMESUCFILL "Saati senkronize etmek için lütfen bir NTP sunucusu adı yazınız."
-    IDS_INETTIMEWELCOME "Bilgisayarın saatiyle senkronize etmek için listeden bir NTP sunucusu seçiniz ya da bir NTP sunucusu adı yazınız."
+    IDS_CPLDESCRIPTION "Tarih, saat, saat dilimi ve İnternet Saati ayarlarını değiştirin."
+    IDS_DST_NONE "Bu saat diliminde yaz saati uygulanmaz."
+    IDS_DST_AUTO "Saat, yaz saatine otomatik olarak ayarlanır."
+    IDS_DST_OFF "Otomatik yaz saati ayarı devre dışı."
+    IDS_ZONE_UNKNOWN "Geçerli saat dilimi okunamadı."
+    IDS_INET_ENABLED "Bu bilgisayar %s ile otomatik eşitleme için yapılandırılmıştır."
+    IDS_INET_DISABLED "Bu bilgisayar İnternet saat sunucusuyla eşitleme için yapılandırılmamıştır."
+    IDS_INET_SCHEDULED "Windows Saat hizmeti bu ayarları zamanlanmış eşitleme için kullanır."
+    IDS_INET_NOT_SCHEDULED "Zamanlanmış eşitleme devre dışı."
+    IDS_SYNC_READY "Bir İnternet saat sunucusu seçin veya girin."
+    IDS_SYNC_BUSY "Saat eşitleniyor. Lütfen bekleyin..."
+    IDS_SYNC_SUCCESS "Saat başarıyla eşitlendi."
+    IDS_SYNC_FAILED "Saat eşitlenemedi."
+    IDS_INVALID_SERVER "Geçerli bir sunucu adı veya IPv4 adresi girin."
+    IDS_SYNC_CONFIRM "Şimdi güncelle ayarları kaydeder ve sistem saatini hemen değiştirmeyi dener. Devam edilsin mi?"
+    IDS_INVALID_DATE "Tarih veya saat geçersiz ya da seçilen saat diliminde mevcut değil."
+    IDS_ERROR "İşlem başarısız (hata %lu)."
+    IDS_CLOCK_NAME "Saat"
 END
