@@ -596,7 +596,8 @@ NtfsAddRunAtVcn(PNTFS_VCB Vcb,
                 ULONGLONG NextVBN,
                 ULONGLONG NextAssignedCluster,
                 ULONG RunLength,
-                ULONGLONG AllocationSizeDelta)
+                ULONGLONG AllocationSizeDelta,
+                PBOOLEAN PublicationAttempted)
 {
     NTSTATUS Status;
     int DataRunMaxLength;
@@ -614,6 +615,8 @@ NtfsAddRunAtVcn(PNTFS_VCB Vcb,
     PNTFS_ATTR_RECORD OriginalAttributeRecord = NULL;
     ULONG OriginalAttributeLength;
     BOOLEAN McbModified = FALSE;
+
+    if (PublicationAttempted) *PublicationAttempted = FALSE;
 
     if (Vcb == NULL || AttrContext == NULL || AttrContext->pRecord == NULL ||
         FileRecord == NULL || RunLength == 0 ||
@@ -864,6 +867,7 @@ NtfsAddRunAtVcn(PNTFS_VCB Vcb,
     }
 
     // Commit the file record before publishing the new in-memory mapping.
+    if (PublicationAttempted) *PublicationAttempted = TRUE;
     Status = UpdateFileRecord(Vcb, AttrContext->FileMFTIndex, FileRecord);
     ExFreePoolWithTag(RunBuffer, TAG_NTFS);
     RunBuffer = NULL;
@@ -909,14 +913,17 @@ CleanupSnapshots:
  * Append a newly allocated physical run to the end of an attribute.
  */
 NTSTATUS
-AddRun(PNTFS_VCB Vcb,
+NtfsAddRunTracked(PNTFS_VCB Vcb,
        PNTFS_ATTR_CONTEXT AttrContext,
        ULONG AttrOffset,
        PFILE_RECORD_HEADER FileRecord,
        ULONGLONG NextAssignedCluster,
-       ULONG RunLength)
+       ULONG RunLength,
+       PBOOLEAN PublicationAttempted)
 {
     ULONGLONG NextVBN;
+
+    if (PublicationAttempted) *PublicationAttempted = FALSE;
 
     if (AttrContext == NULL || AttrContext->pRecord == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -945,7 +952,15 @@ AddRun(PNTFS_VCB Vcb,
                            NextVBN,
                            NextAssignedCluster,
                            RunLength,
-                           0);
+                           0, PublicationAttempted);
+}
+
+NTSTATUS
+AddRun(PNTFS_VCB Vcb, PNTFS_ATTR_CONTEXT AttrContext, ULONG AttrOffset,
+       PFILE_RECORD_HEADER FileRecord, ULONGLONG NextAssignedCluster, ULONG RunLength)
+{
+    return NtfsAddRunTracked(Vcb, AttrContext, AttrOffset, FileRecord,
+                             NextAssignedCluster, RunLength, NULL);
 }
 
 /*
@@ -984,7 +999,7 @@ NtfsAddSparseRun(PNTFS_VCB Vcb,
                            Vcn,
                            FirstLcn,
                            RunLength,
-                           (ULONGLONG)RunLength * Vcb->NtfsInfo.BytesPerCluster);
+                           (ULONGLONG)RunLength * Vcb->NtfsInfo.BytesPerCluster, NULL);
 }
 
 /**
@@ -2071,7 +2086,7 @@ FreeClusters(PNTFS_VCB Vcb,
             Freed++;
         }
 
-        FsRtlTruncateLargeMcb(&AttrContext->DataRunsMCB, VcnToCheck);
+        /* Keep the old mapping until bitmap persistence completes. */
     }
 
     AttrContext->pRecord->NonResident.HighestVCN =
@@ -2097,8 +2112,28 @@ FreeClusters(PNTFS_VCB Vcb,
         if (NT_SUCCESS(WriteStatus))
             Vcb->FreeClusterCount += Freed;
         else
+        {
+            /* The disk bitmap may have been partially written. Quarantine
+             * these clusters in memory and prohibit further allocation. */
+            Vcb->Flags |= VCB_BITMAP_WRITE_FAILED;
+            VcnToCheck = LastVcn;
+            for (ClustersChecked = 0; ClustersChecked < ClustersToFree;
+                 ++ClustersChecked, --VcnToCheck)
+            {
+                LONGLONG Lcn;
+                if (FsRtlLookupLargeMcbEntry(&AttrContext->DataRunsMCB,
+                                            VcnToCheck, &Lcn,
+                                            NULL, NULL, NULL, NULL) && Lcn != -1)
+                    RtlSetBits(&Vcb->ClusterBitmap, (ULONG)Lcn, 1);
+            }
             Status = WriteStatus;
+        }
     }
+
+    FsRtlTruncateLargeMcb(&AttrContext->DataRunsMCB, PreparedVcnCount);
+    RtlCopyMemory((PUCHAR)AttrContext->pRecord +
+                  AttrContext->pRecord->NonResident.MappingPairsOffset,
+                  RunBuffer, RunBufferSize);
 
     ExReleaseResourceLite(&Vcb->BitmapResource);
     KeLeaveCriticalRegion();

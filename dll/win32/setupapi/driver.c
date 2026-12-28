@@ -1,7 +1,7 @@
 /*
  * SetupAPI driver-related functions
  *
- * Copyright 2005-2006 Hervé Poussineau (hpoussin@reactos.org)
+ * Copyright 2005-2006 HervÃ© Poussineau (hpoussin@reactos.org)
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1940,6 +1940,94 @@ SetupDiSelectBestCompatDrv(
     return ret;
 }
 
+/*
+ * Inbox input packages are staged together with boot.wim. WIMFS is
+ * read-only, so copying these files onto themselves cannot succeed.
+ * Restrict this exception to the native Windows INF directory, exact
+ * supported sections and nonempty destination files on the WIM volume.
+ * Other packages and incomplete images must take the normal copy path.
+ */
+BOOL
+SetupapiIsStagedWimInputPackage(
+    IN PCWSTR InfPath,
+    IN PCWSTR SectionName)
+{
+    static const struct
+    {
+        PCWSTR Inf;
+        PCWSTR Section;
+        PCWSTR Files[5];
+    } Packages[] =
+    {
+        {L"keyboard.inf", L"PS2_Inst.NT",
+            {L"system32\\drivers\\i8042prt.sys", L"system32\\drivers\\kbdclass.sys"}},
+        {L"keyboard.inf", L"HID_Keyboard_Inst.NT",
+            {L"system32\\drivers\\kbdhid.sys", L"system32\\drivers\\kbdclass.sys",
+             L"system32\\drivers\\hidclass.sys", L"system32\\drivers\\hidparse.sys"}},
+        {L"msmouse.inf", L"PS2_Inst",
+            {L"system32\\drivers\\i8042prt.sys", L"system32\\drivers\\mouclass.sys"}},
+        {L"msmouse.inf", L"HID_Inst.NT",
+            {L"system32\\drivers\\mouhid.sys", L"system32\\drivers\\mouclass.sys",
+             L"system32\\drivers\\hidclass.sys", L"system32\\drivers\\hidparse.sys"}},
+        {L"input.inf", L"HID_Inst.NT",
+            {L"system32\\drivers\\hidusb.sys", L"system32\\drivers\\hidclass.sys",
+             L"system32\\drivers\\hidparse.sys", L"system32\\hid.dll"}}
+    };
+    WCHAR WindowsDir[MAX_PATH], Path[MAX_PATH], Root[4], FsName[16];
+    DWORD Length, Flags, i, j;
+    WIN32_FILE_ATTRIBUTE_DATA Data;
+
+    if (!InfPath || !SectionName)
+        return FALSE;
+
+    Length = GetSystemWindowsDirectoryW(WindowsDir, ARRAYSIZE(WindowsDir));
+    if (Length < 3 || Length >= ARRAYSIZE(WindowsDir) ||
+        WindowsDir[1] != L':' || WindowsDir[2] != L'\\')
+        return FALSE;
+
+    /* The boot WIM is mounted as the system drive. Never infer WIM boot
+     * from an arbitrary MiniNT registry value or from read-only media alone. */
+    Root[0] = WindowsDir[0];
+    Root[1] = L':';
+    Root[2] = L'\\';
+    Root[3] = UNICODE_NULL;
+    if (!GetVolumeInformationW(Root, NULL, 0, NULL, NULL, &Flags,
+                               FsName, ARRAYSIZE(FsName)) ||
+        !(Flags & FILE_READ_ONLY_VOLUME) || lstrcmpiW(FsName, L"WIMFS"))
+        return FALSE;
+
+    for (i = 0; i < ARRAYSIZE(Packages); ++i)
+    {
+        if (lstrcmpiW(SectionName, Packages[i].Section) ||
+            Length + 5 + wcslen(Packages[i].Inf) >= ARRAYSIZE(Path))
+            continue;
+
+        wcscpy(Path, WindowsDir);
+        wcscat(Path, L"\\inf\\");
+        wcscat(Path, Packages[i].Inf);
+        if (lstrcmpiW(InfPath, Path))
+            continue;
+
+        for (j = 0; j < ARRAYSIZE(Packages[i].Files) && Packages[i].Files[j]; ++j)
+        {
+            if (Length + 1 + wcslen(Packages[i].Files[j]) >= ARRAYSIZE(Path))
+                return FALSE;
+            wcscpy(Path, WindowsDir);
+            wcscat(Path, L"\\");
+            wcscat(Path, Packages[i].Files[j]);
+            if (!GetFileAttributesExW(Path, GetFileExInfoStandard, &Data) ||
+                (Data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+                !(Data.nFileSizeHigh || Data.nFileSizeLow))
+            {
+                WARN("Incomplete boot WIM input package: %s\n", debugstr_w(Path));
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /***********************************************************************
  *		SetupDiInstallDriverFiles (SETUPAPI.@)
  */
@@ -1992,6 +2080,15 @@ SetupDiInstallDriverFiles(
             SectionName, MAX_PATH - strlenW(DotCoInstallers), &SectionNameLength, NULL);
         if (!ret)
             goto done;
+
+        if (SetupapiIsStagedWimInputPackage(SelectedDriver->Details.InfFileName, SectionName))
+        {
+            /* Continue registry/service/interface installation, not an
+             * artificial successful file-write operation. */
+            InstallParams.Flags |= DI_NOFILECOPY;
+            ret = SetupDiSetDeviceInstallParamsW(DeviceInfoSet, DeviceInfoData, &InstallParams);
+            goto done;
+        }
 
         if (InstallParams.InstallMsgHandler)
         {

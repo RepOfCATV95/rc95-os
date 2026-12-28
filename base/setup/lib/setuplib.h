@@ -1,8 +1,9 @@
 /*
- * PROJECT:     ReactOS Setup Library
+ * PROJECT:     CATV 95 Setup Library
  * LICENSE:     GPL-2.0+ (https://spdx.org/licenses/GPL-2.0+)
  * PURPOSE:     Public header
  * COPYRIGHT:   Copyright 2017-2018 Hermes Belusca-Maito
+ *              Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #pragma once
@@ -85,6 +86,8 @@ struct _USETUP_DATA;
 typedef VOID
 (__cdecl *PSETUP_ERROR_ROUTINE)(IN struct _USETUP_DATA*, ...);
 
+#include <reactos/rc95unattend.h>
+
 typedef struct _USETUP_DATA
 {
 /* Error handling *****/
@@ -96,6 +99,10 @@ typedef struct _USETUP_DATA
 
 /* Installation *****/
     PVOID SetupFileQueue; // HSPFILEQ
+    BOOLEAN UseInstallWim;
+    NTSTATUS AnswerStatus;
+    RC95_ANSWER Answer;
+    BOOLEAN (NTAPI *UpgradeWimBackup)(PCWSTR Path, PVOID Context);
 
 /* SOURCE Paths *****/
     UNICODE_STRING SourceRootPath;
@@ -155,6 +162,12 @@ typedef struct _USETUP_DATA
 
     ULONG RequiredPartitionDiskSpace;
     WCHAR InstallationDirectory[MAX_PATH];
+
+    /* Native deployment failure status for the setup UI. */
+    NTSTATUS FileCopyStatus;
+    ULONG FileCopyWin32Error;
+    WCHAR FileCopyOperation[96];
+    WCHAR FileCopyPath[1024];
 } USETUP_DATA, *PUSETUP_DATA;
 
 
@@ -170,7 +183,7 @@ NTAPI
 CheckUnattendedSetup(
     IN OUT PUSETUP_DATA pSetupData);
 
-VOID
+NTSTATUS
 NTAPI
 InstallSetupInfFile(
     IN OUT PUSETUP_DATA pSetupData);
@@ -195,6 +208,13 @@ InitSystemPartition(
     /**/_Out_ PPARTENTRY* pSystemPartition, /* HACK HACK! */
     _In_opt_ PFSVOL_CALLBACK FsVolCallback,
     _In_opt_ PVOID Context);
+
+BOOLEAN
+NTAPI
+InitSystemPartitionOnInstallDisk(
+    _In_ PPARTLIST PartitionList,
+    _In_ PPARTENTRY InstallPartition,
+    _Out_ PPARTENTRY* SystemPartition);
 
 /**
  * @brief
@@ -258,6 +278,15 @@ UpdateRegistry(
     /**/IN PCWSTR SelectedLanguageId,    /* HACK HACK! */
     IN PREGISTRY_STATUS_ROUTINE StatusRoutine OPTIONAL,
     IN PFONTSUBSTSETTINGS SubstSettings OPTIONAL);
+
+ERROR_NUMBER NTAPI
+UpdateRegistryEx(PUSETUP_DATA pSetupData, BOOLEAN RepairUpdateFlag,
+                 PPARTLIST PartitionList, WCHAR DestinationDriveLetter,
+                 PCWSTR SelectedLanguageId, PREGISTRY_STATUS_ROUTINE StatusRoutine,
+                 PFONTSUBSTSETTINGS SubstSettings, PNTSTATUS FailureStatus);
+
+
+BOOLEAN NTAPI WimUpgradePreserve(PCWSTR Relative, PCWSTR SystemDirectory);
 
 #ifdef __cplusplus
 }

@@ -130,8 +130,18 @@ HalpMadtAddInterruptOverride(
         return;
     }
 
+    /* Reserved polarity/trigger encodings cannot describe a reliable route. */
+    if ((Override->IntiFlags & 3) == 2 || ((Override->IntiFlags >> 2) & 3) == 2)
+    {
+        HalpMadtIgnoredEntries++;
+        return;
+    }
+
     HalpPicVectorRedirect[Irq] = Override->GlobalIrq;
     HalpApicInfoTable.IsaIrqGsi[Irq] = Override->GlobalIrq;
+
+    HalpApicInfoTable.IsaIrqTrigger[Irq] =
+        ((Override->IntiFlags >> 2) & 3) == 3 ? LevelSensitive : Latched;
 
     switch (Override->IntiFlags & ACPI_MADT_POLARITY_MASK)
     {

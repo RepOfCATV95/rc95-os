@@ -142,12 +142,9 @@ FsRtlCopyRead(IN PFILE_OBJECT FileObject,
         Device = IoGetRelatedDeviceObject(FileObject);
         FastIoDispatch = Device->DriverObject->FastIoDispatch;
 
-        /* Sanity check */
-        ASSERT(FastIoDispatch != NULL);
-        ASSERT(FastIoDispatch->FastIoCheckIfPossible != NULL);
-
-        /* Ask the driver if we can do it */
-        if (!FastIoDispatch->FastIoCheckIfPossible(FileObject,
+        /* Missing optional callback means fast I/O is not possible. */
+        if (!IopFastIoRoutineAvailable(FastIoDispatch, FastIoCheckIfPossible) ||
+            !FastIoDispatch->FastIoCheckIfPossible(FileObject,
                                                    FileOffset,
                                                    Length,
                                                    TRUE,
@@ -425,12 +422,9 @@ FsRtlCopyWrite(IN PFILE_OBJECT FileObject,
             Device = IoGetRelatedDeviceObject(FileObject);
             FastIoDispatch = Device->DriverObject->FastIoDispatch;
 
-            /* Sanity check */
-            ASSERT(FastIoDispatch != NULL);
-            ASSERT(FastIoDispatch->FastIoCheckIfPossible != NULL);
-
-            /* Ask the driver if we can do it */
-            if (!FastIoDispatch->FastIoCheckIfPossible(FileObject,
+            /* Missing optional callback means fast I/O is not possible. */
+            if (!IopFastIoRoutineAvailable(FastIoDispatch, FastIoCheckIfPossible) ||
+                !FastIoDispatch->FastIoCheckIfPossible(FileObject,
                                                        FileOffsetAppend ?
                                                         &FcbHeader->FileSize :
                                                         FileOffset,
@@ -635,12 +629,9 @@ FsRtlCopyWrite(IN PFILE_OBJECT FileObject,
                 Device = IoGetRelatedDeviceObject(FileObject);
                 FastIoDispatch = Device->DriverObject->FastIoDispatch;
 
-                /* Sanity check */
-                ASSERT(FastIoDispatch != NULL);
-                ASSERT(FastIoDispatch->FastIoCheckIfPossible != NULL);
-
-                /* Ask the driver if we can do it */
-                if (!FastIoDispatch->FastIoCheckIfPossible(FileObject,
+                /* Missing optional callback means fast I/O is not possible. */
+                if (!IopFastIoRoutineAvailable(FastIoDispatch, FastIoCheckIfPossible) ||
+                    !FastIoDispatch->FastIoCheckIfPossible(FileObject,
                                                            FileOffsetAppend ?
                                                             &FcbHeader->FileSize :
                                                             FileOffset,
@@ -1079,11 +1070,9 @@ FsRtlMdlReadDev(IN PFILE_OBJECT FileObject,
 
         /* Sanity check */
         ASSERT(!KeIsExecutingDpc());
-        ASSERT(FastIoDispatch != NULL);
-        ASSERT(FastIoDispatch->FastIoCheckIfPossible != NULL);
-
-        /* Ask the driver if we can do it */
-        if (!FastIoDispatch->FastIoCheckIfPossible(FileObject,
+        /* Missing optional callback means fast I/O is not possible. */
+        if (!IopFastIoRoutineAvailable(FastIoDispatch, FastIoCheckIfPossible) ||
+            !FastIoDispatch->FastIoCheckIfPossible(FileObject,
                                                    FileOffset,
                                                    Length,
                                                    TRUE,
@@ -1393,12 +1382,9 @@ FsRtlPrepareMdlWriteDev(IN PFILE_OBJECT FileObject,
             Device = IoGetRelatedDeviceObject(FileObject);
             FastIoDispatch = Device->DriverObject->FastIoDispatch;
 
-            /* Sanity check */
-            ASSERT(FastIoDispatch != NULL);
-            ASSERT(FastIoDispatch->FastIoCheckIfPossible != NULL);
-
-            /* Ask the driver if we can do it */
-            if (!FastIoDispatch->FastIoCheckIfPossible(FileObject,
+            /* Missing optional callback means fast I/O is not possible. */
+            if (!IopFastIoRoutineAvailable(FastIoDispatch, FastIoCheckIfPossible) ||
+                !FastIoDispatch->FastIoCheckIfPossible(FileObject,
                                                        FileOffset,
                                                        Length,
                                                        TRUE,

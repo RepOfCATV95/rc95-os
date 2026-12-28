@@ -1756,8 +1756,8 @@ __INTRIN_INLINE_SSE2 void _mm_stream_si64(long long *p, long long a)
 }
 #endif
 
-#if defined(__clang__) && defined(_MSC_VER)
-/* clang-cl provides this intrinsic directly; defining it is an error. */
+#if defined(__clang__)
+/* Clang provides this intrinsic directly, including in MinGW mode. */
 void _mm_clflush(void const *p);
 #elif defined(_M_IX86)
 __INTRIN_INLINE void _mm_clflush(void const *p)

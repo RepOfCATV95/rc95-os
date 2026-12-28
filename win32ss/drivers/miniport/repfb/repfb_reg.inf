@@ -3,8 +3,8 @@
 ; Registry configuration for the Republic of CATV 95 General Framebuffer
 ; VideoPort miniport.
 ;
-; This driver consumes the framebuffer resource published by FreeLoader's
-; UEFI GOP discovery. It has no PCI hardware ID and does not program GOP.
+; This driver consumes the framebuffer resource published by RC95LDR's
+; BIOS VBE or UEFI GOP discovery. It has no PCI hardware ID and does not program firmware.
 ;
 [AddReg]
 ; Register the generic firmware framebuffer miniport as a system-start
@@ -16,7 +16,7 @@ HKLM,"SYSTEM\CurrentControlSet\Services\repfb","Start",0x00010001,0x00000001
 HKLM,"SYSTEM\CurrentControlSet\Services\repfb","Type",0x00010001,0x00000001
 HKLM,"SYSTEM\CurrentControlSet\Services\repfb\Video","Service",0x00000000,"repfb"
 
-; The active resolution and pixel format are queried from the GOP handoff.
+; The active resolution and pixel format are queried from the firmware handoff.
 ; Do not put fixed X/Y/depth defaults here.
 HKLM,"SYSTEM\CurrentControlSet\Services\repfb\Device0","Device Description",0x00000000,"Republic of CATV 95 General Framebuffer"
 HKLM,"SYSTEM\CurrentControlSet\Services\repfb\Device0","InstalledDisplayDrivers",0x00010000,"framebuf"

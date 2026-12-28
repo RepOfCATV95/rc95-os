@@ -76,6 +76,19 @@ HvpVerifyHiveHeader(
     return TRUE;
 }
 
+/* Length is the stable bin area, not the base block. Cell offsets reserve
+ * the high bit for volatile storage; also bound the file-size addition. */
+static BOOLEAN
+HvpValidHiveExtent(PHBASE_BLOCK BaseBlock)
+{
+    return BaseBlock && BaseBlock->Length >= HBLOCK_SIZE &&
+           !(BaseBlock->Length % HBLOCK_SIZE) &&
+           BaseBlock->Length <= ((ULONG)MAXULONG >> 1) - HBLOCK_SIZE &&
+           BaseBlock->RootCell != HCELL_NIL &&
+           BaseBlock->RootCell < BaseBlock->Length &&
+           !(BaseBlock->RootCell & 7);
+}
+
 /**
  * @brief
  * Frees all the bins within storage space
@@ -110,8 +123,10 @@ HvpFreeHiveBins(
             Hive->Storage[Storage].BlockList[i].BlockAddress = (ULONG_PTR)NULL;
         }
 
-        if (Hive->Storage[Storage].Length)
+        if (Hive->Storage[Storage].BlockList)
             Hive->Free(Hive->Storage[Storage].BlockList, 0);
+        Hive->Storage[Storage].BlockList = NULL;
+        Hive->Storage[Storage].Length = 0;
     }
 }
 
@@ -320,142 +335,104 @@ HvpInitializeMemoryHive(
     _In_ PHBASE_BLOCK ChunkBase,
     _In_opt_ PCUNICODE_STRING FileName)
 {
-    SIZE_T BlockIndex;
+    ULONG BlockIndex, BlockCount, BinBlocks, i, BitmapSize;
     PHBIN Bin, NewBin;
-    ULONG i;
-    ULONG BitmapSize;
     PULONG BitmapBuffer;
-    SIZE_T ChunkSize;
+    NTSTATUS Status;
+    BOOLEAN Healed = FALSE;
 
-    ChunkSize = ChunkBase->Length;
-    DPRINT("ChunkSize: %zx\n", ChunkSize);
-
-    if (ChunkSize < sizeof(HBASE_BLOCK) ||
-        !HvpVerifyHiveHeader(ChunkBase, HFILE_TYPE_PRIMARY))
-    {
-        DPRINT1("Registry is corrupt: ChunkSize 0x%zx < sizeof(HBASE_BLOCK) 0x%zx, "
-                "or HvpVerifyHiveHeader() failed\n", ChunkSize, sizeof(HBASE_BLOCK));
+    if (!HvpValidHiveExtent(ChunkBase) || !HvpVerifyHiveHeader(ChunkBase, HFILE_TYPE_PRIMARY))
         return STATUS_REGISTRY_CORRUPT;
-    }
 
-    /* Allocate the base block */
     Hive->BaseBlock = HvpAllocBaseBlockAligned(Hive, FALSE, TAG_CM);
-    if (Hive->BaseBlock == NULL)
+    if (!Hive->BaseBlock)
         return STATUS_NO_MEMORY;
-
     RtlCopyMemory(Hive->BaseBlock, ChunkBase, sizeof(HBASE_BLOCK));
-
-    /* Setup hive data */
     Hive->Version = ChunkBase->Minor;
 
-    /*
-     * Build a block list from the in-memory chunk and copy the data as
-     * we go.
-     */
-
-    Hive->Storage[Stable].Length = (ULONG)(ChunkSize / HBLOCK_SIZE);
-    Hive->Storage[Stable].BlockList =
-        Hive->Allocate(Hive->Storage[Stable].Length *
-                       sizeof(HMAP_ENTRY), FALSE, TAG_CM);
-    if (Hive->Storage[Stable].BlockList == NULL)
+    BlockCount = ChunkBase->Length / HBLOCK_SIZE;
+    Hive->Storage[Stable].BlockList = Hive->Allocate(BlockCount * sizeof(HMAP_ENTRY),
+                                                      FALSE, TAG_CM);
+    if (!Hive->Storage[Stable].BlockList)
     {
-        DPRINT1("Allocating block list failed\n");
-        Hive->Free(Hive->BaseBlock, Hive->BaseBlockAlloc);
-        return STATUS_NO_MEMORY;
+        Status = STATUS_NO_MEMORY;
+        goto Failure;
     }
+    RtlZeroMemory(Hive->Storage[Stable].BlockList, BlockCount * sizeof(HMAP_ENTRY));
+    Hive->Storage[Stable].Length = BlockCount;
 
-    for (BlockIndex = 0; BlockIndex < Hive->Storage[Stable].Length; )
+    for (BlockIndex = 0; BlockIndex < BlockCount; BlockIndex += BinBlocks)
     {
-        Bin = (PHBIN)((ULONG_PTR)ChunkBase + (BlockIndex + 1) * HBLOCK_SIZE);
-        if (Bin->Signature != HV_HBIN_SIGNATURE ||
-           (Bin->Size % HBLOCK_SIZE) != 0 ||
-           (Bin->FileOffset / HBLOCK_SIZE) != BlockIndex)
+        Bin = (PHBIN)((ULONG_PTR)ChunkBase + (SIZE_T)(BlockIndex + 1) * HBLOCK_SIZE);
+        if (Bin->Size < HBLOCK_SIZE || Bin->Size % HBLOCK_SIZE ||
+            Bin->Size / HBLOCK_SIZE > BlockCount - BlockIndex)
         {
-            /*
-             * Bin is toast but luckily either the signature, size or offset
-             * is out of order. For the signature it is obvious what we are going
-             * to do, for the offset we are re-positioning the bin back to where it
-             * was and for the size we will set it up to a block size, since technically
-             * a hive bin is large as a block itself to accommodate cells.
-             */
+            /* A bad size cannot be safely repaired by guessing its span. */
+            Status = STATUS_REGISTRY_CORRUPT;
+            goto Failure;
+        }
+        BinBlocks = Bin->Size / HBLOCK_SIZE;
+        if (Bin->Signature != HV_HBIN_SIGNATURE ||
+            Bin->FileOffset != BlockIndex * HBLOCK_SIZE)
+        {
             if (!CmIsSelfHealEnabled(FALSE))
             {
-                DPRINT1("Invalid bin at BlockIndex %lu, Signature 0x%x, Size 0x%x. Self-heal not possible!\n",
-                    (unsigned long)BlockIndex, (unsigned)Bin->Signature, (unsigned)Bin->Size);
-                Hive->Free(Hive->Storage[Stable].BlockList, 0);
-                Hive->Free(Hive->BaseBlock, Hive->BaseBlockAlloc);
-                return STATUS_REGISTRY_CORRUPT;
+                Status = STATUS_REGISTRY_CORRUPT;
+                goto Failure;
             }
-
-            /* Fix this bin */
-            Bin->Signature = HV_HBIN_SIGNATURE;
-            Bin->Size = HBLOCK_SIZE;
-            Bin->FileOffset = BlockIndex * HBLOCK_SIZE;
-            ChunkBase->BootType |= HBOOT_TYPE_SELF_HEAL;
-            DPRINT1("Bin at index %lu is corrupt and it has been repaired!\n", (unsigned long)BlockIndex);
+            Healed = TRUE;
         }
 
         NewBin = Hive->Allocate(Bin->Size, TRUE, TAG_CM);
-        if (NewBin == NULL)
+        if (!NewBin)
         {
-            Hive->Free(Hive->Storage[Stable].BlockList, 0);
-            Hive->Free(Hive->BaseBlock, Hive->BaseBlockAlloc);
-            return STATUS_NO_MEMORY;
+            Status = STATUS_NO_MEMORY;
+            goto Failure;
         }
-
-        Hive->Storage[Stable].BlockList[BlockIndex].BinAddress = (ULONG_PTR)NewBin;
-        Hive->Storage[Stable].BlockList[BlockIndex].BlockAddress = (ULONG_PTR)NewBin;
-
         RtlCopyMemory(NewBin, Bin, Bin->Size);
 
-        if (Bin->Size > HBLOCK_SIZE)
+        /* Never change the source memory or trust an out-of-range offset. */
+        NewBin->Signature = HV_HBIN_SIGNATURE;
+        NewBin->FileOffset = BlockIndex * HBLOCK_SIZE;
+        for (i = 0; i < BinBlocks; ++i)
         {
-            for (i = 1; i < Bin->Size / HBLOCK_SIZE; i++)
-            {
-                Hive->Storage[Stable].BlockList[BlockIndex + i].BinAddress = (ULONG_PTR)NewBin;
-                Hive->Storage[Stable].BlockList[BlockIndex + i].BlockAddress =
-                    ((ULONG_PTR)NewBin + (i * HBLOCK_SIZE));
-            }
+            Hive->Storage[Stable].BlockList[BlockIndex + i].BinAddress = (ULONG_PTR)NewBin;
+            Hive->Storage[Stable].BlockList[BlockIndex + i].BlockAddress =
+                (ULONG_PTR)NewBin + i * HBLOCK_SIZE;
         }
-
-        BlockIndex += Bin->Size / HBLOCK_SIZE;
     }
 
-    if (!NT_SUCCESS(HvpCreateHiveFreeCellList(Hive)))
+    Status = HvpCreateHiveFreeCellList(Hive);
+    if (!NT_SUCCESS(Status))
+        goto Failure;
+
+    BitmapSize = ROUND_UP(BlockCount, sizeof(ULONG) * 8) / 8;
+    BitmapBuffer = Hive->Allocate(BitmapSize, TRUE, TAG_CM);
+    if (!BitmapBuffer)
     {
-        HvpFreeHiveBins(Hive);
-        Hive->Free(Hive->BaseBlock, Hive->BaseBlockAlloc);
-        return STATUS_NO_MEMORY;
+        Status = STATUS_NO_MEMORY;
+        goto Failure;
     }
-
-    BitmapSize = ROUND_UP(Hive->Storage[Stable].Length,
-                          sizeof(ULONG) * 8) / 8;
-    BitmapBuffer = (PULONG)Hive->Allocate(BitmapSize, TRUE, TAG_CM);
-    if (BitmapBuffer == NULL)
-    {
-        HvpFreeHiveBins(Hive);
-        Hive->Free(Hive->BaseBlock, Hive->BaseBlockAlloc);
-        return STATUS_NO_MEMORY;
-    }
-
     RtlInitializeBitMap(&Hive->DirtyVector, BitmapBuffer, BitmapSize * 8);
     RtlClearAllBits(&Hive->DirtyVector);
+    Hive->DirtyCount = 0;
 
-    /*
-     * Mark the entire hive as dirty. Indeed we understand if we charged up
-     * the alternate variant of the primary hive (e.g. SYSTEM.ALT) because
-     * FreeLdr could not load the main SYSTEM hive, due to corruptions, and
-     * repairing it with a LOG did not help at all.
-     */
-    if (ChunkBase->BootRecover == HBOOT_BOOT_RECOVERED_BY_ALTERNATE_HIVE)
+    if (Healed || ChunkBase->BootRecover == HBOOT_BOOT_RECOVERED_BY_ALTERNATE_HIVE)
     {
-        RtlSetAllBits(&Hive->DirtyVector);
-        Hive->DirtyCount = Hive->DirtyVector.SizeOfBitMap;
+        if (Healed)
+            Hive->BaseBlock->BootType |= HBOOT_TYPE_SELF_HEAL;
+        RtlSetBits(&Hive->DirtyVector, 0, BlockCount);
+        Hive->DirtyCount = BlockCount;
     }
 
     HvpInitFileName(Hive->BaseBlock, FileName);
-
     return STATUS_SUCCESS;
+
+Failure:
+    HvpFreeHiveBins(Hive);
+    Hive->Free(Hive->BaseBlock, Hive->BaseBlockAlloc);
+    Hive->BaseBlock = NULL;
+    return Status;
 }
 
 /**
@@ -486,7 +463,7 @@ HvpInitializeFlatHive(
     _In_ PHHIVE Hive,
     _In_ PHBASE_BLOCK ChunkBase)
 {
-    if (!HvpVerifyHiveHeader(ChunkBase, HFILE_TYPE_PRIMARY))
+    if (!HvpValidHiveExtent(ChunkBase) || !HvpVerifyHiveHeader(ChunkBase, HFILE_TYPE_PRIMARY))
         return STATUS_REGISTRY_CORRUPT;
 
     /* Setup hive data */
@@ -622,6 +599,7 @@ HvpGetHiveHeader(
          * caller this hive needs a recoverable header.
          */
         *TimeStamp = BaseBlock->TimeStamp;
+        Hive->Free(BaseBlock, Hive->BaseBlockAlloc);
         DPRINT1("The hive is not fully corrupt, the base block needs to be RECOVERED\n");
         return RecoverHeader;
     }
@@ -649,58 +627,9 @@ HvpGetHiveHeader(
     return HiveSuccess;
 }
 
-/*
- * FIXME: Disable compilation for AMD64 for now since it makes
- * the FreeLdr binary size so large it makes booting impossible.
- */
-#if !defined(_M_AMD64)
-/**
- * @brief
- * Computes the hive space size by querying
- * the file size of the associated hive file.
- *
- * @param[in] Hive
- * A pointer to a hive descriptor where the
- * hive length size is to be calculated.
- *
- * @return
- * Returns the computed hive size.
- */
-ULONG
-CMAPI
-HvpQueryHiveSize(
-    _In_ PHHIVE Hive)
-{
-#if !defined(CMLIB_HOST) && !defined(_BLDR_)
-    NTSTATUS Status;
-    FILE_STANDARD_INFORMATION FileStandard;
-    IO_STATUS_BLOCK IoStatusBlock;
-#endif
-    ULONG HiveSize = 0;
-
-    /*
-     * Query the file size of the physical hive
-     * file. We need that information in order
-     * to ensure how big the hive actually is.
-     */
-#if !defined(CMLIB_HOST) && !defined(_BLDR_)
-    Status = ZwQueryInformationFile(((PCMHIVE)Hive)->FileHandles[HFILE_TYPE_PRIMARY],
-                                    &IoStatusBlock,
-                                    &FileStandard,
-                                    sizeof(FILE_STANDARD_INFORMATION),
-                                    FileStandardInformation);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("ZwQueryInformationFile returned 0x%lx\n", Status);
-        return HiveSize;
-    }
-
-    /* Now compute the hive size */
-    HiveSize = FileStandard.EndOfFile.u.LowPart - HBLOCK_SIZE;
-#endif
-    return HiveSize;
-}
-
+/* Keep the size-sensitive AMD64 bootloader unchanged. Kernel hive
+ * loading must support recovering the hives it writes during Setup. */
+#if !defined(_M_AMD64) || (!defined(_BLDR_) && !defined(CMLIB_HOST))
 /**
  * @brief
  * Recovers the base block header by obtaining
@@ -719,24 +648,11 @@ HvpQueryHiveSize(
  * @param[in,out] BaseBlock
  * A pointer returned by the caller that contains
  * the base block header that was read from the log.
- * This base block could be also made manually by hand.
- * See Remarks for further information.
  *
  * @return
- * Returns HiveSuccess if the header was obtained
- * normally from the log. NoMemory is returned if
- * the base block header could not be allocated.
- * Fail is returned if self-healing mode is disabled
- * and the log couldn't be read or a write attempt
- * to the primary hive has failed. SelfHeal is returned
- * to indicate that self-heal mode goes further.
- *
- * @remarks
- * When SelfHeal is returned this indicates that
- * even the log we have gotten at hand is corrupt
- * but since we do have at least a log our only hope
- * is to reconstruct the pieces of the base header
- * by hand.
+ * Returns HiveSuccess for a validated log header, NoMemory on
+ * allocation failure, or Fail for an invalid or unreadable log header.
+ * No primary header is published until the log data is replayed.
  */
 RESULT
 CMAPI
@@ -745,129 +661,33 @@ HvpRecoverHeaderFromLog(
     _In_ PLARGE_INTEGER TimeStamp,
     _Inout_ PHBASE_BLOCK *BaseBlock)
 {
-    BOOLEAN Success;
     PHBASE_BLOCK LogHeader;
-    ULONG FileOffset;
-    ULONG HiveSize;
-    BOOLEAN HeaderResuscitated;
+    ULONG FileOffset = 0;
 
-    /*
-     * The cluster must not be greater than what the
-     * base block can permit.
-     */
-    ASSERT(sizeof(HBASE_BLOCK) >= (HSECTOR_SIZE * Hive->Cluster));
-
-    /* Assume we haven't resuscitated the header */
-    HeaderResuscitated = FALSE;
-
-    /* Allocate an aligned buffer for the log header */
+    *BaseBlock = NULL;
     LogHeader = HvpAllocBaseBlockAligned(Hive, TRUE, TAG_CM);
     if (!LogHeader)
-    {
-        DPRINT1("Failed to allocate memory for the log header\n");
         return NoMemory;
-    }
 
-    /* Zero out our header buffer */
-    RtlZeroMemory(LogHeader, HSECTOR_SIZE);
-
-    /* Get the base header from the log */
-    FileOffset = 0;
-    Success = Hive->FileRead(Hive,
-                             HFILE_TYPE_LOG,
-                             &FileOffset,
-                             LogHeader,
-                             Hive->Cluster * HSECTOR_SIZE);
-    if (!Success ||
+    RtlZeroMemory(LogHeader, sizeof(HBASE_BLOCK));
+    if (!Hive->FileRead(Hive, HFILE_TYPE_LOG, &FileOffset,
+                        LogHeader, HV_LOG_HEADER_SIZE) ||
         !HvpVerifyHiveHeader(LogHeader, HFILE_TYPE_LOG) ||
+        !HvpValidHiveExtent(LogHeader) ||
         TimeStamp->HighPart != LogHeader->TimeStamp.HighPart ||
         TimeStamp->LowPart != LogHeader->TimeStamp.LowPart)
     {
-        /*
-         * We failed to read the base block header from
-         * the log, or the header itself or timestamp is
-         * invalid. Check if self healing is enabled.
-         */
-        if (!CmIsSelfHealEnabled(FALSE))
-        {
-            DPRINT1("The log couldn't be read and self-healing mode is disabled\n");
-            Hive->Free(LogHeader, Hive->BaseBlockAlloc);
-            return Fail;
-        }
-
-        /*
-         * Determine the size of this hive so that
-         * we can estabilish the length of the base
-         * block we are trying to resuscitate.
-         */
-        HiveSize = HvpQueryHiveSize(Hive);
-        if (HiveSize == 0)
-        {
-            DPRINT1("Failed to query the hive size\n");
-            Hive->Free(LogHeader, Hive->BaseBlockAlloc);
-            return Fail;
-        }
-
-        /*
-         * We can still resuscitate the base header if we
-         * could not grab one from the log by reconstructing
-         * the header internals by hand (this assumes the
-         * root cell is not NIL nor damaged). CmCheckRegistry
-         * does the ultimate judgement whether the root cell
-         * is fatally kaput or not after the hive has been
-         * initialized and loaded.
-         *
-         * For more information about base block header
-         * resuscitation, see https://github.com/msuhanov/regf/blob/master/Windows%20registry%20file%20format%20specification.md#notes-4.
-         */
-        LogHeader->Signature = HV_HBLOCK_SIGNATURE;
-        LogHeader->Sequence1 = 1;
-        LogHeader->Sequence2 = 1;
-        LogHeader->Cluster = 1;
-        LogHeader->Length = HiveSize;
-        LogHeader->CheckSum = HvpHiveHeaderChecksum(LogHeader);
-
-        /*
-         * Acknowledge that we have resuscitated
-         * the header.
-         */
-        HeaderResuscitated = TRUE;
-        DPRINT1("Header has been resuscitated, triggering self-heal mode\n");
-    }
-
-    /*
-     * Tag this log header as a primary hive before
-     * writing it to the hive.
-     */
-    LogHeader->Type = HFILE_TYPE_PRIMARY;
-
-    /*
-     * If we have not made attempts of recovering
-     * the header due to log corruption then we
-     * have to compute the checksum. This is
-     * already done when the header has been resuscitated
-     * so don't try to do it twice.
-     */
-    if (!HeaderResuscitated)
-    {
-        LogHeader->CheckSum = HvpHiveHeaderChecksum(LogHeader);
-    }
-
-    /* Write the header back to hive now */
-    Success = Hive->FileWrite(Hive,
-                              HFILE_TYPE_PRIMARY,
-                              &FileOffset,
-                              LogHeader,
-                              Hive->Cluster * HSECTOR_SIZE);
-    if (!Success)
-    {
-        DPRINT1("Couldn't write the base header to primary hive\n");
+        DPRINT1("Hive log header is invalid; refusing to publish an invented header\n");
         Hive->Free(LogHeader, Hive->BaseBlockAlloc);
         return Fail;
     }
 
+    /* Do not publish a clean primary header yet. The log body must first
+     * be replayed and flushed successfully. */
+    LogHeader->Type = HFILE_TYPE_PRIMARY;
+    LogHeader->CheckSum = HvpHiveHeaderChecksum(LogHeader);
     *BaseBlock = LogHeader;
-    return HeaderResuscitated ? SelfHeal : HiveSuccess;
+    return HiveSuccess;
 }
 
 /**
@@ -884,15 +704,8 @@ HvpRecoverHeaderFromLog(
  * A pointer to a base block header.
  *
  * @return
- * Returns HiveSuccess if the data was obtained
- * normally from the log. Fail is returned if
- * self-healing is disabled and we couldn't be
- * able to read the data from the log or the
- * dirty vector signature is garbage or we
- * failed to write the data block to the primary
- * hive. SelfHeal is returned to indicate that
- * the log is corrupt and the system will continue
- * to be recovered at the expense of data loss.
+ * Returns HiveSuccess after replay and header publication, NoMemory on
+ * allocation failure, or Fail if the log or primary I/O is invalid.
  */
 RESULT
 CMAPI
@@ -900,100 +713,69 @@ HvpRecoverDataFromLog(
     _In_ PHHIVE Hive,
     _In_ PHBASE_BLOCK BaseBlock)
 {
-    BOOLEAN Success;
-    ULONG FileOffset;
-    ULONG BlockIndex;
-    ULONG LogIndex;
-    ULONG StorageLength;
-    UCHAR DirtyVector[HSECTOR_SIZE];
-    UCHAR Buffer[HBLOCK_SIZE];
+    ULONG FileOffset, BlockIndex, LogIndex, StorageLength, BitmapSize;
+    PUCHAR DirtyVector, Buffer;
+    RESULT Result = Fail;
 
-    /* Read the dirty data from the log */
-    FileOffset = HV_LOG_HEADER_SIZE;
-    Success = Hive->FileRead(Hive,
-                             HFILE_TYPE_LOG,
-                             &FileOffset,
-                             DirtyVector,
-                             HSECTOR_SIZE);
-    if (!Success)
-    {
-        if (!CmIsSelfHealEnabled(FALSE))
-        {
-            DPRINT1("The log couldn't be read and self-healing mode is disabled\n");
-            return Fail;
-        }
+    if (!HvpValidHiveExtent(BaseBlock))
+        return Fail;
 
-        /*
-         * There's nothing we can do on a situation
-         * where dirty data could not be read from
-         * the log. It does not make much sense to
-         * behead the system on such scenario so
-         * trigger a self-heal and go on. The worst
-         * thing that can happen? Data loss, that's it.
-         */
-        DPRINT1("Triggering self-heal mode, DATA LOSS IS IMMINENT\n");
-        return SelfHeal;
-    }
-
-    /* Check the dirty vector */
-    if (*((PULONG)DirtyVector) != HV_LOG_DIRTY_SIGNATURE)
-    {
-        if (!CmIsSelfHealEnabled(FALSE))
-        {
-            DPRINT1("The log's dirty vector signature is not valid\n");
-            return Fail;
-        }
-
-        /*
-         * Trigger a self-heal like above. If the
-         * vector signature is garbage then logically
-         * whatever comes after the signature is also
-         * garbage.
-         */
-        DPRINT1("Triggering self-heal mode, DATA LOSS IS IMMINENT\n");
-        return SelfHeal;
-    }
-
-    /* Now read each data individually and write it back to hive */
-    LogIndex = 0;
     StorageLength = BaseBlock->Length / HBLOCK_SIZE;
-    for (BlockIndex = 0; BlockIndex < StorageLength; BlockIndex++)
+    /* The writer uses one byte per block, with bitmap capacity rounded
+     * to ULONG bits. Match that layout, including for hives > 508 blocks. */
+    BitmapSize = ROUND_UP(sizeof(ULONG) +
+                          ROUND_UP(StorageLength, sizeof(ULONG) * 8), HSECTOR_SIZE);
+    DirtyVector = Hive->Allocate(BitmapSize, TRUE, TAG_CM);
+    if (!DirtyVector)
+        return NoMemory;
+    Buffer = Hive->Allocate(HBLOCK_SIZE, TRUE, TAG_CM);
+    if (!Buffer)
     {
-        /* Skip this block if it's not dirty and go to the next one */
-        if (DirtyVector[BlockIndex + sizeof(HV_LOG_DIRTY_SIGNATURE)] != HV_LOG_DIRTY_BLOCK)
-        {
-            continue;
-        }
-
-        FileOffset = HSECTOR_SIZE + HSECTOR_SIZE + LogIndex * HBLOCK_SIZE;
-        Success = Hive->FileRead(Hive,
-                                 HFILE_TYPE_LOG,
-                                 &FileOffset,
-                                 Buffer,
-                                 HBLOCK_SIZE);
-        if (!Success)
-        {
-            DPRINT1("Failed to read the dirty block (index %u)\n", BlockIndex);
-            return Fail;
-        }
-
-        FileOffset = HBLOCK_SIZE + BlockIndex * HBLOCK_SIZE;
-        Success = Hive->FileWrite(Hive,
-                                  HFILE_TYPE_PRIMARY,
-                                  &FileOffset,
-                                  Buffer,
-                                  HBLOCK_SIZE);
-        if (!Success)
-        {
-            DPRINT1("Failed to write dirty block to hive (index %u)\n", BlockIndex);
-            return Fail;
-        }
-
-        /* Increment the index in log as we continue further */
-        LogIndex++;
+        Hive->Free(DirtyVector, 0);
+        return NoMemory;
     }
 
-    return HiveSuccess;
+    FileOffset = HV_LOG_HEADER_SIZE;
+    if (!Hive->FileRead(Hive, HFILE_TYPE_LOG, &FileOffset, DirtyVector, BitmapSize) ||
+        *((PULONG)DirtyVector) != HV_LOG_DIRTY_SIGNATURE)
+        goto Done;
+
+    for (BlockIndex = 0; BlockIndex < StorageLength; ++BlockIndex)
+    {
+        UCHAR Value = DirtyVector[BlockIndex + sizeof(ULONG)];
+        if (Value != 0 && Value != HV_LOG_DIRTY_BLOCK)
+            goto Done;
+    }
+
+    LogIndex = 0;
+    for (BlockIndex = 0; BlockIndex < StorageLength; ++BlockIndex)
+    {
+        if (DirtyVector[BlockIndex + sizeof(ULONG)] != HV_LOG_DIRTY_BLOCK)
+            continue;
+        FileOffset = HV_LOG_HEADER_SIZE + BitmapSize + LogIndex * HBLOCK_SIZE;
+        if (!Hive->FileRead(Hive, HFILE_TYPE_LOG, &FileOffset, Buffer, HBLOCK_SIZE))
+            goto Done;
+        FileOffset = HBLOCK_SIZE + BlockIndex * HBLOCK_SIZE;
+        if (!Hive->FileWrite(Hive, HFILE_TYPE_PRIMARY, &FileOffset, Buffer, HBLOCK_SIZE))
+            goto Done;
+        ++LogIndex;
+    }
+
+    /* Flush the recovered data before writing the clean, checksummed
+     * header. A failed replay therefore never advertises a clean hive. */
+    if (!Hive->FileFlush(Hive, HFILE_TYPE_PRIMARY, NULL, 0))
+        goto Done;
+    FileOffset = 0;
+    if (!Hive->FileWrite(Hive, HFILE_TYPE_PRIMARY, &FileOffset,
+                         BaseBlock, HV_LOG_HEADER_SIZE) ||
+        !Hive->FileFlush(Hive, HFILE_TYPE_PRIMARY, NULL, 0))
+        goto Done;
+    Result = HiveSuccess;
+
+Done:
+    Hive->Free(Buffer, 0);
+    Hive->Free(DirtyVector, 0);
+    return Result;
 }
 #endif
 
@@ -1034,8 +816,7 @@ HvLoadHive(
     NTSTATUS Status;
     BOOLEAN Success;
     PHBASE_BLOCK BaseBlock = NULL;
-/* FIXME: See the comment above (near HvpQueryHiveSize) */
-#if defined(_M_AMD64)
+#if defined(_M_AMD64) && (defined(_BLDR_) || defined(CMLIB_HOST))
     ULONG Result;
 #else
     ULONG Result, Result2;
@@ -1044,7 +825,6 @@ HvLoadHive(
     ULONG Offset = 0;
     PVOID HiveData;
     ULONG FileSize;
-    BOOLEAN HiveSelfHeal = FALSE;
 
     /* Get the hive header */
     Result = HvpGetHiveHeader(Hive, &BaseBlock, &TimeStamp);
@@ -1085,8 +865,7 @@ HvLoadHive(
 
         /* Hive header needs a repair */
         case RecoverHeader:
-/* FIXME: See the comment above (near HvpQueryHiveSize) */
-#if defined(_M_AMD64)
+#if defined(_M_AMD64) && (defined(_BLDR_) || defined(CMLIB_HOST))
         {
             return STATUS_REGISTRY_CORRUPT;
         }
@@ -1117,24 +896,13 @@ HvLoadHive(
                 return STATUS_REGISTRY_CORRUPT;
             }
 
-            /* Did we trigger the self-heal mode? */
-            if (Result2 == SelfHeal)
-            {
-                HiveSelfHeal = TRUE;
-            }
-
             /* Now recover the data */
             Result2 = HvpRecoverDataFromLog(Hive, BaseBlock);
-            if (Result2 == Fail)
+            if (Result2 != HiveSuccess)
             {
                 DPRINT1("Failed to recover the hive data\n");
-                return STATUS_REGISTRY_CORRUPT;
-            }
-
-            /* Tag the boot as self heal if we haven't done it before */
-            if ((Result2 == SelfHeal) && (!HiveSelfHeal))
-            {
-                HiveSelfHeal = TRUE;
+                Hive->Free(BaseBlock, Hive->BaseBlockAlloc);
+                return Result2 == NoMemory ? STATUS_INSUFFICIENT_RESOURCES : STATUS_REGISTRY_CORRUPT;
             }
 
             break;
@@ -1142,12 +910,13 @@ HvLoadHive(
 #endif
     }
 
-    /* Set the boot type */
-    BaseBlock->BootType = HiveSelfHeal ? HBOOT_TYPE_SELF_HEAL : HBOOT_TYPE_REGULAR;
-
-    /* Setup hive data */
-    Hive->BaseBlock = BaseBlock;
-    Hive->Version = BaseBlock->Minor;
+    /* Do not trust the file's size until the extent and root are bounded. */
+    if (!HvpValidHiveExtent(BaseBlock))
+    {
+        if (BaseBlock)
+            Hive->Free(BaseBlock, Hive->BaseBlockAlloc);
+        return STATUS_REGISTRY_CORRUPT;
+    }
 
     /* Allocate a buffer large enough to hold the hive */
     FileSize = HBLOCK_SIZE + BaseBlock->Length; // == sizeof(HBASE_BLOCK) + BaseBlock->Length;
@@ -1190,11 +959,18 @@ HvLoadHive(
      * HvpInitializeMemoryHive.
      */
     Hive->Free(BaseBlock, Hive->BaseBlockAlloc);
+    /* A second header read must describe the same allocated extent. */
+    if (((PHBASE_BLOCK)HiveData)->Length != FileSize - HBLOCK_SIZE)
+    {
+        Hive->Free(HiveData, FileSize);
+        return STATUS_REGISTRY_CORRUPT;
+    }
+    ((PHBASE_BLOCK)HiveData)->BootType = HBOOT_TYPE_REGULAR;
     Status = HvpInitializeMemoryHive(Hive, HiveData, FileName);
+    Hive->Free(HiveData, FileSize);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Failed to initialize hive from memory\n");
-        Hive->Free(HiveData, FileSize);
         return Status;
     }
 
@@ -1391,7 +1167,7 @@ HvInitialize(
     Hive->Log = (FileType == HFILE_TYPE_LOG);
     Hive->Alternate = (FileType == HFILE_TYPE_ALTERNATE);
 #endif
-    Hive->HiveFlags = HiveFlags & ~HIVE_NOLAZYFLUSH;
+    Hive->HiveFlags = HiveFlags;
 
     // TODO: The CellRoutines point to different callbacks
     // depending on the OperationType.
@@ -1433,8 +1209,7 @@ HvInitialize(
                 return Status;
             }
 
-/* FIXME: See the comment above (near HvpQueryHiveSize) */
-#if !defined(_M_AMD64)
+#if !defined(_M_AMD64) || (!defined(_BLDR_) && !defined(CMLIB_HOST))
             /*
              * Check if we have recovered this hive. We are responsible to
              * flush the primary hive back to backing storage afterwards.
@@ -1518,6 +1293,9 @@ HvFree(
         if (RegistryHive->DirtyVector.Buffer)
         {
             RegistryHive->Free(RegistryHive->DirtyVector.Buffer, 0);
+            RegistryHive->DirtyVector.Buffer = NULL;
+            RegistryHive->DirtyVector.SizeOfBitMap = 0;
+            RegistryHive->DirtyCount = 0;
         }
 
         HvpFreeHiveBins(RegistryHive);

@@ -112,8 +112,8 @@ BEGIN
     LTEXT "Choose the &directory where you want to install CATV 95:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Bootloader", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Select the location where the FreeLoader\nbootloader should be installed.\n\nBy default, it is installed on the system partition of the boot disk (and either in the Master or the Volume Boot Record for BIOS-based computers).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Select the location where the Republic of CATV 95 OS Loader\nbootloader should be installed.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Storno", IDCANCEL, 248, 113, 50, 14
 END
@@ -221,10 +221,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "No installation"
-    IDS_BOOTLOADER_REMOVABLE "Removable media"
     IDS_BOOTLOADER_SYSTEM "System partition (Default)"
-    IDS_BOOTLOADER_MBRVBR "MBR a VBR (Default)"
+    IDS_BOOTLOADER_MBRVBR "MBR a VBR"
     IDS_BOOTLOADER_VBRONLY "Jen VBR"
 END
 
@@ -316,4 +314,30 @@ the Setup program cannot install CATV 95.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Setup does not currently support installing the bootloader on the computer you are using.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Kontrola žurnálů obnovy předchozích instalací..."
+    IDS_ERROR_RECOVERY_STARTUP "Obnova předchozí instalace selhala (0x%08lx). Instalace nemůže bezpečně pokračovat. Oddíly nebyly změněny."
+    IDS_ERROR_RECOVERY_PARTITIONS "Obnova zavádění selhala (0x%08lx). Změny a formátování oddílů byly zablokovány. Uchovejte žurnál obnovy."
+    IDS_ERROR_RECOVERY_CLEANUP "Některé operace obnovy souborů nebo čištění záloh selhaly. Na disku mohou zůstat zálohy."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Instalace nebyla dokončena. Změny oddílů včetně formátování jsou nevratné. Instalační program nemůže obnovit původní rozložení oddílů ani vymazaná data."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Tuto instalaci nelze upgradovat. Je vyžadována čistá instalace. Před čistou instalací zálohujte osobní soubory. Instalační program bude nyní ukončen."
+    IDS_LEGACY_WIM_TITLE "Opuštěný instalační archiv"
+    IDS_LEGACY_WIM_PROMPT "Vybraný instalační svazek obsahuje složku rc95wim.dir bez žurnálu. Trvale odstranit složku a případný soubor install.wim uvnitř? Zvolte Ano, pouze pokud víte, že soubory pocházejí z opuštěné instalace."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Instalační program nemůže bezpečně odstranit předchozí dočasnou složku WIM (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Inicializace disku GPT"
+    IDS_GPT_CONFIRM "Inicializovat disk %lu a naformátovat nové oddíly EFI FAT32 a NTFS? Tyto změny nelze vrátit."
+    IDS_GPT_PREPARE_FAILED "Automatická příprava GPT selhala (0x%08lx)."
+    IDS_GPT_SUMMARY "Disk %lu - nové rozložení GPT"
 END

@@ -12,9 +12,9 @@
 extern "C" {
 #endif
 
-#define HOUR_HAND_DARK_COLOR_CLOCK    RGB(83,29,56)
-#define HOUR_HAND_LIGHT_COLOR_CLOCK   RGB(165,58,110)
-#define SECOND_HAND_COLOR_CLOCK       RGB(255,3,3)
+/* Hour and minute hands follow the system text colour (black by default). */
+#define SECOND_HAND_COLOR_CLOCK       RGB(255,0,0)
+#define PIVOT_COLOR_CLOCK             RGB(128,128,128)
 
 typedef struct
 {
@@ -40,7 +40,7 @@ typedef struct _TDDATAOBJ
     int ccLocX;
     int ccLocY;
 
-    /* Two fat hands' colors and second hand's color */
+    /* Hour (dark) and minute (light) hand colors and second hand's color */
     HBRUSH hDarkHandColor;
     HBRUSH hLightHandColor;
     HPEN hSecondPenColor;

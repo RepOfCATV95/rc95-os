@@ -262,6 +262,8 @@ macro(dir_to_num dir var)
         set(${var} 81)
     elseif(${dir} STREQUAL reactos/Resources/Themes/Octovita)
         set(${var} 82)
+    elseif(${dir} STREQUAL reactos/system32/config)
+        set(${var} 83)
 
     elseif(${dir} STREQUAL reactos/Globalization)
         set(${var} 83)
@@ -304,14 +306,38 @@ function(add_cd_file)
         list(APPEND _CD_FOR "bootcd;livecd;regtest")
     endif()
 
+    # NO_CAB was formerly a request to publish boot-critical binaries in
+    # the loose architecture directory. Native WIM boot and installation
+    # both need those binaries, including the selectable HAL/kernel variants.
+    # Only explicit media destinations (sources, boot, EFI, root) stay loose.
+    if(_CD_NO_CAB AND _CD_DESTINATION MATCHES "^reactos(/|$)" AND
+       ("bootcd" IN_LIST _CD_FOR OR "regtest" IN_LIST _CD_FOR))
+        foreach(item IN LISTS _CD_FILE)
+            if(_CD_NAME_ON_CD)
+                set(__file "${_CD_NAME_ON_CD}")
+            else()
+                get_filename_component(__file "${item}" NAME)
+            endif()
+            set_property(GLOBAL APPEND PROPERTY INSTALL_WIM_FILE_LIST
+                         "${_CD_DESTINATION}/${__file}=${item}")
+            if(NOT "livecd" IN_LIST _CD_FOR)
+                set_property(GLOBAL APPEND PROPERTY LIVECD_FILE_LIST
+                             "${_CD_DESTINATION}/${__file}=${item}")
+            endif()
+        endforeach()
+        if(_CD_TARGET)
+            add_dependencies(installwim ${_CD_TARGET})
+            add_dependencies(livecd ${_CD_TARGET} registry_inf)
+        endif()
+        list(REMOVE_ITEM _CD_FOR bootcd regtest)
+    endif()
+
     # do we add it to bootcd?
     list(FIND _CD_FOR bootcd __cd)
     if(NOT __cd EQUAL -1)
         # whether or not we should put it in reactos.cab or directly on cd
         if(_CD_NO_CAB)
-            # directly on cd - replace the "reactos/" directory name by the current build architecture name
-            # WARNING: CMake REGEXes are always case-sensitive!
-            string(REGEX REPLACE "^reactos([\\\\/]+|$)" "${ARCH}\\1" _CD_ARCH_DESTINATION "${_CD_DESTINATION}")
+            # Only explicitly registered media assets are loose.
             foreach(item ${_CD_FILE})
                 if(_CD_NAME_ON_CD)
                     # rename it in the cd tree
@@ -319,25 +345,28 @@ function(add_cd_file)
                 else()
                     get_filename_component(__file ${item} NAME)
                 endif()
-                set_property(GLOBAL APPEND PROPERTY BOOTCD_FILE_LIST "${_CD_ARCH_DESTINATION}/${__file}=${item}")
+                set_property(GLOBAL APPEND PROPERTY BOOTCD_FILE_LIST "${_CD_DESTINATION}/${__file}=${item}")
             endforeach()
             # manage dependency
             if(_CD_TARGET)
                 add_dependencies(bootcd ${_CD_TARGET} registry_inf)
             endif()
         else()
+            # Keep the legacy INF manifest for Setup compatibility.
             dir_to_num(${_CD_DESTINATION} _num)
             foreach(item ${_CD_FILE})
-                # add it in reactos.cab
                 file(APPEND ${REACTOS_BINARY_DIR}/boot/bootdata/packages/reactos.dff.cmake "\"${item}\" ${_num}\n")
-
-                # manage dependency - file level
+                if(_CD_NAME_ON_CD)
+                    set(__file ${_CD_NAME_ON_CD})
+                else()
+                    get_filename_component(__file ${item} NAME)
+                endif()
+                set_property(GLOBAL APPEND PROPERTY INSTALL_WIM_FILE_LIST "${_CD_DESTINATION}/${__file}=${item}")
                 set_property(GLOBAL APPEND PROPERTY REACTOS_CAB_DEPENDS ${item})
             endforeach()
-
-            # manage dependency - target level
             if(_CD_TARGET)
                 add_dependencies(reactos_cab_inf ${_CD_TARGET})
+                add_dependencies(installwim ${_CD_TARGET})
             endif()
         endif()
     endif() #end bootcd
@@ -365,9 +394,7 @@ function(add_cd_file)
     if(NOT __cd EQUAL -1)
         # whether or not we should put it in reactos.cab or directly on cd
         if(_CD_NO_CAB)
-            # directly on cd - replace the "reactos/" directory name by the current build architecture name
-            # WARNING: CMake REGEXes are always case-sensitive!
-            string(REGEX REPLACE "^reactos([\\\\/]+|$)" "${ARCH}\\1" _CD_ARCH_DESTINATION "${_CD_DESTINATION}")
+            # Only explicitly registered media assets are loose.
             foreach(item ${_CD_FILE})
                 if(_CD_NAME_ON_CD)
                     # rename it in the cd tree
@@ -375,7 +402,7 @@ function(add_cd_file)
                 else()
                     get_filename_component(__file ${item} NAME)
                 endif()
-                set_property(GLOBAL APPEND PROPERTY BOOTCDREGTEST_FILE_LIST "${_CD_ARCH_DESTINATION}/${__file}=${item}")
+                set_property(GLOBAL APPEND PROPERTY BOOTCDREGTEST_FILE_LIST "${_CD_DESTINATION}/${__file}=${item}")
             endforeach()
             # manage dependency
             if(_CD_TARGET)
@@ -393,40 +420,44 @@ function(add_cd_file)
     endif() #end bootcd
 endfunction()
 
+# Register a file (or an empty-directory graft) directly in both WIMs.
+# Volume-root paths such as Users/ or Program Files/ do not have legacy
+# Cabinet directory IDs and must not be emitted as loose ISO files.
+function(add_wim_file _target _file _destination)
+    set_property(GLOBAL APPEND PROPERTY INSTALL_WIM_FILE_LIST "${_destination}=${_file}")
+    set_property(GLOBAL APPEND PROPERTY LIVECD_FILE_LIST "${_destination}=${_file}")
+    if(_target)
+        add_dependencies(installwim ${_target})
+        add_dependencies(livecd ${_target})
+    endif()
+endfunction()
+
+# Keep the existing reusable boot asset registration contract.
+function(add_wim_boot_file _target _file _kind _name)
+    add_wim_file("${_target}" "${_file}" "reactos/Boot/${_kind}/${_name}")
+endfunction()
+
 function(create_iso_lists)
-    # Generate reactos.cab before anything else
-    get_property(_filelist GLOBAL PROPERTY REACTOS_CAB_DEPENDS)
+    # Catch any future direct architecture-directory registration. The
+    # same rule applies to regular and regression-test installation media.
+    foreach(_property IN ITEMS BOOTCD_FILE_LIST BOOTCDREGTEST_FILE_LIST)
+        get_property(_media_files GLOBAL PROPERTY ${_property})
+        foreach(_entry IN LISTS _media_files)
+            string(REGEX MATCH "^[^=]+" _destination "${_entry}")
+            string(REPLACE "\\" "/" _destination "${_destination}")
+            string(REGEX REPLACE "^/+" "" _destination "${_destination}")
+            string(TOLOWER "${_destination}" _destination)
+            if(_destination MATCHES "^(reactos|i386|amd64|x86|x64|ia64|arm|arm64)(/|$)")
+                message(FATAL_ERROR "Loose architecture payload is forbidden: ${_entry}")
+            endif()
+        endforeach()
+    endforeach()
 
-    # Begin with reactos.inf. We want this command to be always executed, so we pretend it generates another file although it will never do.
-    add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/reactos.inf ${CMAKE_CURRENT_BINARY_DIR}/__some_non_existent_file
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${REACTOS_BINARY_DIR}/boot/bootdata/packages/reactos.inf ${CMAKE_CURRENT_BINARY_DIR}/reactos.inf
-        DEPENDS ${REACTOS_BINARY_DIR}/boot/bootdata/packages/reactos.inf reactos_cab_inf)
-
-    # Now build reactos.cab itself
-    add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/reactos.cab
-        COMMAND native-cabman -C ${REACTOS_BINARY_DIR}/boot/bootdata/packages/reactos.dff -RC ${CMAKE_CURRENT_BINARY_DIR}/reactos.inf -N -P ${REACTOS_SOURCE_DIR}
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/reactos.inf native-cabman ${_filelist})
-
-    add_custom_target(reactos_cab DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/reactos.cab)
-    add_dependencies(reactos_cab reactos_cab_inf)
-
-    # Add reactos.cab into the BootCD
-    add_cd_file(
-        TARGET reactos_cab
-        FILE ${CMAKE_CURRENT_BINARY_DIR}/reactos.cab
-        DESTINATION reactos
-        NO_CAB FOR bootcd regtest)
-
-if(FALSE) ## Disabled until we want a RAMDISK ISO
-    # Add the LiveImage into the BootCD
-    add_cd_file(
-        TARGET livecd
-        FILE ${CMAKE_CURRENT_BINARY_DIR}/liveimg.iso
-        DESTINATION root
-        NO_CAB FOR bootcd)
-endif()
+    # Generate the install manifest after all modules have registered files.
+    get_property(_install_files GLOBAL PROPERTY INSTALL_WIM_FILE_LIST)
+    string(REPLACE ";" "\n" _install_files "${_install_files}")
+    file(GENERATE OUTPUT "${REACTOS_BINARY_DIR}/boot/installwim.$<CONFIG>.lst"
+        CONTENT "${_install_files}\n")
 
     # Write the LiveImage file list
     get_property(_filelist GLOBAL PROPERTY LIVECD_FILE_LIST)
@@ -442,11 +473,13 @@ endif()
     string(REPLACE ";" "\n" _filelist "${_filelist}")
     file(APPEND ${REACTOS_BINARY_DIR}/boot/bootcd.cmake.lst "${_filelist}")
     unset(_filelist)
-    # Also, append the file contents list of the LiveImage to the BootCD file list
-    file(APPEND ${REACTOS_BINARY_DIR}/boot/bootcd.cmake.lst "\n")
-    file(READ ${REACTOS_BINARY_DIR}/boot/livecd.cmake.lst _filelist)
-    file(APPEND ${REACTOS_BINARY_DIR}/boot/bootcd.cmake.lst "${_filelist}")
-    unset(_filelist)
+    # Native WIM media does not duplicate the live filesystem on the ISO.
+    if(RC95_BOOTCD_LEGACY_LOOSE_LIVE)
+        file(APPEND ${REACTOS_BINARY_DIR}/boot/bootcd.cmake.lst "\n")
+        file(READ ${REACTOS_BINARY_DIR}/boot/livecd.cmake.lst _filelist)
+        file(APPEND ${REACTOS_BINARY_DIR}/boot/bootcd.cmake.lst "${_filelist}")
+        unset(_filelist)
+    endif()
     file(GENERATE
          OUTPUT ${REACTOS_BINARY_DIR}/boot/bootcd.$<CONFIG>.lst
          INPUT ${REACTOS_BINARY_DIR}/boot/bootcd.cmake.lst)
@@ -846,7 +879,7 @@ function(create_registry_hives)
     add_custom_target(registry_inf DEPENDS ${_registry_inf})
     add_cd_file(TARGET registry_inf
                 FILE ${_registry_inf}
-                DESTINATION reactos
+                DESTINATION sources
                 NO_CAB FOR bootcd regtest)
 
     # BootCD setup system hive
@@ -861,7 +894,7 @@ function(create_registry_hives)
     add_cd_file(
         FILE ${CMAKE_BINARY_DIR}/boot/bootdata/SETUPREG.HIV
         TARGET bootcd_hives
-        DESTINATION reactos
+        DESTINATION sources
         NO_CAB FOR bootcd regtest)
 
     # LiveCD hives
@@ -906,21 +939,114 @@ function(create_registry_hives)
         DESTINATION reactos/system32/config
         FOR livecd)
 
-    # BCD hive (for EFI-compatible platforms)
+    # The boot environment has its own default-user hive. Do not reuse it
+    # in install.wim: second-stage Setup saves the installed .DEFAULT hive
+    # after applying the selected locale and registry configuration.
+    add_cd_file(
+        FILE ${CMAKE_BINARY_DIR}/boot/bootdata/default
+        TARGET livecd_hives
+        DESTINATION Users/Default
+        NAME_ON_CD ntuser.dat
+        FOR livecd)
+
+    # BCD hives. bootloader/bootdata/hivebcd.inf.in is the single source: it is the UEFI
+    # store exactly as written, and the BIOS store is derived from it by
+    # swapping the one WINLOAD image name. Anything else that must differ
+    # between firmwares has to be made explicit here, not copied by hand.
+    #   BIOS : <bootdata>/bios/BCD  -> boot/BCD (winload.exe)
+    #   UEFI : <bootdata>/uefi/BCD  -> efi/catv95/Boot/BCD
+    #          (and EFI/catv95/Boot/BCD inside efisys.bin, see boot_images.cmake)
     if(NOT ARCH STREQUAL "i386" OR NOT (SARCH STREQUAL "pc98" OR SARCH STREQUAL "xbox"))
-        add_custom_command(
-            OUTPUT ${CMAKE_BINARY_DIR}/boot/bootdata/BCD
-            COMMAND native-mkhive -h:BCD -u -d:${CMAKE_BINARY_DIR}/boot/bootdata ${CMAKE_BINARY_DIR}/boot/bootdata/hivebcd_utf16.inf
-            DEPENDS native-mkhive ${CMAKE_BINARY_DIR}/boot/bootdata/hivebcd_utf16.inf)
+        get_property(_bcd_source GLOBAL PROPERTY RC95LDR_BCD_TEMPLATE)
+        if(NOT _bcd_source OR NOT EXISTS "${_bcd_source}")
+            message(FATAL_ERROR "RC95LDR BCD template is not registered or is missing")
+        endif()
+        set(_bcd_uefi_image "\\WINNT\\system32\\winload.efi")
+        set(_bcd_bios_image "\\WINNT\\system32\\winload.exe")
+        file(READ ${_bcd_source} _bcd_text)
+        string(REPLACE "${_bcd_uefi_image}" "" _bcd_without_image "${_bcd_text}")
+        string(LENGTH "${_bcd_text}" _bcd_length)
+        string(LENGTH "${_bcd_without_image}" _bcd_stripped_length)
+        string(LENGTH "${_bcd_uefi_image}" _bcd_image_length)
+        math(EXPR _bcd_image_count
+            "(${_bcd_length} - ${_bcd_stripped_length}) / ${_bcd_image_length}")
+        if(NOT _bcd_image_count EQUAL 1)
+            message(FATAL_ERROR
+                "hivebcd.inf.in must name ${_bcd_uefi_image} exactly once so the BIOS "
+                "store can be derived from it (found ${_bcd_image_count})")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_bcd_source})
 
-        add_custom_target(bcd_hive
-            DEPENDS ${CMAKE_BINARY_DIR}/boot/bootdata/BCD)
+        set(_bcd_uefi_dir ${CMAKE_BINARY_DIR}/boot/bootdata/uefi)
+        set(_bcd_bios_dir ${CMAKE_BINARY_DIR}/boot/bootdata/bios)
+        file(MAKE_DIRECTORY ${_bcd_uefi_dir} ${_bcd_bios_dir})
+        # file(READ) drops carriage returns; put the source's line endings back
+        # so the UEFI copy stays byte-identical to the template.
+        file(READ ${_bcd_source} _bcd_hex HEX)
+        string(REPLACE "${_bcd_uefi_image}" "${_bcd_bios_image}" _bcd_bios_text "${_bcd_text}")
+        if(_bcd_hex MATCHES "0d0a")
+            string(REPLACE "\n" "\r\n" _bcd_text "${_bcd_text}")
+            string(REPLACE "\n" "\r\n" _bcd_bios_text "${_bcd_bios_text}")
+        endif()
+        file(WRITE ${_bcd_uefi_dir}/hivebcd.inf "${_bcd_text}")
+        file(WRITE ${_bcd_bios_dir}/hivebcd.inf "${_bcd_bios_text}")
 
-        add_cd_file(
-            FILE ${CMAKE_BINARY_DIR}/boot/bootdata/BCD
-            TARGET bcd_hive
-            DESTINATION efi/boot
-            NO_CAB FOR bootcd regtest)
+        foreach(_bcd_kind IN ITEMS uefi bios)
+            set(_bcd_dir ${CMAKE_BINARY_DIR}/boot/bootdata/${_bcd_kind})
+            utf16le_convert(${_bcd_dir}/hivebcd.inf ${_bcd_dir}/hivebcd_utf16.inf)
+            add_custom_command(
+                OUTPUT ${_bcd_dir}/BCD
+                COMMAND native-mkhive -h:BCD -u -d:${_bcd_dir} ${_bcd_dir}/hivebcd_utf16.inf
+                DEPENDS native-mkhive ${_bcd_dir}/hivebcd_utf16.inf)
+            add_custom_target(bcd_hive_${_bcd_kind} DEPENDS ${_bcd_dir}/BCD)
+        endforeach()
+        # Keep a separately named, immutable seed for Setup and BCDBOOT.
+        # Both personalize the loader application path for the selected firmware.
+        set(_bcd_template_file ${CMAKE_BINARY_DIR}/boot/bootdata/BCD-Template)
+        add_custom_command(OUTPUT ${_bcd_template_file}
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${_bcd_uefi_dir}/BCD ${_bcd_template_file}
+            DEPENDS ${_bcd_uefi_dir}/BCD
+            VERBATIM)
+        add_custom_target(bcd_template DEPENDS ${_bcd_template_file})
+        add_dependencies(bcd_template bcd_hive_uefi)
+        add_cd_file(FILE ${_bcd_template_file} TARGET bcd_template
+            DESTINATION boot NO_CAB FOR bootcd regtest)
+        add_cd_file(FILE ${_bcd_template_file} TARGET bcd_template
+            DESTINATION reactos/system32/config FOR all)
+
+        # Store firmware-specific immutable seeds alongside the installed boot
+        # payloads. The actual firmware-visible BCD is personalized by Setup.
+        add_wim_boot_file(bcd_hive_uefi "${_bcd_uefi_dir}/BCD" EFI BCD-Template)
+        if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
+            add_wim_boot_file(bcd_hive_bios "${_bcd_bios_dir}/BCD" PCAT BCD-Template)
+        endif()
+
+        # Historical name for the UEFI store.
+        add_custom_target(bcd_hive)
+        add_dependencies(bcd_hive bcd_hive_uefi)
+
+        if(TARGET rc95ldr_uefi)
+            add_cd_file(
+                FILE ${_bcd_uefi_dir}/BCD
+                TARGET bcd_hive_uefi
+                DESTINATION efi/catv95/Boot
+                NO_CAB FOR bootcd regtest)
+        endif()
+        if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
+            add_cd_file(
+                FILE ${_bcd_bios_dir}/BCD
+                TARGET bcd_hive_bios
+                DESTINATION boot
+                NO_CAB FOR bootcd regtest)
+        endif()
+
+        # efisys.bin is declared in boot/boot_images.cmake, which may be
+        # processed before or after this function; whichever runs second
+        # records the dependency.
+        if(TARGET efisys)
+            add_dependencies(efisys bcd_hive_uefi)
+        endif()
     endif()
 
 endfunction()
@@ -950,7 +1076,7 @@ endfunction()
 
 add_custom_target(rostests_install COMMAND ${CMAKE_COMMAND} -DCOMPONENT=rostests -P ${CMAKE_BINARY_DIR}/cmake_install.cmake)
 function(add_rostests_file)
-    cmake_parse_arguments(_ROSTESTS "" "RENAME;SUBDIR;TARGET" "FILE" ${ARGN})
+    cmake_parse_arguments(_ROSTESTS "NO_CAB" "RENAME;SUBDIR;TARGET" "FILE" ${ARGN})
     if(NOT (_ROSTESTS_TARGET OR _ROSTESTS_FILE))
         message(FATAL_ERROR "You must provide a target or a file to install!")
     endif()
@@ -971,10 +1097,16 @@ function(add_rostests_file)
         set(_ROSTESTS_SUBDIR "/${_ROSTESTS_SUBDIR}")
     endif()
 
+    # For nested testdata directories without a legacy cabinet ID, NO_CAB
+    # selects the direct WIM registration path in add_cd_file.
+    set(_ROSTESTS_WIM_OPTION "")
+    if(_ROSTESTS_NO_CAB)
+        set(_ROSTESTS_WIM_OPTION NO_CAB)
+    endif()
     if(_ROSTESTS_TARGET)
-        add_cd_file(TARGET ${_ROSTESTS_TARGET} FILE ${_ROSTESTS_FILE} DESTINATION "reactos/bin${_ROSTESTS_SUBDIR}" NAME_ON_CD ${_ROSTESTS_NAME_ON_CD} FOR all)
+        add_cd_file(TARGET ${_ROSTESTS_TARGET} FILE ${_ROSTESTS_FILE} DESTINATION "reactos/bin${_ROSTESTS_SUBDIR}" NAME_ON_CD ${_ROSTESTS_NAME_ON_CD} ${_ROSTESTS_WIM_OPTION} FOR all)
     else()
-        add_cd_file(FILE ${_ROSTESTS_FILE} DESTINATION "reactos/bin${_ROSTESTS_SUBDIR}" NAME_ON_CD ${_ROSTESTS_NAME_ON_CD} FOR all)
+        add_cd_file(FILE ${_ROSTESTS_FILE} DESTINATION "reactos/bin${_ROSTESTS_SUBDIR}" NAME_ON_CD ${_ROSTESTS_NAME_ON_CD} ${_ROSTESTS_WIM_OPTION} FOR all)
     endif()
 
     if(DEFINED ENV{ROSTESTS_INSTALL})

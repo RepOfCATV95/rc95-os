@@ -63,6 +63,8 @@ VOID
 
 #ifdef _M_AMD64
 #define HALP_LOW_STUB_SIZE_IN_PAGES 5
+#elif defined(_X86PAE_)
+#define HALP_LOW_STUB_SIZE_IN_PAGES 4
 #else
 #define HALP_LOW_STUB_SIZE_IN_PAGES 3
 #endif
@@ -675,4 +677,16 @@ extern KAFFINITY HalpDefaultInterruptAffinity;
 extern IDTUsageFlags HalpIDTUsageFlags[MAXIMUM_IDTVECTOR+1];
 
 extern BOOLEAN HalBootViaEfi;
+
+/* IA-32 PC HAL only. The Xbox, PC-98, mini-HAL and AMD64 builds retain their
+ * existing platform implementations and do not import the private ABI. */
+#if defined(_M_IX86) && !defined(_MINIHAL_) && !defined(SARCH_XBOX) && !defined(SARCH_PC98)
+#define RC95_HAL_NATIVE_EFI 1
+#include <reactos/rc95ldr/efihal.h>
+extern BOOLEAN HalpNativeEfiBoot;
+extern BOOLEAN HalpEfiCmosAvailable;
+extern UCHAR HalpEfiCmosCenturyRegister;
+VOID HalpConfigureEfiReset(const FADT *Fadt);
+VOID HalpMapEfiResetRegister(VOID);
+#endif
 extern const USHORT HalpBuildType;

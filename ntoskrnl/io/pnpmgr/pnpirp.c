@@ -1,4 +1,10 @@
 /*
+ * PROJECT:    RC95-OS Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    PnP IRP dispatch and completion handling
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * PROJECT:     ReactOS Kernel
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Shortcuts for sending different IRP_MJ_PNP requests
@@ -23,6 +29,10 @@ IopSynchronousCall(
     NTSTATUS Status;
     PDEVICE_OBJECT TopDeviceObject;
     PAGED_CODE();
+
+    /* Even allocation failure must not leave a stale bus-relations pointer
+       or pointer-sized Information value in the caller. */
+    *Information = NULL;
 
     /* Call the top of the device stack */
     TopDeviceObject = IoGetAttachedDeviceReference(DeviceObject);
@@ -192,6 +202,8 @@ PiIrpQueryDeviceRelations(
     NTSTATUS status = IopSynchronousCall(DeviceNode->PhysicalDeviceObject,
                                          &stack,
                                          (PVOID)&DeviceNode->OverUsed1.PendingDeviceRelations);
+    if (!NT_SUCCESS(status))
+        DeviceNode->OverUsed1.PendingDeviceRelations = NULL;
     DeviceNode->CompletionStatus = status;
     return status;
 }

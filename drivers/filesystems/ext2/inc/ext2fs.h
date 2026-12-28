@@ -255,8 +255,8 @@ Ext2ClearFlag(PULONG Flags, ULONG FlagBit)
 
 #else
 
-#define SetLongFlag(_F,_SF)       InterlockedOr(&(_F), (ULONG)(_SF))
-#define ClearLongFlag(_F,_SF)     InterlockedAnd(&(_F), ~((ULONG)(_SF)))
+#define SetLongFlag(_F,_SF)       InterlockedOr((volatile LONG *)&(_F), (LONG)(ULONG)(_SF))
+#define ClearLongFlag(_F,_SF)     InterlockedAnd((volatile LONG *)&(_F), (LONG)~((ULONG)(_SF)))
 
 #endif  /* release */
 

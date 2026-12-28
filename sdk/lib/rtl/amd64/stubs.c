@@ -33,6 +33,11 @@ RtlInitializeContext(
         RtlRaiseStatus(STATUS_BAD_INITIAL_STACK);
     }
 
+    /* The caller may supply an uninitialized CONTEXT on its stack.
+     * In particular RDX and the unused context fields must not contain
+     * leftover kernel or user stack contents. */
+    RtlZeroMemory(ThreadContext, sizeof(*ThreadContext));
+
     /* Initialize StartAddress and Stack */
     ThreadContext->Rip = (ULONG64)ThreadStartAddress;
     ThreadContext->Rsp = (ULONG64)StackBase;

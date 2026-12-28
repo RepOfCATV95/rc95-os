@@ -30,6 +30,7 @@
 #include "infsupp.h"
 #include "mui.h"
 #include "registry.h"
+#include "regutil.h"
 
 #include "settings.h"
 
@@ -1270,40 +1271,43 @@ ProcessKeyboardLayoutRegistry(
 {
     KLID LayoutId;
     const MUI_LAYOUTS* LayoutsList;
-    MUI_LAYOUTS NewLayoutsList[20]; // HACK: Hardcoded fixed size "20" is a hack. Please verify against lang/*.h
-    ULONG uIndex;
-    ULONG uOldPos = 0;
+    MUI_LAYOUTS NewLayoutsList[20];
+    ULONG Count = 0, Selected = MAXULONG, i, Position = 1;
 
     LayoutId = (KLID)(pszLayoutId ? wcstoul(pszLayoutId, NULL, 16) : 0);
-    if (LayoutId == 0)
+    if (!LayoutId)
+        return FALSE;
+    LayoutsList = MUIGetLayoutsList(LanguageId);
+    if (!LayoutsList)
         return FALSE;
 
-    LayoutsList = MUIGetLayoutsList(LanguageId);
-
-    /* If the keyboard layout is already at the top of the list, we are done */
-    if (LayoutsList[0].LayoutID == LayoutId)
+    while (Count < ARRAYSIZE(NewLayoutsList) - 1 && LayoutsList[Count].LangID)
+    {
+        if (LayoutsList[Count].LayoutID == LayoutId && Selected == MAXULONG)
+            Selected = Count;
+        ++Count;
+    }
+    if (LayoutsList[Count].LangID || !Count)
+        return FALSE;
+    if (Selected == 0)
         return TRUE;
 
-    /* Otherwise, move it up to the top of the list */
-    for (uIndex = 1; LayoutsList[uIndex].LangID != 0; ++uIndex)
+    if (Selected == MAXULONG)
     {
-        if (LayoutsList[uIndex].LayoutID == LayoutId)
-        {
-            uOldPos = uIndex;
-            continue;
-        }
-
-        NewLayoutsList[uIndex].LangID   = LayoutsList[uIndex].LangID;
-        NewLayoutsList[uIndex].LayoutID = LayoutsList[uIndex].LayoutID;
+        /* A valid override may not be in the default language's layout list. */
+        if (Count == ARRAYSIZE(NewLayoutsList) - 1)
+            return FALSE;
+        NewLayoutsList[0].LangID = LOWORD(LayoutId);
+        NewLayoutsList[0].LayoutID = LayoutId;
     }
+    else
+        NewLayoutsList[0] = LayoutsList[Selected];
 
-    NewLayoutsList[uIndex].LangID    = 0;
-    NewLayoutsList[uIndex].LayoutID  = 0;
-    NewLayoutsList[uOldPos].LangID   = LayoutsList[0].LangID;
-    NewLayoutsList[uOldPos].LayoutID = LayoutsList[0].LayoutID;
-    NewLayoutsList[0].LangID         = LayoutsList[uOldPos].LangID;
-    NewLayoutsList[0].LayoutID       = LayoutsList[uOldPos].LayoutID;
-
+    for (i = 0; i < Count; ++i)
+        if (i != Selected)
+            NewLayoutsList[Position++] = LayoutsList[i];
+    NewLayoutsList[Position].LangID = 0;
+    NewLayoutsList[Position].LayoutID = 0;
     return AddKbLayoutsToRegistry(NewLayoutsList);
 }
 
@@ -1340,9 +1344,10 @@ SetGeoID(
                                OBJ_CASE_INSENSITIVE,
                                GetRootKeyByPredefKey(HKEY_USERS, NULL),
                                NULL);
-    Status = NtOpenKey(&KeyHandle,
-                       KEY_SET_VALUE,
-                       &ObjectAttributes);
+    if (!ObjectAttributes.RootDirectory)
+        return FALSE;
+    Status = CreateNestedKey(&KeyHandle, KEY_SET_VALUE,
+                             &ObjectAttributes, REG_OPTION_NON_VOLATILE);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("NtOpenKey() failed (Status %lx)\n", Status);
@@ -1377,20 +1382,24 @@ SetDefaultPagefile(
     UNICODE_STRING ValueName = RTL_CONSTANT_STRING(L"PagingFiles");
     WCHAR ValueBuffer[] = L"?:\\pagefile.sys 0 0\0";
 
+    /* A target without an assigned letter retains its INF default. */
+    if (!Drive)
+        return TRUE;
     InitializeObjectAttributes(&ObjectAttributes,
                                &KeyName,
                                OBJ_CASE_INSENSITIVE,
                                GetRootKeyByPredefKey(HKEY_LOCAL_MACHINE, NULL),
                                NULL);
-    Status = NtOpenKey(&KeyHandle,
-                       KEY_ALL_ACCESS,
-                       &ObjectAttributes);
+    if (!ObjectAttributes.RootDirectory)
+        return FALSE;
+    Status = CreateNestedKey(&KeyHandle, KEY_SET_VALUE,
+                             &ObjectAttributes, REG_OPTION_NON_VOLATILE);
     if (!NT_SUCCESS(Status))
         return FALSE;
 
     ValueBuffer[0] = Drive;
 
-    NtSetValueKey(KeyHandle,
+    Status = NtSetValueKey(KeyHandle,
                   &ValueName,
                   0,
                   REG_MULTI_SZ,
@@ -1398,7 +1407,7 @@ SetDefaultPagefile(
                   sizeof(ValueBuffer));
 
     NtClose(KeyHandle);
-    return TRUE;
+    return NT_SUCCESS(Status);
 }
 
 /* EOF */

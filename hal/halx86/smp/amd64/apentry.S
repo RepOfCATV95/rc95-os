@@ -136,8 +136,8 @@ HalpAPEntry32:
     /* Load the AP's private descriptor tables. KDESCRIPTOR's hardware
      * pseudo-descriptor starts at the Limit field (structure offset + 6).
      */
-    lgdt fword ptr [rsi + PsGdtr + 6]
-    lidt fword ptr [rsi + PsIdtr + 6]
+    lgdt lXdtPrefix [rsi + PsGdtr + 6]
+    lidt lXdtPrefix [rsi + PsIdtr + 6]
 
     /* Re-load the cloned kernel page tables with the low stub mapped. */
     mov eax, dword ptr [rbx + HEX(08)]

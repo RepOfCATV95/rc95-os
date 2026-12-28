@@ -1,8 +1,9 @@
 /*
- * PROJECT:     ReactOS Setup Library
+ * PROJECT:     CATV 95 Setup Library
  * LICENSE:     GPL-2.0+ (https://spdx.org/licenses/GPL-2.0+)
  * PURPOSE:     Precompiled header
- * COPYRIGHT:   Copyright 2017-2018 Hermes Belusca-Maito
+ * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ *              Copyright 2017-2018 Hermes Belusca-Maito
  */
 
 /* C Headers */
@@ -50,7 +51,6 @@
 //#include "registry.h"
 //#include "fslist.h"
 //#include "partlist.h"
-//#include "cabinet.h"
 //#include "filesup.h"
 //#include "genlist.h"
 

@@ -72,9 +72,9 @@ IntVideoPortAddDeviceMapLink(
     PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension)
 {
     PUNICODE_STRING RegistryPath;
-    WCHAR DeviceBuffer[20];
+    WCHAR DeviceBuffer[32];
     UNICODE_STRING DeviceName;
-    WCHAR SymlinkBuffer[20];
+    WCHAR SymlinkBuffer[32];
     UNICODE_STRING SymlinkName;
     ULONG DeviceNumber;
     NTSTATUS Status;
@@ -110,6 +110,7 @@ IntVideoPortAddDeviceMapLink(
     if (!NT_SUCCESS(Status))
     {
         ERR_(VIDEOPRT, "Failed to write MaxObjectNumber: 0x%X\n", Status);
+        RtlDeleteRegistryValue(RTL_REGISTRY_DEVICEMAP, L"VIDEO", DeviceBuffer);
         return Status;
     }
 
@@ -121,6 +122,7 @@ IntVideoPortAddDeviceMapLink(
     if (!NT_SUCCESS(Status))
     {
         ERR_(VIDEOPRT, "Failed to create symbolic link: 0x%X\n", Status);
+        RtlDeleteRegistryValue(RTL_REGISTRY_DEVICEMAP, L"VIDEO", DeviceBuffer);
         return Status;
     }
 
@@ -128,6 +130,22 @@ IntVideoPortAddDeviceMapLink(
     VideoPortMaxObjectNumber = DeviceNumber;
 
     return STATUS_SUCCESS;
+}
+
+static VOID
+IntVideoPortRemoveDeviceMapLink(
+    _In_ PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension)
+{
+    WCHAR NameBuffer[32];
+    UNICODE_STRING LinkName;
+
+    _swprintf(NameBuffer, L"\\Device\\Video%lu", DeviceExtension->DeviceNumber);
+    RtlDeleteRegistryValue(RTL_REGISTRY_DEVICEMAP, L"VIDEO", NameBuffer);
+    _swprintf(NameBuffer, L"\\??\\DISPLAY%lu", DeviceExtension->DeviceNumber + 1);
+    RtlInitUnicodeString(&LinkName, NameBuffer);
+    IoDeleteSymbolicLink(&LinkName);
+
+    /* Keep the high-water mark: other devices may already use later numbers. */
 }
 
 PVOID
@@ -178,11 +196,11 @@ IntVideoPortCreateAdapterDeviceObject(
 {
     PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension;
     ULONG DeviceNumber;
-    ULONG PciSlotNumber;
+    ULONG PciSlotNumber = 0;
     PCI_SLOT_NUMBER SlotNumber;
     ULONG Size;
     NTSTATUS Status;
-    WCHAR DeviceBuffer[20];
+    WCHAR DeviceBuffer[32];
     UNICODE_STRING DeviceName;
     PDEVICE_OBJECT DeviceObject_;
 
@@ -525,6 +543,9 @@ IntVideoPortFindAdapter(
     if (LegacyDetection)
     {
         ULONG BusNumber;
+#ifdef _M_AMD64
+        BOOLEAN BusFound = FALSE;
+#endif
 
         /* Suppose first we may not find any suitable device */
         vpStatus = ERROR_DEV_NOT_EXIST; // ERROR_NO_MORE_DEVICES;
@@ -538,6 +559,9 @@ IntVideoPortFindAdapter(
                                               &BusNumber));
              ++BusNumber)
         {
+#ifdef _M_AMD64
+            BusFound = TRUE;
+#endif
             DPRINT("Bus Type %lu, Number %lu\n",
                    DeviceExtension->AdapterInterfaceType, BusNumber);
 
@@ -561,6 +585,26 @@ IntVideoPortFindAdapter(
             else
                 break;
         }
+
+#ifdef _M_AMD64
+        /* Native BIOS loaders may describe PCI/ACPI but omit the legacy ISA
+         * multifunction-adapter node. Fixed VGA decode is still on bus 0.
+         * Give legacy ISA miniports one normal detection attempt, including
+         * their existing resource checks, when no bus was enumerated. */
+        if (!BusFound && DeviceExtension->AdapterInterfaceType == Isa)
+        {
+            DeviceExtension->SystemIoBusNumber = ConfigInfo.SystemIoBusNumber = 0;
+            Again = FALSE;
+            RtlZeroMemory(&DeviceExtension->MiniPortDeviceExtension,
+                          DriverExtension->InitializationData.HwDeviceExtensionSize);
+            vpStatus = DriverExtension->InitializationData.HwFindAdapter(
+                         &DeviceExtension->MiniPortDeviceExtension,
+                         DriverExtension->HwContext,
+                         NULL,
+                         &ConfigInfo,
+                         &Again);
+        }
+#endif
     }
     else
     {
@@ -707,6 +751,20 @@ IntVideoPortFindAdapter(
     return STATUS_SUCCESS;
 
 Failure:
+    /* A successful resource claim can precede a later adapter setup failure. */
+    KeWaitForMutexObject(&VgaSyncLock, Executive, KernelMode, FALSE, NULL);
+    if (VgaDeviceExtension == DeviceExtension)
+    {
+        if (VgaRanges)
+            ExFreePoolWithTag(VgaRanges, TAG_VIDEO_PORT);
+        VgaRanges = NULL;
+        NumOfVgaRanges = 0;
+        VgaDeviceExtension = NULL;
+    }
+    KeReleaseMutex(&VgaSyncLock, FALSE);
+    IntVideoPortReleaseResources(DeviceExtension);
+    IntVideoPortRemoveDeviceMapLink(DeviceExtension);
+    RtlFreeUnicodeString(&DeviceExtension->NewRegistryPath);
     RtlFreeUnicodeString(&DeviceExtension->RegistryPath);
     if (DeviceExtension->NextDeviceObject)
         IoDetachDevice(DeviceExtension->NextDeviceObject);
@@ -1084,8 +1142,15 @@ VideoPortInitialize(
              * Replace 'SYSTEM' by 'System' to fix that.
              * Probably for similar reason, Windows also replaces 'MACHINE' by 'Machine'.
              */
-            wcsncpy(wcsstr(DriverExtension->RegistryPath.Buffer, L"\\SYSTEM\\"), L"\\System\\", ARRAYSIZE(L"\\SYSTEM\\") - 1);
-            wcsncpy(wcsstr(DriverExtension->RegistryPath.Buffer, L"\\MACHINE\\"), L"\\Machine\\", ARRAYSIZE(L"\\MACHINE\\") - 1);
+            {
+                PWSTR Part;
+                Part = wcsstr(DriverExtension->RegistryPath.Buffer, L"\\SYSTEM\\");
+                if (Part)
+                    wcsncpy(Part, L"\\System\\", ARRAYSIZE(L"\\SYSTEM\\") - 1);
+                Part = wcsstr(DriverExtension->RegistryPath.Buffer, L"\\MACHINE\\");
+                if (Part)
+                    wcsncpy(Part, L"\\Machine\\", ARRAYSIZE(L"\\MACHINE\\") - 1);
+            }
 
             INFO_(VIDEOPRT, "RegistryPath: %wZ\n", &DriverExtension->RegistryPath);
         }

@@ -11,6 +11,77 @@
 
 #include <hal.h>
 
+#ifdef RC95_HAL_NATIVE_EFI
+#include <reactos/rc95ldr/efihal_policy.h>
+
+static BOOLEAN HalpEfiResetValid;
+static UCHAR HalpEfiResetSpace;
+static UCHAR HalpEfiResetValue;
+static PHYSICAL_ADDRESS HalpEfiResetAddress;
+static PUCHAR HalpEfiResetMmio;
+
+/* The reset GAS belongs to the validated ACPI FADT. Restrict this fallback
+ * to the specified single-byte system-memory and system-I/O encodings. */
+VOID
+HalpConfigureEfiReset(const FADT *Fadt)
+{
+    const GEN_ADDR *Gas = &Fadt->reset_reg;
+    if (Fadt->Header.Length < FIELD_OFFSET(FADT, reset_val) + sizeof(Fadt->reset_val) ||
+        !(Fadt->flags & (1u << 10)) ||
+        !Rc95EfiResetAddressValid(Gas->AddressSpaceID, Gas->BitWidth,
+            Gas->BitOffset, Gas->Reserved, (ULONGLONG)Gas->Address.QuadPart))
+        return;
+    HalpEfiResetSpace = Gas->AddressSpaceID;
+    HalpEfiResetAddress = Gas->Address;
+    HalpEfiResetValue = Fadt->reset_val;
+    HalpEfiResetValid = TRUE;
+}
+
+VOID
+HalpMapEfiResetRegister(VOID)
+{
+    if (HalpEfiResetValid && HalpEfiResetSpace == 0 && !HalpEfiResetMmio)
+        HalpEfiResetMmio = MmMapIoSpace(HalpEfiResetAddress, 1, MmNonCached);
+}
+
+static DECLSPEC_NORETURN VOID
+HalpNativeEfiReentry(FIRMWARE_REENTRY Action)
+{
+    ULONG Type;
+    NTSTATUS Status;
+
+    if (Action != HalHaltRoutine)
+    {
+        Type = Action == HalPowerDownRoutine ? RC95_EFI_RESET_SHUTDOWN :
+               Action == HalRestartRoutine ? RC95_EFI_RESET_WARM :
+                                            RC95_EFI_RESET_COLD;
+        /* Firmware calls use a kernel mutex and FP state. A bugcheck/high
+         * IRQL reset must not block or call unprepared firmware code. */
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL && (__readeflags() & 0x200u))
+        {
+            Status = Rc95HalEfiReset(Type);
+            DbgPrint("HAL: EFI ResetSystem returned 0x%08lx\n", Status);
+        }
+
+        /* Reset-register fallback is appropriate for reboot, not power-off.
+         * ACPI S5 is handled by the power manager/ACPI driver. */
+        if (Action != HalPowerDownRoutine && HalpEfiResetValid)
+        {
+            if (HalpEfiResetSpace == 1)
+                WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)HalpEfiResetAddress.QuadPart,
+                                 HalpEfiResetValue);
+            else if (HalpEfiResetMmio)
+                WRITE_REGISTER_UCHAR(HalpEfiResetMmio, HalpEfiResetValue);
+            KeStallExecutionProcessor(10000);
+        }
+    }
+
+    /* Do not write the BIOS warm-boot vector or the 8042 reset port on EFI. */
+    _disable();
+    for (;;) __halt();
+}
+#endif
+
 /* PRIVATE FUNCTIONS *********************************************************/
 
 static VOID
@@ -89,6 +160,9 @@ HalReturnToFirmware(
         case HalRestartRoutine:
         case HalRebootRoutine:
         {
+#ifdef RC95_HAL_NATIVE_EFI
+            if (HalpNativeEfiBoot) HalpNativeEfiReentry(Action);
+#endif
             /* Acquire the display */
             InbvAcquireDisplayOwnership();
 

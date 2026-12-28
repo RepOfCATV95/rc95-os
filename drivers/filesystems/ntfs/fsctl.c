@@ -90,6 +90,9 @@ NtfsHasFileSystem(PDEVICE_OBJECT DeviceToMount)
         }
     }
 
+    if (DiskGeometry.BytesPerSector < 512 || DiskGeometry.BytesPerSector > 4096 ||
+        (DiskGeometry.BytesPerSector & (DiskGeometry.BytesPerSector - 1)))
+        return STATUS_UNRECOGNIZED_VOLUME;
     DPRINT("BytesPerSector: %lu\n", DiskGeometry.BytesPerSector);
     BootSector = ExAllocatePoolWithTag(NonPagedPool,
                                        DiskGeometry.BytesPerSector,
@@ -145,6 +148,11 @@ NtfsHasFileSystem(PDEVICE_OBJECT DeviceToMount)
         }
     }
 
+    if (BootSector->BPB.BytesPerSector != DiskGeometry.BytesPerSector)
+    {
+        Status = STATUS_UNRECOGNIZED_VOLUME;
+        goto ByeBye;
+    }
     /* Check cluster size */
     ClusterSize = BootSector->BPB.BytesPerSector * BootSector->BPB.SectorsPerCluster;
     if (ClusterSize != 512 && ClusterSize != 1024 &&
@@ -222,6 +230,9 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
         return Status;
     }
 
+    if (DiskGeometry.BytesPerSector < 512 || DiskGeometry.BytesPerSector > 4096 ||
+        (DiskGeometry.BytesPerSector & (DiskGeometry.BytesPerSector - 1)))
+        return STATUS_UNRECOGNIZED_VOLUME;
     DPRINT("BytesPerSector: %lu\n", DiskGeometry.BytesPerSector);
     BootSector = ExAllocatePoolWithTag(NonPagedPool,
                                        DiskGeometry.BytesPerSector,
@@ -243,6 +254,17 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
         return Status;
     }
 
+    if (BootSector->BPB.BytesPerSector != DiskGeometry.BytesPerSector ||
+        !BootSector->BPB.SectorsPerCluster ||
+        (BootSector->BPB.SectorsPerCluster & (BootSector->BPB.SectorsPerCluster - 1)) ||
+        BootSector->BPB.SectorsPerCluster > 65536 / DiskGeometry.BytesPerSector ||
+        !BootSector->EBPB.ClustersPerMftRecord || !BootSector->EBPB.ClustersPerIndexRecord ||
+        BootSector->EBPB.ClustersPerMftRecord < -16 ||
+        BootSector->EBPB.ClustersPerIndexRecord < -16)
+    {
+        ExFreePool(BootSector);
+        return STATUS_UNRECOGNIZED_VOLUME;
+    }
     /* Read data from the bootsector */
     NtfsInfo->BytesPerSector = BootSector->BPB.BytesPerSector;
     NtfsInfo->SectorsPerCluster = BootSector->BPB.SectorsPerCluster;
@@ -274,6 +296,16 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
 
     ExFreePool(BootSector);
 
+    if (NtfsInfo->BytesPerFileRecord < NtfsInfo->BytesPerSector ||
+        NtfsInfo->BytesPerFileRecord > 65536 ||
+        (NtfsInfo->BytesPerFileRecord & (NtfsInfo->BytesPerFileRecord - 1)) ||
+        NtfsInfo->BytesPerIndexRecord < NtfsInfo->BytesPerSector ||
+        NtfsInfo->BytesPerIndexRecord > 65536 ||
+        (NtfsInfo->BytesPerIndexRecord & (NtfsInfo->BytesPerIndexRecord - 1)) ||
+        (ULONGLONG)NtfsInfo->MftStart.QuadPart >= NtfsInfo->ClusterCount ||
+        (ULONGLONG)NtfsInfo->MftMirrStart.QuadPart >= NtfsInfo->ClusterCount)
+        return STATUS_UNRECOGNIZED_VOLUME;
+
     ExInitializeNPagedLookasideList(&DeviceExt->FileRecLookasideList,
                                     NULL, NULL, 0, NtfsInfo->BytesPerFileRecord, TAG_FILE_REC, 0);
 
@@ -285,7 +317,7 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
     }
 
     Status = NtfsReadSectors(DeviceObject,
-                             NtfsInfo->MftStart.u.LowPart * NtfsInfo->SectorsPerCluster,
+                             (ULONGLONG)NtfsInfo->MftStart.QuadPart * NtfsInfo->SectorsPerCluster,
                              NtfsInfo->BytesPerFileRecord / NtfsInfo->BytesPerSector,
                              NtfsInfo->BytesPerSector,
                              (PVOID)DeviceExt->MasterFileTable,
@@ -1398,6 +1430,317 @@ Cleanup:
     return Status;
 }
 
+/* Query the selected $DATA attribute, not the file-wide DOS flags. */
+static NTSTATUS
+NtfsQueryStreamCompression(PDEVICE_EXTENSION DeviceExt, PIRP Irp)
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    PNTFS_FCB Fcb;
+    PFILE_RECORD_HEADER Record;
+    PNTFS_ATTR_CONTEXT Context = NULL;
+    USHORT Format = 0;
+    NTSTATUS Status;
+    if (!Stack->FileObject || !Stack->FileObject->FsContext)
+        return STATUS_INVALID_PARAMETER;
+    if (Stack->Parameters.FileSystemControl.OutputBufferLength < sizeof(Format) ||
+        !Irp->AssociatedIrp.SystemBuffer)
+        return STATUS_BUFFER_TOO_SMALL;
+    Fcb = Stack->FileObject->FsContext;
+    Record = ExAllocateFromNPagedLookasideList(&DeviceExt->FileRecLookasideList);
+    if (!Record) return STATUS_INSUFFICIENT_RESOURCES;
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(&Fcb->MainResource, TRUE);
+    Status = ReadFileRecord(DeviceExt, Fcb->MFTIndex, Record);
+    if (NT_SUCCESS(Status))
+        Status = FindAttribute(DeviceExt, Record, AttributeData,
+                               Fcb->Stream, (ULONG)wcslen(Fcb->Stream), &Context, NULL);
+    if (NT_SUCCESS(Status))
+    {
+        USHORT Method = Context->pRecord->Flags & NTFS_ATTR_COMPRESSION_MASK;
+        if (Method == 1) Format = COMPRESSION_FORMAT_LZNT1;
+        else if (Method != 0) Status = STATUS_NOT_SUPPORTED;
+    }
+    if (NT_SUCCESS(Status))
+    {
+        RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &Format, sizeof(Format));
+        Irp->IoStatus.Information = sizeof(Format);
+    }
+    if (Context) ReleaseAttributeContext(Context);
+    ExReleaseResourceLite(&Fcb->MainResource);
+    KeLeaveCriticalRegion();
+    ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, Record);
+    return Status;
+}
+
+/* Return logical allocated ranges, clipped to the request and EOF.
+ * Never expose physical cluster addresses through this interface. */
+static NTSTATUS
+NtfsQueryAllocatedRanges(PDEVICE_EXTENSION DeviceExt, PIRP Irp)
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    PNTFS_FCB Fcb;
+    PFILE_RECORD_HEADER Record;
+    PNTFS_ATTR_CONTEXT Context = NULL;
+    FILE_ALLOCATED_RANGE_BUFFER Query, Range;
+    PVOID Input = Stack->Parameters.FileSystemControl.Type3InputBuffer;
+    PUCHAR Output = NtfsGetUserBuffer(Irp, FALSE);
+    ULONG Capacity, Count = 0, Index, Cluster = DeviceExt->NtfsInfo.BytesPerCluster;
+    LONGLONG Start, End, Size, Vcn, Lcn, Run, Expected = 0, A, B;
+    NTSTATUS Status;
+    if (!Stack->FileObject || !Stack->FileObject->FsContext || !Input || !Output ||
+        Stack->Parameters.FileSystemControl.InputBufferLength < sizeof(Query) || !Cluster)
+        return STATUS_INVALID_PARAMETER;
+    Capacity = Stack->Parameters.FileSystemControl.OutputBufferLength / sizeof(Range);
+    if (!Capacity) return STATUS_BUFFER_TOO_SMALL;
+    if (Irp->RequestorMode == UserMode)
+    {
+        _SEH2_TRY
+        {
+            ProbeForRead(Input, sizeof(Query), sizeof(ULONG));
+            ProbeForWrite(Output, Stack->Parameters.FileSystemControl.OutputBufferLength, sizeof(ULONG));
+            RtlCopyMemory(&Query, Input, sizeof(Query));
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return _SEH2_GetExceptionCode(); }
+        _SEH2_END;
+    }
+    else RtlCopyMemory(&Query, Input, sizeof(Query));
+    Start = Query.FileOffset.QuadPart;
+    if (Start < 0 || Query.Length.QuadPart < 0 || Query.Length.QuadPart > MAXLONGLONG - Start)
+        return STATUS_INVALID_PARAMETER;
+    End = Start + Query.Length.QuadPart;
+    Fcb = Stack->FileObject->FsContext;
+    Record = ExAllocateFromNPagedLookasideList(&DeviceExt->FileRecLookasideList);
+    if (!Record) return STATUS_INSUFFICIENT_RESOURCES;
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(&Fcb->MainResource, TRUE);
+    Status = ReadFileRecord(DeviceExt, Fcb->MFTIndex, Record);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = FindAttribute(DeviceExt, Record, AttributeData, Fcb->Stream,
+                           (ULONG)wcslen(Fcb->Stream), &Context, NULL);
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (!Context->pRecord) { Status = STATUS_FILE_CORRUPT_ERROR; goto Done; }
+    if (Context->pRecord->IsNonResident)
+    {
+        if (Context->pRecord->NonResident.DataSize > MAXLONGLONG)
+        { Status = STATUS_FILE_CORRUPT_ERROR; goto Done; }
+        Size = (LONGLONG)Context->pRecord->NonResident.DataSize;
+    }
+    else Size = Context->pRecord->Resident.ValueLength;
+    if (End > Size) End = Size;
+    if (Start >= End) goto Done;
+    if (!Context->pRecord->IsNonResident || !(Context->pRecord->Flags & NTFS_ATTR_SPARSE))
+    {
+        Range.FileOffset.QuadPart = Start;
+        Range.Length.QuadPart = End - Start;
+        Status = NtfsCopyFsctlOutput(Irp, Output, &Range, sizeof(Range));
+        if (NT_SUCCESS(Status)) Count = 1;
+        goto Done;
+    }
+    if (Context->pRecord->NonResident.HighestVCN == (ULONGLONG)-1 ||
+        Context->pRecord->NonResident.HighestVCN + 1 < (ULONGLONG)(Size / Cluster + !!(Size % Cluster)))
+    { Status = STATUS_NOT_SUPPORTED; goto Done; }
+    for (Index = 0; FsRtlGetNextLargeMcbEntry(&Context->DataRunsMCB, Index, &Vcn, &Lcn, &Run); ++Index)
+    {
+        if (Vcn != Expected || Run <= 0 || Vcn < 0 || Lcn < -1 ||
+            Vcn > MAXLONGLONG / Cluster || Run > MAXLONGLONG / Cluster - Vcn)
+        { Status = STATUS_FILE_CORRUPT_ERROR; goto Done; }
+        Expected = Vcn + Run;
+        A = Vcn * Cluster;
+        B = Expected * Cluster;
+        if (Lcn == -1 || B <= Start || A >= End) continue;
+        if (Count == Capacity) { Status = STATUS_BUFFER_OVERFLOW; goto Done; }
+        if (A < Start) A = Start;
+        if (B > End) B = End;
+        Range.FileOffset.QuadPart = A;
+        Range.Length.QuadPart = B - A;
+        Status = NtfsCopyFsctlOutput(Irp, Output + Count * sizeof(Range), &Range, sizeof(Range));
+        if (!NT_SUCCESS(Status)) goto Done;
+        ++Count;
+    }
+    if (Expected < Size / Cluster + !!(Size % Cluster)) Status = STATUS_FILE_CORRUPT_ERROR;
+Done:
+    if (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW)
+        Irp->IoStatus.Information = Count * sizeof(Range);
+    if (Context) ReleaseAttributeContext(Context);
+    ExReleaseResourceLite(&Fcb->MainResource);
+    KeLeaveCriticalRegion();
+    ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, Record);
+    return Status;
+}
+
+/* Accept an already satisfied layout request. Actual format conversion
+ * requires rewriting mapping pairs and compression units transactionally. */
+static NTSTATUS
+NtfsSetStreamLayout(PDEVICE_EXTENSION DeviceExt, PIRP Irp, BOOLEAN Compression)
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT File = Stack->FileObject;
+    PNTFS_FCB Fcb;
+    PFILE_RECORD_HEADER Record;
+    PNTFS_ATTR_CONTEXT Context = NULL;
+    ULONG AttrOffset = 0;
+    BOOLEAN PagingLocked = FALSE;
+    ULONG Length = Stack->Parameters.FileSystemControl.InputBufferLength;
+    USHORT Requested = 0, Current;
+    NTSTATUS Status;
+    if (!File || !File->FsContext || !File->WriteAccess)
+        return STATUS_ACCESS_DENIED;
+    if (Compression)
+    {
+        if (Length < sizeof(USHORT) || !Irp->AssociatedIrp.SystemBuffer)
+            return STATUS_INVALID_PARAMETER;
+        RtlCopyMemory(&Requested, Irp->AssociatedIrp.SystemBuffer, sizeof(Requested));
+        if (Requested == COMPRESSION_FORMAT_DEFAULT)
+            Requested = COMPRESSION_FORMAT_LZNT1;
+        if (Requested != COMPRESSION_FORMAT_NONE && Requested != COMPRESSION_FORMAT_LZNT1)
+            return STATUS_INVALID_PARAMETER;
+    }
+    else
+    {
+        Requested = TRUE;
+        if (Length)
+        {
+            if (Length < sizeof(FILE_SET_SPARSE_BUFFER) || !Irp->AssociatedIrp.SystemBuffer)
+                return STATUS_INVALID_PARAMETER;
+            Requested = !!((PFILE_SET_SPARSE_BUFFER)Irp->AssociatedIrp.SystemBuffer)->SetSparse;
+        }
+    }
+    Fcb = File->FsContext;
+    if ((Fcb->Flags & FCB_IS_VOLUME) || NtfsFCBIsDirectory(Fcb) ||
+        NtfsFCBIsEncrypted(Fcb) || NtfsFCBIsReparsePoint(Fcb))
+        return STATUS_NOT_SUPPORTED;
+    Record = ExAllocateFromNPagedLookasideList(&DeviceExt->FileRecLookasideList);
+    if (!Record) return STATUS_INSUFFICIENT_RESOURCES;
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&Fcb->MainResource, TRUE);
+    if (!Compression)
+    {
+        if (Fcb->Stream[0] || Fcb->LinkCount != 1 || Fcb->OpenHandleCount != 1 ||
+            Fcb->SectionObjectPointers.DataSectionObject ||
+            Fcb->SectionObjectPointers.ImageSectionObject ||
+            Fcb->SectionObjectPointers.SharedCacheMap)
+        { Status = STATUS_NOT_SUPPORTED; goto Done; }
+        ExAcquireResourceExclusiveLite(&Fcb->PagingIoResource, TRUE);
+        PagingLocked = TRUE;
+    }
+    Status = ReadFileRecord(DeviceExt, Fcb->MFTIndex, Record);
+    if (NT_SUCCESS(Status))
+        Status = FindAttribute(DeviceExt, Record, AttributeData, Fcb->Stream,
+                               (ULONG)wcslen(Fcb->Stream), &Context, &AttrOffset);
+    if (NT_SUCCESS(Status))
+    {
+        if (!Context->pRecord) Status = STATUS_FILE_CORRUPT_ERROR;
+        else
+        {
+            Current = Compression ? (Context->pRecord->Flags & NTFS_ATTR_COMPRESSION_MASK) :
+                                    !!(Context->pRecord->Flags & NTFS_ATTR_SPARSE);
+            if (Compression && Current == 1) Current = COMPRESSION_FORMAT_LZNT1;
+            if (Current == Requested) Status = STATUS_SUCCESS;
+            else if (Compression) Status = STATUS_NOT_SUPPORTED;
+            else
+            {
+                Status = NtfsPublishSparseHeader(DeviceExt, Context, Record, AttrOffset, !!Requested);
+                if (NT_SUCCESS(Status))
+                {
+                    if (Requested) Fcb->Entry.FileAttributes |= FILE_ATTRIBUTE_SPARSE_FILE;
+                    else Fcb->Entry.FileAttributes &= ~FILE_ATTRIBUTE_SPARSE_FILE;
+                }
+            }
+        }
+    }
+Done:
+    if (Context) ReleaseAttributeContext(Context);
+    if (PagingLocked) ExReleaseResourceLite(&Fcb->PagingIoResource);
+    ExReleaseResourceLite(&Fcb->MainResource);
+    KeLeaveCriticalRegion();
+    ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, Record);
+    return Status;
+}
+
+/* Zero existing ordinary data without extending EOF. Sparse and compressed
+ * streams require a separate allocation-aware mutation implementation. */
+static NTSTATUS
+NtfsSetZeroData(PDEVICE_EXTENSION DeviceExt, PIRP Irp)
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT File = Stack->FileObject;
+    PNTFS_FCB Fcb;
+    PFILE_RECORD_HEADER Record;
+    PNTFS_ATTR_CONTEXT Context = NULL;
+    FILE_ZERO_DATA_INFORMATION Request;
+    PUCHAR Zero;
+    ULONGLONG At, End, Size;
+    ULONG Chunk, Written;
+    NTSTATUS Status;
+    if (!File || !File->FsContext || !File->WriteAccess)
+        return STATUS_ACCESS_DENIED;
+    if (Stack->Parameters.FileSystemControl.InputBufferLength < sizeof(Request) ||
+        !Irp->AssociatedIrp.SystemBuffer)
+        return STATUS_INVALID_PARAMETER;
+    RtlCopyMemory(&Request, Irp->AssociatedIrp.SystemBuffer, sizeof(Request));
+    if (Request.FileOffset.QuadPart < 0 ||
+        Request.BeyondFinalZero.QuadPart < Request.FileOffset.QuadPart)
+        return STATUS_INVALID_PARAMETER;
+    Fcb = File->FsContext;
+    if ((Fcb->Flags & FCB_IS_VOLUME) || NtfsFCBIsDirectory(Fcb) ||
+        NtfsFCBIsEncrypted(Fcb) || NtfsFCBIsReparsePoint(Fcb))
+        return STATUS_NOT_SUPPORTED;
+    Zero = ExAllocatePoolWithTag(NonPagedPool, 65536, TAG_NTFS);
+    if (!Zero) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(Zero, 65536);
+    Record = ExAllocateFromNPagedLookasideList(&DeviceExt->FileRecLookasideList);
+    if (!Record)
+    {
+        ExFreePoolWithTag(Zero, TAG_NTFS);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&Fcb->MainResource, TRUE);
+    if (DeviceExt->Flags & (VCB_VOLUME_DISMOUNTED | VCB_BITMAP_WRITE_FAILED))
+    { Status = STATUS_ACCESS_DENIED; goto Done; }
+    /* Flush dirty cached pages before direct writes, then purge stale pages.
+     * A live mapping that cannot be purged must not be modified this way. */
+    if (Fcb->SectionObjectPointers.ImageSectionObject)
+    { Status = STATUS_USER_MAPPED_FILE; goto Done; }
+    if (Fcb->SectionObjectPointers.DataSectionObject ||
+        Fcb->SectionObjectPointers.SharedCacheMap)
+    {
+        IO_STATUS_BLOCK CacheIo;
+        CcFlushCache(&Fcb->SectionObjectPointers, NULL, 0, &CacheIo);
+        Status = CacheIo.Status;
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (!CcPurgeCacheSection(&Fcb->SectionObjectPointers, NULL, 0, FALSE))
+        { Status = STATUS_USER_MAPPED_FILE; goto Done; }
+    }
+    Status = ReadFileRecord(DeviceExt, Fcb->MFTIndex, Record);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = FindAttribute(DeviceExt, Record, AttributeData, Fcb->Stream,
+                           (ULONG)wcslen(Fcb->Stream), &Context, NULL);
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (!Context->pRecord) { Status = STATUS_FILE_CORRUPT_ERROR; goto Done; }
+    if (Context->pRecord->Flags & (NTFS_ATTR_SPARSE | NTFS_ATTR_COMPRESSION_MASK | 0x4000))
+    { Status = STATUS_NOT_SUPPORTED; goto Done; }
+    Size = AttributeDataLength(Context->pRecord);
+    At = Request.FileOffset.QuadPart;
+    End = min(Size, (ULONGLONG)Request.BeyondFinalZero.QuadPart);
+    while (At < End)
+    {
+        Chunk = (ULONG)min((ULONGLONG)65536, End - At);
+        Written = 0;
+        Status = WriteAttribute(DeviceExt, Context, At, Zero, Chunk, &Written, Record);
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (Written != Chunk) { Status = STATUS_UNEXPECTED_IO_ERROR; goto Done; }
+        At += Chunk;
+    }
+Done:
+    if (Context) ReleaseAttributeContext(Context);
+    ExReleaseResourceLite(&Fcb->MainResource);
+    KeLeaveCriticalRegion();
+    ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, Record);
+    ExFreePoolWithTag(Zero, TAG_NTFS);
+    return Status;
+}
+
 static
 NTSTATUS
 NtfsUserFsRequest(PDEVICE_OBJECT DeviceObject,
@@ -1457,6 +1800,26 @@ NtfsUserFsRequest(PDEVICE_OBJECT DeviceObject,
 
         case FSCTL_GET_VOLUME_BITMAP:
             Status = GetVolumeBitmap(DeviceExt, Irp);
+            break;
+
+        case FSCTL_SET_COMPRESSION:
+            Status = NtfsSetStreamLayout(DeviceExt, Irp, TRUE);
+            break;
+
+        case FSCTL_SET_SPARSE:
+            Status = NtfsSetStreamLayout(DeviceExt, Irp, FALSE);
+            break;
+
+        case FSCTL_SET_ZERO_DATA:
+            Status = NtfsSetZeroData(DeviceExt, Irp);
+            break;
+
+        case FSCTL_QUERY_ALLOCATED_RANGES:
+            Status = NtfsQueryAllocatedRanges(DeviceExt, Irp);
+            break;
+
+        case FSCTL_GET_COMPRESSION:
+            Status = NtfsQueryStreamCompression(DeviceExt, Irp);
             break;
 
         case FSCTL_GET_RETRIEVAL_POINTERS:

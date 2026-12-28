@@ -1,7 +1,8 @@
 /*
  * PROJECT: RC95-OS libwim
  * LICENSE: GPL-3.0-or-later
- * PURPOSE: Capture a directory tree into an uncompressed, single-part WIM.
+ * PURPOSE: Capture a directory tree into an XPRESS-compressed, single-part WIM.
+ * COPYRIGHT: Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 #include <windows.h>
 #include <io.h>
 #include <aclapi.h>
+#include <winioctl.h>
 #else
 #include <dirent.h>
 #include <unistd.h>
@@ -40,7 +42,8 @@ typedef struct CAP_NODE {
     uint32_t attrs;
     uint64_t ctime, atime, mtime, size;
     uint8_t sha1[20];
-    uint32_t security_id;
+    uint32_t security_id, reparse_tag;
+    uint16_t reparse_reserved;
     uint64_t hardlink_group;
     CAP_STREAM *streams; size_t stream_count, stream_cap;
     int has_data, directory;
@@ -54,8 +57,10 @@ typedef struct CAP_CONTEXT {
     CAP_SECURITY *security; size_t security_count, security_cap;
 #ifdef _WIN32
     CAP_HARDLINK *hardlinks; size_t hardlink_count, hardlink_cap; uint64_t next_hardlink_group;
+    int capture_sacl;
 #endif
     uint64_t total_bytes, limit;
+    uint32_t flags;
     WIM_CAPTURE_STATUS failure;
     size_t files, directories;
 } CAP_CONTEXT;
@@ -167,22 +172,73 @@ static int capture_hardlink(CAP_CONTEXT *c,CAP_NODE *n)
     c->hardlinks[c->hardlink_count].index_low=info.nFileIndexLow;
     ++c->hardlink_count;return 1;
 }
+static int audit_privilege_enabled(void)
+{
+    HANDLE token;
+    PRIVILEGE_SET set;
+    BOOL enabled=FALSE;
+    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))return 0;
+    set.PrivilegeCount=1;set.Control=PRIVILEGE_SET_ALL_NECESSARY;
+    set.Privilege[0].Attributes=SE_PRIVILEGE_ENABLED;
+    if(LookupPrivilegeValueA(NULL,"SeSecurityPrivilege",&set.Privilege[0].Luid))
+        PrivilegeCheck(token,&set,&enabled);
+    CloseHandle(token);
+    return enabled!=FALSE;
+}
+
+/* Do not follow a junction or symbolic link during capture. The WIM reader
+ * reconstructs the native eight-byte header from the dentry and blob. */
+static int capture_reparse(CAP_CONTEXT *c,CAP_NODE *n)
+{
+    uint8_t buffer[16384],*data;DWORD used=0,tag,length;HANDLE h;
+    h=CreateFileA(n->path,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if(h==INVALID_HANDLE_VALUE){c->failure=WIM_CAPTURE_IO_ERROR;return 0;}
+    if(!DeviceIoControl(h,FSCTL_GET_REPARSE_POINT,NULL,0,buffer,sizeof(buffer),&used,NULL)){
+        CloseHandle(h);c->failure=WIM_CAPTURE_IO_ERROR;return 0;
+    }
+    CloseHandle(h);
+    if(used<8){c->failure=WIM_CAPTURE_IO_ERROR;return 0;}
+    tag=(DWORD)buffer[0]|((DWORD)buffer[1]<<8)|((DWORD)buffer[2]<<16)|((DWORD)buffer[3]<<24);
+    length=(DWORD)buffer[4]|((DWORD)buffer[5]<<8);
+    if((tag!=IO_REPARSE_TAG_SYMLINK&&tag!=IO_REPARSE_TAG_MOUNT_POINT)||
+       !length||length!=used-8||length>c->limit-c->total_bytes){
+        c->failure=WIM_CAPTURE_UNSUPPORTED;return 0;
+    }
+    data=(uint8_t*)malloc(length);
+    if(!data){c->failure=WIM_CAPTURE_OUT_OF_MEMORY;return 0;}
+    memcpy(data,buffer+8,length);
+    n->reparse_tag=tag;
+    n->reparse_reserved=(uint16_t)(buffer[6]|((uint16_t)buffer[7]<<8));
+    c->total_bytes+=length;
+    return add_resource(c,n,data,length);
+}
 static int capture_security(CAP_CONTEXT *c,CAP_NODE *n)
 {
     DWORD needed=0,flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
     PSECURITY_DESCRIPTOR sd;DWORD length;size_t i,newcap;CAP_SECURITY *v;
-    GetFileSecurityA(n->path,flags,NULL,0,&needed);
+    HANDLE h;
+    if(c->capture_sacl) flags |= SACL_SECURITY_INFORMATION;
+    h=CreateFileA(n->path,READ_CONTROL|(c->capture_sacl?ACCESS_SYSTEM_SECURITY:0),
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if(h==INVALID_HANDLE_VALUE){c->failure=WIM_CAPTURE_IO_ERROR;return 0;}
+    GetKernelObjectSecurity(h,flags,NULL,0,&needed);
     {
         DWORD error=GetLastError();
         if(error!=ERROR_INSUFFICIENT_BUFFER||!needed){
-        /* FAT and other filesystems without Windows security descriptors. */
-        if(error==ERROR_INVALID_FUNCTION||error==ERROR_NOT_SUPPORTED||
-           error==ERROR_CALL_NOT_IMPLEMENTED)return 1;
-        c->failure=WIM_CAPTURE_IO_ERROR;return 0;
+            CloseHandle(h);
+            if(error==ERROR_INVALID_FUNCTION||error==ERROR_NOT_SUPPORTED||
+               error==ERROR_CALL_NOT_IMPLEMENTED)return 1;
+            c->failure=WIM_CAPTURE_IO_ERROR;return 0;
         }
     }
-    sd=(PSECURITY_DESCRIPTOR)malloc(needed);if(!sd){c->failure=WIM_CAPTURE_OUT_OF_MEMORY;return 0;}
-    if(!GetFileSecurityA(n->path,flags,sd,needed,&needed)){free(sd);c->failure=WIM_CAPTURE_IO_ERROR;return 0;}
+    sd=(PSECURITY_DESCRIPTOR)malloc(needed);
+    if(!sd){CloseHandle(h);c->failure=WIM_CAPTURE_OUT_OF_MEMORY;return 0;}
+    if(!GetKernelObjectSecurity(h,flags,sd,needed,&needed)){
+        CloseHandle(h);free(sd);c->failure=WIM_CAPTURE_IO_ERROR;return 0;
+    }
+    CloseHandle(h);
     length=GetSecurityDescriptorLength(sd);
     for(i=0;i<c->security_count;i++)if(c->security[i].size==length&&!memcmp(c->security[i].data,sd,length)){
         if(c->security[i].refs==UINT32_MAX){free(sd);c->failure=WIM_CAPTURE_LIMIT_EXCEEDED;return 0;}
@@ -205,6 +261,21 @@ static int capture_security(CAP_CONTEXT *c,CAP_NODE *n)
 #endif
 
 #ifdef _WIN32
+/* Target libwim is also linked into programs using the legacy msvcrt
+ * import library. Do not reference the CRT's private _iob data to report
+ * a capture error; write to the redirected Windows error handle instead. */
+static void capture_diagnostic(const char *message, const char *path)
+{
+    HANDLE error = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD written;
+
+    if (!error || error == INVALID_HANDLE_VALUE)
+        return;
+    WriteFile(error, message, (DWORD)strlen(message), &written, NULL);
+    WriteFile(error, path, (DWORD)strlen(path), &written, NULL);
+    WriteFile(error, "\r\n", 2, &written, NULL);
+}
+
 static int add_named_stream(CAP_CONTEXT *c,CAP_NODE *n,const char *name,
                             uint8_t *data,size_t size)
 {
@@ -226,7 +297,9 @@ static int add_named_stream(CAP_CONTEXT *c,CAP_NODE *n,const char *name,
 static wchar_t *capture_wide_path(const char *path)
 {
     int n=MultiByteToWideChar(CP_ACP,0,path,-1,NULL,0);wchar_t *w;
-    if(!n)return NULL;w=(wchar_t*)malloc((size_t)n*sizeof(wchar_t));if(!w)return NULL;
+    if(!n)return NULL;
+    w=(wchar_t*)malloc((size_t)n*sizeof(wchar_t));
+    if(!w)return NULL;
     if(!MultiByteToWideChar(CP_ACP,0,path,-1,w,n)){free(w);return NULL;}return w;
 }
 static int capture_ads(CAP_CONTEXT *c,CAP_NODE *n)
@@ -234,10 +307,14 @@ static int capture_ads(CAP_CONTEXT *c,CAP_NODE *n)
     WIN32_FIND_STREAM_DATA fd;HANDLE find;wchar_t *wide=capture_wide_path(n->path);
     if(!wide){c->failure=WIM_CAPTURE_OUT_OF_MEMORY;return 0;}
     find=FindFirstStreamW(wide,FindStreamInfoStandard,&fd,0);
-    if(find==INVALID_HANDLE_VALUE){DWORD e=GetLastError();free(wide);if(e==ERROR_HANDLE_EOF||e==ERROR_INVALID_PARAMETER)return 1;c->failure=WIM_CAPTURE_UNSUPPORTED;return 0;c->failure=WIM_CAPTURE_IO_ERROR;return 0;}
+    if(find==INVALID_HANDLE_VALUE){DWORD e=GetLastError();free(wide);if(e==ERROR_HANDLE_EOF||e==ERROR_INVALID_PARAMETER)return 1;c->failure=WIM_CAPTURE_UNSUPPORTED;return 0;}
     do{
         char *streamName;int bytes;wchar_t *full;size_t plen,wlen;HANDLE file;LARGE_INTEGER size;uint8_t *data;DWORD got;size_t used=0;
         if(!wcscmp(fd.cStreamName,L"::$DATA"))continue;
+        if(c->flags & WIM_CAPTURE_PORTABLE) {
+            capture_diagnostic("wimage: named stream in portable payload: ", n->path);
+            FindClose(find);free(wide);c->failure=WIM_CAPTURE_UNSUPPORTED;return 0;
+        }
         bytes=WideCharToMultiByte(CP_UTF8,0,fd.cStreamName,-1,NULL,0,NULL,NULL);
         if(!bytes){FindClose(find);free(wide);c->failure=WIM_CAPTURE_UNSUPPORTED;return 0;}
         streamName=(char*)malloc((size_t)bytes);if(!streamName){FindClose(find);free(wide);c->failure=WIM_CAPTURE_OUT_OF_MEMORY;return 0;}
@@ -271,7 +348,8 @@ static int read_file(CAP_CONTEXT *c,CAP_NODE *n)
     f=fopen(n->path,"rb");if(!f){c->failure=WIM_CAPTURE_IO_ERROR;return 0;}
     if(fseek(f,0,SEEK_END)!=0||(end=ftell(f))<0||fseek(f,0,SEEK_SET)!=0){fclose(f);c->failure=WIM_CAPTURE_IO_ERROR;return 0;}
     /* The configured capture limit also keeps the stdio long-based size path bounded. */
-    if((uint64_t)end>c->limit-c->total_bytes||(uint64_t)end>(uint64_t)SIZE_MAX){fclose(f);c->failure=WIM_CAPTURE_LIMIT_EXCEEDED;return 0;}
+    if((uint64_t)end>c->limit-c->total_bytes||(uint64_t)end>(uint64_t)SIZE_MAX||
+       ((c->flags & WIM_CAPTURE_PORTABLE) && (uint64_t)end>UINT64_C(128)*1024*1024)){fclose(f);c->failure=WIM_CAPTURE_LIMIT_EXCEEDED;return 0;}
     p=(uint8_t*)malloc(end?(size_t)end:1);if(!p){fclose(f);c->failure=WIM_CAPTURE_OUT_OF_MEMORY;return 0;}
     got=end?fread(p,1,(size_t)end,f):0;
     if(got!=(size_t)end||ferror(f)){fclose(f);free(p);c->failure=WIM_CAPTURE_IO_ERROR;return 0;}
@@ -316,7 +394,15 @@ static int enumerate_dir(CAP_CONTEXT *c,size_t parent,const char *path,unsigned 
     do{
         size_t idx;int dir;uint32_t attrs;uint64_t ct,at,mt;char *utf8Name;
         if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,".."))continue;
-        if(fd.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE))continue;
+        if((fd.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) ||
+           ((c->flags & WIM_CAPTURE_PORTABLE) && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))) {
+            capture_diagnostic("wimage: unsupported device or reparse entry: ", fd.cFileName);
+            FindClose(h);c->failure=WIM_CAPTURE_UNSUPPORTED;return 0;
+        }
+        if(fd.dwFileAttributes & (FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_OFFLINE)) {
+            capture_diagnostic("wimage: encrypted or offline entry: ", fd.cFileName);
+            FindClose(h);c->failure=WIM_CAPTURE_UNSUPPORTED;return 0;
+        }
         dir=(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
         if(!join_path(child,sizeof(child),path,fd.cFileName)){FindClose(h);return 0;}
         attrs=fd.dwFileAttributes;
@@ -324,7 +410,14 @@ static int enumerate_dir(CAP_CONTEXT *c,size_t parent,const char *path,unsigned 
         utf8Name=ansi_to_utf8(fd.cFileName);if(!utf8Name){FindClose(h);return 0;}
         if(!add_node(c,parent,utf8Name,child,dir,attrs,ct,at,mt,&idx)){free(utf8Name);FindClose(h);return 0;}
         free(utf8Name);
-        if(!capture_security(c,&c->nodes[idx])||(!dir&&!capture_hardlink(c,&c->nodes[idx]))){FindClose(h);return 0;}
+        if(!(c->flags & WIM_CAPTURE_PORTABLE) &&
+           (!capture_security(c,&c->nodes[idx])||(!dir&&!(attrs&FILE_ATTRIBUTE_REPARSE_POINT)&&!capture_hardlink(c,&c->nodes[idx])))){
+            FindClose(h);return 0;
+        }
+        if(attrs&FILE_ATTRIBUTE_REPARSE_POINT){
+            if(!capture_reparse(c,&c->nodes[idx])){FindClose(h);return 0;}
+            continue;
+        }
         if(!capture_ads(c,&c->nodes[idx])){FindClose(h);return 0;}
         if(dir){if(!enumerate_dir(c,idx,child,depth+1)){FindClose(h);return 0;}}
         else if(!read_file(c,&c->nodes[idx])){FindClose(h);return 0;}
@@ -340,7 +433,13 @@ static int enumerate_dir(CAP_CONTEXT *c,size_t parent,const char *path,unsigned 
     while((de=readdir(d))!=NULL){size_t idx;int dir;uint32_t attrs;uint64_t ct,at,mt;
         if(!strcmp(de->d_name,".")||!strcmp(de->d_name,".."))continue;
         if(!join_path(child,sizeof(child),path,de->d_name)||lstat(child,&st)!=0) {closedir(d);return 0;}
-        if(S_ISLNK(st.st_mode))continue;if(!S_ISDIR(st.st_mode)&&!S_ISREG(st.st_mode))continue;
+        if(S_ISLNK(st.st_mode)||(!S_ISDIR(st.st_mode)&&!S_ISREG(st.st_mode))) {
+            if(c->flags & WIM_CAPTURE_PORTABLE) {
+                fprintf(stderr,"wimage: special entry in portable payload: %s\n",child);
+                closedir(d);c->failure=WIM_CAPTURE_UNSUPPORTED;return 0;
+            }
+            continue;
+        }
         dir=S_ISDIR(st.st_mode);attrs=dir?0x10u:0x80u;
 #ifdef S_ISREG
         if(!dir&&st.st_size>0&&st.st_blocks>=0&&
@@ -390,19 +489,38 @@ static int append_dentry(CAP_BUFFER *m,CAP_NODE *n)
     n->dentry_offset=m->n;memset(fixed,0,sizeof(fixed));
     put32(fixed+8,n->attrs);put32(fixed+12,n->security_id);
     put64(fixed+40,n->ctime);put64(fixed+48,n->atime);put64(fixed+56,n->mtime);
-    if(n->has_data)memcpy(fixed+64,n->sha1,20);
-    put64(fixed+88,n->hardlink_group);
-    if(n->stream_count>UINT16_MAX)goto done;put16(fixed+96,(uint16_t)n->stream_count);put16(fixed+98,0);put16(fixed+100,(uint16_t)name.n);
+    if(n->has_data&&!n->stream_count)memcpy(fixed+64,n->sha1,20);
+    if(n->reparse_tag){put32(fixed+88,n->reparse_tag);put16(fixed+92,n->reparse_reserved);}
+    else put64(fixed+88,n->hardlink_group);
+    if(n->stream_count>UINT16_MAX-(n->stream_count?1u:0u))goto done;
+    put16(fixed+96,(uint16_t)(n->stream_count+(n->stream_count?1u:0u)));
+    put16(fixed+98,0);
+    put16(fixed+100,(uint16_t)name.n);
     total=DENTRY_FIXED+name.n+2;pad=(8-(total&7))&7;put64(fixed,(uint64_t)(total+pad));
     if(!buf_append(m,fixed,sizeof(fixed))||!buf_append(m,name.p,name.n)||!buf_zero(m,2+pad))goto done;
     {
         size_t i;
+        if(n->stream_count){
+            /* With extra streams, store the default stream in the first
+             * unnamed entry. Directories and empty files have zero SHA-1. */
+            uint8_t primary[40]={0};
+            put64(primary,sizeof(primary));
+            if(n->has_data)memcpy(primary+16,n->sha1,20);
+            if(!buf_append(m,primary,sizeof(primary)))goto done;
+        }
         for(i=0;i<n->stream_count;i++){
             CAP_STREAM *s=&n->streams[i];CAP_BUFFER sn={0};uint8_t extra[38];size_t length,spad;
-            if(!append_utf16(&sn,s->name)||sn.n==0||sn.n>UINT16_MAX){free(sn.p);goto done;}
-            length=38+sn.n;spad=(8-(length&7))&7;memset(extra,0,sizeof(extra));
-            put64(extra,(uint64_t)(length+spad));memcpy(extra+8,s->sha1,20);put64(extra+28,s->size);put16(extra+36,(uint16_t)sn.n);
-            if(!buf_append(m,extra,sizeof(extra))||!buf_append(m,sn.p,sn.n)||!buf_zero(m,spad)){free(sn.p);goto done;}
+            size_t nameLen=strlen(s->name);
+            char *bare;
+            if(nameLen<=7 || s->name[0]!=':' || strcmp(s->name+nameLen-6,":$DATA"))goto done;
+            bare=(char*)malloc(nameLen-6);
+            if(!bare)goto done;
+            memcpy(bare,s->name+1,nameLen-7); bare[nameLen-7]=0;
+            if(!append_utf16(&sn,bare)||sn.n==0||sn.n>UINT16_MAX){free(bare);free(sn.p);goto done;}
+            free(bare);
+            length=38+sn.n+2;spad=(8-(length&7))&7;memset(extra,0,sizeof(extra));
+            put64(extra,(uint64_t)(length+spad));memcpy(extra+16,s->sha1,20);put16(extra+36,(uint16_t)sn.n);
+            if(!buf_append(m,extra,sizeof(extra))||!buf_append(m,sn.p,sn.n)||!buf_zero(m,2+spad)){free(sn.p);goto done;}
             free(sn.p);
         }
     }
@@ -458,7 +576,7 @@ static int build_xml(CAP_BUFFER *xml,const char *name,const char *description,
 {
     char number[64];
 #define APP(s) do{if(!buf_append(xml,(s),sizeof(s)-1))return 0;}while(0)
-    APP("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    APP("<?xml version=\"1.0\" encoding=\"UTF-16\"?>");
     APP("<WIM><IMAGE INDEX=\"1\"><NAME>");
     if(!xml_text(xml,name))return 0;
     APP("</NAME><DESCRIPTION>");
@@ -473,6 +591,9 @@ static int build_xml(CAP_BUFFER *xml,const char *name,const char *description,
     snprintf(number,sizeof(number),"%llu",(unsigned long long)c->total_bytes);
     if(!buf_append(xml,number,strlen(number)))return 0;
     APP("</TOTALBYTES></IMAGE></WIM>");
+    { CAP_BUFFER wide={0}; const uint8_t bom[2]={0xff,0xfe};
+      if(!buf_zero(xml,1)||!buf_append(&wide,bom,2)||!append_utf16(&wide,(const char*)xml->p)) { free(wide.p); return 0; }
+      free(xml->p); *xml=wide; }
 #undef APP
     return 1;
 }
@@ -483,31 +604,41 @@ WIM_CAPTURE_STATUS WimCaptureDirectory(const char *source,const char *output,
     WIM_WRITER_OPTIONS writer;WIM_IO *io=NULL;WIM_WRITER_STATUS ws;
     const char *imageName="Captured Image",*description="";
     uint64_t limit=CAPTURE_DEFAULT_LIMIT;size_t i,blobCount;int result=WIM_CAPTURE_FAILED;
+    uint32_t flags=0;
     if(!source||!source[0]||!output||!output[0])return WIM_CAPTURE_INVALID_ARGUMENT;
     if(options) {
-        if(options->StructureSize<sizeof(*options))return WIM_CAPTURE_INVALID_ARGUMENT;
+        if(options->StructureSize<offsetof(WIM_CAPTURE_OPTIONS, Flags)||options->BootIndex>1)return WIM_CAPTURE_INVALID_ARGUMENT;
+        if(options->StructureSize>=sizeof(*options)) flags=options->Flags;
+        if(flags & ~WIM_CAPTURE_PORTABLE) return WIM_CAPTURE_INVALID_ARGUMENT;
         if(options->ImageName&&options->ImageName[0])imageName=options->ImageName;
         if(options->Description)description=options->Description;
         if(options->MaximumTotalBytes)limit=options->MaximumTotalBytes;
     }
-    memset(&c,0,sizeof(c));c.limit=limit;c.failure=WIM_CAPTURE_FAILED;
+    memset(&c,0,sizeof(c));c.limit=limit;c.flags=flags;c.failure=WIM_CAPTURE_FAILED;
+#ifdef _WIN32
+    if(!(flags&WIM_CAPTURE_PORTABLE)) c.capture_sacl=audit_privilege_enabled();
+#endif
     {
         size_t root;
 #ifdef _WIN32
-        DWORD a=GetFileAttributesA(source);
-        if(a==INVALID_FILE_ATTRIBUTES||!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT))goto done;
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        if(!GetFileAttributesExA(source,GetFileExInfoStandard,&info)||
+           !(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+           (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_ENCRYPTED|FILE_ATTRIBUTE_OFFLINE)))goto done;
 #else
         struct stat st;if(lstat(source,&st)!=0||!S_ISDIR(st.st_mode)||S_ISLNK(st.st_mode))goto done;
 #endif
         if(!add_node(&c,(size_t)-1,"",source,1,
 #ifdef _WIN32
-            FILE_ATTRIBUTE_DIRECTORY,
+            info.dwFileAttributes,filetime_value(info.ftCreationTime),
+            filetime_value(info.ftLastAccessTime),filetime_value(info.ftLastWriteTime),
 #else
-            0x10u,
+            0x10u,0,0,0,
 #endif
-            0,0,0,&root))goto done;
+            &root))goto done;
 #ifdef _WIN32
-        if(!capture_security(&c,&c.nodes[root]))goto done;
+        if(!capture_ads(&c,&c.nodes[root]))goto done;
+        if(!(flags&WIM_CAPTURE_PORTABLE)&&!capture_security(&c,&c.nodes[root]))goto done;
 #endif
         if(!enumerate_dir(&c,root,source,0))goto done;
         sort_tree(&c,root);
@@ -520,6 +651,7 @@ WIM_CAPTURE_STATUS WimCaptureDirectory(const char *source,const char *output,
     blobs[0].Data=metadata.p;blobs[0].Size=metadata.n;blobs[0].ReferenceCount=1;blobs[0].Flags=WIM_RESOURCE_FLAG_METADATA;
     for(i=0;i<c.resource_count;i++){blobs[i+1].Data=c.resources[i].data;blobs[i+1].Size=c.resources[i].size;blobs[i+1].ReferenceCount=c.resources[i].refs;blobs[i+1].Flags=0;}
     memset(&writer,0,sizeof(writer));writer.StructureSize=sizeof(writer);writer.ImageCount=1;
+    writer.BootIndex=options?options->BootIndex:0;
     writer.Flags=WIM_HEADER_FLAG_COMPRESS_XPRESS;writer.ChunkSize=32768;
     writer.Blobs=blobs;writer.BlobCount=blobCount;writer.XmlData=xml.p;writer.XmlSize=xml.n;
     if(WimIoOpenFile(&io,output,WIM_IO_FILE_CREATE)!=WIM_IO_OK)goto done;

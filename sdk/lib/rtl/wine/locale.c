@@ -276,7 +276,8 @@ static NTSTATUS get_ui_languages( const USHORT *langs, DWORD flags,
             for (i = 0; langs[i] != UI_LANG_END; i++)
             {
                 LCID id = get_locale_data( locale_table, langs[i] )->ilanguage;
-                if (id == LOCALE_CUSTOM_UNSPECIFIED && langs[i] == user_ui_languages_default[0])
+                if (id == LOCALE_CUSTOM_UNSPECIFIED && user_ui_languages_default &&
+                    langs[i] == user_ui_languages_default[0])
                     id = LOCALE_CUSTOM_UI_DEFAULT;
                 buffer += swprintf( buffer, 5, L"%04X", id ) + 1;
             }
@@ -340,13 +341,85 @@ static void load_ui_languages( USHORT *dst, ULONG *len, HKEY parent, const WCHAR
     NtClose( hkey );
 }
 
+/* The NT 5 locale.nls layout is not the NSDS locale database used here.
+ * Validate the file mapping before publishing pointers into it. The file
+ * format (including the locale record layout) is described in locale_private.h. */
+static BOOL locale_range_valid( SIZE_T size, SIZE_T offset, SIZE_T count, SIZE_T stride )
+{
+    return offset <= size && stride && count <= (size - offset) / stride;
+}
+
+static BOOL locale_string_valid( const NLS_LOCALE_HEADER *table, SIZE_T size, UINT offset )
+{
+    const WCHAR *str;
+    SIZE_T words = (size - table->strings_offset) / sizeof(WCHAR);
+
+    if (offset >= words) return FALSE;
+    str = (const WCHAR *)((const char *)table + table->strings_offset) + offset;
+    return words - offset >= 2 && *str <= words - offset - 2 && !str[*str + 1];
+}
+
+static BOOL validate_locale_mapping( const struct locale_nls_header *header, SIZE_T size )
+{
+    const NLS_LOCALE_HEADER *table;
+    const NLS_LOCALE_LCID_INDEX *lcids;
+    const NLS_LOCALE_LCNAME_INDEX *names;
+    SIZE_T table_size;
+    UINT i;
+
+    if (!header || size < sizeof(*header) ||
+        header->locales < sizeof(*header) || (header->locales & 3) ||
+        header->charmaps <= header->locales || header->charmaps > size)
+        return FALSE;
+
+    table_size = header->charmaps - header->locales;
+    if (table_size < sizeof(*table)) return FALSE;
+    table = (const NLS_LOCALE_HEADER *)((const char *)header + header->locales);
+
+    /* NSDS, format version 7. The on-disk stride may include extensions. */
+    if (table->magic != 0x5344534e || table->version != 7 ||
+        table->locale_size < sizeof(NLS_LOCALE_DATA) ||
+        (table->locale_size & 3) || !table->nb_locales ||
+        !table->nb_lcids || !table->nb_lcnames ||
+        (table->locales_offset & 3) || (table->lcids_offset & 3) ||
+        (table->lcnames_offset & 3) || (table->strings_offset & 1) ||
+        table->strings_offset >= table_size ||
+        !locale_range_valid( table->strings_offset, table->locales_offset,
+                             table->nb_locales, table->locale_size ) ||
+        !locale_range_valid( table->strings_offset, table->lcids_offset,
+                             table->nb_lcids, sizeof(*lcids) ) ||
+        !locale_range_valid( table->strings_offset, table->lcnames_offset,
+                             table->nb_lcnames, sizeof(*names) ))
+        return FALSE;
+
+    lcids = (const NLS_LOCALE_LCID_INDEX *)((const char *)table + table->lcids_offset);
+    names = (const NLS_LOCALE_LCNAME_INDEX *)((const char *)table + table->lcnames_offset);
+    for (i = 0; i < table->nb_lcids; i++)
+        if (lcids[i].idx >= table->nb_locales ||
+            (i && lcids[i - 1].id > lcids[i].id) ||
+            !locale_string_valid( table, table_size, lcids[i].name ))
+            return FALSE;
+    for (i = 0; i < table->nb_lcnames; i++)
+        if (names[i].idx >= table->nb_locales ||
+            !locale_string_valid( table, table_size, names[i].name ))
+            return FALSE;
+    for (i = 0; i < table->nb_locales; i++)
+    {
+        const NLS_LOCALE_DATA *locale = get_locale_data( table, i );
+        if (!locale_string_valid( table, table_size, locale->sname ) ||
+            !locale_string_valid( table, table_size, locale->sparent ))
+            return FALSE;
+    }
+    return TRUE;
+}
+
 void locale_init(void)
 {
     const NLS_LOCALE_LCID_INDEX *entry;
     USHORT utf8[2] = { 0, CP_UTF8 };
     WCHAR locale[LOCALE_NAME_MAX_LENGTH];
     LARGE_INTEGER unused;
-    HANDLE user_key;
+    HANDLE user_key = NULL;
     USHORT langs[MAX_UI_LANGS + 2];
     LANGID user_langid, sys_langid;
     SIZE_T size;
@@ -369,9 +442,21 @@ void locale_init(void)
     locale_strings = (const WCHAR *)((char *)locale_table + locale_table->strings_offset);
 
     entry = find_lcid_entry( locale_table, system_lcid );
+    if (!entry)
+    {
+        system_lcid = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
+        entry = find_lcid_entry( locale_table, system_lcid );
+        if (!entry)
+        {
+            locale_table = NULL;
+            locale_strings = NULL;
+            return;
+        }
+    }
     ansi_cp = get_locale_data( locale_table, entry->idx )->idefaultansicodepage;
     oem_cp = get_locale_data( locale_table, entry->idx )->idefaultcodepage;
 
+    user_langid = sys_langid = LANGIDFROMLCID(system_lcid);
     RtlOpenCurrentUser( KEY_QUERY_VALUE, &user_key );
     NtQueryDefaultUILanguage( &user_langid );
     NtQueryInstallUILanguage( &sys_langid );
@@ -389,12 +474,14 @@ void locale_init(void)
     else append_ui_lang_lcid( langs, &len, user_langid );
 
     if (!len) append_ui_lang_lcid( langs, &len, sys_langid );
+    if (!len) append_ui_lang_lcid( langs, &len, system_lcid );
     user_ui_languages_default = dup_ui_languages( langs, len );
 
     load_ui_languages( langs, &len, user_key, L"Control Panel\\Desktop\\MuiCached",
                        L"MachinePreferredUILanguages" );
     system_ui_languages = dup_ui_languages( langs, len );
     append_ui_lang_lcid( langs, &len, sys_langid );
+    if (!len) append_ui_lang_lcid( langs, &len, system_lcid );
     system_ui_languages_default = dup_ui_languages( langs, len );
     if (user_key) NtClose( user_key );
 
@@ -423,23 +510,49 @@ void locale_init(void)
         }
     }
 
-    NtGetNlsSectionPtr( 10, 0, NULL, &case_ptr, &size );
 #ifdef __REACTOS__
-    NtCurrentPeb()->UnicodeCaseTableData = case_ptr;
-    if (ansi_cp != CP_UTF8)
+    /* The loader has already mapped valid bootstrap NLS tables into the PEB.
+     * A missing optional codepage file must not replace them with UTF-8 or
+     * uninitialized pointers. */
     {
-        NtGetNlsSectionPtr( 11, ansi_cp, NULL, &ansi_ptr, &size );
-        NtCurrentPeb()->AnsiCodePageData = ansi_ptr;
+        PPEB peb = NtCurrentPeb();
+        void *mapped;
+
+        case_ptr = peb->UnicodeCaseTableData;
+        if (!case_ptr && !NtGetNlsSectionPtr( 10, 0, NULL, &mapped, &size ) &&
+            mapped && size >= 3 * sizeof(USHORT))
+            case_ptr = mapped;
+
+        if (ansi_cp != CP_UTF8)
+        {
+            ansi_ptr = peb->AnsiCodePageData;
+            if (ansi_cp != nls_info.AnsiTableInfo.CodePage &&
+                !NtGetNlsSectionPtr( 11, ansi_cp, NULL, &mapped, &size ) &&
+                mapped && size >= 2 * sizeof(USHORT) &&
+                ((USHORT *)mapped)[1] == ansi_cp)
+                ansi_ptr = mapped;
+        }
+        if (oem_cp != CP_UTF8)
+        {
+            oem_ptr = peb->OemCodePageData;
+            if (oem_cp != nls_info.OemTableInfo.CodePage &&
+                !NtGetNlsSectionPtr( 11, oem_cp, NULL, &mapped, &size ) &&
+                mapped && size >= 2 * sizeof(USHORT) &&
+                ((USHORT *)mapped)[1] == oem_cp)
+                oem_ptr = mapped;
+        }
+        if (ansi_ptr && oem_ptr && case_ptr)
+        {
+            peb->UnicodeCaseTableData = case_ptr;
+            if (ansi_cp != CP_UTF8) peb->AnsiCodePageData = ansi_ptr;
+            if (oem_cp != CP_UTF8) peb->OemCodePageData = oem_ptr;
+            RtlInitNlsTables( ansi_ptr, oem_ptr, case_ptr, &nls_info );
+            RtlResetRtlTranslations(&nls_info);
+        }
     }
-    if (oem_cp != CP_UTF8)
-    {
-        NtGetNlsSectionPtr( 11, oem_cp, NULL, &oem_ptr, &size );
-        NtCurrentPeb()->OemCodePageData = oem_ptr;
-    }
-    RtlInitNlsTables( ansi_ptr, oem_ptr, case_ptr, &nls_info );
-    RtlResetRtlTranslations(&nls_info);
     /* TODO: wow64 handling */
 #else
+    NtGetNlsSectionPtr( 10, 0, NULL, &case_ptr, &size );
     NtCurrentTeb()->Peb->UnicodeCaseTableData = case_ptr;
     if (peb64) peb64->UnicodeCaseTableData = PtrToUlong( case_ptr );
     if (ansi_cp != CP_UTF8)
@@ -468,6 +581,15 @@ ULONG get_resource_lcids( LANGID *langs, ULONG size, LCID lcid )
     USHORT *thread_ui_languages = NtCurrentTeb()->PreferredLanguages;
     USHORT merged[MAX_UI_LANGS_MERGED];
     ULONG i, len = 0;
+
+    if (!locale_table)
+    {
+        if (size && PRIMARYLANGID(lcid) != LANG_NEUTRAL) langs[len++] = LANGIDFROMLCID(lcid);
+        if (len < size) langs[len++] = MAKELANGID( LANG_NEUTRAL, SUBLANG_NEUTRAL );
+        if (len < size && PRIMARYLANGID(lcid) == LANG_NEUTRAL)
+            langs[len++] = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
+        return len;
+    }
 
     if (PRIMARYLANGID(lcid) != LANG_NEUTRAL)  /* explicit language */
     {
@@ -644,10 +766,16 @@ NTSTATUS WINAPI RtlSetThreadPreferredUILanguages( DWORD flags, PCZZWSTR buffer, 
  */
 NTSTATUS WINAPI RtlpQueryDefaultUILanguage( LANGID *lang, BOOLEAN system )
 {
-    USHORT idx = system ? system_ui_languages_default[0] : user_ui_languages_default[0];
+    USHORT *langs = system ? system_ui_languages_default : user_ui_languages_default;
+    USHORT idx;
+
+    if (!locale_table || !langs)
+        return system ? NtQueryInstallUILanguage(lang) : NtQueryDefaultUILanguage(lang);
+    idx = langs[0];
 
     *lang = get_locale_data( locale_table, idx )->ilanguage;
-    if (*lang == LOCALE_CUSTOM_UNSPECIFIED && idx == user_ui_languages_default[0])
+    if (*lang == LOCALE_CUSTOM_UNSPECIFIED && user_ui_languages_default &&
+        idx == user_ui_languages_default[0])
         *lang = LOCALE_CUSTOM_UI_DEFAULT;
     return STATUS_SUCCESS;
 }
@@ -717,35 +845,49 @@ NTSTATUS WINAPI RtlGetLocaleFileMappingAddress( void **ptr, LCID *lcid, LARGE_IN
 {
     static void *cached_ptr;
     static LCID cached_lcid;
+    static LARGE_INTEGER cached_size;
+    static RTL_SRWLOCK mapping_lock = RTL_SRWLOCK_INIT;
+    NTSTATUS status = STATUS_SUCCESS;
 
+    if (!ptr || !lcid || !size) return STATUS_INVALID_PARAMETER;
+    *ptr = NULL;
+    size->QuadPart = 0;
+
+    RtlAcquireSRWLockExclusive( &mapping_lock );
     if (!cached_ptr)
     {
-        void *addr;
+        void *addr = NULL;
+        LCID locale_id;
+        LARGE_INTEGER mapped_size;
 #ifdef __REACTOS__
-        NTSTATUS status = NtInitializeNlsFiles( &addr, &cached_lcid, size, NULL );
+        status = NtInitializeNlsFiles( &addr, &locale_id, &mapped_size, NULL );
 #else
-        NTSTATUS status = NtInitializeNlsFiles( &addr, &cached_lcid, size );
+        status = NtInitializeNlsFiles( &addr, &locale_id, &mapped_size );
 #endif
-
-        if (status) return status;
-#ifdef __REACTOS__
-        if (RtlpGetMode() == UserMode)
+        if (!status)
         {
-            if (InterlockedCompareExchangePointer( &cached_ptr, addr, NULL ))
+            if (mapped_size.QuadPart <= 0 || (ULONGLONG)mapped_size.QuadPart > (SIZE_T)-1 ||
+                !validate_locale_mapping( addr, (SIZE_T)mapped_size.QuadPart ))
+            {
                 NtUnmapViewOfSection( GetCurrentProcess(), addr );
+                status = STATUS_INVALID_IMAGE_FORMAT;
+            }
+            else
+            {
+                cached_ptr = addr;
+                cached_lcid = locale_id;
+                cached_size = mapped_size;
+            }
         }
-        else
-        {
-            InterlockedCompareExchangePointer(&cached_ptr, addr, NULL);
-        }
-#else
-        if (InterlockedCompareExchangePointer( &cached_ptr, addr, NULL ))
-            NtUnmapViewOfSection( GetCurrentProcess(), addr );
-#endif
     }
-    *ptr = cached_ptr;
-    *lcid = cached_lcid;
-    return STATUS_SUCCESS;
+    if (!status)
+    {
+        *ptr = cached_ptr;
+        *lcid = cached_lcid;
+        *size = cached_size;
+    }
+    RtlReleaseSRWLockExclusive( &mapping_lock );
+    return status;
 }
 
 /**************************************************************************
@@ -1289,14 +1431,27 @@ NTSTATUS WINAPI RtlLcidToLocaleName( LCID lcid, UNICODE_STRING *str, ULONG flags
     switch (lcid)
     {
     case LOCALE_SYSTEM_DEFAULT:
+        if (!system_lcid) NtQueryDefaultLocale(FALSE, &system_lcid);
         lcid = system_lcid;
         break;
     case LOCALE_USER_DEFAULT:
     case LOCALE_CUSTOM_DEFAULT:
+        if (!locale_table || !system_ui_languages_default)
+        {
+            if (NtQueryDefaultLocale(TRUE, &lcid)) return STATUS_INVALID_PARAMETER_1;
+            break;
+        }
         idx = system_ui_languages_default[0];
         name = locale_strings + get_locale_data( locale_table, idx )->sname;
         goto found;
     case LOCALE_CUSTOM_UI_DEFAULT:
+        if (!locale_table || !user_ui_languages_default)
+        {
+            LANGID lang;
+            if (NtQueryDefaultUILanguage(&lang)) return STATUS_INVALID_PARAMETER_1;
+            lcid = lang;
+            break;
+        }
         idx = user_ui_languages_default[0];
         name = locale_strings + get_locale_data( locale_table, idx )->sname;
         goto found;
@@ -1315,6 +1470,13 @@ NTSTATUS WINAPI RtlLcidToLocaleName( LCID lcid, UNICODE_STRING *str, ULONG flags
             return STATUS_INVALID_PARAMETER_1;
         }
 
+        if (alloc)
+        {
+            SIZE_T length = (strlen(RtlpLocaleTable[LocaleIndex].Locale) + 1) * sizeof(WCHAR);
+            if (!(str->Buffer = RtlpAllocateMemory(length, 'wNLS')))
+                return STATUS_NO_MEMORY;
+            str->MaximumLength = (USHORT)length;
+        }
         if (!CopyAsciizToUnicodeString(str, RtlpLocaleTable[LocaleIndex].Locale))
         {
             return STATUS_BUFFER_TOO_SMALL;

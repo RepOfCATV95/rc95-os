@@ -41,6 +41,7 @@ DrvEnableSurface(
    VIDEO_MEMORY VideoMemory;
    VIDEO_MEMORY_INFORMATION VideoMemoryInfo;
    ULONG ulTemp;
+   ULONGLONG RequiredBytes;
 
    /*
     * Set video mode of our adapter.
@@ -57,6 +58,7 @@ DrvEnableSurface(
     * Map the framebuffer into our memory.
     */
 
+   RtlZeroMemory(&VideoMemoryInfo, sizeof(VideoMemoryInfo));
    VideoMemory.RequestedVirtualAddress = NULL;
    if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIDEO_MAP_VIDEO_MEMORY,
                           &VideoMemory, sizeof(VIDEO_MEMORY),
@@ -66,7 +68,23 @@ DrvEnableSurface(
       return NULL;
    }
 
+   ppdev->VideoRamBase = VideoMemoryInfo.VideoRamBase;
    ppdev->ScreenPtr = VideoMemoryInfo.FrameBufferBase;
+
+   RequiredBytes = (ULONGLONG)ppdev->ScreenDelta * ppdev->ScreenHeight;
+   if (ulTemp < sizeof(VideoMemoryInfo) ||
+       !ppdev->VideoRamBase || !ppdev->ScreenPtr ||
+       !ppdev->ScreenWidth || !ppdev->ScreenHeight ||
+       ppdev->ScreenWidth > 0x7FFFFFFFUL || ppdev->ScreenHeight > 0x7FFFFFFFUL ||
+       ppdev->ScreenDelta > 0x7FFFFFFFUL ||
+       ppdev->ScreenDelta < (ULONGLONG)ppdev->ScreenWidth * (ppdev->BitsPerPixel / 8) ||
+       !RequiredBytes || RequiredBytes > VideoMemoryInfo.FrameBufferLength ||
+       (ULONG_PTR)ppdev->ScreenPtr < (ULONG_PTR)ppdev->VideoRamBase ||
+       (ULONG_PTR)ppdev->ScreenPtr - (ULONG_PTR)ppdev->VideoRamBase >
+          VideoMemoryInfo.VideoRamLength ||
+       RequiredBytes > VideoMemoryInfo.VideoRamLength -
+          ((ULONG_PTR)ppdev->ScreenPtr - (ULONG_PTR)ppdev->VideoRamBase))
+      goto Failure;
 
    switch (ppdev->BitsPerPixel)
    {
@@ -88,7 +106,7 @@ DrvEnableSurface(
          break;
 
       default:
-         return NULL;
+         goto Failure;
    }
 
    ppdev->iDitherFormat = BitmapType;
@@ -101,7 +119,7 @@ DrvEnableSurface(
                                      ppdev->ScreenPtr);
    if (hSurface == NULL)
    {
-      return NULL;
+      goto Failure;
    }
 
    /*
@@ -111,12 +129,23 @@ DrvEnableSurface(
    if (!EngAssociateSurface(hSurface, ppdev->hDevEng, 0))
    {
       EngDeleteSurface(hSurface);
-      return NULL;
+      goto Failure;
    }
 
    ppdev->hSurfEng = hSurface;
 
    return hSurface;
+
+Failure:
+   if (ppdev->VideoRamBase)
+   {
+      VideoMemory.RequestedVirtualAddress = ppdev->VideoRamBase;
+      EngDeviceIoControl(ppdev->hDriver, IOCTL_VIDEO_UNMAP_VIDEO_MEMORY,
+                         &VideoMemory, sizeof(VideoMemory), NULL, 0, &ulTemp);
+   }
+   ppdev->ScreenPtr = NULL;
+   ppdev->VideoRamBase = NULL;
+   return NULL;
 }
 
 /*
@@ -137,7 +166,8 @@ DrvDisableSurface(
    VIDEO_MEMORY VideoMemory;
    PPDEV ppdev = (PPDEV)dhpdev;
 
-   EngDeleteSurface(ppdev->hSurfEng);
+   if (ppdev->hSurfEng)
+      EngDeleteSurface(ppdev->hSurfEng);
    ppdev->hSurfEng = NULL;
 
 #ifdef EXPERIMENTAL_MOUSE_CURSOR_SUPPORT
@@ -149,9 +179,14 @@ DrvDisableSurface(
     * Unmap the framebuffer.
     */
 
-   VideoMemory.RequestedVirtualAddress = ((PPDEV)dhpdev)->ScreenPtr;
-   EngDeviceIoControl(((PPDEV)dhpdev)->hDriver, IOCTL_VIDEO_UNMAP_VIDEO_MEMORY,
-                      &VideoMemory, sizeof(VIDEO_MEMORY), NULL, 0, &ulTemp);
+   if (ppdev->VideoRamBase)
+   {
+      VideoMemory.RequestedVirtualAddress = ppdev->VideoRamBase;
+      EngDeviceIoControl(ppdev->hDriver, IOCTL_VIDEO_UNMAP_VIDEO_MEMORY,
+                         &VideoMemory, sizeof(VIDEO_MEMORY), NULL, 0, &ulTemp);
+   }
+   ppdev->ScreenPtr = NULL;
+   ppdev->VideoRamBase = NULL;
 }
 
 /*

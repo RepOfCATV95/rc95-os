@@ -50,8 +50,10 @@ NTSTATUS InitializeTransferPackets(PDEVICE_OBJECT Fdo)
     PSTORAGE_ADAPTER_DESCRIPTOR adapterDesc = commonExt->PartitionZeroExtension->AdapterDescriptor;
     PSTORAGE_DEVICE_IO_CAPABILITY_DESCRIPTOR devIoCapabilityDesc = NULL;
     STORAGE_PROPERTY_ID propertyId;
-    OSVERSIONINFOEXW osVersionInfo;
+    OSVERSIONINFOEXW osVersionInfo = {0};
     ULONG hwMaxPages;
+    ULONG mdlMaxPages;
+    ULONGLONG pageLimit;
     ULONG arraySize;
     ULONG index;
     ULONG maxOutstandingIOPerLUN;
@@ -69,8 +71,16 @@ NTSTATUS InitializeTransferPackets(PDEVICE_OBJECT Fdo)
 
     hwMaxPages = adapterDesc->MaximumPhysicalPages ? adapterDesc->MaximumPhysicalPages-1 : 0;
 
-    fdoData->HwMaxXferLen = MIN(adapterDesc->MaximumTransferLength, hwMaxPages << PAGE_SHIFT);
-    fdoData->HwMaxXferLen = MAX(fdoData->HwMaxXferLen, PAGE_SIZE);
+    // MDL.Size is a signed CSHORT and every packet reserves another
+    // page for a non-page-aligned start. Keep the PFN array representable.
+    mdlMaxPages = (MAXSHORT - sizeof(MDL)) / sizeof(PFN_NUMBER) - 1;
+    hwMaxPages = MIN(hwMaxPages, mdlMaxPages);
+    pageLimit = (ULONGLONG)hwMaxPages << PAGE_SHIFT;
+
+    fdoData->HwMaxXferLen = (ULONG)MIN((ULONGLONG)adapterDesc->MaximumTransferLength,
+                                     MAX(pageLimit, (ULONGLONG)PAGE_SIZE));
+    if (fdoData->HwMaxXferLen == 0)
+        return STATUS_INVALID_DEVICE_REQUEST;
 
     //
     // Allocate per-node free packet lists
@@ -101,7 +111,8 @@ NTSTATUS InitializeTransferPackets(PDEVICE_OBJECT Fdo)
     osVersionInfo.dwOSVersionInfoSize = sizeof(OSVERSIONINFOEXW);
     status = RtlGetVersion((POSVERSIONINFOW) &osVersionInfo);
 
-    NT_ASSERT( NT_SUCCESS(status));
+    if (!NT_SUCCESS(status))
+        osVersionInfo.wProductType = VER_NT_WORKSTATION;
 
     //
     // Retrieve info on IO capability supported by port drivers
@@ -113,7 +124,7 @@ NTSTATUS InitializeTransferPackets(PDEVICE_OBJECT Fdo)
                                 (PVOID *)&devIoCapabilityDesc);
 
     if (NT_SUCCESS(status) && (devIoCapabilityDesc != NULL)) {
-        maxOutstandingIOPerLUN = devIoCapabilityDesc->LunMaxIoCount;
+        maxOutstandingIOPerLUN = MIN(devIoCapabilityDesc->LunMaxIoCount, MAXULONG / 2);
         FREE_POOL(devIoCapabilityDesc);
 
 #if DBG
@@ -927,6 +938,18 @@ NTSTATUS SubmitTransferPacket(PTRANSFER_PACKET Pkt)
 }
 
 
+static VOID
+ClasspAddTransferLength(PIRP Irp, ULONG TransferLength)
+{
+#ifdef _WIN64
+    InterlockedExchangeAdd64((volatile LONG64 *)&Irp->IoStatus.Information,
+                             (LONG64)TransferLength);
+#else
+    InterlockedExchangeAdd((volatile LONG *)&Irp->IoStatus.Information,
+                           (LONG)TransferLength);
+#endif
+}
+
 NTSTATUS
 NTAPI /* ReactOS Change: GCC Does not support STDCALL by default */
 TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
@@ -1012,8 +1035,7 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
         /*
          *  Add this packet's transferred length to the original IRP's.
          */
-        InterlockedExchangeAdd((PLONG)&pkt->OriginalIrp->IoStatus.Information,
-                              (LONG)transferLength);
+        ClasspAddTransferLength(pkt->OriginalIrp, transferLength);
 
 
         if ((pkt->InLowMemRetry) ||
@@ -1077,8 +1099,8 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
              *  In the case of a recovered error,
              *  add the transfer length to the original Irp as we would in the success case.
              */
-            InterlockedExchangeAdd((PLONG)&pkt->OriginalIrp->IoStatus.Information,
-                                  (LONG)SrbGetDataTransferLength(pkt->Srb));
+            ClasspAddTransferLength(pkt->OriginalIrp,
+                                    SrbGetDataTransferLength(pkt->Srb));
 
             if ((pkt->InLowMemRetry) ||
                 (pkt->DriverUsesStartIO && pkt->LowMemRetry_remainingBufLen > 0)) {
@@ -1103,7 +1125,7 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
      *  If it is the last packet servicing the original request, complete the original irp.
      */
     if (packetDone){
-        LONG numPacketsRemaining;
+        LONG_PTR numPacketsRemaining;
         PIRP deferredIrp;
         PDEVICE_OBJECT Fdo = pkt->Fdo;
         UCHAR uniqueAddr = 0;
@@ -1164,8 +1186,13 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
          *  We use a field in the original IRP to count
          *  down the transfer pieces as they complete.
          */
+#ifdef _WIN64
+        numPacketsRemaining = InterlockedDecrement64(
+            (volatile LONG64 *)&pkt->OriginalIrp->Tail.Overlay.DriverContext[0]);
+#else
         numPacketsRemaining = InterlockedDecrement(
-            (PLONG)&pkt->OriginalIrp->Tail.Overlay.DriverContext[0]);
+            (volatile LONG *)&pkt->OriginalIrp->Tail.Overlay.DriverContext[0]);
+#endif
 
         if (numPacketsRemaining > 0){
             /*
@@ -1185,7 +1212,7 @@ TransferPktComplete(IN PDEVICE_OBJECT NullFdo, IN PIRP Irp, IN PVOID Context)
                 KIRQL oldIrql;
 
                 if (NT_SUCCESS(pkt->OriginalIrp->IoStatus.Status)){
-                    NT_ASSERT((ULONG)pkt->OriginalIrp->IoStatus.Information ==  IoGetCurrentIrpStackLocation(pkt->OriginalIrp)->Parameters.Read.Length);
+                    NT_ASSERT(pkt->OriginalIrp->IoStatus.Information == IoGetCurrentIrpStackLocation(pkt->OriginalIrp)->Parameters.Read.Length);
                     ClasspPerfIncrementSuccessfulIo(fdoExt);
                 }
                 if (removeState == NO_REMOVE) {

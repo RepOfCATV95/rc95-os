@@ -55,7 +55,13 @@ RegInitializeRegistry(
     IN PUNICODE_STRING NtSystemRoot);
 
 VOID
-RegCleanupRegistry(
-    IN PUNICODE_STRING NtSystemRoot);
+RegCleanupRegistry(IN PUNICODE_STRING NtSystemRoot);
+
+NTSTATUS
+RegCleanupRegistryEx(IN PUNICODE_STRING NtSystemRoot, IN BOOLEAN SaveHives);
+
+NTSTATUS SetOfflineSetupProgress(PUNICODE_STRING Root, BOOLEAN Upgrade);
 
 /* EOF */
+
+NTSTATUS MigrateUpgradeRegistry(PUNICODE_STRING Root, PCWSTR Source, LCID Locale);

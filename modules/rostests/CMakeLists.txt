@@ -32,11 +32,23 @@ add_subdirectory(winetests)
 
 
 ## Extra files needed for the various tests can be added into the "testdata" subdirectory.
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/testdata/)
-    file(GLOB_RECURSE TESTDATA_FILES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/testdata/ ${CMAKE_CURRENT_SOURCE_DIR}/testdata/*)
-    foreach(item ${TESTDATA_FILES})
-        add_rostests_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/testdata/${item} SUBDIR testdata)
-    endforeach(item)
+set(_testdata_root "${CMAKE_CURRENT_SOURCE_DIR}/testdata")
+if(IS_DIRECTORY "${_testdata_root}")
+    file(GLOB_RECURSE TESTDATA_FILES LIST_DIRECTORIES FALSE
+        RELATIVE "${_testdata_root}" "${_testdata_root}/*")
+    foreach(item IN LISTS TESTDATA_FILES)
+        get_filename_component(_testdata_dir "${item}" DIRECTORY)
+        if(_testdata_dir)
+            # Preserve nested fixtures instead of flattening them into testdata.
+            # In particular, old/ReadMe.txt and old/test.* must not collide
+            # with README.txt and the current font fixtures. The nested
+            # directory has no legacy cabinet ID, so register it in both WIMs.
+            add_rostests_file(FILE "${_testdata_root}/${item}"
+                SUBDIR "testdata/${_testdata_dir}" NO_CAB)
+        else()
+            add_rostests_file(FILE "${_testdata_root}/${item}" SUBDIR testdata)
+        endif()
+    endforeach()
 endif()
 
 end_module_group()

@@ -4,6 +4,22 @@ NTAPM uses the real-mode APM BIOS interface on IA-32 uniprocessor systems
 where the APM firmware bus is present and ACPI is not in use. The BIOS worker
 owns the firmware connection and low-memory mappings.
 
+## RC95LDR firmware handoff
+
+On IA-32 BIOS, the native loader first checks ACPI. If no ACPI root is
+present, it performs the APM installation check (INT 15h/AX=5300h) and
+publishes an ARC multifunction adapter named `APM` on success. The loader
+does not connect to, enable, or change the power state of the firmware.
+NTAPM still owns connection setup and validates the firmware again.
+
+APM is optional: a missing or unsupported BIOS interface leaves manual
+power-off available. ACPI takes precedence when present. NTOSKRNL rejects
+APM power-provider registration and the APM BIOS service family unless the
+boot firmware is eligible and exactly one processor is active. The
+restriction applies equally to PAE and non-PAE IA-32 kernels, including MP
+builds. UEFI requires ACPI regardless of bitness; NOACPI cannot enable
+APM on UEFI. AMD64 BIOS has no APM path.
+
 ## Optional policy
 
 The following REG_DWORD values are read when the driver starts, under

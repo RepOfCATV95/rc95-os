@@ -63,32 +63,79 @@ ULONG
 HalpSetupTemporaryMappings(
     _In_ PKPROCESSOR_STATE ProcessorState)
 {
+#ifdef _X86PAE_
+    PULONGLONG Root = Add2Ptr(HalpLowStub, PAGE_SIZE);
+    PULONGLONG LowDirectory = Add2Ptr(HalpLowStub, 2 * PAGE_SIZE);
+    PULONGLONG LowTable = Add2Ptr(HalpLowStub, 3 * PAGE_SIZE);
+    const ULONGLONG Base = HalpLowStubPhysicalAddress.QuadPart;
+    ULONG Index = (ULONG)(Base >> PAGE_SHIFT);
+    ULONG i;
+
+    /* The contiguous SIPI allocation is below 1 MiB. All four temporary
+       physical pages, including the PDPT, therefore satisfy CR3 limits. */
+    if (!Base || (Base & (PAGE_SIZE - 1)) ||
+        Base >= 0x100000 ||
+        HALP_LOW_STUB_SIZE_IN_PAGES * PAGE_SIZE > 0x100000 - Base ||
+        Index + HALP_LOW_STUB_SIZE_IN_PAGES > PTE_PER_PAGE ||
+        !(ProcessorState->SpecialRegisters.Cr4 & CR4_PAE) ||
+        (ProcessorState->SpecialRegisters.Cr3 & 31))
+        return 0;
+
+    /* No guessed physical mappings: the low stub must consist of four
+       contiguous pages, and hyperspace must expose the actual active root. */
+    if (MmGetPhysicalAddress((PVOID)MI_PAE_PDPT_VA).QuadPart !=
+        (ULONGLONG)ProcessorState->SpecialRegisters.Cr3)
+        return 0;
+    for (i = 0; i < HALP_LOW_STUB_SIZE_IN_PAGES; ++i)
+        if (MmGetPhysicalAddress(Add2Ptr(HalpLowStub, i * PAGE_SIZE)).QuadPart !=
+            Base + i * PAGE_SIZE)
+            return 0;
+
+    RtlZeroMemory(Root, 3 * PAGE_SIZE);
+    /* Copy the active directories, not the recursive PDE array. The
+       private PD0 replaces only the dormant lower 1 GiB. */
+    RtlCopyMemory(Root, (PVOID)MI_PAE_PDPT_VA, 4 * sizeof(ULONGLONG));
+    for (i = 0; i < 4; ++i)
+        if (!(Root[i] & 1ULL) || (Root[i] & ~0x0000003ffffff019ULL) ||
+            !(Root[i] & 0x0000003ffffff000ULL))
+            return 0;
+    Root[0] = (Base + 2 * PAGE_SIZE) | 1ULL;
+    LowDirectory[0] = (Base + 3 * PAGE_SIZE) | 3ULL;
+    for (i = 0; i < HALP_LOW_STUB_SIZE_IN_PAGES; ++i)
+        LowTable[Index + i] = (Base + i * PAGE_SIZE) | 3ULL;
+
+    return (ULONG)(Base + PAGE_SIZE);
+#else
     PMMPDE RootPageTable = Add2Ptr(HalpLowStub, PAGE_SIZE);
-    PMMPDE LowMapPde = Add2Ptr(HalpLowStub, 2 * PAGE_SIZE);
-    PMMPTE LowStubPte = MiAddressToPte(HalpLowStub);
-    PHYSICAL_ADDRESS PhysicalAddress;
-    ULONG StartPti;
+    PMMPTE LowTable = Add2Ptr(HalpLowStub, 2 * PAGE_SIZE);
+    ULONGLONG Base = HalpLowStubPhysicalAddress.QuadPart;
+    ULONG StartPti, i;
 
-    /* Copy current mappings */
-    RtlCopyMemory(RootPageTable, MiAddressToPde(NULL), PAGE_SIZE);
+    if (!Base || (Base & (PAGE_SIZE - 1)) || Base >= 0x100000 ||
+        HALP_LOW_STUB_SIZE_IN_PAGES * PAGE_SIZE > 0x100000 - Base ||
+        (ProcessorState->SpecialRegisters.Cr4 & CR4_PAE) ||
+        (ProcessorState->SpecialRegisters.Cr3 & (PAGE_SIZE - 1)) ||
+        MmGetPhysicalAddress((PVOID)PDE_BASE).QuadPart !=
+            (ULONGLONG)ProcessorState->SpecialRegisters.Cr3)
+        return 0;
 
-    /* Set up low PDE */
-    PhysicalAddress = MmGetPhysicalAddress(LowMapPde);
-    RootPageTable[0].u.Hard.PageFrameNumber = PhysicalAddress.QuadPart >> PAGE_SHIFT;
-    RootPageTable[0].u.Hard.Valid = 1;
-    RootPageTable[0].u.Hard.Write = 1;
+    StartPti = (ULONG)(Base >> PAGE_SHIFT);
+    if (StartPti + HALP_LOW_STUB_SIZE_IN_PAGES > PTE_PER_PAGE)
+        return 0;
+    for (i = 0; i < HALP_LOW_STUB_SIZE_IN_PAGES; ++i)
+        if (MmGetPhysicalAddress(Add2Ptr(HalpLowStub, i * PAGE_SIZE)).QuadPart !=
+            Base + i * PAGE_SIZE)
+            return 0;
 
-    /* Copy low stub PTEs */
-    StartPti = MiAddressToPteOffset(HalpLowStubPhysicalAddress.QuadPart);
-    ASSERT(StartPti + HALP_LOW_STUB_SIZE_IN_PAGES < 1024);
-    for (ULONG i = 0; i < HALP_LOW_STUB_SIZE_IN_PAGES; i++)
-    {
-        LowMapPde[StartPti + i] = LowStubPte[i];
-    }
-
-    PhysicalAddress = MmGetPhysicalAddress(RootPageTable);
-    ASSERT(PhysicalAddress.QuadPart < 0x100000000);
-    return (ULONG)PhysicalAddress.QuadPart;
+    /* Retain the kernel mappings and install a clean supervisor-only
+       identity table for the low trampoline. Do not copy stale PTEs. */
+    RtlCopyMemory(RootPageTable, (PVOID)PDE_BASE, PAGE_SIZE);
+    RtlZeroMemory(LowTable, PAGE_SIZE);
+    RootPageTable[0].u.Long = (ULONG)(Base + 2 * PAGE_SIZE) | 3;
+    for (i = 0; i < HALP_LOW_STUB_SIZE_IN_PAGES; ++i)
+        LowTable[StartPti + i].u.Long = (ULONG)(Base + i * PAGE_SIZE) | 3;
+    return (ULONG)(Base + PAGE_SIZE);
+#endif
 }
 
 BOOLEAN
@@ -107,12 +154,19 @@ HalStartNextProcessor(
         HalpStartedProcessorCount >= MAXIMUM_PROCESSORS)
         return FALSE;
 
+#ifdef _X86PAE_
+    if (!(ProcessorState->SpecialRegisters.Cr4 & CR4_PAE) ||
+        !(__readmsr(0xC0000080) & (1ULL << 11)))
+        return FALSE;
+#else
     /* The temporary page tables are not PAE page tables */
     if (ProcessorState->SpecialRegisters.Cr4 & CR4_PAE)
     {
         DPRINT1("HAL: cannot start application processors with PAE enabled\n");
         return FALSE;
     }
+
+#endif
 
     // Initalize the temporary page table
     // TODO: clean it up after an AP boots successfully

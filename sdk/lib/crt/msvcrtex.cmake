@@ -36,12 +36,18 @@ if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
 endif()
 
 if(ARCH STREQUAL "i386")
-    # Clang wants __aulldiv for its optimizations
+    # IA-32 compilers emit helper calls for 64-bit integer arithmetic.
     list(APPEND MSVCRTEX_ASM_SOURCE
         except/i386/chkstk_asm.s
         except/i386/chkstk_ms.s
         math/i386/alldiv_asm.s
+        math/i386/allmul_asm.s
+        math/i386/allrem_asm.s
         math/i386/aulldiv_asm.s
+        math/i386/allshl_asm.s
+        math/i386/allshr_asm.s
+        math/i386/aullshr_asm.s
+        math/i386/aullrem_asm.s
         )
     if (CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
         list(APPEND MSVCRTEX_ASM_SOURCE

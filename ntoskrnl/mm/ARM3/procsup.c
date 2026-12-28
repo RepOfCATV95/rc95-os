@@ -1003,6 +1003,10 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     PWCHAR Source;
     PCHAR Destination;
     USHORT Length = 0;
+#ifdef _X86PAE_
+    ULONG Directory;
+    BOOLEAN InitializeDirectories = Process->AddressSpaceInitialized == 1;
+#endif
 
 #if (_MI_PAGING_LEVELS >= 3)
     PMMPPE PointerPpe;
@@ -1037,6 +1041,18 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     OldIrql = MiAcquirePfnLock();
 
     /* Setup the PFN for the PDE base of this process */
+#ifdef _X86PAE_
+    if (InitializeDirectories)
+    {
+        /* Initialize the self-referencing PD3 first: its PFN is the
+           containing frame for all four recursive entries. */
+        for (Directory = PD_COUNT; Directory != 0; --Directory)
+        {
+            PointerPte = MiAddressToPte(PDE_BASE + (Directory - 1) * PAGE_SIZE);
+            MiInitializePfn(PFN_FROM_PTE(PointerPte), PointerPte, TRUE);
+        }
+    }
+#else
 #if (_MI_PAGING_LEVELS == 4)
     PointerPte = MiAddressToPte(PXE_BASE);
 #elif (_MI_PAGING_LEVELS == 3)
@@ -1047,6 +1063,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     PageFrameNumber = PFN_FROM_PTE(PointerPte);
     ASSERT(Process->Pcb.DirectoryTableBase[0] == PageFrameNumber * PAGE_SIZE);
     MiInitializePfn(PageFrameNumber, PointerPte, TRUE);
+#endif /* _X86PAE_ */
 
     /* Do the same for hyperspace */
     PointerPde = MiAddressToPde(HYPER_SPACE);
@@ -1069,6 +1086,19 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     PageFrameNumber = PFN_FROM_PTE(PointerPxe);
     MiInitializePfn(PageFrameNumber, PointerPxe, TRUE);
     ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
+#endif
+
+#ifdef _X86PAE_
+    /* The PDPT is wired and independent of the four PDE pages. Its alias
+       lives in the private hyperspace table. Keep the CR3 ownership PFN
+       convention (PteFrame is self) used by process rundown. */
+    PointerPte = MiAddressToPte(MI_PAE_PDPT_VA);
+    PageFrameNumber = PFN_FROM_PTE(PointerPte);
+    ASSERT(Process->Pcb.DirectoryTableBase[0] == PageFrameNumber * PAGE_SIZE);
+    MiInitializePfn(PageFrameNumber, PointerPte, TRUE);
+    Pfn = MiGetPfnEntry(PageFrameNumber);
+    Pfn->u4.PteFrame = PageFrameNumber;
+    ++Pfn->u2.ShareCount;
 #endif
 
     /* Do the same for the Working set list */
@@ -1244,6 +1274,17 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
      */
     Color = MI_GET_NEXT_PROCESS_COLOR(Process);
     MI_SET_USAGE(MI_USAGE_PAGE_DIRECTORY);
+#ifdef _X86PAE_
+    TableBaseIndex = MiRemovePaePageBelow(MI_PAE_LOW_PFN_LIMIT);
+    if (!TableBaseIndex)
+    {
+        MiReleasePfnLock(OldIrql);
+        return FALSE;
+    }
+    MiReleasePfnLock(OldIrql);
+    MiZeroPhysicalPage(TableBaseIndex);
+    OldIrql = MiAcquirePfnLock();
+#else
     TableBaseIndex = MiRemoveZeroPageSafe(Color);
     if (!TableBaseIndex)
     {
@@ -1255,8 +1296,21 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
         MiZeroPhysicalPage(TableBaseIndex);
         OldIrql = MiAcquirePfnLock();
     }
+#endif
     MI_SET_USAGE(MI_USAGE_PAGE_DIRECTORY);
     Color = MI_GET_NEXT_PROCESS_COLOR(Process);
+#ifdef _X86PAE_
+    HyperIndex = MiRemovePaePageBelow(MI_PAE_LOW_PFN_LIMIT);
+    if (!HyperIndex)
+    {
+        MiInsertPageInFreeList(TableBaseIndex);
+        MiReleasePfnLock(OldIrql);
+        return FALSE;
+    }
+    MiReleasePfnLock(OldIrql);
+    MiZeroPhysicalPage(HyperIndex);
+    OldIrql = MiAcquirePfnLock();
+#else
     HyperIndex = MiRemoveZeroPageSafe(Color);
     if (!HyperIndex)
     {
@@ -1268,8 +1322,21 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
         MiZeroPhysicalPage(HyperIndex);
         OldIrql = MiAcquirePfnLock();
     }
+#endif
     MI_SET_USAGE(MI_USAGE_PAGE_TABLE);
     Color = MI_GET_NEXT_PROCESS_COLOR(Process);
+#ifdef _X86PAE_
+    WsListIndex = MiRemovePaePageBelow((PFN_NUMBER)-1);
+    if (!WsListIndex)
+    {
+        MiInsertPageInFreeList(HyperIndex);
+        MiInsertPageInFreeList(TableBaseIndex);
+        MiReleasePfnLock(OldIrql);
+        return FALSE;
+    }
+    MiReleasePfnLock(OldIrql);
+    MiZeroPhysicalPage(WsListIndex);
+#else
     WsListIndex = MiRemoveZeroPageSafe(Color);
     if (!WsListIndex)
     {
@@ -1285,6 +1352,8 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
         /* Release the PFN lock */
         MiReleasePfnLock(OldIrql);
     }
+
+#endif
 
     /* Set the base directory pointers */
     Process->WorkingSetPage = WsListIndex;
@@ -1415,6 +1484,35 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
     PMMPFN Pfn1, Pfn2;
     KIRQL OldIrql;
     PFN_NUMBER PageFrameIndex;
+#ifdef _X86PAE_
+    PFN_NUMBER Directories[PD_COUNT];
+    ULONG Directory;
+    PULONGLONG Pdpt;
+
+    ASSERT(Process != PsGetCurrentProcess());
+    /* Failed phase-zero process creation never published any address space
+       or process-list entry; do not map PFN zero or remove a nonexistent link. */
+    if (!Process->Pcb.DirectoryTableBase[0])
+        return;
+    Pdpt = MiMapPageInHyperSpace(PsGetCurrentProcess(),
+        Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT, &OldIrql);
+    for (Directory = 0; Directory < PD_COUNT; ++Directory)
+    {
+        ULONGLONG Entry = Pdpt[Directory];
+        ULONG Previous;
+        if (!(Entry & 1ULL) || (Entry & ~0x0000003ffffff019ULL))
+            KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940,
+                         Directory, (ULONG_PTR)Entry, (ULONG_PTR)(Entry >> 32));
+        Directories[Directory] = (PFN_NUMBER)((Entry & 0x0000003ffffff000ULL) >> PAGE_SHIFT);
+        if (!Directories[Directory] || Directories[Directory] == (Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT) ||
+            !MiGetPfnEntry(Directories[Directory]))
+            KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940, Directory, Directories[Directory], 0);
+        for (Previous = 0; Previous < Directory; ++Previous)
+            if (Directories[Previous] == Directories[Directory])
+                KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940, Directory, Previous, Directories[Directory]);
+    }
+    MiUnmapPageInHyperSpace(PsGetCurrentProcess(), Pdpt, OldIrql);
+#endif
 
 #ifndef _M_AMD64
     OldIrql = MiAcquireExpansionLock();
@@ -1446,6 +1544,11 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
         MiDecrementShareCount(Pfn1, Process->WorkingSetPage);
         ASSERT((Pfn1->u3.e2.ReferenceCount == 0) || (Pfn1->u3.e1.WriteInProgress));
 
+#ifdef _X86PAE_
+        /* Drop the private PDPT mapping before releasing hyperspace. */
+        PageFrameIndex = Process->Pcb.DirectoryTableBase[1] >> PAGE_SHIFT;
+        MiDecrementShareCount(MiGetPfnEntry(PageFrameIndex), PageFrameIndex);
+#endif
         /* Now map hyperspace and its page table */
         PageFrameIndex = Process->Pcb.DirectoryTableBase[1] >> PAGE_SHIFT;
         Pfn1 = MiGetPfnEntry(PageFrameIndex);
@@ -1457,6 +1560,21 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
         MiDecrementShareCount(Pfn1, PageFrameIndex);
         ASSERT((Pfn1->u3.e2.ReferenceCount == 0) || (Pfn1->u3.e1.WriteInProgress));
 
+#ifdef _X86PAE_
+        /* Release the three directory references held by PD3; each
+           directory has one remaining share for its recursive entry. */
+        for (Directory = 0; Directory < PD_COUNT - 1; ++Directory)
+        {
+            Pfn1 = MiGetPfnEntry(Directories[Directory]);
+            MI_SET_PFN_DELETED(Pfn1);
+            MiDecrementShareCount(MiGetPfnEntry(Directories[3]), Directories[3]);
+            MiDecrementShareCount(Pfn1, Directories[Directory]);
+        }
+        Pfn1 = MiGetPfnEntry(Directories[3]);
+        MI_SET_PFN_DELETED(Pfn1);
+        MiDecrementShareCount(Pfn1, Directories[3]);
+        MiDecrementShareCount(Pfn1, Directories[3]);
+#endif
         /* Finally, nuke the PDE itself */
         PageFrameIndex = Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT;
         Pfn1 = MiGetPfnEntry(PageFrameIndex);
@@ -1469,8 +1587,17 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
     }
     else
     {
+#ifdef _X86PAE_
+        /* Phase one allocated the pages but never initialized their PFNs. */
+        for (Directory = 0; Directory < PD_COUNT; ++Directory)
+            MiInsertPageInFreeList(Directories[Directory]);
+        MiInsertPageInFreeList(Process->WorkingSetPage);
+        MiInsertPageInFreeList(Process->Pcb.DirectoryTableBase[1] >> PAGE_SHIFT);
+        MiInsertPageInFreeList(Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT);
+#else
         DPRINT1("Deleting partially initialized address space of Process %p. Might leak resources.\n",
                 Process);
+#endif
     }
 
     /* Release the PFN lock */

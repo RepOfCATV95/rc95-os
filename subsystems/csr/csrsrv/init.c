@@ -585,9 +585,13 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
     {
         /* Split Name and Value */
         ParameterName = Arguments[i];
-        ParameterValue = NULL;
+        if (!ParameterName)
+            return STATUS_INVALID_PARAMETER;
         ParameterValue = strchr(ParameterName, '=');
-        if (ParameterValue) *ParameterValue++ = ANSI_NULL;
+        if (!ParameterValue || ParameterValue == ParameterName || !ParameterValue[1])
+            return STATUS_INVALID_PARAMETER;
+        *ParameterValue++ = ANSI_NULL;
+        Status = STATUS_SUCCESS;
         DPRINT("Name=%s, Value=%s\n", ParameterName, ParameterValue);
 
         /* Check for Object Directory */
@@ -661,6 +665,9 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
             Status = RtlCharToInteger(ParameterValue,
                                       0,
                                       &CsrMaxApiRequestThreads);
+            if (NT_SUCCESS(Status) &&
+                (CsrMaxApiRequestThreads == 0 || CsrMaxApiRequestThreads > MAXLONG))
+                Status = STATUS_INVALID_PARAMETER;
         }
         else if (_stricmp(ParameterName, "RequestThreads") == 0)
         {
@@ -687,37 +694,28 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
         }
         else if (_stricmp(ParameterName, "ServerDll") == 0)
         {
-            /* Loop the command line */
-            EntryPoint = NULL;
-            Status = STATUS_INVALID_PARAMETER;
-            ServerString = ParameterValue;
+            /* Split DLL[:entrypoint],index. Do not call a loader with an
+             * unset index or silently accept trailing characters. */
+            ServerString = strchr(ParameterValue, ',');
+            if (!ServerString || ServerString == ParameterValue || !ServerString[1])
+                return STATUS_INVALID_PARAMETER;
+            *ServerString++ = ANSI_NULL;
+            EntryPoint = strchr(ParameterValue, ':');
+            if (EntryPoint)
+            {
+                *EntryPoint++ = ANSI_NULL;
+                if (!*ParameterValue || !*EntryPoint)
+                    return STATUS_INVALID_PARAMETER;
+            }
+
+            DllIndex = 0;
             while (*ServerString)
             {
-                /* Check for the Entry Point */
-                if ((*ServerString == ':') && (!EntryPoint))
-                {
-                    /* Found it. NULL-terminate and save it. */
-                    *ServerString++ = ANSI_NULL;
-                    EntryPoint = ServerString;
-                }
-
-                /* Check for the Dll Index */
-                if (*ServerString++ == ',') break;
+                if (*ServerString < '0' || *ServerString > '9' ||
+                    DllIndex > (MAXULONG - (*ServerString - '0')) / 10)
+                    return STATUS_INVALID_PARAMETER;
+                DllIndex = DllIndex * 10 + (*ServerString++ - '0');
             }
-
-            /* Did we find something to load? */
-            if (!*ServerString)
-            {
-                DPRINT1("CSRSS: *** Invalid syntax for ServerDll=%s (Status == %X)\n",
-                        ParameterValue, Status);
-                return Status;
-            }
-
-            /* Convert it to a ULONG */
-            Status = RtlCharToInteger(ServerString, 10, &DllIndex);
-
-            /* Add a null char if it was valid */
-            if (NT_SUCCESS(Status)) ServerString[-1] = ANSI_NULL;
 
             /* Load it */
             if (CsrDebug & 1) DPRINT1("CSRSS: Loading ServerDll=%s:%s\n", ParameterValue, EntryPoint);
@@ -742,10 +740,14 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
             /* Invalid parameter on the command line */
             Status = STATUS_INVALID_PARAMETER;
         }
+        if (!NT_SUCCESS(Status))
+            return Status;
     }
 
-    /* Return status */
-    return Status;
+    if (!CsrObjectDirectory || !CsrLoadedServerDll[CSRSRV_SERVERDLL_INDEX])
+        return STATUS_INVALID_PARAMETER;
+
+    return STATUS_SUCCESS;
 }
 
 /*++
@@ -974,8 +976,17 @@ CsrSbApiPortInitialize(VOID)
                                                                 &ClientId,
                                                                 0);
 
-            /* Activate it */
-            Status = NtResumeThread(hRequestThread, NULL);
+            if (!CsrSbApiRequestThreadPtr)
+            {
+                NtTerminateThread(hRequestThread, STATUS_NO_MEMORY);
+                NtClose(hRequestThread);
+                Status = STATUS_NO_MEMORY;
+            }
+            else
+            {
+                /* Activate it */
+                Status = NtResumeThread(hRequestThread, NULL);
+            }
         }
     }
 

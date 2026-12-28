@@ -23,11 +23,15 @@ typedef enum _WIM_CAPTURE_STATUS {
     WIM_CAPTURE_FAILED
 } WIM_CAPTURE_STATUS;
 
+#define WIM_CAPTURE_PORTABLE 0x00000001u
+
 typedef struct _WIM_CAPTURE_OPTIONS {
     uint32_t StructureSize;
     const char *ImageName;
     const char *Description;
+    uint32_t BootIndex; /* Zero for install images, one for boot images. */
     uint64_t MaximumTotalBytes; /* Zero selects the 1 GiB default. */
+    uint32_t Flags; /* WIM_CAPTURE_PORTABLE: Setup/boot payload, not a backup. */
 } WIM_CAPTURE_OPTIONS;
 
 /*
@@ -45,7 +49,12 @@ typedef struct _WIM_CAPTURE_OPTIONS {
  * Identical non-empty stream contents are deduplicated by SHA-1 followed by a
  * byte-for-byte comparison.
  *
- * Options may be NULL. Otherwise StructureSize must be sizeof the structure.
+ * Portable capture treats hard links as independent filenames, omits host
+ * ACLs, and rejects named streams, reparse points, encrypted files and
+ * special files rather than silently dropping their contents. Use this
+ * policy only for staged OS payloads, not for backing up a filesystem.
+ *
+ * Options may be NULL. Older structures without Flags remain accepted.
  * A zero MaximumTotalBytes selects the 1 GiB default. A successful call
  * returns WIM_CAPTURE_OK; failures are reported using WIM_CAPTURE_STATUS.
  */

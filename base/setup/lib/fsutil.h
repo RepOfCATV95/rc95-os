@@ -72,8 +72,8 @@ FormatFileSystem(
 
 #define FAT_BOOTSECTOR_SIZE     (1 * SECTORSIZE)
 #define FAT32_BOOTSECTOR_SIZE   (1 * SECTORSIZE) // Counts only the primary sector.
-#define BTRFS_BOOTSECTOR_SIZE   (3 * SECTORSIZE)
-#define NTFS_BOOTSECTOR_SIZE   (16 * SECTORSIZE)
+#define BTRFS_BOOTSECTOR_SIZE   (12 * SECTORSIZE)
+#define NTFS_BOOTSECTOR_SIZE    (8 * SECTORSIZE)
 
 typedef NTSTATUS
 (/*NTAPI*/ *PFS_INSTALL_BOOTCODE)(
@@ -122,6 +122,20 @@ ChkdskPartition(
     _In_ BOOLEAN CheckOnlyIfDirty,
     _In_ BOOLEAN ScanDrive,
     _In_opt_ PFMIFSCALLBACK Callback);
+
+/* Only for the freshly created and rediscovered GPT installation layout. */
+NTSTATUS
+FormatNewGptInstallVolumes(
+    IN PPARTLIST List,
+    IN PPARTENTRY Esp,
+    IN PPARTENTRY Install,
+    IN const GUID *DiskId,
+    IN const GUID *PartitionIds,
+    IN BOOLEAN Authorized,
+    IN BOOLEAN Upgrade,
+    IN BOOLEAN RecoveryComplete,
+    IN ULONG SourceDiskNumber,
+    IN PFMIFSCALLBACK Callback OPTIONAL);
 
 NTSTATUS
 NTAPI

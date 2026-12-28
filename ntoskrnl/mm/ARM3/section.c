@@ -947,7 +947,11 @@ MiSessionCommitPageTables(IN PVOID StartVa,
     /* Get the start and end PDE, then loop each one */
     StartPde = MiAddressToPde(StartVa);
     EndPde = MiAddressToPde((PVOID)((ULONG_PTR)EndVa - 1));
-    Index = ((ULONG_PTR)StartVa - (ULONG_PTR)MmSessionBase) >> 22;
+#ifdef _X86PAE_
+        Index = MiAddressToPde(StartVa) - MiAddressToPde(MmSessionBase);
+#else
+        Index = ((ULONG_PTR)StartVa - (ULONG_PTR)MmSessionBase) >> 22;
+#endif
     while (StartPde <= EndPde)
     {
 #ifndef _M_AMD64
@@ -964,7 +968,11 @@ MiSessionCommitPageTables(IN PVOID StartVa,
 
     /* Reset the start PDE and index */
     StartPde = MiAddressToPde(StartVa);
-    Index = ((ULONG_PTR)StartVa - (ULONG_PTR)MmSessionBase) >> 22;
+#ifdef _X86PAE_
+        Index = MiAddressToPde(StartVa) - MiAddressToPde(MmSessionBase);
+#else
+        Index = ((ULONG_PTR)StartVa - (ULONG_PTR)MmSessionBase) >> 22;
+#endif
 
     /* Loop each PDE while holding the working set lock */
 //  MiLockWorkingSet(PsGetCurrentThread(),
@@ -1905,7 +1913,11 @@ MiFlushTbAndCapture(IN PMMVAD FoundVad,
     // Flush the TLB
     //
     ASSERT(PreviousPte.u.Hard.Valid == 1);
+#if defined(_M_IX86) && defined(CONFIG_SMP)
+    KeFlushEntireTb(TRUE, TRUE);
+#else
     KeFlushCurrentTb();
+#endif
     ASSERT(PreviousPte.u.Hard.Valid == 1);
 
     //
@@ -3422,8 +3434,16 @@ NtMapViewOfSection(
 
     if (Section->u.Flags.PhysicalMemory)
     {
+#ifdef _X86PAE_
+        ULONGLONG PhysicalEnd = ((ULONGLONG)MmHighestPhysicalPage + 1) << PAGE_SHIFT;
+        if (PreviousMode == UserMode &&
+            (SafeSectionOffset.QuadPart < 0 ||
+             (ULONGLONG)SafeSectionOffset.QuadPart > PhysicalEnd ||
+             SafeViewSize > PhysicalEnd - (ULONGLONG)SafeSectionOffset.QuadPart))
+#else
         if (PreviousMode == UserMode &&
             SafeSectionOffset.QuadPart + SafeViewSize > MmHighestPhysicalPage << PAGE_SHIFT)
+#endif
         {
             DPRINT1("Denying map past highest physical page.\n");
             ObDereferenceObject(Section);

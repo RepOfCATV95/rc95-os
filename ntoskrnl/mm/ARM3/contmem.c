@@ -353,7 +353,7 @@ MiFindContiguousMemory(IN PFN_NUMBER LowestPfn,
     //
     // We'll just piggyback on the I/O memory mapper
     //
-    PhysicalAddress.QuadPart = Page << PAGE_SHIFT;
+    PhysicalAddress.QuadPart = (ULONGLONG)Page << PAGE_SHIFT;
     BaseAddress = MmMapIoSpace(PhysicalAddress, SizeInPages << PAGE_SHIFT, CacheType);
     ASSERT(BaseAddress);
 

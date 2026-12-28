@@ -143,6 +143,7 @@ KiSystemCallHandler(
     PULONG64 KernelParams, UserParams;
     ULONG ServiceNumber, TableIndex, Count;
     ULONG64 UserRsp;
+    PVOID ServiceRoutine;
 
     /* Get a pointer to the trap frame */
     TrapFrame = (PKTRAP_FRAME)((PULONG64)_AddressOfReturnAddress() + 1 + MAX_SYSCALL_PARAMS);
@@ -177,29 +178,6 @@ KiSystemCallHandler(
     TableIndex = (ServiceNumber >> TABLE_OFFSET_BITS) & ((1 << TABLE_NUMBER_BITS) - 1);
     ServiceNumber &= SERVICE_NUMBER_MASK;
 
-    /* Check for win32k system calls */
-    if (TableIndex == WIN32K_SERVICE_INDEX)
-    {
-        ULONG GdiBatchCount;
-
-        /* Read the GDI batch count from the TEB */
-        _SEH2_TRY
-        {
-            GdiBatchCount = NtCurrentTeb()->GdiBatchCount;
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            GdiBatchCount = 0;
-        }
-        _SEH2_END;
-
-        /* Flush batch, if there are entries */
-        if (GdiBatchCount != 0)
-        {
-            KeGdiFlushUserBatch();
-        }
-    }
-
     /* Get descriptor table */
     DescriptorTable = &((PKSERVICE_TABLE_DESCRIPTOR)Thread->ServiceTable)[TableIndex];
 
@@ -226,8 +204,52 @@ KiSystemCallHandler(
         return (PVOID)NtSyscallFailure;
     }
 
+    /* A service table may have a reserved slot, or may not yet be
+     * registered (e.g. win32k during early PE startup). Never call NULL. */
+    if (!DescriptorTable->Base || !DescriptorTable->Number)
+    {
+        TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
+        return (PVOID)NtSyscallFailure;
+    }
+
+    ServiceRoutine = (PVOID)DescriptorTable->Base[ServiceNumber];
+    if (!ServiceRoutine)
+    {
+        TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
+        return (PVOID)NtSyscallFailure;
+    }
+
     /* Get stack bytes and calculate argument count */
     Count = DescriptorTable->Number[ServiceNumber] / 8;
+    if (Count > MAX_SYSCALL_PARAMS)
+    {
+        TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
+        return (PVOID)NtSyscallFailure;
+    }
+
+    /* Check for win32k system calls */
+    if (TableIndex == WIN32K_SERVICE_INDEX)
+    {
+        ULONG GdiBatchCount;
+        PGDI_BATCHFLUSH_ROUTINE BatchFlush = KeGdiFlushUserBatch;
+
+        /* Read the GDI batch count from the TEB */
+        _SEH2_TRY
+        {
+            GdiBatchCount = NtCurrentTeb()->GdiBatchCount;
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            GdiBatchCount = 0;
+        }
+        _SEH2_END;
+
+        /* Flush batch, if there are entries */
+        if (GdiBatchCount != 0 && BatchFlush != NULL)
+        {
+            BatchFlush();
+        }
+    }
 
     _SEH2_TRY
     {
@@ -264,7 +286,7 @@ KiSystemCallHandler(
     }
     _SEH2_END;
 
-    return (PVOID)DescriptorTable->Base[ServiceNumber];
+    return ServiceRoutine;
 }
 
 

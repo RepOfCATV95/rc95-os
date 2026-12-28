@@ -443,250 +443,122 @@ Bus_PDO_QueryDeviceCaps(
 
 NTSTATUS
 Bus_PDO_QueryDeviceId(
-     PPDO_DEVICE_DATA     DeviceData,
-      PIRP   Irp )
+     PPDO_DEVICE_DATA DeviceData,
+     PIRP Irp)
 {
-    PIO_STACK_LOCATION      stack;
-    PWCHAR                  buffer, src;
-    WCHAR                   temp[256];
-    ULONG                   length, i;
-    NTSTATUS                status = STATUS_SUCCESS;
-    struct acpi_device *Device;
+    PIO_STACK_LOCATION stack;
+    PWCHAR buffer, dest;
+    PCWSTR src, next;
+    WCHAR instance[RTL_NUMBER_OF(((struct acpi_device *)0)->pnp.unique_id)];
+    SIZE_T length = 0, chars;
+    ULONG i;
+    struct acpi_device *device = NULL;
+    BOOLEAN processor = FALSE;
+    static const WCHAR fixedIds[] = L"ACPI\\FixedButton\0*FixedButton\0";
 
-    PAGED_CODE ();
+    PAGED_CODE();
 
-    stack = IoGetCurrentIrpStackLocation (Irp);
+    if (DeviceData->AcpiHandle)
+    {
+        if (acpi_bus_get_device(DeviceData->AcpiHandle, &device) ||
+            !device || !device->flags.hardware_id || !device->pnp.hardware_id)
+            return STATUS_NO_SUCH_DEVICE;
+        processor = !strcmp(device->pnp.hardware_id, "Processor");
+    }
 
-    switch (stack->Parameters.QueryId.IdType) {
-
+    stack = IoGetCurrentIrpStackLocation(Irp);
+    switch (stack->Parameters.QueryId.IdType)
+    {
     case BusQueryDeviceID:
-
-        /* This is a REG_SZ value */
-
-        if (DeviceData->AcpiHandle)
-        {
-            acpi_bus_get_device(DeviceData->AcpiHandle, &Device);
-
-            if (strcmp(Device->pnp.hardware_id, "Processor") == 0)
-            {
-                length = wcslen(ProcessorIdString);
-                wcscpy(temp, ProcessorIdString);
-            }
-            else
-            {
-                length = _swprintf(temp,
-                                   L"ACPI\\%hs",
-                                   Device->pnp.hardware_id);
-            }
-        }
-        else
-        {
-            /* We know it's a fixed feature button because
-             * these are direct children of the ACPI root device
-             * and therefore have no handle
-             */
-            length = _swprintf(temp,
-                               L"ACPI\\FixedButton");
-        }
-
-        temp[length++] = UNICODE_NULL;
-
-        NT_ASSERT(length * sizeof(WCHAR) <= sizeof(temp));
-
-        buffer = ExAllocatePoolWithTag(PagedPool, length * sizeof(WCHAR), 'IpcA');
-
-        if (!buffer) {
-           status = STATUS_INSUFFICIENT_RESOURCES;
-           break;
-        }
-
-        RtlCopyMemory (buffer, temp, length * sizeof(WCHAR));
-        Irp->IoStatus.Information = (ULONG_PTR) buffer;
-        DPRINT("BusQueryDeviceID: %ls\n",buffer);
+        src = !device ? fixedIds :
+              (processor && ProcessorIdString ? ProcessorIdString : DeviceData->HardwareIDs);
+        length = wcslen(src) + 1;
         break;
 
     case BusQueryInstanceID:
-
-        /* This is a REG_SZ value */
-
-        /* See comment in BusQueryDeviceID case */
-        if(DeviceData->AcpiHandle)
+        if (device && device->flags.unique_id)
         {
-           acpi_bus_get_device(DeviceData->AcpiHandle, &Device);
-
-           if (Device->flags.unique_id)
-              length = _swprintf(temp,
-                                 L"%hs",
-                                 Device->pnp.unique_id);
-           else
-              /* FIXME: Generate unique id! */
-              length = _swprintf(temp, L"%ls", L"0");
+            length = _swprintf(instance, L"%hs", device->pnp.unique_id) + 1;
+            src = instance;
         }
         else
         {
-           /* FIXME: Generate unique id! */
-           length = _swprintf(temp, L"%ls", L"0");
+            src = L"0";
+            length = 2;
         }
-
-        temp[length++] = UNICODE_NULL;
-
-        NT_ASSERT(length * sizeof(WCHAR) <= sizeof(temp));
-
-        buffer = ExAllocatePoolWithTag(PagedPool, length * sizeof(WCHAR), 'IpcA');
-        if (!buffer) {
-           status = STATUS_INSUFFICIENT_RESOURCES;
-           break;
-        }
-
-        RtlCopyMemory (buffer, temp, length * sizeof (WCHAR));
-        DPRINT("BusQueryInstanceID: %ls\n",buffer);
-        Irp->IoStatus.Information = (ULONG_PTR) buffer;
         break;
 
     case BusQueryHardwareIDs:
-
-        /* This is a REG_MULTI_SZ value */
-        length = 0;
-        status = STATUS_NOT_SUPPORTED;
-
-        /* See comment in BusQueryDeviceID case */
-        if (DeviceData->AcpiHandle)
+        if (processor && ProcessorHardwareIds.Buffer)
         {
-            acpi_bus_get_device(DeviceData->AcpiHandle, &Device);
-
-            if (!Device->flags.hardware_id)
-            {
-                /* We don't have the ID to satisfy this request */
-                break;
-            }
-
-            DPRINT("Device name: %s\n", Device->pnp.device_name);
-            DPRINT("Hardware ID: %s\n", Device->pnp.hardware_id);
-
-            if (strcmp(Device->pnp.hardware_id, "Processor") == 0)
-            {
-                length = ProcessorHardwareIds.Length / sizeof(WCHAR);
-                src = ProcessorHardwareIds.Buffer;
-            }
-            else
-            {
-                length += _swprintf(&temp[length],
-                                    L"ACPI\\%hs",
-                                    Device->pnp.hardware_id);
-                temp[length++] = UNICODE_NULL;
-
-                length += _swprintf(&temp[length],
-                                    L"*%hs",
-                                    Device->pnp.hardware_id);
-                temp[length++] = UNICODE_NULL;
-                temp[length++] = UNICODE_NULL;
-                src = temp;
-            }
+            src = ProcessorHardwareIds.Buffer;
+            length = ProcessorHardwareIds.Length / sizeof(WCHAR);
         }
         else
         {
-            length += _swprintf(&temp[length],
-                                L"ACPI\\FixedButton");
-            temp[length++] = UNICODE_NULL;
-
-            length += _swprintf(&temp[length],
-                                L"*FixedButton");
-            temp[length++] = UNICODE_NULL;
-            temp[length++] = UNICODE_NULL;
-            src = temp;
+            src = device ? DeviceData->HardwareIDs : fixedIds;
+            for (next = src; *next; next += wcslen(next) + 1)
+                ;
+            length = next - src + 1;
         }
-
-        NT_ASSERT(length * sizeof(WCHAR) <= sizeof(temp));
-
-        buffer = ExAllocatePoolWithTag(PagedPool, length * sizeof(WCHAR), 'IpcA');
-
-        if (!buffer) {
-           status = STATUS_INSUFFICIENT_RESOURCES;
-           break;
-        }
-
-        RtlCopyMemory (buffer, src, length * sizeof(WCHAR));
-        Irp->IoStatus.Information = (ULONG_PTR) buffer;
-        DPRINT("BusQueryHardwareIDs: %ls\n",buffer);
-        status = STATUS_SUCCESS;
         break;
 
     case BusQueryCompatibleIDs:
+        if (!device)
+            return STATUS_NOT_SUPPORTED;
 
-        /* This is a REG_MULTI_SZ value */
-        length = 0;
-        status = STATUS_NOT_SUPPORTED;
-
-        /* See comment in BusQueryDeviceID case */
-        if (DeviceData->AcpiHandle)
+        if (processor)
         {
-            acpi_bus_get_device(DeviceData->AcpiHandle, &Device);
-
-            if (!Device->flags.hardware_id)
-            {
-                /* We don't have the ID to satisfy this request */
-                break;
-            }
-
-            DPRINT("Device name: %s\n", Device->pnp.device_name);
-            DPRINT("Hardware ID: %s\n", Device->pnp.hardware_id);
-
-            if (strcmp(Device->pnp.hardware_id, "Processor") == 0)
-            {
-                length += _swprintf(&temp[length],
-                                    L"ACPI\\%hs",
-                                    Device->pnp.hardware_id);
-                temp[length++] = UNICODE_NULL;
-
-                length += _swprintf(&temp[length],
-                                    L"*%hs",
-                                    Device->pnp.hardware_id);
-                temp[length++] = UNICODE_NULL;
-                temp[length++] = UNICODE_NULL;
-            }
-            else if (Device->flags.compatible_ids)
-            {
-                for (i = 0; i < Device->pnp.cid_list->Count; i++)
-                {
-                    length += _swprintf(&temp[length],
-                                        L"ACPI\\%hs",
-                                        Device->pnp.cid_list->Ids[i].String);
-                    temp[length++] = UNICODE_NULL;
-
-                    length += _swprintf(&temp[length],
-                                        L"*%hs",
-                                        Device->pnp.cid_list->Ids[i].String);
-                    temp[length++] = UNICODE_NULL;
-                }
-
-                temp[length++] = UNICODE_NULL;
-            }
-            else
-            {
-                /* No compatible IDs */
-                break;
-            }
-
-            NT_ASSERT(length * sizeof(WCHAR) <= sizeof(temp));
-
-            buffer = ExAllocatePoolWithTag(PagedPool, length * sizeof(WCHAR), 'IpcA');
-            if (!buffer)
-            {
-                status = STATUS_INSUFFICIENT_RESOURCES;
-                break;
-            }
-
-            RtlCopyMemory (buffer, temp, length * sizeof(WCHAR));
-            Irp->IoStatus.Information = (ULONG_PTR) buffer;
-            DPRINT("BusQueryCompatibleIDs: %ls\n",buffer);
-            status = STATUS_SUCCESS;
+            src = DeviceData->HardwareIDs;
+            for (next = src; *next; next += wcslen(next) + 1)
+                ;
+            length = next - src + 1;
+            break;
         }
-        break;
+
+        if (!device->flags.compatible_ids || !device->pnp.cid_list ||
+            !device->pnp.cid_list->Count)
+            return STATUS_NOT_SUPPORTED;
+
+        /* _CID is a variable-length list; do not format it into a 256
+         * WCHAR stack buffer. Size both aliases and the final NUL first. */
+        length = 1;
+        for (i = 0; i < device->pnp.cid_list->Count; ++i)
+        {
+            chars = strlen(device->pnp.cid_list->Ids[i].String);
+            if (length > MAXULONG / sizeof(WCHAR) - 8 ||
+                chars > (MAXULONG / sizeof(WCHAR) - length - 8) / 2)
+                return STATUS_INTEGER_OVERFLOW;
+            length += 2 * chars + 8;
+        }
+
+        buffer = ExAllocatePoolWithTag(PagedPool, length * sizeof(WCHAR), 'IpcA');
+        if (!buffer)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        dest = buffer;
+        for (i = 0; i < device->pnp.cid_list->Count; ++i)
+        {
+            dest += _swprintf(dest, L"ACPI\\%hs",
+                             device->pnp.cid_list->Ids[i].String) + 1;
+            dest += _swprintf(dest, L"*%hs",
+                             device->pnp.cid_list->Ids[i].String) + 1;
+        }
+        *dest = UNICODE_NULL;
+        Irp->IoStatus.Information = (ULONG_PTR)buffer;
+        return STATUS_SUCCESS;
 
     default:
-        status = Irp->IoStatus.Status;
+        return Irp->IoStatus.Status;
     }
-    return status;
+
+    buffer = ExAllocatePoolWithTag(PagedPool, length * sizeof(WCHAR), 'IpcA');
+    if (!buffer)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlCopyMemory(buffer, src, length * sizeof(WCHAR));
+    Irp->IoStatus.Information = (ULONG_PTR)buffer;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -858,6 +730,7 @@ Bus_PDO_QueryResources(
         if (!ResourceList)
             return STATUS_INSUFFICIENT_RESOURCES;
 
+        RtlZeroMemory(ResourceList, ResourceListSize);
         ResourceList->Count = 1;
         ResourceList->List[0].InterfaceType = Internal;
         ResourceList->List[0].BusNumber = 0;
@@ -877,6 +750,7 @@ Bus_PDO_QueryResources(
 
     /* Get current resources */
     Buffer.Length = 0;
+    Buffer.Pointer = NULL;
     AcpiStatus = AcpiGetCurrentResources(DeviceData->AcpiHandle, &Buffer);
     if ((!ACPI_SUCCESS(AcpiStatus) && AcpiStatus != AE_BUFFER_OVERFLOW) ||
         Buffer.Length == 0)
@@ -892,7 +766,7 @@ Bus_PDO_QueryResources(
     if (!ACPI_SUCCESS(AcpiStatus))
     {
       DPRINT1("AcpiGetCurrentResources #2 failed (0x%x)\n", AcpiStatus);
-      ASSERT(FALSE);
+      ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
       return STATUS_UNSUCCESSFUL;
     }
 
@@ -952,7 +826,13 @@ Bus_PDO_QueryResources(
     }
 
     /* Allocate memory */
-    ResourceListSize = sizeof(CM_RESOURCE_LIST) + sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) * (NumberOfResources - 1);
+    ResourceListSize = FIELD_OFFSET(CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors);
+    if (NumberOfResources > (MAXULONG - ResourceListSize) / sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR))
+    {
+        ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    ResourceListSize += NumberOfResources * sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR);
     ResourceList = ExAllocatePoolWithTag(PagedPool, ResourceListSize, 'RpcA');
 
     if (!ResourceList)
@@ -960,6 +840,7 @@ Bus_PDO_QueryResources(
         ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(ResourceList, ResourceListSize);
     ResourceList->Count = 1;
     ResourceList->List[0].InterfaceType = Internal; /* FIXME */
     ResourceList->List[0].BusNumber = 0; /* We're the only ACPI bus device in the system */
@@ -1162,6 +1043,21 @@ Bus_PDO_QueryResources(
                 ACPI_RESOURCE_ADDRESS64 *addr64_data = (ACPI_RESOURCE_ADDRESS64*) &resource->Data;
                 if (addr64_data->ProducerConsumer == ACPI_PRODUCER)
                     break;
+                if (!addr64_data->Address.AddressLength ||
+                    addr64_data->Address.AddressLength > MAXULONG ||
+                    addr64_data->Address.Minimum > MAXLONGLONG ||
+                    addr64_data->Address.Maximum > MAXLONGLONG ||
+                    addr64_data->Address.Maximum >
+                        MAXLONGLONG - (addr64_data->Address.AddressLength - 1) ||
+                    (addr64_data->ResourceType == ACPI_BUS_NUMBER_RANGE &&
+                     (addr64_data->Address.Maximum > MAXULONG ||
+                      addr64_data->Address.Maximum >
+                          MAXULONG - (addr64_data->Address.AddressLength - 1))))
+                {
+                    ExFreePoolWithTag(ResourceList, 'RpcA');
+                    ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
+                    return STATUS_NOT_SUPPORTED;
+                }
                 if (addr64_data->ResourceType == ACPI_BUS_NUMBER_RANGE)
                 {
                     DPRINT1("64-bit bus address is not supported!\n");
@@ -1207,6 +1103,21 @@ Bus_PDO_QueryResources(
                 ACPI_RESOURCE_EXTENDED_ADDRESS64 *addr64_data = (ACPI_RESOURCE_EXTENDED_ADDRESS64*) &resource->Data;
                 if (addr64_data->ProducerConsumer == ACPI_PRODUCER)
                     break;
+                if (!addr64_data->Address.AddressLength ||
+                    addr64_data->Address.AddressLength > MAXULONG ||
+                    addr64_data->Address.Minimum > MAXLONGLONG ||
+                    addr64_data->Address.Maximum > MAXLONGLONG ||
+                    addr64_data->Address.Maximum >
+                        MAXLONGLONG - (addr64_data->Address.AddressLength - 1) ||
+                    (addr64_data->ResourceType == ACPI_BUS_NUMBER_RANGE &&
+                     (addr64_data->Address.Maximum > MAXULONG ||
+                      addr64_data->Address.Maximum >
+                          MAXULONG - (addr64_data->Address.AddressLength - 1))))
+                {
+                    ExFreePoolWithTag(ResourceList, 'RpcA');
+                    ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
+                    return STATUS_NOT_SUPPORTED;
+                }
                 if (addr64_data->ResourceType == ACPI_BUS_NUMBER_RANGE)
                 {
                     DPRINT1("64-bit bus address is not supported!\n");
@@ -1303,6 +1214,23 @@ Bus_PDO_QueryResources(
         resource = ACPI_NEXT_RESOURCE(resource);
     }
 
+    /* Keyboard and AUX PDOs can both describe the same physical i8042
+     * registers. The port driver serializes access to them. Do not make
+     * IRQs or any other I/O resources shared. */
+    if (DeviceData->IsPs2Device)
+    {
+        ResourceDescriptor = ResourceList->List[0].PartialResourceList.PartialDescriptors;
+        for (i = 0; i < NumberOfResources; ++i, ++ResourceDescriptor)
+        {
+            if (ResourceDescriptor->Type == CmResourceTypePort &&
+                (ResourceDescriptor->Flags & CM_RESOURCE_PORT_IO) &&
+                ResourceDescriptor->u.Port.Length == 1 &&
+                (ResourceDescriptor->u.Port.Start.QuadPart == 0x60 ||
+                 ResourceDescriptor->u.Port.Start.QuadPart == 0x64))
+                ResourceDescriptor->ShareDisposition = CmResourceShareShared;
+        }
+    }
+
     ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
     Irp->IoStatus.Information = (ULONG_PTR)ResourceList;
     return STATUS_SUCCESS;
@@ -1338,12 +1266,15 @@ Bus_PDO_QueryResourceRequirements(
         return Irp->IoStatus.Status;
     }
 
-    /* Get current resources */
+    /* The legacy i8042 driver cannot program a different ACPI _PRS
+     * configuration. Preserve the controller's active _CRS. */
+    CurrentRes = DeviceData->IsPs2Device;
     while (TRUE)
     {
         Buffer.Length = 0;
+        Buffer.Pointer = NULL;
         if (CurrentRes)
-        AcpiStatus = AcpiGetCurrentResources(DeviceData->AcpiHandle, &Buffer);
+            AcpiStatus = AcpiGetCurrentResources(DeviceData->AcpiHandle, &Buffer);
         else
             AcpiStatus = AcpiGetPossibleResources(DeviceData->AcpiHandle, &Buffer);
         if ((!ACPI_SUCCESS(AcpiStatus) && AcpiStatus != AE_BUFFER_OVERFLOW) ||
@@ -1369,7 +1300,7 @@ Bus_PDO_QueryResourceRequirements(
     if (!ACPI_SUCCESS(AcpiStatus))
     {
       DPRINT1("AcpiGetCurrentResources #2 failed (0x%x)\n", AcpiStatus);
-      ASSERT(FALSE);
+      ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
       return STATUS_UNSUCCESSFUL;
     }
 
@@ -1436,7 +1367,13 @@ Bus_PDO_QueryResourceRequirements(
         resource = ACPI_NEXT_RESOURCE(resource);
     }
 
-    RequirementsListSize = sizeof(IO_RESOURCE_REQUIREMENTS_LIST) + sizeof(IO_RESOURCE_DESCRIPTOR) * (NumberOfResources - 1);
+    RequirementsListSize = FIELD_OFFSET(IO_RESOURCE_REQUIREMENTS_LIST, List[0].Descriptors);
+    if (NumberOfResources > (MAXULONG - RequirementsListSize) / sizeof(IO_RESOURCE_DESCRIPTOR))
+    {
+        ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    RequirementsListSize += NumberOfResources * sizeof(IO_RESOURCE_DESCRIPTOR);
     RequirementsList = ExAllocatePoolWithTag(PagedPool, RequirementsListSize, 'RpcA');
 
     if (!RequirementsList)
@@ -1444,6 +1381,7 @@ Bus_PDO_QueryResourceRequirements(
         ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(RequirementsList, RequirementsListSize);
     RequirementsList->ListSize = RequirementsListSize;
     RequirementsList->InterfaceType = Internal;
     RequirementsList->BusNumber = 0;
@@ -1476,7 +1414,8 @@ Bus_PDO_QueryResourceRequirements(
                     break;
                 for (i = 0; i < irq_data->InterruptCount; i++)
                 {
-                    RequirementDescriptor->Option = (i == 0) ? IO_RESOURCE_PREFERRED : IO_RESOURCE_ALTERNATIVE;
+                    RequirementDescriptor->Option = DeviceData->IsPs2Device ? 0 :
+                        ((i == 0) ? IO_RESOURCE_PREFERRED : IO_RESOURCE_ALTERNATIVE);
                     RequirementDescriptor->Type = CmResourceTypeInterrupt;
                     RequirementDescriptor->ShareDisposition = (irq_data->Shareable == ACPI_SHARED ? CmResourceShareShared : CmResourceShareDeviceExclusive);
                     RequirementDescriptor->Flags =(irq_data->Triggering == ACPI_LEVEL_SENSITIVE ? CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE : CM_RESOURCE_INTERRUPT_LATCHED);
@@ -1492,7 +1431,8 @@ Bus_PDO_QueryResourceRequirements(
                 ACPI_RESOURCE_IRQ *irq_data = &resource->Data.Irq;
                 for (i = 0; i < irq_data->InterruptCount; i++)
                 {
-                    RequirementDescriptor->Option = (i == 0) ? IO_RESOURCE_PREFERRED : IO_RESOURCE_ALTERNATIVE;
+                    RequirementDescriptor->Option = DeviceData->IsPs2Device ? 0 :
+                        ((i == 0) ? IO_RESOURCE_PREFERRED : IO_RESOURCE_ALTERNATIVE);
                     RequirementDescriptor->Type = CmResourceTypeInterrupt;
                     RequirementDescriptor->ShareDisposition = (irq_data->Shareable == ACPI_SHARED ? CmResourceShareShared : CmResourceShareDeviceExclusive);
                     RequirementDescriptor->Flags =(irq_data->Triggering == ACPI_LEVEL_SENSITIVE ? CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE : CM_RESOURCE_INTERRUPT_LATCHED);
@@ -1525,7 +1465,8 @@ Bus_PDO_QueryResourceRequirements(
                         case ACPI_TRANSFER_8_16: RequirementDescriptor->Flags |= CM_RESOURCE_DMA_8_AND_16; break;
                     }
 
-                    RequirementDescriptor->Option = (i == 0) ? IO_RESOURCE_PREFERRED : IO_RESOURCE_ALTERNATIVE;
+                    RequirementDescriptor->Option = DeviceData->IsPs2Device ? 0 :
+                        ((i == 0) ? IO_RESOURCE_PREFERRED : IO_RESOURCE_ALTERNATIVE);
                     RequirementDescriptor->ShareDisposition = CmResourceShareDriverExclusive;
                     RequirementDescriptor->u.Dma.MinimumChannel =
                     RequirementDescriptor->u.Dma.MaximumChannel = dma_data->Channels[i];
@@ -1545,7 +1486,7 @@ Bus_PDO_QueryResourceRequirements(
                 RequirementDescriptor->Option = CurrentRes ? 0 : IO_RESOURCE_PREFERRED;
                 RequirementDescriptor->Type = CmResourceTypePort;
                 RequirementDescriptor->ShareDisposition = CmResourceShareDriverExclusive;
-                RequirementDescriptor->u.Port.Alignment = io_data->Alignment;
+                RequirementDescriptor->u.Port.Alignment = io_data->Alignment ? io_data->Alignment : 1;
                 RequirementDescriptor->u.Port.MinimumAddress.QuadPart = io_data->Minimum;
                 RequirementDescriptor->u.Port.MaximumAddress.QuadPart = io_data->Maximum + io_data->AddressLength - 1;
 
@@ -1592,6 +1533,7 @@ Bus_PDO_QueryResourceRequirements(
                     RequirementDescriptor->u.Port.MinimumAddress.QuadPart = addr16_data->Address.Minimum;
                     RequirementDescriptor->u.Port.MaximumAddress.QuadPart = addr16_data->Address.Maximum + addr16_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.Port.Length = addr16_data->Address.AddressLength;
+                    RequirementDescriptor->u.Port.Alignment = 1;
                 }
                 else
                 {
@@ -1611,6 +1553,7 @@ Bus_PDO_QueryResourceRequirements(
                     RequirementDescriptor->u.Memory.MinimumAddress.QuadPart = addr16_data->Address.Minimum;
                     RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = addr16_data->Address.Maximum + addr16_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.Memory.Length = addr16_data->Address.AddressLength;
+                    RequirementDescriptor->u.Memory.Alignment = 1;
                 }
                 RequirementDescriptor++;
                 break;
@@ -1627,7 +1570,7 @@ Bus_PDO_QueryResourceRequirements(
                     RequirementDescriptor->ShareDisposition = CmResourceShareShared;
                     RequirementDescriptor->Flags = 0;
                     RequirementDescriptor->u.BusNumber.MinBusNumber = addr32_data->Address.Minimum;
-                    RequirementDescriptor->u.BusNumber.MaxBusNumber = addr32_data->Address.Maximum + addr32_data->Address.AddressLength - 1;
+                    RequirementDescriptor->u.BusNumber.MaxBusNumber = (ULONGLONG)addr32_data->Address.Maximum + addr32_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.BusNumber.Length = addr32_data->Address.AddressLength;
                 }
                 else if (addr32_data->ResourceType == ACPI_IO_RANGE)
@@ -1638,8 +1581,9 @@ Bus_PDO_QueryResourceRequirements(
                     if (addr32_data->Decode == ACPI_POS_DECODE)
                         RequirementDescriptor->Flags |= CM_RESOURCE_PORT_POSITIVE_DECODE;
                     RequirementDescriptor->u.Port.MinimumAddress.QuadPart = addr32_data->Address.Minimum;
-                    RequirementDescriptor->u.Port.MaximumAddress.QuadPart = addr32_data->Address.Maximum + addr32_data->Address.AddressLength - 1;
+                    RequirementDescriptor->u.Port.MaximumAddress.QuadPart = (ULONGLONG)addr32_data->Address.Maximum + addr32_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.Port.Length = addr32_data->Address.AddressLength;
+                    RequirementDescriptor->u.Port.Alignment = 1;
                 }
                 else
                 {
@@ -1657,8 +1601,9 @@ Bus_PDO_QueryResourceRequirements(
                         case ACPI_PREFETCHABLE_MEMORY: RequirementDescriptor->Flags |= CM_RESOURCE_MEMORY_PREFETCHABLE; break;
                     }
                     RequirementDescriptor->u.Memory.MinimumAddress.QuadPart = addr32_data->Address.Minimum;
-                    RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = addr32_data->Address.Maximum + addr32_data->Address.AddressLength - 1;
+                    RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = (ULONGLONG)addr32_data->Address.Maximum + addr32_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.Memory.Length = addr32_data->Address.AddressLength;
+                    RequirementDescriptor->u.Memory.Alignment = 1;
                 }
                 RequirementDescriptor++;
                 break;
@@ -1668,6 +1613,21 @@ Bus_PDO_QueryResourceRequirements(
                 ACPI_RESOURCE_ADDRESS64 *addr64_data = &resource->Data.Address64;
                 if (addr64_data->ProducerConsumer == ACPI_PRODUCER)
                     break;
+                if (!addr64_data->Address.AddressLength ||
+                    addr64_data->Address.AddressLength > MAXULONG ||
+                    addr64_data->Address.Minimum > MAXLONGLONG ||
+                    addr64_data->Address.Maximum > MAXLONGLONG ||
+                    addr64_data->Address.Maximum >
+                        MAXLONGLONG - (addr64_data->Address.AddressLength - 1) ||
+                    (addr64_data->ResourceType == ACPI_BUS_NUMBER_RANGE &&
+                     (addr64_data->Address.Maximum > MAXULONG ||
+                      addr64_data->Address.Maximum >
+                          MAXULONG - (addr64_data->Address.AddressLength - 1))))
+                {
+                    ExFreePoolWithTag(RequirementsList, 'RpcA');
+                    ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
+                    return STATUS_NOT_SUPPORTED;
+                }
                 RequirementDescriptor->Option = CurrentRes ? 0 : IO_RESOURCE_PREFERRED;
                 if (addr64_data->ResourceType == ACPI_BUS_NUMBER_RANGE)
                 {
@@ -1689,6 +1649,7 @@ Bus_PDO_QueryResourceRequirements(
                     RequirementDescriptor->u.Port.MinimumAddress.QuadPart = addr64_data->Address.Minimum;
                     RequirementDescriptor->u.Port.MaximumAddress.QuadPart = addr64_data->Address.Maximum + addr64_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.Port.Length = addr64_data->Address.AddressLength;
+                    RequirementDescriptor->u.Port.Alignment = 1;
                 }
                 else
                 {
@@ -1708,6 +1669,7 @@ Bus_PDO_QueryResourceRequirements(
                     RequirementDescriptor->u.Memory.MinimumAddress.QuadPart = addr64_data->Address.Minimum;
                     RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = addr64_data->Address.Maximum + addr64_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.Memory.Length = addr64_data->Address.AddressLength;
+                    RequirementDescriptor->u.Memory.Alignment = 1;
                 }
                 RequirementDescriptor++;
                 break;
@@ -1717,6 +1679,21 @@ Bus_PDO_QueryResourceRequirements(
                 ACPI_RESOURCE_EXTENDED_ADDRESS64 *addr64_data = &resource->Data.ExtAddress64;
                 if (addr64_data->ProducerConsumer == ACPI_PRODUCER)
                     break;
+                if (!addr64_data->Address.AddressLength ||
+                    addr64_data->Address.AddressLength > MAXULONG ||
+                    addr64_data->Address.Minimum > MAXLONGLONG ||
+                    addr64_data->Address.Maximum > MAXLONGLONG ||
+                    addr64_data->Address.Maximum >
+                        MAXLONGLONG - (addr64_data->Address.AddressLength - 1) ||
+                    (addr64_data->ResourceType == ACPI_BUS_NUMBER_RANGE &&
+                     (addr64_data->Address.Maximum > MAXULONG ||
+                      addr64_data->Address.Maximum >
+                          MAXULONG - (addr64_data->Address.AddressLength - 1))))
+                {
+                    ExFreePoolWithTag(RequirementsList, 'RpcA');
+                    ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
+                    return STATUS_NOT_SUPPORTED;
+                }
                 RequirementDescriptor->Option = CurrentRes ? 0 : IO_RESOURCE_PREFERRED;
                 if (addr64_data->ResourceType == ACPI_BUS_NUMBER_RANGE)
                 {
@@ -1738,6 +1715,7 @@ Bus_PDO_QueryResourceRequirements(
                     RequirementDescriptor->u.Port.MinimumAddress.QuadPart = addr64_data->Address.Minimum;
                     RequirementDescriptor->u.Port.MaximumAddress.QuadPart = addr64_data->Address.Maximum + addr64_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.Port.Length = addr64_data->Address.AddressLength;
+                    RequirementDescriptor->u.Port.Alignment = 1;
                 }
                 else
                 {
@@ -1757,6 +1735,7 @@ Bus_PDO_QueryResourceRequirements(
                     RequirementDescriptor->u.Memory.MinimumAddress.QuadPart = addr64_data->Address.Minimum;
                     RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = addr64_data->Address.Maximum + addr64_data->Address.AddressLength - 1;
                     RequirementDescriptor->u.Memory.Length = addr64_data->Address.AddressLength;
+                    RequirementDescriptor->u.Memory.Alignment = 1;
                 }
                 RequirementDescriptor++;
                 break;
@@ -1775,6 +1754,7 @@ Bus_PDO_QueryResourceRequirements(
                 RequirementDescriptor->u.Memory.MinimumAddress.QuadPart = mem24_data->Minimum;
                 RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = mem24_data->Maximum + mem24_data->AddressLength - 1;
                 RequirementDescriptor->u.Memory.Length = mem24_data->AddressLength;
+                RequirementDescriptor->u.Memory.Alignment = 1;
 
                 RequirementDescriptor++;
                 break;
@@ -1791,8 +1771,9 @@ Bus_PDO_QueryResourceRequirements(
                 else
                     RequirementDescriptor->Flags |= CM_RESOURCE_MEMORY_READ_WRITE;
                 RequirementDescriptor->u.Memory.MinimumAddress.QuadPart = mem32_data->Minimum;
-                RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = mem32_data->Maximum + mem32_data->AddressLength - 1;
+                RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = (ULONGLONG)mem32_data->Maximum + mem32_data->AddressLength - 1;
                 RequirementDescriptor->u.Memory.Length = mem32_data->AddressLength;
+                RequirementDescriptor->u.Memory.Alignment = 1;
 
                 RequirementDescriptor++;
                 break;
@@ -1809,8 +1790,9 @@ Bus_PDO_QueryResourceRequirements(
                 else
                     RequirementDescriptor->Flags |= CM_RESOURCE_MEMORY_READ_WRITE;
                 RequirementDescriptor->u.Memory.MinimumAddress.QuadPart = fixedmem32_data->Address;
-                RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = fixedmem32_data->Address + fixedmem32_data->AddressLength - 1;
+                RequirementDescriptor->u.Memory.MaximumAddress.QuadPart = (ULONGLONG)fixedmem32_data->Address + fixedmem32_data->AddressLength - 1;
                 RequirementDescriptor->u.Memory.Length = fixedmem32_data->AddressLength;
+                RequirementDescriptor->u.Memory.Alignment = 1;
 
                 RequirementDescriptor++;
                 break;
@@ -1822,6 +1804,22 @@ Bus_PDO_QueryResourceRequirements(
         }
         resource = ACPI_NEXT_RESOURCE(resource);
     }
+    if (DeviceData->IsPs2Device)
+    {
+        RequirementDescriptor = RequirementsList->List[0].Descriptors;
+        for (i = 0; i < NumberOfResources; ++i, ++RequirementDescriptor)
+        {
+            if (RequirementDescriptor->Type == CmResourceTypePort &&
+                (RequirementDescriptor->Flags & CM_RESOURCE_PORT_IO) &&
+                RequirementDescriptor->u.Port.Length == 1 &&
+                RequirementDescriptor->u.Port.MinimumAddress.QuadPart ==
+                    RequirementDescriptor->u.Port.MaximumAddress.QuadPart &&
+                (RequirementDescriptor->u.Port.MinimumAddress.QuadPart == 0x60 ||
+                 RequirementDescriptor->u.Port.MinimumAddress.QuadPart == 0x64))
+                RequirementDescriptor->ShareDisposition = CmResourceShareShared;
+        }
+    }
+
     ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
 
     Irp->IoStatus.Information = (ULONG_PTR)RequirementsList;

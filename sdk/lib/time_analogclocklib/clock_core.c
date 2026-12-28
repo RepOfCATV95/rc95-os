@@ -82,6 +82,63 @@ static void PaintLine(HDC Dc, POINT Start, POINT End)
     LineTo(Dc, End.x, End.y);
 }
 
+/* Hand outlines, in thousandths of the pivot-to-tip length. */
+typedef struct _HAND_VERTEX
+{
+    short Forward; /* towards the tip; negative values form the tail */
+    short Side;
+} HAND_VERTEX;
+
+static const HAND_VERTEX HourShape[] =
+{
+    {1000, 0}, {0, 198}, {-261, 0}, {0, -198}
+};
+
+static const HAND_VERTEX MinuteShape[] =
+{
+    {1000, 0}, {18, 140}, {-24, 171}, {-213, 0}, {-24, -171}, {18, -140}
+};
+
+static const HAND_VERTEX SecondTailShape[] =
+{
+    {72, 0}, {0, 72}, {-72, 0}, {0, -72}
+};
+
+static BOOL PaintShape(HDC Dc, POINT Center, POINT Tip,
+                       const HAND_VERTEX *Shape, int Count)
+{
+    POINT Vertices[ARRAYSIZE(MinuteShape)];
+    int Index;
+    int Dx = Tip.x - Center.x;
+    int Dy = Tip.y - Center.y;
+
+    for (Index = 0; Index < Count; ++Index)
+    {
+        Vertices[Index].x = Center.x +
+            MulDiv(Shape[Index].Forward * Dx - Shape[Index].Side * Dy, 1, 1000);
+        Vertices[Index].y = Center.y +
+            MulDiv(Shape[Index].Forward * Dy + Shape[Index].Side * Dx, 1, 1000);
+    }
+    return Polygon(Dc, Vertices, Count);
+}
+
+/* Grey pivot at the middle of the second hand's diamond. */
+static void PaintPivot(HDC Dc, POINT Center, int Radius)
+{
+    int Size = AtLeast(MulDiv(Radius, 3, 100), 1);
+    HBRUSH Brush = CreateSolidBrush(PIVOT_COLOR_CLOCK);
+
+    if (Brush && SelectGdiObject(Dc, GetStockObject(NULL_PEN)) &&
+        SelectGdiObject(Dc, Brush))
+    {
+        /* NULL_PEN leaves out the right and bottom edges. */
+        Ellipse(Dc, Center.x - Size, Center.y - Size,
+                Center.x + Size + 2, Center.y + Size + 2);
+        SelectObject(Dc, GetStockObject(NULL_BRUSH));
+    }
+    if (Brush) DeleteObject(Brush);
+}
+
 static BOOL PaintDial(HDC Dc, POINT Center, int Radius, UINT Flags, UINT Dpi,
                       HPEN Rim, HPEN Thin, HPEN Thick, HBRUSH Face)
 {
@@ -118,10 +175,10 @@ BOOL ClockCoreDraw(HDC Dc, const RECT *Bounds, const SYSTEMTIME *Time,
 {
     POINT Center;
     CLOCK_HAND_POINTS Points;
-    int Radius, Saved, Hub;
+    int Radius, Saved;
     COLORREF Text, SecondColor;
     HPEN Rim = NULL, Thin = NULL, Thick = NULL;
-    HPEN Hour = NULL, Minute = NULL, Second = NULL;
+    HPEN HandPen = NULL, Separator = NULL, Second = NULL;
     HBRUSH SecondBrush = NULL;
     BOOL Success = FALSE;
 
@@ -139,47 +196,43 @@ BOOL ClockCoreDraw(HDC Dc, const RECT *Bounds, const SYSTEMTIME *Time,
 
     Text = GetSysColor(COLOR_WINDOWTEXT);
     SecondColor = Flags & CLOCK_RENDER_SYSTEM_SECOND
-                  ? GetSysColor(COLOR_HIGHLIGHT) : RGB(180, 0, 0);
+                  ? GetSysColor(COLOR_HIGHLIGHT) : SECOND_HAND_COLOR_CLOCK;
     Rim = CreatePen(PS_SOLID, Scaled(Dpi, 2, Radius / 28), Text);
     Thin = CreatePen(PS_SOLID, 1, Text);
     Thick = CreatePen(PS_SOLID, Scaled(Dpi, 2, Radius / 28), Text);
-    Hour = CreatePen(PS_SOLID, AtLeast(Scaled(Dpi, 4, Radius / 10), 2), Text);
-    Minute = CreatePen(PS_SOLID, Scaled(Dpi, 2, Radius / 18), Text);
+    HandPen = CreatePen(PS_SOLID, 1, Text);
+    Separator = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_WINDOW));
     if (Flags & CLOCK_RENDER_SECONDS)
     {
-        Second = CreatePen(PS_SOLID, Scaled(Dpi, 1, 1), SecondColor);
+        Second = CreatePen(PS_SOLID, Scaled(Dpi, 1, Radius / 60), SecondColor);
         SecondBrush = CreateSolidBrush(SecondColor);
     }
-    if (!Rim || !Thin || !Thick || !Hour || !Minute ||
+    if (!Rim || !Thin || !Thick || !HandPen || !Separator ||
         ((Flags & CLOCK_RENDER_SECONDS) && (!Second || !SecondBrush)))
         goto Cleanup;
 
     if (!PaintDial(Dc, Center, Radius, Flags, Dpi, Rim, Thin, Thick,
-                   GetSysColorBrush(COLOR_WINDOW)) ||
-        !SelectGdiObject(Dc, Hour))
+                   GetSysColorBrush(COLOR_WINDOW)))
         goto Cleanup;
-    PaintLine(Dc, Center, Points.Hour);
-    if (!SelectGdiObject(Dc, Minute))
+
+    /* The hour hand goes on top: the wider minute hand would hide it. */
+    if (!SelectGdiObject(Dc, HandPen) ||
+        !SelectGdiObject(Dc, GetSysColorBrush(COLOR_WINDOWTEXT)) ||
+        !PaintShape(Dc, Center, Points.Minute, MinuteShape, ARRAYSIZE(MinuteShape)) ||
+        !SelectGdiObject(Dc, Separator) ||
+        !PaintShape(Dc, Center, Points.Hour, HourShape, ARRAYSIZE(HourShape)))
         goto Cleanup;
-    PaintLine(Dc, Center, Points.Minute);
+
     if (Second)
     {
-        if (!SelectGdiObject(Dc, Second))
+        if (!SelectGdiObject(Dc, Second) || !SelectGdiObject(Dc, SecondBrush))
             goto Cleanup;
         PaintLine(Dc, Center, Points.Second);
+        if (!PaintShape(Dc, Center, Points.Second, SecondTailShape,
+                        ARRAYSIZE(SecondTailShape)))
+            goto Cleanup;
     }
-
-    Hub = AtLeast(Scaled(Dpi, 3, 2), 2);
-    if (SelectGdiObject(Dc, Rim) &&
-        SelectGdiObject(Dc, GetSysColorBrush(COLOR_WINDOWTEXT)))
-        Ellipse(Dc, Center.x-Hub, Center.y-Hub, Center.x+Hub+1, Center.y+Hub+1);
-
-    if (Dpi && Second && SelectGdiObject(Dc, Second) &&
-        SelectGdiObject(Dc, SecondBrush))
-    {
-        Hub = Scaled(Dpi, 2, 1);
-        Ellipse(Dc, Center.x-Hub, Center.y-Hub, Center.x+Hub+1, Center.y+Hub+1);
-    }
+    PaintPivot(Dc, Center, Radius);
     Success = TRUE;
 
 Cleanup:
@@ -187,8 +240,8 @@ Cleanup:
     if (Rim) DeleteObject(Rim);
     if (Thin) DeleteObject(Thin);
     if (Thick) DeleteObject(Thick);
-    if (Hour) DeleteObject(Hour);
-    if (Minute) DeleteObject(Minute);
+    if (HandPen) DeleteObject(HandPen);
+    if (Separator) DeleteObject(Separator);
     if (Second) DeleteObject(Second);
     if (SecondBrush) DeleteObject(SecondBrush);
     return Success;
@@ -200,8 +253,8 @@ void CreateClockObject(PTDDATAOBJ Clock)
         return;
 
     RemoveClockObject(Clock);
-    Clock->hDarkHandColor = CreateSolidBrush(HOUR_HAND_DARK_COLOR_CLOCK);
-    Clock->hLightHandColor = CreateSolidBrush(HOUR_HAND_LIGHT_COLOR_CLOCK);
+    Clock->hDarkHandColor = CreateSolidBrush(GetSysColor(COLOR_WINDOWTEXT));
+    Clock->hLightHandColor = CreateSolidBrush(GetSysColor(COLOR_WINDOWTEXT));
     Clock->hSecondPenColor = CreatePen(PS_SOLID, 1, SECOND_HAND_COLOR_CLOCK);
     Clock->hDarkBorderColor = CreateSolidBrush(GetSysColor(COLOR_WINDOWTEXT));
     Clock->hLightBorderColor = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
@@ -267,31 +320,26 @@ void DrawClockFace(HDC Dc, PTDDATAOBJ Clock)
 void DrawFatHand(HDC Dc, PTDDATAOBJ Clock, HBRUSH TargetBrush,
                  int X, int Y, BOOL IsHourHand)
 {
-    POINT Center, Shape[3];
-    int Radius, HalfWidth, Saved;
-    double Dx, Dy, Length;
+    POINT Center, Tip;
+    int Radius, Saved;
 
     if (!Dc || !Clock || !GetDialGeometry(&Clock->ccRect, &Center, &Radius))
         return;
-    Dx = (double)X - Center.x;
-    Dy = (double)Y - Center.y;
-    Length = sqrt(Dx * Dx + Dy * Dy);
-    if (Length == 0.0)
-        return;
-    HalfWidth = AtLeast(Radius / (IsHourHand ? 12 : 18), 1);
-    Shape[0].x = X;
-    Shape[0].y = Y;
-    Shape[1].x = Center.x + RoundCoordinate(-Dy * HalfWidth / Length);
-    Shape[1].y = Center.y + RoundCoordinate(Dx * HalfWidth / Length);
-    Shape[2].x = Center.x - RoundCoordinate(-Dy * HalfWidth / Length);
-    Shape[2].y = Center.y - RoundCoordinate(Dx * HalfWidth / Length);
+    Tip.x = X;
+    Tip.y = Y;
 
     Saved = SaveDC(Dc);
     if (!Saved)
         return;
-    if (SelectGdiObject(Dc, GetStockObject(NULL_PEN)) &&
+    /* DC_PEN draws the separating edge around the hour hand. */
+    if (SelectGdiObject(Dc, GetStockObject(IsHourHand ? DC_PEN : NULL_PEN)) &&
         SelectGdiObject(Dc, TargetBrush ? TargetBrush : GetSysColorBrush(COLOR_WINDOWTEXT)))
-        Polygon(Dc, Shape, 3);
+    {
+        SetDCPenColor(Dc, GetSysColor(COLOR_WINDOW));
+        PaintShape(Dc, Center, Tip,
+                   IsHourHand ? HourShape : MinuteShape,
+                   IsHourHand ? ARRAYSIZE(HourShape) : ARRAYSIZE(MinuteShape));
+    }
     RestoreDC(Dc, Saved);
 }
 
@@ -309,8 +357,14 @@ void DrawSecondHand(HDC Dc, PTDDATAOBJ Clock, int X, int Y)
         return;
     End.x = X;
     End.y = Y;
-    if (SelectGdiObject(Dc, Pen ? (HGDIOBJ)Pen : GetStockObject(BLACK_PEN)))
+    if (SelectGdiObject(Dc, Pen ? (HGDIOBJ)Pen : GetStockObject(BLACK_PEN)) &&
+        SelectGdiObject(Dc, GetStockObject(DC_BRUSH)))
+    {
+        SetDCBrushColor(Dc, SECOND_HAND_COLOR_CLOCK);
         PaintLine(Dc, Center, End);
+        PaintShape(Dc, Center, End, SecondTailShape, ARRAYSIZE(SecondTailShape));
+        PaintPivot(Dc, Center, Radius);
+    }
     RestoreDC(Dc, Saved);
 }
 
@@ -336,8 +390,8 @@ void DrawHands(HDC Dc, PTDDATAOBJ Clock, BOOL Repainting)
     /* Restore the dial, including tick marks covered by the previous hands. */
     if (!Repainting)
         DrawClockFace(Dc, Clock);
-    DrawFatHand(Dc, Clock, Clock->hDarkHandColor, Points.Hour.x, Points.Hour.y, TRUE);
     DrawFatHand(Dc, Clock, Clock->hLightHandColor, Points.Minute.x, Points.Minute.y, FALSE);
+    DrawFatHand(Dc, Clock, Clock->hDarkHandColor, Points.Hour.x, Points.Hour.y, TRUE);
     DrawSecondHand(Dc, Clock, Points.Second.x, Points.Second.y);
     Clock->oldClockTime = Clock->curClockTime;
 }

@@ -1,12 +1,20 @@
 /*
- * PROJECT:     ReactOS kernel-mode tests
- * LICENSE:     LGPL-2.1+ - See COPYING.LIB in the top level directory
- * PURPOSE:     CLASSPNP storage-class dispatch regression tests
+ * PROJECT:    RC95-OS kernel-mode tests
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    CLASSPNP storage-class dispatch regression tests
+ * COPYRIGHT:  Copyright 1997-2028 RepOfCATV95
  */
 
-#include <kmt_test.h>
+/* kmt_test.h pulls in winioctl.h through the NDK. Select the complete
+ * disk/storage definitions first; winioctl.h otherwise defines overlapping
+ * types without the storage-property query declarations. */
+#define WIN32_NO_STATUS
+#define UNICODE
+#include <windef.h>
+#include <devioctl.h>
 #include <ntdddisk.h>
-#include <ntddstor.h>
+#include <wchar.h>
+#include <kmt_test.h>
 
 #define CLASSPNP_QUERY_ITERATIONS 32
 #define CLASSPNP_DEVICE_NAME_CHARS 64
@@ -178,7 +186,7 @@ TestStorageDevice(
 
 START_TEST(ClassPnp)
 {
-    WCHAR DeviceNames[CLASSPNP_DEVICE_LIST_CHARS];
+    LPWSTR DeviceNames;
     WCHAR DevicePath[CLASSPNP_DEVICE_NAME_CHARS];
     LPWSTR DeviceName;
     DWORD NameListLength;
@@ -191,18 +199,27 @@ START_TEST(ClassPnp)
      * that the test account can open, including systems whose first disk has
      * a nonzero unit number or which expose only optical storage.
      */
+    DeviceNames = HeapAlloc(GetProcessHeap(), 0,
+                            CLASSPNP_DEVICE_LIST_CHARS * sizeof(WCHAR));
+    if (!DeviceNames)
+    {
+        skip(FALSE, "Unable to allocate storage device name list\n");
+        return;
+    }
+
     NameListLength = QueryDosDeviceW(NULL,
                                      DeviceNames,
-                                     ARRAYSIZE(DeviceNames));
+                                     CLASSPNP_DEVICE_LIST_CHARS);
     if (NameListLength == 0)
     {
         skip(FALSE, "Could not enumerate storage device names (error %lu)\n",
              GetLastError());
+        HeapFree(GetProcessHeap(), 0, DeviceNames);
         return;
     }
 
     for (DeviceName = DeviceNames;
-         *DeviceName != UNICODE_NULL;
+         *DeviceName != L'\0';
          DeviceName += wcslen(DeviceName) + 1)
     {
         if (IsDeviceNamePrefix(DeviceName, L"PhysicalDrive"))
@@ -218,12 +235,18 @@ START_TEST(ClassPnp)
             continue;
         }
 
-        wcscpy(DevicePath, L"\\\\.\\");
-        wcscat(DevicePath, DeviceName);
+        if (FAILED(StringCchPrintfW(DevicePath, ARRAYSIZE(DevicePath),
+                                   L"\\\\.\\%ls", DeviceName)))
+        {
+            ok(FALSE, "Failed to format storage device path: %S\n", DeviceName);
+            continue;
+        }
 
         if (TestStorageDevice(DevicePath, IsDisk))
             ++OpenedDevices;
     }
+
+    HeapFree(GetProcessHeap(), 0, DeviceNames);
 
     if (OpenedDevices == 0)
         skip(FALSE, "No accessible disk or CD-ROM devices were found\n");

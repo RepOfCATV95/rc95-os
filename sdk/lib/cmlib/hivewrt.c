@@ -86,6 +86,7 @@ HvpWriteLog(
     _In_ PHHIVE RegistryHive)
 {
     BOOLEAN Success;
+    ULONG OldSequence, OldType, OldChecksum;
     ULONG FileOffset;
     ULONG BlockIndex;
     ULONG LastIndex;
@@ -149,6 +150,9 @@ HvpWriteLog(
      * increment the primary sequence number
      * as we are at the half of the work.
      */
+    OldSequence = RegistryHive->BaseBlock->Sequence1;
+    OldType = RegistryHive->BaseBlock->Type;
+    OldChecksum = RegistryHive->BaseBlock->CheckSum;
     RegistryHive->BaseBlock->Type = HFILE_TYPE_LOG;
     RegistryHive->BaseBlock->Sequence1++;
     RegistryHive->BaseBlock->CheckSum = HvpHiveHeaderChecksum(RegistryHive->BaseBlock);
@@ -201,7 +205,7 @@ HvpWriteLog(
     if (!Success)
     {
         DPRINT1("Failed to write the hive header block to log (primary sequence)\n");
-        return FALSE;
+        goto Failure;
     }
 
     /* Now write the actual dirty data to log */
@@ -226,7 +230,7 @@ HvpWriteLog(
         if (!Success)
         {
             DPRINT1("Failed to write dirty block to log (block 0x%p, block index 0x%x)\n", Block, BlockIndex);
-            return FALSE;
+            goto Failure;
         }
 
         /* Grow up the file offset as we go to the next block */
@@ -242,7 +246,7 @@ HvpWriteLog(
     if (!Success)
     {
         DPRINT1("Failed to flush the log\n");
-        return FALSE;
+        goto Failure;
     }
 
     /*
@@ -263,7 +267,7 @@ HvpWriteLog(
     if (!Success)
     {
         DPRINT1("Failed to write the log file (secondary sequence)\n");
-        return FALSE;
+        goto Failure;
     }
 
     /* Flush it finally */
@@ -271,10 +275,17 @@ HvpWriteLog(
     if (!Success)
     {
         DPRINT1("Failed to flush the log\n");
-        return FALSE;
+        goto Failure;
     }
 
     return TRUE;
+
+Failure:
+    RegistryHive->BaseBlock->Sequence1 = OldSequence;
+    RegistryHive->BaseBlock->Sequence2 = OldSequence;
+    RegistryHive->BaseBlock->Type = OldType;
+    RegistryHive->BaseBlock->CheckSum = OldChecksum;
+    return FALSE;
 }
 
 /**
@@ -314,6 +325,7 @@ HvpWriteHive(
     _In_ ULONG FileType)
 {
     BOOLEAN Success;
+    ULONG OldSequence, OldType, OldChecksum;
     ULONG FileOffset;
     ULONG BlockIndex;
     ULONG LastIndex;
@@ -346,6 +358,9 @@ HvpWriteHive(
      * Update the primary sequence number and write
      * the base block to hive.
      */
+    OldSequence = RegistryHive->BaseBlock->Sequence1;
+    OldType = RegistryHive->BaseBlock->Type;
+    OldChecksum = RegistryHive->BaseBlock->CheckSum;
     RegistryHive->BaseBlock->Type = HFILE_TYPE_PRIMARY;
     RegistryHive->BaseBlock->Sequence1++;
     RegistryHive->BaseBlock->CheckSum = HvpHiveHeaderChecksum(RegistryHive->BaseBlock);
@@ -358,7 +373,7 @@ HvpWriteHive(
     if (!Success)
     {
         DPRINT1("Failed to write the base block header to primary hive (primary sequence)\n");
-        return FALSE;
+        goto Failure;
     }
 
     /* Write the whole primary hive, block by block */
@@ -394,7 +409,7 @@ HvpWriteHive(
         {
             DPRINT1("Failed to write hive block to primary hive file (block 0x%p, block index 0x%x)\n",
                     Block, BlockIndex);
-            return FALSE;
+            goto Failure;
         }
 
         /* Go to the next block */
@@ -409,7 +424,7 @@ HvpWriteHive(
     if (!Success)
     {
         DPRINT1("Failed to flush the primary hive\n");
-        return FALSE;
+        goto Failure;
     }
 
     /*
@@ -430,7 +445,7 @@ HvpWriteHive(
     if (!Success)
     {
         DPRINT1("Failed to write the base block header to primary hive (secondary sequence)\n");
-        return FALSE;
+        goto Failure;
     }
 
     /* Flush the hive immediately */
@@ -438,10 +453,17 @@ HvpWriteHive(
     if (!Success)
     {
         DPRINT1("Failed to flush the primary hive\n");
-        return FALSE;
+        goto Failure;
     }
 
     return TRUE;
+
+Failure:
+    RegistryHive->BaseBlock->Sequence1 = OldSequence;
+    RegistryHive->BaseBlock->Sequence2 = OldSequence;
+    RegistryHive->BaseBlock->Type = OldType;
+    RegistryHive->BaseBlock->CheckSum = OldChecksum;
+    return FALSE;
 }
 
 /* PUBLIC FUNCTIONS ***********************************************************/

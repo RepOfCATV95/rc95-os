@@ -407,6 +407,13 @@ function(set_module_type_toolchain MODULE TYPE)
 
         target_link_options(${MODULE} PRIVATE -Wl,--exclude-all-symbols,-file-alignment=0x1000,-section-alignment=0x1000)
 
+        # RC95LDR maps these entryless boot libraries at their allocated
+        # kernel VAs. Optimized IA-32 stubs can have zero absolute fixups;
+        # mark them explicitly movable instead of advertising fixed images.
+        if(ARCH STREQUAL "i386" AND MODULE MATCHES "^(wmilib|kdcom|kdstub)$")
+            target_link_options(${MODULE} PRIVATE -Wl,--dynamicbase,--enable-reloc-section)
+        endif()
+
         if(${TYPE} STREQUAL "wdmdriver")
             target_link_options(${MODULE} PRIVATE "-Wl,--wdmdriver")
         endif()
@@ -650,7 +657,7 @@ if(LIBWINPTHREAD_LOCATION MATCHES "mingw32")
     message(STATUS "Using libwinpthread from ${LIBWINPTHREAD_LOCATION}")
     set_target_properties(libwinpthread PROPERTIES IMPORTED_LOCATION ${LIBWINPTHREAD_LOCATION})
     # libwinpthread needs kernel32 imports, a CRT, msvcrtex, and setjmp (__intrinsic_setjmpex)
-    target_link_libraries(libwinpthread INTERFACE libkernel32 libmsvcrt msvcrtex setjmp)
+    target_link_libraries(libwinpthread INTERFACE libkernel32 libmsvcrt msvcrtex setjmp libmingwex)
 else()
     add_library(libwinpthread INTERFACE)
 endif()
@@ -674,7 +681,7 @@ add_library(libsupc++ STATIC IMPORTED GLOBAL)
 execute_process(COMMAND ${GXX_EXECUTABLE} -print-file-name=libsupc++.a OUTPUT_VARIABLE LIBSUPCXX_LOCATION)
 string(STRIP ${LIBSUPCXX_LOCATION} LIBSUPCXX_LOCATION)
 set_target_properties(libsupc++ PROPERTIES IMPORTED_LOCATION ${LIBSUPCXX_LOCATION})
-target_link_libraries(libsupc++ INTERFACE libgcc_eh libgcc stdc++compat)
+target_link_libraries(libsupc++ INTERFACE libgcc_eh libgcc stdc++compat libmingwex)
 
 add_library(libmingwex STATIC IMPORTED)
 execute_process(COMMAND ${GXX_EXECUTABLE} -print-file-name=libmingwex.a OUTPUT_VARIABLE LIBMINGWEX_LOCATION)

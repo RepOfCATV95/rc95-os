@@ -2,7 +2,7 @@
 include(ExternalProject)
 
 function(setup_host_tools)
-    list(APPEND HOST_TOOLS asmpp bin2c widl gendib cabman fatten hpp isohybrid mkhive mkisofs obj2bin spec2def geninc mkshelllink txt2nls utf16le windmc xml2sdb)
+    list(APPEND HOST_TOOLS asmpp bin2c widl gendib cabman fatten hpp isohybrid mkhive mkisofs obj2bin spec2def geninc mkshelllink txt2nls utf16le wimage windmc xml2sdb)
     if(NOT MSVC)
         list(APPEND HOST_TOOLS pefixup)
         if (ARCH STREQUAL "i386")
@@ -85,6 +85,57 @@ function(setup_host_tools)
         list(APPEND CMAKE_HOST_TOOLS_EXTRA_ARGS
             -DCMAKE_C_COMPILER=cl
             -DCMAKE_CXX_COMPILER=cl)
+    elseif(CMAKE_HOST_WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        if(HOST_ARCH STREQUAL "amd64")
+            set(HOST_COMPILER_PREFIX "x86_64-w64-mingw32-")
+        elseif(HOST_ARCH STREQUAL "i386")
+            set(HOST_COMPILER_PREFIX "i686-w64-mingw32-")
+        endif()
+        if(HOST_COMPILER_PREFIX)
+            # Native Windows toolchains (including RosBE and MSYS2) may
+            # expose only unprefixed compiler names. Search the active
+            # toolchain directory as well as PATH.
+            get_filename_component(_host_cc_hint "${CMAKE_C_COMPILER}" DIRECTORY)
+            get_filename_component(_host_cxx_hint "${CMAKE_CXX_COMPILER}" DIRECTORY)
+            find_program(HOST_TOOLS_C_COMPILER
+                NAMES "${HOST_COMPILER_PREFIX}gcc" gcc
+                HINTS "${_host_cc_hint}" "${_host_cxx_hint}"
+                NO_CMAKE_FIND_ROOT_PATH)
+            find_program(HOST_TOOLS_CXX_COMPILER
+                NAMES "${HOST_COMPILER_PREFIX}g++" g++
+                HINTS "${_host_cc_hint}" "${_host_cxx_hint}"
+                NO_CMAKE_FIND_ROOT_PATH)
+            # A 32-bit MinGW compiler can also build runnable host tools
+            # on AMD64 Windows. Reject non-Windows or mismatched targets.
+            if(HOST_TOOLS_C_COMPILER AND HOST_TOOLS_CXX_COMPILER)
+                execute_process(COMMAND "${HOST_TOOLS_C_COMPILER}" -dumpmachine
+                    RESULT_VARIABLE _host_cc_result
+                    OUTPUT_VARIABLE _host_cc_target OUTPUT_STRIP_TRAILING_WHITESPACE)
+                execute_process(COMMAND "${HOST_TOOLS_CXX_COMPILER}" -dumpmachine
+                    RESULT_VARIABLE _host_cxx_result
+                    OUTPUT_VARIABLE _host_cxx_target OUTPUT_STRIP_TRAILING_WHITESPACE)
+                if(HOST_ARCH STREQUAL "amd64")
+                    set(_host_target_pattern "^(x86_64|i[3456]86)-.*mingw")
+                else()
+                    set(_host_target_pattern "^i[3456]86-.*mingw")
+                endif()
+                if(NOT _host_cc_result STREQUAL "0" OR
+                   NOT _host_cxx_result STREQUAL "0" OR
+                   NOT _host_cc_target STREQUAL _host_cxx_target OR
+                   NOT _host_cc_target MATCHES "${_host_target_pattern}")
+                    message(FATAL_ERROR
+                        "Incompatible host GCC pair: ${_host_cc_target} / ${_host_cxx_target}. "
+                        "Set HOST_TOOLS_C_COMPILER and HOST_TOOLS_CXX_COMPILER to a matching Windows MinGW pair.")
+                endif()
+            endif()
+            if(NOT HOST_TOOLS_C_COMPILER OR NOT HOST_TOOLS_CXX_COMPILER)
+                message(FATAL_ERROR
+                    "Could not find a Windows GCC/G++ pair for host-tools. Set HOST_TOOLS_C_COMPILER and HOST_TOOLS_CXX_COMPILER, or add MinGW to PATH.")
+            endif()
+            list(APPEND CMAKE_HOST_TOOLS_EXTRA_ARGS
+                -DCMAKE_C_COMPILER:FILEPATH=${HOST_TOOLS_C_COMPILER}
+                -DCMAKE_CXX_COMPILER:FILEPATH=${HOST_TOOLS_CXX_COMPILER})
+        endif()
     endif()
 
     if (MSVC_IDE)

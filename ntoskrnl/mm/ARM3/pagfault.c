@@ -22,6 +22,14 @@ MmRebalanceMemoryConsumersAndWait(VOID);
 /* GLOBALS ********************************************************************/
 
 #define HYDRA_PROCESS (PEPROCESS)1
+/* On both NX-capable x86 paging formats PTE_READWRITE includes NX.
+ * Testing the combined protection mask misclassifies a read-only NX leaf
+ * as writable and can cause the fault handler to retry forever. */
+#if defined(_X86PAE_) || defined(_M_AMD64)
+#define MI_FAULT_PTE_NOT_WRITABLE(Pte) (!MI_IS_PAGE_WRITEABLE(Pte))
+#else
+#define MI_FAULT_PTE_NOT_WRITABLE(Pte) (!((Pte)->u.Long & PTE_READWRITE))
+#endif
 #if MI_TRACE_PFNS
 BOOLEAN UserPdeFault = FALSE;
 #endif
@@ -384,12 +392,20 @@ MiCheckPdeForSessionSpace(IN PVOID Address)
         if (PointerPde->u.Hard.Valid) return STATUS_WAIT_1;
 
         /* It's not valid, so find it in the page table array */
+#ifdef _X86PAE_
+        Index = MiAddressToPde(SessionAddress) - MiAddressToPde(MmSessionBase);
+#else
         Index = ((ULONG_PTR)SessionAddress - (ULONG_PTR)MmSessionBase) >> 22;
+#endif
         TempPde.u.Long = MmSessionSpace->PageTables[Index].u.Long;
         if (TempPde.u.Hard.Valid)
         {
             /* The copy is valid, so swap it in */
+#ifdef _X86PAE_
+            InterlockedExchangePte(PointerPde, TempPde.u.Long);
+#else
             InterlockedExchange((PLONG)PointerPde, TempPde.u.Long);
+#endif
             return STATUS_WAIT_1;
         }
 
@@ -419,8 +435,16 @@ MiCheckPdeForSessionSpace(IN PVOID Address)
     if (!PointerPde->u.Hard.Valid)
     {
         /* Do the swap, we should be good to go */
+#ifdef _X86PAE_
+        Index = MiAddressToPde(Address) - MiAddressToPde(MmSessionBase);
+#else
         Index = ((ULONG_PTR)Address - (ULONG_PTR)MmSessionBase) >> 22;
+#endif
+#ifdef _X86PAE_
+        InterlockedExchangePte(PointerPde, MmSessionSpace->PageTables[Index].u.Long);
+#else
         PointerPde->u.Long = MmSessionSpace->PageTables[Index].u.Long;
+#endif
         if (PointerPde->u.Hard.Valid) return STATUS_WAIT_1;
 
         /* We had not allocated a page table for this session address yet, fail! */
@@ -480,8 +504,12 @@ MiCheckPdeForPagedPool(IN PVOID Address)
         //
         // Copy it from our double-mapped system page directory
         //
+#ifdef _X86PAE_
+        MiSynchronizeSystemPde(PointerPde);
+#else
         InterlockedExchangePte(PointerPde,
                                MmSystemPagePtes[((ULONG_PTR)PointerPde & (SYSTEM_PD_SIZE - 1)) / sizeof(MMPTE)].u.Long);
+#endif
     }
 
     //
@@ -1103,9 +1131,16 @@ MiResolveTransitionFault(IN BOOLEAN StoreInstruction,
     ASSERT(PointerPte->u.Hard.Valid == 0);
     ASSERT(PointerPte->u.Trans.Prototype == 0);
     ASSERT(PointerPte->u.Trans.Transition == 1);
+#if defined(_X86PAE_) || defined(_M_AMD64)
+    /* Transition PTEs contain software-only upper bits. Construct the
+       hardware entry from its PFN, not from the raw invalid PTE. */
+    MI_MAKE_HARDWARE_PTE(&TempPte, PointerPte,
+                         PointerPte->u.Trans.Protection, PageFrameIndex);
+#else
     TempPte.u.Long = (PointerPte->u.Long & ~0xFFF) |
                      (MmProtectToPteMask[PointerPte->u.Trans.Protection]) |
                      MiDetermineUserGlobalPteMask(PointerPte);
+#endif
 
     /* Is the PTE writeable? */
     if ((Pfn1->u3.e1.Modified) &&
@@ -1488,8 +1523,13 @@ MiDispatchFault(IN ULONG FaultCode,
                     ASSERT(PointerProtoPte->u.Hard.Valid == 0);
                     ASSERT(PointerProtoPte->u.Trans.Prototype == 0);
                     ASSERT(PointerProtoPte->u.Trans.Transition == 1);
+#if defined(_X86PAE_) || defined(_M_AMD64)
+                    TempPte.u.Long = MmProtectToPteMask[PointerProtoPte->u.Trans.Protection];
+                    TempPte.u.Hard.PageFrameNumber = PageFrameIndex;
+#else
                     TempPte.u.Long = (PointerProtoPte->u.Long & ~0xFFF) |
                                      MmProtectToPteMask[PointerProtoPte->u.Trans.Protection];
+#endif
                     TempPte.u.Hard.Valid = 1;
                     MI_MAKE_ACCESSED_PAGE(&TempPte);
 
@@ -1787,7 +1827,7 @@ MmArmAccessFault(IN ULONG FaultCode,
         {
             /* Was it to a read-only page? */
             Pfn1 = MI_PFN_ELEMENT(PointerPte->u.Hard.PageFrameNumber);
-            if (!(PointerPte->u.Long & PTE_READWRITE) &&
+            if (MI_FAULT_PTE_NOT_WRITABLE(PointerPte) &&
                 !(Pfn1->OriginalPte.u.Soft.Protection & MM_READWRITE))
             {
                 /* Crash with distinguished bugcheck code */
@@ -1799,6 +1839,15 @@ MmArmAccessFault(IN ULONG FaultCode,
             }
         }
 
+#if defined(_X86PAE_) || defined(_M_AMD64)
+        /* An instruction-fetch protection fault cannot be retried forever
+           at elevated IRQL. The execution prohibition is real. */
+        if (MI_IS_INSTRUCTION_FETCH(FaultCode) &&
+            !MI_IS_PAGE_EXECUTABLE(PointerPte))
+            KeBugCheckEx(ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY,
+                         (ULONG_PTR)Address, (ULONG_PTR)PointerPte->u.Long,
+                         (ULONG_PTR)TrapInformation, 2);
+#endif
         /* Nothing is actually wrong */
         DPRINT1("Fault at IRQL %u is ok (%p)\n", OldIrql, Address);
         return STATUS_SUCCESS;
@@ -1856,7 +1905,7 @@ MmArmAccessFault(IN ULONG FaultCode,
                     {
                         /* Was it to a read-only page? */
                         Pfn1 = MI_PFN_ELEMENT(PointerPte->u.Hard.PageFrameNumber);
-                        if (!(PointerPte->u.Long & PTE_READWRITE) &&
+                        if (MI_FAULT_PTE_NOT_WRITABLE(PointerPte) &&
                             !(Pfn1->OriginalPte.u.Soft.Protection & MM_READWRITE))
                         {
                             /* Crash with distinguished bugcheck code */
@@ -1968,7 +2017,7 @@ RetryKernel:
             {
                 /* Was it to a read-only page that is not copy on write? */
                 Pfn1 = MI_PFN_ELEMENT(PointerPte->u.Hard.PageFrameNumber);
-                if (!(TempPte.u.Long & PTE_READWRITE) &&
+                if (MI_FAULT_PTE_NOT_WRITABLE(&TempPte) &&
                     !(Pfn1->OriginalPte.u.Soft.Protection & MM_READWRITE) &&
                     !MI_IS_PAGE_COPY_ON_WRITE(&TempPte))
                 {
@@ -2349,6 +2398,7 @@ UserFault:
             !MI_IS_PAGE_EXECUTABLE(&TempPte))
         {
             /* Check if execute enable was set */
+#ifndef _X86PAE_
             if (CurrentProcess->Pcb.Flags.ExecuteEnable)
             {
                 /* Fix up the PTE to be executable */
@@ -2357,6 +2407,7 @@ UserFault:
                 MiUnlockProcessWorkingSet(CurrentProcess, CurrentThread);
                 return STATUS_SUCCESS;
             }
+#endif /* !PAE: the PAE build requires always-on DEP */
 
             /* Return the status */
             MiUnlockProcessWorkingSet(CurrentProcess, CurrentThread);
@@ -2677,6 +2728,11 @@ MmGetExecuteOptions(IN PULONG ExecuteOptions)
     ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
 
     *ExecuteOptions = 0;
+#ifdef _X86PAE_
+    *ExecuteOptions = MEM_EXECUTE_OPTION_DISABLE | MEM_EXECUTE_OPTION_PERMANENT |
+                      MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION;
+    return STATUS_SUCCESS;
+#endif
 
     if (CurrentProcess->Flags.ExecuteDisable)
     {
@@ -2727,6 +2783,16 @@ MmSetExecuteOptions(IN ULONG ExecuteOptions)
         DPRINT1("Invalid no-execute options\n");
         return STATUS_INVALID_PARAMETER;
     }
+
+#ifdef _X86PAE_
+    /* RC95LDR and this kernel require NXE; the configured policy is
+       always-on DEP. An opt-out must not silently weaken it. */
+    if (ExecuteOptions & (MEM_EXECUTE_OPTION_ENABLE |
+                          MEM_EXECUTE_OPTION_EXECUTE_DISPATCH_ENABLE |
+                          MEM_EXECUTE_OPTION_IMAGE_DISPATCH_ENABLE))
+        return STATUS_ACCESS_DENIED;
+    return STATUS_SUCCESS;
+#endif
 
     /* Change the NX state in the process lock */
     KiAcquireProcessLockRaiseToSynch(CurrentProcess, &ProcessLock);

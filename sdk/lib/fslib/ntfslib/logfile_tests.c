@@ -851,7 +851,7 @@ NtfsLogfileRunRecordFixtures(VOID)
     if (NtfsLogfileAnalyzeTransactionEvents(
             (const NTFS_LOGFILE_TRANSACTION_EVENT *)TxStates,
             1, 1, TxStates, 4, &TxStatesWritten) !=
-            STATUS_INVALID_PARAMETER || TxStatesWritten != 0)
+            STATUS_INVALID_PARAMETER || TxStatesWritten != 99)
         return STATUS_DATA_ERROR;
 
     /* The count output must not overwrite either caller-owned buffer. */
@@ -923,12 +923,19 @@ NtfsLogfileRunRecordFixtures(VOID)
         TxStates[0].TransactionId != 0)
         return STATUS_DATA_ERROR;
     TxEvents[1].Action = NtfsLogfileTransactionUpdate;
+    /* An abort without a begin is invalid; abort an active transaction. */
     TxEvents[3].Action = NtfsLogfileTransactionAbort;
+    if (NtfsLogfileAnalyzeTransactionEvents(
+            TxEvents, 4, 1, TxStates, 4, &TxStatesWritten) != STATUS_DATA_ERROR)
+        return STATUS_DATA_ERROR;
+    TxEvents[3].Action = NtfsLogfileTransactionBegin;
+    TxEvents[2].Action = NtfsLogfileTransactionAbort;
     Status = NtfsLogfileAnalyzeTransactionEvents(
         TxEvents, 4, 1, TxStates, 4, &TxStatesWritten);
     if (!NT_SUCCESS(Status) ||
-        TxStates[1].State != NtfsLogfileTransactionAborted)
+        TxStates[0].State != NtfsLogfileTransactionAborted)
         return STATUS_DATA_ERROR;
+    TxEvents[2].Action = NtfsLogfileTransactionCommit;
     TxEvents[3].ClientIndex = 1;
     if (NtfsLogfileAnalyzeTransactionEvents(
             TxEvents, 4, 1, TxStates, 4, &TxStatesWritten) !=

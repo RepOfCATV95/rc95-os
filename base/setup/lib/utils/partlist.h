@@ -1,9 +1,10 @@
 /*
- * PROJECT:     ReactOS Setup Library
+ * PROJECT:     CATV 95 Setup Library
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Partition list functions
  * COPYRIGHT:   Copyright 2003-2019 Casper S. Hornstrup (chorns@users.sourceforge.net)
  *              Copyright 2018-2024 Hermès Bélusca-Maïto <hermes.belusca-maito@reactos.org>
+ *              Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #pragma once
@@ -69,14 +70,19 @@ typedef struct _PARTENTRY
     ULARGE_INTEGER StartSector;
     ULARGE_INTEGER SectorCount;
 
-    BOOLEAN BootIndicator;  // NOTE: See comment for the PARTLIST::SystemPartition member.
-    UCHAR PartitionType;
-    ULONG OnDiskPartitionNumber; /* Enumerated partition number (primary partitions first, excluding the extended partition container, then the logical partitions) */
-    ULONG PartitionNumber;       /* Current partition number, only valid for the currently running NTOS instance */
-    ULONG PartitionIndex;        /* Index in the LayoutBuffer->PartitionEntry[] cached array of the corresponding DiskEntry */
+    BOOLEAN BootIndicator;  /* MBR active flag only; GPT has no MBR active flag */
+    UCHAR PartitionType;    /* MBR type byte; GPT identity is stored in the GUID fields below */
+    ULONG OnDiskPartitionNumber; /* Partition number reported by the disk layout */
+    ULONG PartitionNumber;       /* Current NTOS partition number */
+    ULONG PartitionIndex;        /* Index in LayoutBuffer or LayoutBufferEx, selected by IsGptPartition */
     WCHAR DeviceName[MAX_PATH];  ///< NT device name: "\Device\HarddiskM\PartitionN"
 
     BOOLEAN LogicalPartition;
+
+    /* TRUE for entries projected from a GPT layout; never an MBR partition. */
+    BOOLEAN IsGptPartition;
+    GUID GptPartitionType;
+    GUID GptPartitionId;
 
     /* Partition is partitioned disk space */
     BOOLEAN IsPartitioned;
@@ -140,14 +146,23 @@ typedef struct _DISKENTRY
 
     UNICODE_STRING DriverName;
 
+    /* Legacy MBR layout, retained for existing Setup partition operations. */
     PDRIVE_LAYOUT_INFORMATION LayoutBuffer;
-    // TODO: When adding support for GPT disks:
-    // Use PDRIVE_LAYOUT_INFORMATION_EX which indicates whether
-    // the disk is MBR, GPT, or unknown (uninitialized).
-    // Depending on the style, either use the MBR or GPT partition info.
 
-    LIST_ENTRY PrimaryPartListHead; /* List of primary partitions */
-    LIST_ENTRY LogicalPartListHead; /* List of logical partitions (Valid only for MBR-partitioned disks) */
+    /*
+     * Extended layout retained for GPT disks. Valid GPT partitions are
+     * projected into the separate read-only GptPartListHead inventory;
+     * this buffer remains the authoritative source of GUID and geometry.
+     */
+    PDRIVE_LAYOUT_INFORMATION_EX LayoutBufferEx;
+
+    /* Stable GPT disk identity copied from LayoutBufferEx->Gpt.DiskId. */
+    GUID GptDiskId;
+    BOOLEAN GptDiskIdValid;
+
+    LIST_ENTRY PrimaryPartListHead; /* MBR primary partitions only */
+    LIST_ENTRY LogicalPartListHead; /* MBR logical partitions only */
+    LIST_ENTRY GptPartListHead;     /* Read-only GPT inventory; never MBR-mutated */
 
     /* Pointer to the unique extended partition on this disk (Valid only for MBR-partitioned disks) */
     PPARTENTRY ExtendedPartition;
@@ -377,6 +392,61 @@ SetActivePartition(
     IN PPARTLIST List,
     IN PPARTENTRY PartEntry,
     IN PPARTENTRY OldActivePart OPTIONAL);
+
+/* Caller must hold an exclusive whole-disk handle through initialization. */
+/* Source disk-number sentinel for a verified independent optical medium.
+ * MAXULONG is still unknown and rejected by all destructive GPT operations. */
+#define SETUP_SOURCE_OPTICAL_DISK (MAXULONG - 1)
+
+NTSTATUS
+ValidateRawGptTarget(
+    IN PDISKENTRY DiskEntry,
+    IN PDISKENTRY SelectedDisk,
+    IN BOOLEAN Authorized,
+    IN BOOLEAN Upgrade,
+    IN BOOLEAN RecoveryComplete,
+    IN ULONG SourceDiskNumber,
+    IN HANDLE DiskHandle);
+
+/* Destructive operation: rediscover disk inventory after any attempted write. */
+NTSTATUS
+InitializeSelectedGptDisk(
+    IN PDISKENTRY DiskEntry,
+    IN PDISKENTRY SelectedDisk,
+    IN BOOLEAN Authorized,
+    IN BOOLEAN Upgrade,
+    IN BOOLEAN RecoveryComplete,
+    IN ULONG SourceDiskNumber,
+    IN const GUID *DiskId);
+
+/* Only for a newly initialized empty GPT disk; PartitionIds contains three GUIDs.
+ * Rediscover inventory after any attempted write. */
+NTSTATUS
+WriteNewGptLayout(
+    IN PDISKENTRY DiskEntry,
+    IN PDISKENTRY SelectedDisk,
+    IN BOOLEAN Authorized,
+    IN BOOLEAN Upgrade,
+    IN BOOLEAN RecoveryComplete,
+    IN ULONG SourceDiskNumber,
+    IN const GUID *DiskId,
+    IN const GUID *PartitionIds);
+
+/* PartitionIds points to three GUIDs in ESP, MSR, installation order. */
+NTSTATUS
+GenerateGptInstallIds(
+    OUT GUID *DiskId,
+    OUT GUID *PartitionIds);
+
+/* Returns a fresh inventory owned by the caller; old pointers are not reused. */
+NTSTATUS
+RediscoverGptInstallPartitions(
+    IN const GUID *DiskId,
+    IN const GUID *PartitionIds,
+    OUT PPARTLIST *NewList,
+    OUT PPARTENTRY *Esp,
+    OUT PPARTENTRY *Msr,
+    OUT PPARTENTRY *Install);
 
 NTSTATUS
 WritePartitions(

@@ -44,14 +44,15 @@ CreateNestedKey(PHANDLE KeyHandle,
     HANDLE LocalKeyHandle;
 
     Status = NtCreateKey(KeyHandle,
-                         KEY_ALL_ACCESS,
+                         DesiredAccess,
                          ObjectAttributes,
                          0,
                          NULL,
                          CreateOptions,
                          &Disposition);
     DPRINT("NtCreateKey(%wZ) called (Status %lx)\n", ObjectAttributes->ObjectName, Status);
-    if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
+    if (Status != STATUS_OBJECT_NAME_NOT_FOUND &&
+        Status != STATUS_OBJECT_PATH_NOT_FOUND)
     {
         if (!NT_SUCCESS(Status))
             DPRINT1("CreateNestedKey: NtCreateKey(%wZ) failed (Status %lx)\n", ObjectAttributes->ObjectName, Status);
@@ -63,13 +64,14 @@ CreateNestedKey(PHANDLE KeyHandle,
     RtlCopyMemory(&LocalObjectAttributes,
                   ObjectAttributes,
                   sizeof(OBJECT_ATTRIBUTES));
-    RtlCreateUnicodeString(&LocalKeyName,
-                           ObjectAttributes->ObjectName->Buffer);
+    if (!RtlCreateUnicodeString(&LocalKeyName, ObjectAttributes->ObjectName->Buffer))
+        return STATUS_NO_MEMORY;
     LocalObjectAttributes.ObjectName = &LocalKeyName;
     FullNameLength = LocalKeyName.Length;
 
     /* Remove the last part of the key name and try to create the key again. */
-    while (Status == STATUS_OBJECT_NAME_NOT_FOUND)
+    while (Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+           Status == STATUS_OBJECT_PATH_NOT_FOUND)
     {
         Ptr = wcsrchr(LocalKeyName.Buffer, '\\');
         if (Ptr == NULL || Ptr == LocalKeyName.Buffer)
@@ -160,8 +162,10 @@ CreateRegistryFile(
     WCHAR PathBuffer[MAX_PATH];
     WCHAR PathBuffer2[MAX_PATH];
 
-    CombinePaths(PathBuffer, ARRAYSIZE(PathBuffer), 3,
-                 NtSystemRoot->Buffer, L"System32\\config", RegistryKey);
+    Status = CombinePaths(PathBuffer, ARRAYSIZE(PathBuffer), 3,
+                          NtSystemRoot->Buffer, L"System32\\config", RegistryKey);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     Extension = Extensions[IsHiveNew ? 0 : 1];
 
@@ -182,8 +186,10 @@ CreateRegistryFile(
 
         // i = 1;
         /* Try first by just appending the '.old' extension */
-        RtlStringCchPrintfW(PathBuffer2, ARRAYSIZE(PathBuffer2),
-                            L"%s.%s", PathBuffer, Extension);
+        Status = RtlStringCchPrintfW(PathBuffer2, ARRAYSIZE(PathBuffer2),
+                                     L"%s.%s", PathBuffer, Extension);
+        if (!NT_SUCCESS(Status))
+            return Status;
 #if 0
         while (DoesFileExist(NULL, PathBuffer2))
         {
@@ -210,6 +216,8 @@ CreateRegistryFile(
 
         /* Now rename the file (force the move) */
         Status = SetupMoveFile(PathBuffer, PathBuffer2, MOVEFILE_REPLACE_EXISTING);
+        if (!NT_SUCCESS(Status))
+            return Status;
     }
 
     /* Create the file */
@@ -239,6 +247,10 @@ CreateRegistryFile(
 
     /* Save the selected hive into the file */
     Status = NtSaveKeyEx(ProtoKeyHandle, FileHandle, REG_LATEST_FORMAT);
+    if (Status == STATUS_NOT_IMPLEMENTED || Status == STATUS_NOT_SUPPORTED)
+        Status = NtSaveKey(ProtoKeyHandle, FileHandle);
+    if (NT_SUCCESS(Status))
+        Status = NtFlushBuffersFile(FileHandle, &IoStatusBlock);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("NtSaveKeyEx(%wZ) failed, Status 0x%08lx\n", &FileName, Status);
@@ -272,7 +284,7 @@ CreateSymLinkKey(
 
     /* Create the link key */
     Status = NtCreateKey(&LinkKeyHandle,
-                         KEY_SET_VALUE | KEY_CREATE_LINK,
+                         KEY_SET_VALUE | KEY_CREATE_LINK | DELETE,
                          &ObjectAttributes,
                          0,
                          NULL,
@@ -290,7 +302,7 @@ CreateSymLinkKey(
     {
         DPRINT1("CreateSymLinkKey: %S already exists!\n", LinkKeyName);
         NtClose(LinkKeyHandle);
-        return STATUS_OBJECT_NAME_EXISTS; // STATUS_OBJECT_NAME_COLLISION;
+        return STATUS_OBJECT_NAME_COLLISION;
     }
 
     /* Set the target key name as link target */
@@ -302,7 +314,9 @@ CreateSymLinkKey(
                            KeyName.Buffer,
                            KeyName.Length);
 
-    /* Close the link key handle */
+    /* A failed link value must not leave a half-created key behind. */
+    if (!NT_SUCCESS(Status))
+        NtDeleteKey(LinkKeyHandle);
     NtClose(LinkKeyHandle);
 
     if (!NT_SUCCESS(Status))
@@ -358,19 +372,8 @@ DeleteSymLinkKey(
         return Status;
     }
 
-    /*
-     * Delete the special "SymbolicLinkValue" value.
-     * This is technically not needed since we are going to remove
-     * the key anyways, but it is good practice to do it.
-     */
-    Status = NtDeleteValueKey(LinkKeyHandle, &SymbolicLinkValueName);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtDeleteValueKey(%wZ) failed (Status %lx)\n", &KeyName, Status);
-        NtClose(LinkKeyHandle);
-        return Status;
-    }
-
+    /* Delete the link itself in one operation; do not clear its target
+     * first, which would leave a broken link if deletion fails. */
     /* Finally delete the key itself and close the link key handle */
     Status = NtDeleteKey(LinkKeyHandle);
     NtClose(LinkKeyHandle);
@@ -404,6 +407,7 @@ ConnectRegistry(
     OBJECT_ATTRIBUTES KeyObjectAttributes;
     OBJECT_ATTRIBUTES FileObjectAttributes;
     WCHAR PathBuffer[MAX_PATH];
+    NTSTATUS Status;
 
     RtlInitUnicodeString(&KeyName, RegMountPoint);
     InitializeObjectAttributes(&KeyObjectAttributes,
@@ -412,8 +416,10 @@ ConnectRegistry(
                                RootKey,
                                NULL);   // Descriptor
 
-    CombinePaths(PathBuffer, ARRAYSIZE(PathBuffer), 3,
-                 NtSystemRoot->Buffer, L"System32\\config", RegistryKey);
+    Status = CombinePaths(PathBuffer, ARRAYSIZE(PathBuffer), 3,
+                          NtSystemRoot->Buffer, L"System32\\config", RegistryKey);
+    if (!NT_SUCCESS(Status))
+        return Status;
     RtlInitUnicodeString(&FileName, PathBuffer);
     InitializeObjectAttributes(&FileObjectAttributes,
                                &FileName,

@@ -649,6 +649,10 @@ HalpBiosDisplayReset(VOID)
     PHARDWARE_PTE IdtPte;
     BOOLEAN RestoreWriteProtection = FALSE;
 
+    /* Pure EFI firmware does not supply the BIOS INT 10h contract. The
+     * loader-provided GOP framebuffer remains the display driver's domain. */
+    if (HalBootViaEfi) return FALSE;
+
     //
     // Disable interrupts
     //

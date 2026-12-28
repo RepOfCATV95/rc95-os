@@ -30,7 +30,6 @@ CODE_SEG("INIT")
 NTSTATUS
 NTAPI
 IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
-                      IN BOOLEAN SingleDisk,
                       OUT PBOOLEAN FoundBoot);
 
 CODE_SEG("INIT")
@@ -41,15 +40,10 @@ IopCreateArcNames(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     SIZE_T Length;
     NTSTATUS Status;
     CHAR Buffer[128];
-    BOOLEAN SingleDisk;
     BOOLEAN FoundBoot = FALSE;
     UNICODE_STRING SystemDevice, LoaderPathNameW, BootDeviceName;
     PARC_DISK_INFORMATION ArcDiskInfo = LoaderBlock->ArcDiskInformation;
     ANSI_STRING ArcString, LanmanRedirector, LoaderPathNameA;
-
-    /* Check if we only have one disk on the machine */
-    SingleDisk = (ArcDiskInfo->DiskSignatureListHead.Flink->Flink ==
-                 &ArcDiskInfo->DiskSignatureListHead);
 
     /* This runs again while waiting for the boot device, drop the previous names */
     RtlFreeUnicodeString(&IoArcHalDeviceName);
@@ -87,12 +81,36 @@ IopCreateArcNames(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                       Length);
     }
 
-    /* Check if we only found a disk, but we're booting from CD-ROM */
-    if ((SingleDisk) && strstr(LoaderBlock->ArcBootDeviceName, "cdrom"))
+    /* IopStartRamdisk publishes the ARC link before this routine runs.
+     * A RAM-backed WIM has no physical disk signature to match. Do not
+     * make its boot depend on unrelated disk/CD enumeration succeeding. */
+    if (!_stricmp(LoaderBlock->ArcBootDeviceName, "ramdisk(0)"))
     {
-        /* Then disable single-disk mode, since there's a CD drive out there */
-        SingleDisk = FALSE;
+        OBJECT_ATTRIBUTES Attributes;
+        HANDLE LinkHandle;
+        InitializeObjectAttributes(&Attributes, &IoArcBootDeviceName,
+                                   OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                                   NULL, NULL);
+        Status = ZwOpenSymbolicLinkObject(&LinkHandle, SYMBOLIC_LINK_QUERY,
+                                          &Attributes);
+        if (NT_SUCCESS(Status))
+        {
+            PFILE_OBJECT BootFile;
+            PDEVICE_OBJECT BootObject;
+            ZwClose(LinkHandle);
+            Status = IoGetDeviceObjectPointer(&IoArcBootDeviceName,
+                                              FILE_READ_ATTRIBUTES,
+                                              &BootFile, &BootObject);
+            if (NT_SUCCESS(Status))
+                ObDereferenceObject(BootFile);
+        }
+        if (!NT_SUCCESS(Status))
+            DPRINT1("Boot RAM disk ARC device unavailable: %lx\n", Status);
+        return Status;
     }
+
+    if (!ArcDiskInfo)
+        return STATUS_INVALID_PARAMETER;
 
     /* If we are doing remote booting */
     if (IoRemoteBootClient)
@@ -143,14 +161,26 @@ IopCreateArcNames(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     }
 
     /* Loop every disk and try to find boot disk */
-    Status = IopCreateArcNamesDisk(LoaderBlock, SingleDisk, &FoundBoot);
+    Status = IopCreateArcNamesDisk(LoaderBlock, &FoundBoot);
     /* If it succeeded but we didn't find boot device, try to browse Cds */
     if (NT_SUCCESS(Status) && !FoundBoot)
     {
         Status = IopCreateArcNamesCd(LoaderBlock);
     }
 
-    /* Return success */
+    /* Problem: successful enumeration does not prove the boot device exists.
+     * Why: an ARC link can be absent or point at an unavailable volume.
+     * How: resolve the boot name to a live device before reporting success. */
+    if (NT_SUCCESS(Status))
+    {
+        PFILE_OBJECT BootFile;
+        PDEVICE_OBJECT BootObject;
+        Status = IoGetDeviceObjectPointer(&IoArcBootDeviceName,
+                                          FILE_READ_ATTRIBUTES,
+                                          &BootFile, &BootObject);
+        if (NT_SUCCESS(Status))
+            ObDereferenceObject(BootFile);
+    }
     return Status;
 }
 
@@ -420,9 +450,16 @@ CODE_SEG("INIT")
 NTSTATUS
 NTAPI
 IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
-                      IN BOOLEAN SingleDisk,
                       OUT PBOOLEAN FoundBoot)
 {
+    typedef struct _SEEN_DISK_ID {
+        PARTITION_STYLE Style;
+        ULONG Signature;
+        GUID Guid;
+    } SEEN_DISK_ID;
+    SEEN_DISK_ID *Seen = NULL;
+    ULONG SeenCount = 0;
+    const GUID ZeroGuid = {0};
     PIRP Irp;
     PVOID Data;
     KEVENT Event;
@@ -482,6 +519,18 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     /* Finally, if in spite of all that work, we still don't have disks, leave */
     if (!DiskCount)
     {
+        goto Cleanup;
+    }
+
+    if (DiskCount > MAXULONG / sizeof(*Seen))
+    {
+        Status = STATUS_INTEGER_OVERFLOW;
+        goto Cleanup;
+    }
+    Seen = ExAllocatePoolWithTag(PagedPool, DiskCount * sizeof(*Seen), TAG_IO);
+    if (!Seen)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
         goto Cleanup;
     }
 
@@ -629,6 +678,36 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
             continue;
         }
 
+        /* Check every readable physical disk, not only loader-listed disks.
+         * Identity collisions are fatal even when checksums differ. */
+        if ((DriveLayout->PartitionStyle == PARTITION_STYLE_MBR &&
+             DriveLayout->Mbr.Signature != 0) ||
+            (DriveLayout->PartitionStyle == PARTITION_STYLE_GPT &&
+             !RtlEqualMemory(&DriveLayout->Gpt.DiskId, &ZeroGuid, sizeof(GUID))))
+        {
+            ULONG SeenIndex;
+            for (SeenIndex = 0; SeenIndex < SeenCount; ++SeenIndex)
+            {
+                if (Seen[SeenIndex].Style != DriveLayout->PartitionStyle)
+                    continue;
+                if ((DriveLayout->PartitionStyle == PARTITION_STYLE_MBR &&
+                     Seen[SeenIndex].Signature == DriveLayout->Mbr.Signature) ||
+                    (DriveLayout->PartitionStyle == PARTITION_STYLE_GPT &&
+                     RtlEqualMemory(&Seen[SeenIndex].Guid, &DriveLayout->Gpt.DiskId, sizeof(GUID))))
+                {
+                    ObDereferenceObject(FileObject);
+                    Status = STATUS_OBJECT_NAME_COLLISION;
+                    goto Cleanup;
+                }
+            }
+            Seen[SeenCount].Style = DriveLayout->PartitionStyle;
+            if (DriveLayout->PartitionStyle == PARTITION_STYLE_MBR)
+                Seen[SeenCount].Signature = DriveLayout->Mbr.Signature;
+            else
+                Seen[SeenCount].Guid = DriveLayout->Gpt.DiskId;
+            ++SeenCount;
+        }
+
         /* Ensure we have at least 512 bytes per sector */
         if (DiskGeometry.BytesPerSector < 512)
         {
@@ -709,16 +788,12 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
                                                  ARC_DISK_SIGNATURE,
                                                  ListEntry);
 
-            /*
-             * If this is the only MBR disk in the ARC list and detected in
-             * the device tree, just go ahead and create the ArcName links.
-             * Otherwise, verify whether the signatures and checksums match
-             * before proceeding.
-             */
-            if ((SingleDisk && (DiskCount == 1) &&
-                 (DriveLayout->PartitionStyle == PARTITION_STYLE_MBR)) ||
-                (IopVerifyDiskSignature(DriveLayout, ArcDiskSignature, &Signature) &&
-                 (ArcDiskSignature->CheckSum + CheckSum == 0)))
+            /* Problem: a lone disk is not proof of boot identity.
+             * Why: a replacement disk can occupy the same enumeration slot.
+             * How: require the recorded signature and checksum on every disk. */
+            Signature = 0;
+            if (IopVerifyDiskSignature(DriveLayout, ArcDiskSignature, &Signature) &&
+                (ArcDiskSignature->CheckSum + CheckSum == 0))
             {
                 /* Create device name */
                 sprintf(Buffer, "\\Device\\Harddisk%lu\\Partition0",
@@ -748,20 +823,87 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
                 RtlFreeUnicodeString(&DeviceStringW);
 
                 /* Now, browse each partition */
-                for (i = 1; i <= DriveLayout->PartitionCount; i++)
+                for (i = 0; i < DriveLayout->PartitionCount; i++)
                 {
-                    /* Create device name */
-                    sprintf(Buffer, "\\Device\\Harddisk%lu\\Partition%lu",
-                            (DeviceNumber.DeviceNumber != ULONG_MAX) ? DeviceNumber.DeviceNumber : DiskNumber, i);
-                    RtlInitAnsiString(&DeviceStringA, Buffer);
-                    Status = RtlAnsiStringToUnicodeString(&DeviceStringW, &DeviceStringA, TRUE);
-                    if (!NT_SUCCESS(Status))
+                    ULONG PartitionNumber = DriveLayout->PartitionEntry[i].PartitionNumber;
+                    if (!PartitionNumber || DriveLayout->PartitionEntry[i].PartitionLength.QuadPart <= 0)
+                        continue;
+                    /* Resolve the layout identity against live partition PDOs.
+                     * Detected PDO numbers may differ from layout ordinals. */
                     {
-                        goto Cleanup;
+                        ULONG Candidate, Match = 0;
+                        ULONG ActualDisk = (DeviceNumber.DeviceNumber != ULONG_MAX) ?
+                            DeviceNumber.DeviceNumber : DiskNumber;
+                        PPARTITION_INFORMATION_EX Expected = &DriveLayout->PartitionEntry[i];
+                        for (Candidate = 1; Candidate <= DriveLayout->PartitionCount; ++Candidate)
+                        {
+                            PFILE_OBJECT PartitionFile;
+                            PDEVICE_OBJECT PartitionDevice;
+                            PARTITION_INFORMATION_EX Actual;
+                            UNICODE_STRING CandidateName;
+                            WCHAR CandidateBuffer[128];
+
+                            swprintf(CandidateBuffer, RTL_NUMBER_OF(CandidateBuffer), L"\\Device\\Harddisk%lu\\Partition%lu",
+                                     ActualDisk, Candidate);
+                            RtlInitUnicodeString(&CandidateName, CandidateBuffer);
+                            Status = IoGetDeviceObjectPointer(&CandidateName, FILE_READ_ATTRIBUTES,
+                                                              &PartitionFile, &PartitionDevice);
+                            if (Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+                                Status == STATUS_OBJECT_PATH_NOT_FOUND ||
+                                Status == STATUS_NO_SUCH_DEVICE)
+                                continue;
+                            if (!NT_SUCCESS(Status)) goto Cleanup;
+
+                            RtlZeroMemory(&Actual, sizeof(Actual));
+                            RtlZeroMemory(&IoStatusBlock, sizeof(IoStatusBlock));
+                            KeInitializeEvent(&Event, NotificationEvent, FALSE);
+                            Irp = IoBuildDeviceIoControlRequest(IOCTL_DISK_GET_PARTITION_INFO_EX,
+                                PartitionDevice, NULL, 0, &Actual, sizeof(Actual), FALSE,
+                                &Event, &IoStatusBlock);
+                            if (!Irp)
+                                Status = STATUS_INSUFFICIENT_RESOURCES;
+                            else
+                            {
+                                Status = IoCallDriver(PartitionDevice, Irp);
+                                if (Status == STATUS_PENDING)
+                                {
+                                    KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+                                    Status = IoStatusBlock.Status;
+                                }
+                            }
+                            ObDereferenceObject(PartitionFile);
+                            if (!NT_SUCCESS(Status)) goto Cleanup;
+                            if (IoStatusBlock.Information < sizeof(Actual))
+                            {
+                                Status = STATUS_INFO_LENGTH_MISMATCH;
+                                goto Cleanup;
+                            }
+                            if (Actual.PartitionStyle != Expected->PartitionStyle ||
+                                Actual.StartingOffset.QuadPart != Expected->StartingOffset.QuadPart ||
+                                Actual.PartitionLength.QuadPart != Expected->PartitionLength.QuadPart ||
+                                (Actual.PartitionStyle == PARTITION_STYLE_GPT &&
+                                 !RtlEqualMemory(&Actual.Gpt.PartitionId, &Expected->Gpt.PartitionId, sizeof(GUID))))
+                                continue;
+                            if (Match)
+                            {
+                                Status = STATUS_OBJECT_NAME_COLLISION;
+                                goto Cleanup;
+                            }
+                            Match = Candidate;
+                        }
+                        if (!Match)
+                        {
+                            Status = STATUS_WRONG_VOLUME;
+                            goto Cleanup;
+                        }
+                        sprintf(Buffer, "\\Device\\Harddisk%lu\\Partition%lu", ActualDisk, Match);
+                        RtlInitAnsiString(&DeviceStringA, Buffer);
+                        Status = RtlAnsiStringToUnicodeString(&DeviceStringW, &DeviceStringA, TRUE);
+                        if (!NT_SUCCESS(Status)) goto Cleanup;
                     }
 
                     /* Create partial ARC name */
-                    sprintf(ArcBuffer, "%spartition(%lu)", ArcDiskSignature->ArcName, i);
+                    sprintf(ArcBuffer, "%spartition(%lu)", ArcDiskSignature->ArcName, PartitionNumber);
                     RtlInitAnsiString(&ArcNameStringA, ArcBuffer);
 
                     /* Is that boot device? */
@@ -789,7 +931,7 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
                     }
 
                     /* Create complete ARC name */
-                    sprintf(ArcBuffer, "\\ArcName\\%spartition(%lu)", ArcDiskSignature->ArcName, i);
+                    sprintf(ArcBuffer, "\\ArcName\\%spartition(%lu)", ArcDiskSignature->ArcName, PartitionNumber);
                     RtlInitAnsiString(&ArcNameStringA, ArcBuffer);
                     Status = RtlAnsiStringToUnicodeString(&ArcNameStringW, &ArcNameStringA, TRUE);
                     if (!NT_SUCCESS(Status))
@@ -829,6 +971,7 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     Status = STATUS_SUCCESS;
 
 Cleanup:
+    if (Seen) ExFreePoolWithTag(Seen, TAG_IO);
     if (DriveLayout)
     {
         ExFreePool(DriveLayout);
@@ -850,105 +993,79 @@ IopReassignSystemRoot(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
 {
     OBJECT_ATTRIBUTES ObjectAttributes;
     NTSTATUS Status;
-    CHAR Buffer[256], AnsiBuffer[256];
-    WCHAR ArcNameBuffer[64];
-    ANSI_STRING TargetString, ArcString, TempString;
-    UNICODE_STRING LinkName, TargetName, ArcName;
+    CHAR Buffer[512], AnsiBuffer[256];
+    WCHAR ArcNameBuffer[256];
+    ANSI_STRING TargetString, ArcString;
+    UNICODE_STRING LinkName = RTL_CONSTANT_STRING(L"\\SystemRoot");
+    UNICODE_STRING TargetName, ArcName;
     HANDLE LinkHandle;
+    SIZE_T Length;
 
-    /* Create the Unicode name for the current ARC boot device */
-    sprintf(Buffer, "\\ArcName\\%s", LoaderBlock->ArcBootDeviceName);
+    Status = RtlStringCbPrintfA(Buffer, sizeof(Buffer), "\\ArcName\\%s",
+                                LoaderBlock->ArcBootDeviceName);
+    if (!NT_SUCCESS(Status)) return Status;
     RtlInitAnsiString(&TargetString, Buffer);
     Status = RtlAnsiStringToUnicodeString(&TargetName, &TargetString, TRUE);
-    if (!NT_SUCCESS(Status)) return FALSE;
+    if (!NT_SUCCESS(Status)) return Status;
 
-    /* Initialize the attributes and open the link */
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &TargetName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-    Status = NtOpenSymbolicLinkObject(&LinkHandle,
-                                      SYMBOLIC_LINK_ALL_ACCESS,
+    InitializeObjectAttributes(&ObjectAttributes, &TargetName,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    Status = NtOpenSymbolicLinkObject(&LinkHandle, SYMBOLIC_LINK_QUERY,
                                       &ObjectAttributes);
-    if (!NT_SUCCESS(Status))
-    {
-        /* We failed, free the string */
-        RtlFreeUnicodeString(&TargetName);
-        return FALSE;
-    }
+    RtlFreeUnicodeString(&TargetName);
+    if (!NT_SUCCESS(Status)) return Status;
 
-    /* Query the current \\SystemRoot */
-    ArcName.Buffer = ArcNameBuffer;
-    ArcName.Length = 0;
-    ArcName.MaximumLength = sizeof(ArcNameBuffer);
+    RtlInitEmptyUnicodeString(&ArcName, ArcNameBuffer, sizeof(ArcNameBuffer));
     Status = NtQuerySymbolicLinkObject(LinkHandle, &ArcName, NULL);
-    if (!NT_SUCCESS(Status))
-    {
-        /* We failed, free the string */
-        RtlFreeUnicodeString(&TargetName);
-        return FALSE;
-    }
+    ObCloseHandle(LinkHandle, KernelMode);
+    if (!NT_SUCCESS(Status)) return Status;
 
-    /* Convert it to Ansi */
-    ArcString.Buffer = AnsiBuffer;
-    ArcString.Length = 0;
-    ArcString.MaximumLength = sizeof(AnsiBuffer);
+    RtlInitEmptyAnsiString(&ArcString, AnsiBuffer, sizeof(AnsiBuffer));
     Status = RtlUnicodeStringToAnsiString(&ArcString, &ArcName, FALSE);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (ArcString.Length >= sizeof(AnsiBuffer) ||
+        ArcString.Length >= NtBootPath->MaximumLength)
+        return STATUS_BUFFER_TOO_SMALL;
     AnsiBuffer[ArcString.Length] = ANSI_NULL;
 
-    /* Close the link handle and free the name */
-    ObCloseHandle(LinkHandle, KernelMode);
-    RtlFreeUnicodeString(&TargetName);
-
-    /* Setup the system root name again */
-    RtlInitAnsiString(&TempString, "\\SystemRoot");
-    Status = RtlAnsiStringToUnicodeString(&LinkName, &TempString, TRUE);
-    if (!NT_SUCCESS(Status)) return FALSE;
-
-    /* Open the symbolic link for it */
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &LinkName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-    Status = NtOpenSymbolicLinkObject(&LinkHandle,
-                                      SYMBOLIC_LINK_ALL_ACCESS,
-                                      &ObjectAttributes);
-    if (!NT_SUCCESS(Status)) return FALSE;
-
-    /* Destroy it */
-    NtMakeTemporaryObject(LinkHandle);
-    ObCloseHandle(LinkHandle, KernelMode);
-
-    /* Now create the new name for it */
-    sprintf(Buffer, "%s%s", ArcString.Buffer, LoaderBlock->NtBootPathName);
-
-    /* Copy it into the passed parameter and null-terminate it */
-    RtlCopyString(NtBootPath, &ArcString);
-    Buffer[strlen(Buffer) - 1] = ANSI_NULL;
-
-    /* Setup the Unicode-name for the new symbolic link value */
+    /* Build and validate the replacement before deleting the old symlink.
+     * The BCD root may be "\Windows" or "\Windows\". Never truncate the
+     * final character of a path that has no trailing separator. */
+    Status = RtlStringCbPrintfA(Buffer, sizeof(Buffer), "%s%s",
+                                ArcString.Buffer, LoaderBlock->NtBootPathName);
+    if (!NT_SUCCESS(Status)) return Status;
+    Length = strlen(Buffer);
+    if (Length && Buffer[Length - 1] == '\\') Buffer[--Length] = ANSI_NULL;
     RtlInitAnsiString(&TargetString, Buffer);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &LinkName,
-                               OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
-                               NULL,
-                               NULL);
     Status = RtlAnsiStringToUnicodeString(&ArcName, &TargetString, TRUE);
-    if (!NT_SUCCESS(Status)) return FALSE;
+    if (!NT_SUCCESS(Status)) return Status;
 
-    /* Create it */
-    Status = NtCreateSymbolicLinkObject(&LinkHandle,
-                                        SYMBOLIC_LINK_ALL_ACCESS,
-                                        &ObjectAttributes,
-                                        &ArcName);
+    InitializeObjectAttributes(&ObjectAttributes, &LinkName,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    Status = NtOpenSymbolicLinkObject(&LinkHandle, SYMBOLIC_LINK_ALL_ACCESS,
+                                      &ObjectAttributes);
+    if (NT_SUCCESS(Status))
+    {
+        Status = NtMakeTemporaryObject(LinkHandle);
+        ObCloseHandle(LinkHandle, KernelMode);
+    }
+    if (NT_SUCCESS(Status))
+    {
+        ObjectAttributes.Attributes |= OBJ_PERMANENT;
+        Status = NtCreateSymbolicLinkObject(&LinkHandle, SYMBOLIC_LINK_ALL_ACCESS,
+                                            &ObjectAttributes, &ArcName);
+        if (NT_SUCCESS(Status))
+        {
+            ObCloseHandle(LinkHandle, KernelMode);
+            RtlCopyString(NtBootPath, &ArcString);
+            NtBootPath->Buffer[NtBootPath->Length] = ANSI_NULL;
+        }
+    }
 
-    /* Free all the strings and close the handle and return success */
     RtlFreeUnicodeString(&ArcName);
-    RtlFreeUnicodeString(&LinkName);
-    ObCloseHandle(LinkHandle, KernelMode);
-    return TRUE;
+    return Status;
 }
 
 BOOLEAN
@@ -965,7 +1082,8 @@ IopVerifyDiskSignature(
     if (DriveLayout->PartitionStyle == PARTITION_STYLE_MBR)
     {
         /* Check the MBR signature */
-        if (DriveLayout->Mbr.Signature == ArcDiskSignature->Signature)
+        if (!ArcDiskSignature->IsGpt && ArcDiskSignature->Signature != 0 &&
+            DriveLayout->Mbr.Signature == ArcDiskSignature->Signature)
         {
             /* And return it */
             if (Signature)
@@ -977,7 +1095,9 @@ IopVerifyDiskSignature(
     else if (DriveLayout->PartitionStyle == PARTITION_STYLE_GPT)
     {
         /* Verify whether the signature is GPT and compare the GUID */
+        const GUID ZeroGuid = {0};
         if (ArcDiskSignature->IsGpt &&
+            !RtlEqualMemory(&DriveLayout->Gpt.DiskId, &ZeroGuid, sizeof(GUID)) &&
             IsEqualGUID((PGUID)&ArcDiskSignature->GptSignature, &DriveLayout->Gpt.DiskId))
         {
             /* There is no signature to return, just zero it */

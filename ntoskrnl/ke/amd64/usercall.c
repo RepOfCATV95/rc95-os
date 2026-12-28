@@ -56,6 +56,7 @@ KiInitializeUserApc(
     PUAPC_FRAME ApcFrame;
     PCONTEXT Context;
     EXCEPTION_RECORD ExceptionRecord;
+    BOOLEAN FrameReady = FALSE;
 
     /* Sanity check, that the trap frame is from user mode */
     ASSERT((TrapFrame->SegCs & MODE_MASK) != KernelMode);
@@ -69,9 +70,10 @@ KiInitializeUserApc(
     {
         /* Probe the user mode APC frame */
         ProbeForWrite(ApcFrame, sizeof(*ApcFrame), 16);
+        RtlZeroMemory(ApcFrame, sizeof(*ApcFrame));
 
         /* Convert the current trap frame to a context */
-        Context->ContextFlags = CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS;
+        Context->ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS;
         KeTrapFrameToContext(TrapFrame, ExceptionFrame, Context);
 
         /* Set parameters for KiUserApcDispatcher */
@@ -83,6 +85,10 @@ KiInitializeUserApc(
         /* Set up the machine frame for unwinding */
         ApcFrame->MachineFrame.Rip = TrapFrame->Rip;
         ApcFrame->MachineFrame.Rsp = TrapFrame->Rsp;
+        ApcFrame->MachineFrame.SegCs = TrapFrame->SegCs;
+        ApcFrame->MachineFrame.SegSs = TrapFrame->SegSs;
+        ApcFrame->MachineFrame.EFlags = TrapFrame->EFlags;
+        FrameReady = TRUE;
     }
     _SEH2_EXCEPT(ExceptionRecord = *_SEH2_GetExceptionInformation()->ExceptionRecord, EXCEPTION_EXECUTE_HANDLER)
     {
@@ -95,6 +101,10 @@ KiInitializeUserApc(
                             TRUE);
     }
     _SEH2_END;
+
+    /* KiDispatchException may have prepared its own user exception stack.
+     * Never replace it with an APC frame whose probe or copy failed. */
+    if (!FrameReady) return;
 
     /* Set the stack pointer to the context record */
     TrapFrame->Rsp = (ULONG64)Context;

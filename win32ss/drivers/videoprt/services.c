@@ -52,7 +52,11 @@ VideoPortQueryServices(
     switch (ServicesType)
     {
         case VideoPortServicesInt10:
-            if (Interface->Version >= VIDEO_PORT_INT10_INTERFACE_VERSION_1 ||
+#ifdef _M_AMD64
+            if (!Int10IsAvailable())
+                return ERROR_INVALID_FUNCTION;
+#endif
+            if (Interface->Version >= VIDEO_PORT_INT10_INTERFACE_VERSION_1 &&
                 Interface->Size >= sizeof(VIDEO_PORT_INT10_INTERFACE))
             {
                 PVIDEO_PORT_INT10_INTERFACE Int10Interface =

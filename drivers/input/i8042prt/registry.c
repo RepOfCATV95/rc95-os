@@ -6,7 +6,7 @@
  * PROGRAMMERS: Copyright Victor Kirhenshtein (sauros@iname.com)
                 Copyright Jason Filby (jasonfilby@yahoo.com)
                 Copyright Martijn Vernooij (o112w8r02@sneakemail.com)
-                Copyright 2006-2007 Hervé Poussineau (hpoussin@reactos.org)
+                Copyright 2006-2007 HervÃ© Poussineau (hpoussin@reactos.org)
  */
 
 /* INCLUDES ******************************************************************/
@@ -170,18 +170,28 @@ ReadRegistryEntries(
 	if (NT_SUCCESS(Status))
 	{
 		/* Check values */
-		if (Settings->KeyboardDataQueueSize < 1)
+		if (Settings->KeyboardDataQueueSize < 1 || Settings->KeyboardDataQueueSize > 65536)
 			Settings->KeyboardDataQueueSize = DefaultKeyboardDataQueueSize;
-		if (Settings->MouseDataQueueSize < 1)
+		if (Settings->MouseDataQueueSize < 1 || Settings->MouseDataQueueSize > 65536)
 			Settings->MouseDataQueueSize = DefaultMouseDataQueueSize;
-		if (Settings->NumberOfButtons < 1)
+		if (Settings->NumberOfButtons < 1 || Settings->NumberOfButtons > 5)
 			Settings->NumberOfButtons = DefaultNumberOfButtons;
 		if (Settings->PollingIterations < 0x400)
 			Settings->PollingIterations = DefaultPollingIterations;
 		if (Settings->PollingIterationsMaximum < 0x400)
 			Settings->PollingIterationsMaximum = DefaultPollingIterationsMaximum;
-		if (Settings->ResendIterations < 1)
+		if (Settings->ResendIterations < 1 || Settings->ResendIterations > 16)
 			Settings->ResendIterations = DefaultResendIterations;
+		if (Settings->MouseResolution > 3)
+			Settings->MouseResolution = DefaultMouseResolution;
+		switch (Settings->SampleRate)
+		{
+			case 10: case 20: case 40: case 60: case 80: case 100: case 200:
+				break;
+			default:
+				Settings->SampleRate = DefaultSampleRate;
+				break;
+		}
 	}
 	else if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
 	{

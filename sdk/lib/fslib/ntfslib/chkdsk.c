@@ -978,7 +978,7 @@ PhaseVolume(IN CHK_CTX *Ctx)
     {
         USHORT Flags = RD16((PBYTE)A + A->Resident.ValueOffset, 10);
 
-        Ctx->VolumeDirty = (Flags & VOLUME_IS_DIRTY) != 0;
+        Ctx->VolumeDirty = (Flags & NTFS_VOLUME_IS_DIRTY) != 0;
         if (Ctx->VolumeDirty)
             Say(Ctx, FALSE, "The volume is marked dirty.");
         if (Flags & VOLUME_DELETE_USN_UNDERWAY)
@@ -1447,7 +1447,7 @@ RunChecks(IN CHK_CTX *Ctx)
     if (Ctx->Write && Ctx->Found == Ctx->Repaired &&
         (Ctx->VolumeDirty || Ctx->Repaired != 0 || Ctx->LogReset))
     {
-        SetVolumeFlags(Ctx, VOLUME_IS_DIRTY,
+        SetVolumeFlags(Ctx, NTFS_VOLUME_IS_DIRTY,
                        (USHORT)((Ctx->Repaired != 0 || Ctx->LogReset) ? VOLUME_MODIFIED_BY_CHKDSK : 0));
     }
 
@@ -1488,12 +1488,17 @@ NtfsLibChkdsk(IN HANDLE            Disk,
     Ctx.Verbose          = Verbose;
     Ctx.CheckOnlyIfDirty = CheckOnlyIfDirty;
     Ctx.ScanDrive        = ScanDrive;
-    Ctx.Bps              = 512;
 
     Status = NtDeviceIoControlFile(Disk, NULL, NULL, NULL, &Iosb, IOCTL_DISK_GET_DRIVE_GEOMETRY,
                                    NULL, 0, &Geometry, sizeof(Geometry));
-    if (NT_SUCCESS(Status) && NT_SUCCESS(Iosb.Status) && Geometry.BytesPerSector >= 512)
-        Ctx.Bps = Geometry.BytesPerSector;
+    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Iosb.Status)) return Iosb.Status;
+    if (Iosb.Information < sizeof(Geometry) ||
+        Geometry.BytesPerSector < 512 || Geometry.BytesPerSector > 4096 ||
+        (Geometry.BytesPerSector & (Geometry.BytesPerSector - 1)) ||
+        VolumeBytes % Geometry.BytesPerSector)
+        return STATUS_INVALID_PARAMETER;
+    Ctx.Bps = Geometry.BytesPerSector;
 
     if (Fix && Online)
         Say(&Ctx, FALSE, "The volume is in use: running a read-only online check. Repairs require exclusive access.");

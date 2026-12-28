@@ -62,6 +62,28 @@ static const uint8_t MultiBlockChunk[] = {
     'C', 'D'
 };
 
+/* Three uncompressed blocks: the first has an odd-sized payload and
+ * one pad byte; the second starts at an even offset, but its raw payload
+ * starts after 12 bytes of R registers.  The final block checks that a
+ * second odd payload is padded before the next bitstream header. */
+static const uint8_t OddBlockChunk[] = {
+    0x00, 0x60, 0x00, 0x10,
+    0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00,
+    'A', 0x00,
+    0x00, 0x60, 0x00, 0x10,
+    0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00,
+    'B', 0x00,
+    0x00, 0x60, 0x00, 0x10,
+    0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00,
+    'C', 0x00
+};
+
 /* E8 at output offset 2, absolute target 20: undo maps it to 20 - 2 = 18. */
 static const uint8_t E8Chunk[] = {
     0x00, 0x60, 0x00, 0x10,
@@ -144,6 +166,21 @@ int main(void)
     CHECK(InputUsed == sizeof(MultiBlockChunk));
     CHECK(OutputUsed == 4);
     CHECK(memcmp(Output, "ABCD", 4) == 0);
+
+    InputUsed = OutputUsed = 0;
+    memset(Output, 0, sizeof(Output));
+    CHECK(Decode(OddBlockChunk, sizeof(OddBlockChunk),
+                 Output, 3, &InputUsed, &OutputUsed) ==
+          WIM_CODEC_STATUS_STREAM_END);
+    CHECK(InputUsed == sizeof(OddBlockChunk));
+    CHECK(OutputUsed == 3);
+    CHECK(memcmp(Output, "ABC", 3) == 0);
+
+    InputUsed = OutputUsed = 0;
+    CHECK(Decode(OddBlockChunk, sizeof(OddBlockChunk) - 1,
+                 Output, 3, &InputUsed, &OutputUsed) ==
+          WIM_CODEC_STATUS_CORRUPT_DATA);
+    CHECK(InputUsed == 0 && OutputUsed == 0);
 
     InputUsed = OutputUsed = 0;
     memset(Output, 0, sizeof(Output));

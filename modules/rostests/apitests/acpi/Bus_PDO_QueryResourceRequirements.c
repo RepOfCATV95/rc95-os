@@ -60,6 +60,7 @@ typedef struct _PDO_DEVICE_DATA
 {
     HANDLE AcpiHandle;
     PWCHAR HardwareIDs;
+    BOOLEAN IsPs2Device;
 } PDO_DEVICE_DATA, *PPDO_DEVICE_DATA;
 
 /* ACPICA functions (mock) */
@@ -144,6 +145,8 @@ START_TEST(Bus_PDO_QueryResourceRequirements)
     ACPI_RESOURCE *Resource;
     PIO_RESOURCE_REQUIREMENTS_LIST ReqList;
     PIO_RESOURCE_LIST ReqList2;
+
+    ZeroMemory(&DeviceData, sizeof(DeviceData));
 
     /* Invalid AcpiHandle */
     AcpiCallExpected = FALSE;
@@ -456,4 +459,78 @@ START_TEST(Bus_PDO_QueryResourceRequirements)
     todo_if(1)
     ok_int(ReqList->ListSize, (ULONG_PTR)&ReqList2->Descriptors[6] - (ULONG_PTR)ReqList);
     ExFreePoolWithTag(ReqList, 'RpcA');
+
+    /* The active PS/2 keyboard ports and IRQ must win over _PRS.
+     * _PRS still describes an incompatible alternative IRQ (12). */
+    ZeroMemory(ResourcesBuffer, sizeof(ResourcesBuffer));
+    AcpiCallExpected = TRUE;
+    DeviceData.AcpiHandle = CorrectHandle;
+    DeviceData.HardwareIDs = L"ACPI\\PNP0303\0*PNP0303\0";
+    DeviceData.IsPs2Device = TRUE;
+    Irp.IoStatus.Information = 0;
+
+    Resource = ResourcesBuffer;
+    Resource->Type = ACPI_RESOURCE_TYPE_IO;
+    Resource->Length = sizeof(*Resource);
+    Resource->Data.Io.IoDecode = ACPI_DECODE_16;
+    Resource->Data.Io.AddressLength = 1;
+    Resource->Data.Io.Minimum = Resource->Data.Io.Maximum = 0x60;
+    Resource = ACPI_NEXT_RESOURCE(Resource);
+    Resource->Type = ACPI_RESOURCE_TYPE_FIXED_IO;
+    Resource->Length = sizeof(*Resource);
+    Resource->Data.FixedIo.Address = 0x64;
+    Resource->Data.FixedIo.AddressLength = 1;
+    Resource = ACPI_NEXT_RESOURCE(Resource);
+    Resource->Type = ACPI_RESOURCE_TYPE_IRQ;
+    Resource->Length = sizeof(*Resource);
+    MAKE_IRQ(Resource, 3, ACPI_EDGE_SENSITIVE, ACPI_ACTIVE_HIGH, ACPI_EXCLUSIVE, ACPI_NOT_WAKE_CAPABLE);
+    Resource->Data.Irq.InterruptCount = 1;
+    Resource->Data.Irq.Interrupts[0] = 1;
+    Resource = ACPI_NEXT_RESOURCE(Resource);
+    Resource->Type = ACPI_RESOURCE_TYPE_END_TAG;
+    CurrentBuffer.Pointer = ResourcesBuffer;
+    CurrentBuffer.Length = (ULONG_PTR)(Resource + 1) - (ULONG_PTR)ResourcesBuffer;
+
+    Resource = &ResourcesBuffer[10];
+    Resource->Type = ACPI_RESOURCE_TYPE_IRQ;
+    Resource->Length = sizeof(*Resource);
+    MAKE_IRQ(Resource, 3, ACPI_EDGE_SENSITIVE, ACPI_ACTIVE_HIGH, ACPI_EXCLUSIVE, ACPI_NOT_WAKE_CAPABLE);
+    Resource->Data.Irq.InterruptCount = 1;
+    Resource->Data.Irq.Interrupts[0] = 12;
+    Resource[1].Type = ACPI_RESOURCE_TYPE_END_TAG;
+    PossibleBuffer.Pointer = Resource;
+    PossibleBuffer.Length = 2 * sizeof(*Resource);
+
+    Status = Bus_PDO_QueryResourceRequirements(&DeviceData, &Irp);
+    ok(Status == STATUS_SUCCESS, "PS/2 keyboard status = 0x%lx\n", Status);
+    ReqList = (PVOID)Irp.IoStatus.Information;
+    ok(ReqList != NULL, "No PS/2 keyboard requirements\n");
+    if (ReqList)
+    {
+        ok(ReqList->List[0].Count == 3, "PS/2 descriptor count = %lu\n", ReqList->List[0].Count);
+        if (ReqList->List[0].Count == 3)
+        {
+            expect_port(&ReqList->List[0].Descriptors[0], 0, CmResourceShareShared, 1, 1, 0x60, 0x60);
+            expect_port(&ReqList->List[0].Descriptors[1], 0, CmResourceShareShared, 1, 1, 0x64, 0x64);
+            expect_irq(&ReqList->List[0].Descriptors[2], 0, CmResourceShareDeviceExclusive, 1, 1);
+        }
+        ExFreePoolWithTag(ReqList, 'RpcA');
+    }
+
+    /* An IRQ-only AUX PDO must not be assigned fabricated controller ports. */
+    DeviceData.HardwareIDs = L"ACPI\\PNP0F13\0*PNP0F13\0";
+    CurrentBuffer = PossibleBuffer;
+    Irp.IoStatus.Information = 0;
+    Status = Bus_PDO_QueryResourceRequirements(&DeviceData, &Irp);
+    ok(Status == STATUS_SUCCESS, "PS/2 mouse status = 0x%lx\n", Status);
+    ReqList = (PVOID)Irp.IoStatus.Information;
+    ok(ReqList != NULL, "No PS/2 mouse requirements\n");
+    if (ReqList)
+    {
+        ok(ReqList->List[0].Count == 1, "PS/2 mouse descriptor count = %lu\n", ReqList->List[0].Count);
+        if (ReqList->List[0].Count == 1)
+            expect_irq(&ReqList->List[0].Descriptors[0], 0, CmResourceShareDeviceExclusive, 12, 12);
+        ExFreePoolWithTag(ReqList, 'RpcA');
+    }
+
 }

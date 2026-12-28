@@ -111,7 +111,19 @@ HidClassPDO_HandleQueryDeviceId(
     //
     // call mini-driver
     //
-    Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
+    {
+        PHIDCLASS_PDO_DEVICE_EXTENSION Pdo = DeviceObject->DeviceExtension;
+        PHIDCLASS_FDO_EXTENSION Parent = Pdo->FDODeviceExtension;
+        Status = IoAcquireRemoveLock(&Parent->RemoveLock, Irp);
+        if (NT_SUCCESS(Status))
+        {
+            if (Parent->Removed)
+                Status = STATUS_DEVICE_REMOVED;
+            else
+                Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
+            IoReleaseRemoveLock(&Parent->RemoveLock, Irp);
+        }
+    }
     if (!NT_SUCCESS(Status))
     {
         //
@@ -194,7 +206,19 @@ HidClassPDO_HandleQueryHardwareId(
     //
     // call mini-driver
     //
-    Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
+    {
+        PHIDCLASS_PDO_DEVICE_EXTENSION Pdo = DeviceObject->DeviceExtension;
+        PHIDCLASS_FDO_EXTENSION Parent = Pdo->FDODeviceExtension;
+        Status = IoAcquireRemoveLock(&Parent->RemoveLock, Irp);
+        if (NT_SUCCESS(Status))
+        {
+            if (Parent->Removed)
+                Status = STATUS_DEVICE_REMOVED;
+            else
+                Status = HidClassFDO_DispatchRequestSynchronous(DeviceObject, Irp);
+            IoReleaseRemoveLock(&Parent->RemoveLock, Irp);
+        }
+    }
     if (!NT_SUCCESS(Status))
     {
         //
@@ -385,7 +409,9 @@ HidClassPDO_PnP(
     NTSTATUS Status;
     PPNP_BUS_INFORMATION BusInformation;
     PDEVICE_RELATIONS DeviceRelation;
-    ULONG Index, bFound;
+    ULONG Index;
+    KIRQL OldIrql;
+    PDEVICE_OBJECT ParentObject;
 
     //
     // get device extension
@@ -478,6 +504,12 @@ HidClassPDO_PnP(
             //
             BusInformation = ExAllocatePoolWithTag(NonPagedPool, sizeof(PNP_BUS_INFORMATION), HIDCLASS_TAG);
 
+            if (!BusInformation)
+            {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+
             //
             // fill in result
             //
@@ -543,67 +575,74 @@ HidClassPDO_PnP(
         }
         case IRP_MN_START_DEVICE:
         {
-            //
-            // FIXME: support polled devices
-            //
-            ASSERT(PDODeviceExtension->Common.DriverExtension->DevicesArePolled == FALSE);
+            if (!PDODeviceExtension->DeviceInterface.Buffer)
+                Status = IoRegisterDeviceInterface(DeviceObject,
+                                                   &GUID_DEVINTERFACE_HID,
+                                                   NULL,
+                                                   &PDODeviceExtension->DeviceInterface);
+            else
+                Status = STATUS_SUCCESS;
 
-            //
-            // now register the device interface
-            //
-            Status = IoRegisterDeviceInterface(PDODeviceExtension->Common.HidDeviceExtension.PhysicalDeviceObject,
-                                               &GUID_DEVINTERFACE_HID,
-                                               NULL,
-                                               &PDODeviceExtension->DeviceInterface);
-            DPRINT("[HIDCLASS] IoRegisterDeviceInterfaceState Status %x\n", Status);
             if (NT_SUCCESS(Status))
             {
-                //
-                // enable device interface
-                //
-                Status = IoSetDeviceInterfaceState(&PDODeviceExtension->DeviceInterface, TRUE);
-                DPRINT("[HIDCLASS] IoSetDeviceInterFaceState %x\n", Status);
+                IoAcquireCancelSpinLock(&OldIrql);
+                if (PDODeviceExtension->FDODeviceExtension->Removed)
+                    Status = STATUS_DEVICE_REMOVED;
+                else if (!PDODeviceExtension->FDODeviceExtension->Started)
+                    Status = STATUS_DEVICE_NOT_READY;
+                else
+                {
+                    PDODeviceExtension->Started = TRUE;
+                    KeSetEvent(&PDODeviceExtension->FDODeviceExtension->ReadReady, IO_NO_INCREMENT, FALSE);
+                }
+                IoReleaseCancelSpinLock(OldIrql);
+                if (NT_SUCCESS(Status))
+                    Status = IoSetDeviceInterfaceState(&PDODeviceExtension->DeviceInterface, TRUE);
+                if (!NT_SUCCESS(Status))
+                    HidClassStopCollection(PDODeviceExtension, FALSE);
             }
 
-            //
-            // done
-            //
-            Status = STATUS_SUCCESS;
             break;
         }
+        case IRP_MN_STOP_DEVICE:
+        case IRP_MN_SURPRISE_REMOVAL:
+            HidClassStopCollection(PDODeviceExtension, FALSE);
+            if (PDODeviceExtension->DeviceInterface.Length)
+                IoSetDeviceInterfaceState(&PDODeviceExtension->DeviceInterface, FALSE);
+            Status = STATUS_SUCCESS;
+            break;
         case IRP_MN_REMOVE_DEVICE:
         {
-            /* Disable the device interface */
-            if (PDODeviceExtension->DeviceInterface.Length != 0)
-                IoSetDeviceInterfaceState(&PDODeviceExtension->DeviceInterface, FALSE);
+            PHIDCLASS_FDO_EXTENSION Parent = PDODeviceExtension->FDODeviceExtension;
+            ParentObject = PDODeviceExtension->FDODeviceObject;
+            HidClassStopCollection(PDODeviceExtension, TRUE);
 
-            //
-            // remove us from the fdo's pdo list
-            //
-            bFound = FALSE;
-            for (Index = 0; Index < PDODeviceExtension->FDODeviceExtension->DeviceRelations->Count; Index++)
+            /* Wait for a synchronous collection request that was admitted
+             * before the removed flag was set. */
+            KeWaitForSingleObject(&Parent->ControlMutex, Executive, KernelMode, FALSE, NULL);
+            KeReleaseMutex(&Parent->ControlMutex, FALSE);
+            if (PDODeviceExtension->DeviceInterface.Length)
+                IoSetDeviceInterfaceState(&PDODeviceExtension->DeviceInterface, FALSE);
+            RtlFreeUnicodeString(&PDODeviceExtension->DeviceInterface);
+
+            KeWaitForSingleObject(&Parent->RelationsMutex, Executive, KernelMode, FALSE, NULL);
+            if (Parent->DeviceRelations)
             {
-                if (PDODeviceExtension->FDODeviceExtension->DeviceRelations->Objects[Index] == DeviceObject)
+                for (Index = 0; Index < Parent->DeviceRelations->Count; ++Index)
                 {
-                    //
-                    // remove us
-                    //
-                    bFound = TRUE;
-                    PDODeviceExtension->FDODeviceExtension->DeviceRelations->Objects[Index] = NULL;
-                    break;
+                    if (Parent->DeviceRelations->Objects[Index] == DeviceObject)
+                    {
+                        Parent->DeviceRelations->Objects[Index] = NULL;
+                        break;
+                    }
                 }
             }
+            KeReleaseMutex(&Parent->RelationsMutex, FALSE);
 
-            /* Complete the IRP */
             Irp->IoStatus.Status = STATUS_SUCCESS;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
-
-            if (bFound)
-            {
-                /* Delete our device object*/
-                IoDeleteDevice(DeviceObject);
-            }
-
+            IoDeleteDevice(DeviceObject);
+            HidClassReleaseParent(ParentObject);
             return STATUS_SUCCESS;
         }
         case IRP_MN_QUERY_INTERFACE:
@@ -648,12 +687,7 @@ HidClassPDO_PnP(
             //
             // no/op
             //
-#if 0
             Status = STATUS_SUCCESS;
-#else
-            DPRINT1("Denying removal of HID device due to IRP cancellation bugs\n");
-            Status = STATUS_UNSUCCESSFUL;
-#endif
             break;
         }
         default:
@@ -688,6 +722,97 @@ HidClassPDO_PnP(
     return Status;
 }
 
+/* RelationsMutex is held by the parent enumerator. */
+static NTSTATUS
+HidClassPDO_CreateCollection(PDEVICE_OBJECT DeviceObject, ULONG Index, PDEVICE_OBJECT *Result)
+{
+    PHIDCLASS_FDO_EXTENSION FDODeviceExtension = DeviceObject->DeviceExtension;
+    PDEVICE_OBJECT PDODeviceObject;
+    PHIDCLASS_PDO_DEVICE_EXTENSION PDODeviceExtension;
+    NTSTATUS Status;
+    Status = IoCreateDevice(FDODeviceExtension->Common.DriverExtension->DriverObject,
+                            sizeof(HIDCLASS_PDO_DEVICE_EXTENSION),
+                            NULL,
+                            FILE_DEVICE_UNKNOWN,
+                            FILE_AUTOGENERATED_DEVICE_NAME,
+                            FALSE,
+                            &PDODeviceObject);
+    if (!NT_SUCCESS(Status))
+    {
+        //
+        // failed to create device
+        //
+        DPRINT1("[HIDCLASS] Failed to create PDO %x\n", Status);
+        return Status;
+    }
+
+    //
+    // patch stack size
+    //
+    PDODeviceObject->StackSize = DeviceObject->StackSize + 1;
+
+    //
+    // get device extension
+    //
+    PDODeviceExtension = PDODeviceObject->DeviceExtension;
+    RtlZeroMemory(PDODeviceExtension, sizeof(*PDODeviceExtension));
+
+    //
+    // init device extension
+    //
+    PDODeviceExtension->Common.HidDeviceExtension.MiniDeviceExtension = FDODeviceExtension->Common.HidDeviceExtension.MiniDeviceExtension;
+    PDODeviceExtension->Common.HidDeviceExtension.NextDeviceObject = FDODeviceExtension->Common.HidDeviceExtension.NextDeviceObject;
+    PDODeviceExtension->Common.HidDeviceExtension.PhysicalDeviceObject = PDODeviceObject;
+    PDODeviceExtension->Common.IsFDO = FALSE;
+    PDODeviceExtension->FDODeviceExtension = FDODeviceExtension;
+    PDODeviceExtension->FDODeviceObject = DeviceObject;
+    HidClassReferenceParent(DeviceObject);
+    KeInitializeEvent(&PDODeviceExtension->ReadsIdle, NotificationEvent, TRUE);
+    PDODeviceExtension->Common.DriverExtension = FDODeviceExtension->Common.DriverExtension;
+    PDODeviceExtension->CollectionNumber = FDODeviceExtension->Common.DeviceDescription.CollectionDesc[Index].CollectionNumber;
+
+    //
+    // copy device data
+    //
+    RtlCopyMemory(&PDODeviceExtension->Common.Attributes, &FDODeviceExtension->Common.Attributes, sizeof(HID_DEVICE_ATTRIBUTES));
+    RtlCopyMemory(&PDODeviceExtension->Common.DeviceDescription, &FDODeviceExtension->Common.DeviceDescription, sizeof(HIDP_DEVICE_DESC));
+    RtlCopyMemory(&PDODeviceExtension->Capabilities, &FDODeviceExtension->Capabilities, sizeof(DEVICE_CAPABILITIES));
+
+    //
+    // set device flags
+    //
+    PDODeviceObject->Flags |= DO_MAP_IO_BUFFER | DO_DIRECT_IO;
+
+    //
+    // device is initialized
+    //
+    PDODeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    *Result = PDODeviceObject;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+HidClassPDO_RefreshPDOs(PDEVICE_OBJECT DeviceObject)
+{
+    PHIDCLASS_FDO_EXTENSION Parent = DeviceObject->DeviceExtension;
+    ULONG Index;
+    NTSTATUS Status;
+    if (!Parent->Started || Parent->Removed)
+        return STATUS_SUCCESS;
+    for (Index = 0; Index < Parent->DeviceRelations->Count; ++Index)
+    {
+        if (!Parent->DeviceRelations->Objects[Index])
+        {
+            Status = HidClassPDO_CreateCollection(DeviceObject, Index,
+                                                  &Parent->DeviceRelations->Objects[Index]);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 HidClassPDO_CreatePDO(
     IN PDEVICE_OBJECT DeviceObject,
@@ -696,10 +821,9 @@ HidClassPDO_CreatePDO(
     PHIDCLASS_FDO_EXTENSION FDODeviceExtension;
     NTSTATUS Status = STATUS_SUCCESS;
     PDEVICE_OBJECT PDODeviceObject;
-    PHIDCLASS_PDO_DEVICE_EXTENSION PDODeviceExtension;
     ULONG Index;
     PDEVICE_RELATIONS DeviceRelations;
-    ULONG Length;
+    SIZE_T Length;
 
     //
     // get device extension
@@ -710,6 +834,10 @@ HidClassPDO_CreatePDO(
     //
     // first allocate device relations
     //
+    *OutDeviceRelations = NULL;
+    if (FDODeviceExtension->Common.DeviceDescription.CollectionDescLength >
+        (MAXULONG_PTR - FIELD_OFFSET(DEVICE_RELATIONS, Objects)) / sizeof(PDEVICE_OBJECT))
+        return STATUS_INTEGER_OVERFLOW;
     Length = FIELD_OFFSET(DEVICE_RELATIONS, Objects) + sizeof(PDEVICE_OBJECT) * FDODeviceExtension->Common.DeviceDescription.CollectionDescLength;
     DeviceRelations = ExAllocatePoolWithTag(PagedPool, Length, HIDCLASS_TAG);
     if (!DeviceRelations)
@@ -734,60 +862,9 @@ HidClassPDO_CreatePDO(
         //
         // let's create the device object
         //
-        Status = IoCreateDevice(FDODeviceExtension->Common.DriverExtension->DriverObject,
-                                sizeof(HIDCLASS_PDO_DEVICE_EXTENSION),
-                                NULL,
-                                FILE_DEVICE_UNKNOWN,
-                                FILE_AUTOGENERATED_DEVICE_NAME,
-                                FALSE,
-                                &PDODeviceObject);
+        Status = HidClassPDO_CreateCollection(DeviceObject, Index, &PDODeviceObject);
         if (!NT_SUCCESS(Status))
-        {
-            //
-            // failed to create device
-            //
-            DPRINT1("[HIDCLASS] Failed to create PDO %x\n", Status);
             break;
-        }
-
-        //
-        // patch stack size
-        //
-        PDODeviceObject->StackSize = DeviceObject->StackSize + 1;
-
-        //
-        // get device extension
-        //
-        PDODeviceExtension = PDODeviceObject->DeviceExtension;
-
-        //
-        // init device extension
-        //
-        PDODeviceExtension->Common.HidDeviceExtension.MiniDeviceExtension = FDODeviceExtension->Common.HidDeviceExtension.MiniDeviceExtension;
-        PDODeviceExtension->Common.HidDeviceExtension.NextDeviceObject = FDODeviceExtension->Common.HidDeviceExtension.NextDeviceObject;
-        PDODeviceExtension->Common.HidDeviceExtension.PhysicalDeviceObject = PDODeviceObject;
-        PDODeviceExtension->Common.IsFDO = FALSE;
-        PDODeviceExtension->FDODeviceExtension = FDODeviceExtension;
-        PDODeviceExtension->FDODeviceObject = DeviceObject;
-        PDODeviceExtension->Common.DriverExtension = FDODeviceExtension->Common.DriverExtension;
-        PDODeviceExtension->CollectionNumber = FDODeviceExtension->Common.DeviceDescription.CollectionDesc[Index].CollectionNumber;
-
-        //
-        // copy device data
-        //
-        RtlCopyMemory(&PDODeviceExtension->Common.Attributes, &FDODeviceExtension->Common.Attributes, sizeof(HID_DEVICE_ATTRIBUTES));
-        RtlCopyMemory(&PDODeviceExtension->Common.DeviceDescription, &FDODeviceExtension->Common.DeviceDescription, sizeof(HIDP_DEVICE_DESC));
-        RtlCopyMemory(&PDODeviceExtension->Capabilities, &FDODeviceExtension->Capabilities, sizeof(DEVICE_CAPABILITIES));
-
-        //
-        // set device flags
-        //
-        PDODeviceObject->Flags |= DO_MAP_IO_BUFFER;
-
-        //
-        // device is initialized
-        //
-        PDODeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
 
         //
         // store device object in device relations
@@ -817,6 +894,7 @@ HidClassPDO_CreatePDO(
             // delete device
             //
             IoDeleteDevice(DeviceRelations->Objects[Index]);
+            HidClassReleaseParent(DeviceObject);
         }
 
         //

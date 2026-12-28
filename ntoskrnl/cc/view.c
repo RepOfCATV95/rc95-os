@@ -343,6 +343,18 @@ CcRosDeleteFileCache (
     return STATUS_SUCCESS;
 }
 
+/* Caller holds LockQueueMasterLock. Deleting the last reference may
+ * temporarily release and reacquire it, updating OldIrql for the caller. */
+VOID
+CcRosReleaseCacheMapReference(
+    PROS_SHARED_CACHE_MAP SharedCacheMap,
+    PKIRQL OldIrql)
+{
+    ASSERT(SharedCacheMap->OpenCount > 0);
+    if (--SharedCacheMap->OpenCount == 0)
+        CcRosDeleteFileCache(SharedCacheMap->FileObject, SharedCacheMap, OldIrql);
+}
+
 NTSTATUS
 CcRosFlushDirtyPages (
     ULONG Target,

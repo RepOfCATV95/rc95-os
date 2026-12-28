@@ -426,6 +426,12 @@ MiScanMemoryDescriptors(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         if (MiIsMemoryTypeInvisible(Descriptor->MemoryType))
             continue;
 
+        /* A zero-length descriptor must not underflow the highest PFN. */
+        if (!Descriptor->PageCount) continue;
+        if (Descriptor->PageCount - 1 > MAXULONG_PTR - Descriptor->BasePage)
+            KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A5,
+                         Descriptor->BasePage, Descriptor->PageCount, 0);
+
         /* Check if this isn't bad memory */
         if (Descriptor->MemoryType != LoaderBad)
         {
@@ -441,12 +447,9 @@ MiScanMemoryDescriptors(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         }
 
         /* Check if this is the new highest page */
-        PageFrameIndex = Descriptor->BasePage + Descriptor->PageCount;
+        PageFrameIndex = Descriptor->BasePage + Descriptor->PageCount - 1;
         if (PageFrameIndex > MmHighestPhysicalPage)
-        {
-            /* Update the highest page */
-            MmHighestPhysicalPage = PageFrameIndex - 1;
-        }
+            MmHighestPhysicalPage = PageFrameIndex;
 
         /* Check if this is free memory */
         if (MiIsMemoryTypeFree(Descriptor->MemoryType))
@@ -466,6 +469,8 @@ MiScanMemoryDescriptors(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Save original values of the free descriptor, since it'll be
      * altered by early allocations */
+    if (!MxFreeDescriptor)
+        KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages, 0, 0, 0);
     MxOldFreeDescriptor = *MxFreeDescriptor;
 }
 
@@ -717,12 +722,18 @@ MiMapPfnDatabase(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
             if (PointerPte->u.Hard.Valid == 0)
             {
                 /* Use the next free page */
+#ifdef _M_IX86
+                if (!FreePageCount)
+                    KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages,
+                                 FreePageCount, MxOldFreeDescriptor.PageCount, 1);
+#endif
                 TempPte.u.Hard.PageFrameNumber = FreePage;
                 ASSERT(FreePageCount != 0);
 
                 /* Consume free pages */
                 FreePage++;
                 FreePageCount--;
+#ifndef _M_IX86
                 if (!FreePageCount)
                 {
                     /* Out of memory */
@@ -732,6 +743,7 @@ MiMapPfnDatabase(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                                  MxOldFreeDescriptor.PageCount,
                                  1);
                 }
+#endif
 
                 /* Write out this PTE */
                 PagesLeft++;
@@ -774,6 +786,10 @@ MiBuildPfnDatabaseFromPages(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     Count = PPE_PER_PAGE * PDE_PER_PAGE;
     for (i = 0; i < Count; i++)
     {
+#ifdef _X86PAE_
+        StartupPdIndex = PFN_FROM_PTE(MiAddressToPte(PDE_BASE +
+                                      (i / PDE_PER_PAGE) * PAGE_SIZE));
+#endif
         /* Check for valid PDE */
         if (PointerPde->u.Hard.Valid == 1)
         {
@@ -912,6 +928,14 @@ MiBuildPfnDatabaseFromLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         /* Read its data */
         PageCount = MdBlock->PageCount;
         PageFrameIndex = MdBlock->BasePage;
+#ifdef _M_IX86
+        if (!PageCount)
+        {
+            /* Early allocations may have consumed an entire descriptor. */
+            NextEntry = MdBlock->ListEntry.Flink;
+            continue;
+        }
+#endif
 
         /* Don't allow memory above what the PFN database is mapping */
         if (PageFrameIndex > MmHighestPhysicalPage)
@@ -984,16 +1008,49 @@ MiBuildPfnDatabaseFromLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
             default:
 
                 /* Map these pages with the KSEG0 mapping that adds 0x80000000 */
+#ifndef _M_IX86
                 PointerPte = MiAddressToPte(KSEG0_BASE + (PageFrameIndex << PAGE_SHIFT));
+#endif
                 Pfn1 = MiGetPfnEntry(PageFrameIndex);
                 while (PageCount--)
                 {
                     /* Check if the page is really unused */
+#ifdef _M_IX86
+                    /* Only retained boot objects inside the bounded KSEG0
+                       aperture have an alias. High reserved RAM and WIM
+                       backing pages must not manufacture a wrapped PTE. */
+                    PointerPte = NULL;
+                    PointerPde = NULL;
+                    if (PageFrameIndex < ((PTE_BASE - KSEG0_BASE) >> PAGE_SHIFT))
+                    {
+                        ULONG_PTR Address = KSEG0_BASE +
+                                            (PageFrameIndex << PAGE_SHIFT);
+                        PointerPde = MiAddressToPde(Address);
+                        if (PointerPde->u.Hard.Valid &&
+                            !PointerPde->u.Hard.LargePage)
+                        {
+                            PMMPTE Candidate = MiAddressToPte(Address);
+#ifdef _X86PAE_
+                            MMPTE Actual = MiPaeReadPte(Candidate);
+#else
+                            MMPTE Actual = *Candidate;
+#endif
+                            if (Actual.u.Hard.Valid &&
+                                Actual.u.Hard.PageFrameNumber == PageFrameIndex)
+                                PointerPte = Candidate;
+                        }
+                    }
+#else
                     PointerPde = MiAddressToPde(KSEG0_BASE + (PageFrameIndex << PAGE_SHIFT));
+#endif
                     if (!Pfn1->u3.e2.ReferenceCount)
                     {
                         /* Mark it as being in-use */
+#ifdef _M_IX86
+                        Pfn1->u4.PteFrame = PointerPte ? PFN_FROM_PTE(PointerPde) : 0;
+#else
                         Pfn1->u4.PteFrame = PFN_FROM_PTE(PointerPde);
+#endif
                         Pfn1->PteAddress = PointerPte;
                         Pfn1->u2.ShareCount++;
                         Pfn1->u3.e2.ReferenceCount = 1;
@@ -1020,7 +1077,9 @@ MiBuildPfnDatabaseFromLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                     /* Advance page structures */
                     Pfn1++;
                     PageFrameIndex++;
+#ifndef _M_IX86
                     PointerPte++;
+#endif
                 }
                 break;
         }
@@ -1165,10 +1224,31 @@ MmFreeLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
             else if (BasePage)
             {
                 /* It has a reference, so simply drop it */
+#ifdef _M_IX86
+                ASSERT(!Pfn1->PteAddress ||
+                       MI_IS_PHYSICAL_ADDRESS(MiPteToAddress(Pfn1->PteAddress)) == FALSE);
+#else
                 ASSERT(MI_IS_PHYSICAL_ADDRESS(MiPteToAddress(Pfn1->PteAddress)) == FALSE);
+#endif
 
                 /* Drop a dereference on this page, which should delete it */
+#ifdef _M_IX86
+                if (Pfn1->PteAddress)
+                {
+#ifdef _X86PAE_
+                    MMPTE Actual = MiPaeReadPte(Pfn1->PteAddress);
+#else
+                    MMPTE Actual = *Pfn1->PteAddress;
+#endif
+                    if (Actual.u.Hard.Valid && Actual.u.Hard.PageFrameNumber == BasePage)
+                        InterlockedExchangePte(Pfn1->PteAddress, 0);
+                    else
+                        KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940,
+                                     BasePage, (ULONG_PTR)Pfn1->PteAddress, 0);
+                }
+#else
                 Pfn1->PteAddress->u.Long = 0;
+#endif
                 MI_SET_PFN_DELETED(Pfn1);
                 MiDecrementShareCount(Pfn1, BasePage);
                 LoaderPages++;
@@ -1180,10 +1260,15 @@ MmFreeLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         }
     }
 
-    /* Release the PFN lock and flush the TLB */
+    /* Do not publish reclaimed pages to other processors with stale TLBs. */
     DPRINT("Loader pages freed: %lx\n", LoaderPages);
+#if defined(_M_IX86) && defined(CONFIG_SMP) && !defined(_X86PAE_)
+    KeFlushEntireTb(TRUE, TRUE);
+    MiReleasePfnLock(OldIrql);
+#else
     MiReleasePfnLock(OldIrql);
     KeFlushCurrentTb();
+#endif
 
     /* Free our run structure */
     ExFreePoolWithTag(Buffer, 'lMmM');
@@ -1615,126 +1700,56 @@ MmInitializeMemoryLimits(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
                          IN PBOOLEAN IncludeType)
 {
     PLIST_ENTRY NextEntry;
-    ULONG Run = 0, InitialRuns;
-    PFN_NUMBER NextPage = -1, PageCount = 0;
-    PPHYSICAL_MEMORY_DESCRIPTOR Buffer, NewBuffer;
+    ULONG Run = 0, InitialRuns = MiNumberDescriptors;
+    PFN_NUMBER NextPage = 0, PageCount = 0;
+    PPHYSICAL_MEMORY_DESCRIPTOR Buffer;
     PMEMORY_ALLOCATION_DESCRIPTOR MdBlock;
+    SIZE_T Bytes;
 
-    //
-    // Start with the maximum we might need
-    //
-    InitialRuns = MiNumberDescriptors;
-
-    //
-    // Allocate the maximum we'll ever need
-    //
-    Buffer = ExAllocatePoolWithTag(NonPagedPool,
-                                   sizeof(PHYSICAL_MEMORY_DESCRIPTOR) +
-                                   sizeof(PHYSICAL_MEMORY_RUN) *
-                                   (InitialRuns - 1),
-                                   'lMmM');
+    /* Use the descriptor count as capacity, not as an initial run count.
+     * In particular, an empty descriptor cannot manufacture an empty run. */
+    if (!InitialRuns ||
+        InitialRuns > (MAXULONG_PTR - FIELD_OFFSET(PHYSICAL_MEMORY_DESCRIPTOR, Run)) /
+                      sizeof(PHYSICAL_MEMORY_RUN))
+        return NULL;
+    Bytes = FIELD_OFFSET(PHYSICAL_MEMORY_DESCRIPTOR, Run) +
+            (SIZE_T)InitialRuns * sizeof(PHYSICAL_MEMORY_RUN);
+    Buffer = ExAllocatePoolWithTag(NonPagedPool, Bytes, 'lMmM');
     if (!Buffer) return NULL;
 
-    //
-    // For now that's how many runs we have
-    //
-    Buffer->NumberOfRuns = InitialRuns;
-
-    //
-    // Now loop through the descriptors again
-    //
-    NextEntry = LoaderBlock->MemoryDescriptorListHead.Flink;
-    while (NextEntry != &LoaderBlock->MemoryDescriptorListHead)
+    for (NextEntry = LoaderBlock->MemoryDescriptorListHead.Flink;
+         NextEntry != &LoaderBlock->MemoryDescriptorListHead;
+         NextEntry = NextEntry->Flink)
     {
-        //
-        // Grab each one, and check if it's one we should include
-        //
-        MdBlock = CONTAINING_RECORD(NextEntry,
-                                    MEMORY_ALLOCATION_DESCRIPTOR,
-                                    ListEntry);
-        if ((MdBlock->MemoryType < LoaderMaximum) &&
-            (IncludeType[MdBlock->MemoryType]))
+        MdBlock = CONTAINING_RECORD(NextEntry, MEMORY_ALLOCATION_DESCRIPTOR, ListEntry);
+        if ((ULONG)MdBlock->MemoryType >= LoaderMaximum ||
+            !IncludeType[MdBlock->MemoryType] || !MdBlock->PageCount)
+            continue;
+
+        if (MdBlock->BasePage > MAXULONG_PTR - MdBlock->PageCount ||
+            PageCount > MAXULONG_PTR - MdBlock->PageCount)
+            goto Invalid;
+        PageCount += MdBlock->PageCount;
+        if (Run && MdBlock->BasePage == NextPage)
+            Buffer->Run[Run - 1].PageCount += MdBlock->PageCount;
+        else
         {
-            //
-            // Add this to our running total
-            //
-            PageCount += MdBlock->PageCount;
-
-            //
-            // Check if the next page is described by the next descriptor
-            //
-            if (MdBlock->BasePage == NextPage)
-            {
-                //
-                // Combine it into the same physical run
-                //
-                ASSERT(MdBlock->PageCount != 0);
-                Buffer->Run[Run - 1].PageCount += MdBlock->PageCount;
-                NextPage += MdBlock->PageCount;
-            }
-            else
-            {
-                //
-                // Otherwise just duplicate the descriptor's contents
-                //
-                Buffer->Run[Run].BasePage = MdBlock->BasePage;
-                Buffer->Run[Run].PageCount = MdBlock->PageCount;
-                NextPage = Buffer->Run[Run].BasePage + Buffer->Run[Run].PageCount;
-
-                //
-                // And in this case, increase the number of runs
-                //
-                Run++;
-            }
+            if (Run >= InitialRuns) goto Invalid;
+            Buffer->Run[Run].BasePage = MdBlock->BasePage;
+            Buffer->Run[Run].PageCount = MdBlock->PageCount;
+            ++Run;
         }
-
-        //
-        // Try the next descriptor
-        //
-        NextEntry = MdBlock->ListEntry.Flink;
+        NextPage = MdBlock->BasePage + MdBlock->PageCount;
     }
 
-    //
-    // We should not have been able to go past our initial estimate
-    //
-    ASSERT(Run <= Buffer->NumberOfRuns);
-
-    //
-    // Our guess was probably exaggerated...
-    //
-    if (InitialRuns > Run)
-    {
-        //
-        // Allocate a more accurately sized buffer
-        //
-        NewBuffer = ExAllocatePoolWithTag(NonPagedPool,
-                                          sizeof(PHYSICAL_MEMORY_DESCRIPTOR) +
-                                          sizeof(PHYSICAL_MEMORY_RUN) *
-                                          (Run - 1),
-                                          'lMmM');
-        if (NewBuffer)
-        {
-            //
-            // Copy the old buffer into the new, then free it
-            //
-            RtlCopyMemory(NewBuffer->Run,
-                          Buffer->Run,
-                          sizeof(PHYSICAL_MEMORY_RUN) * Run);
-            ExFreePoolWithTag(Buffer, 'lMmM');
-
-            //
-            // Now use the new buffer
-            //
-            Buffer = NewBuffer;
-        }
-    }
-
-    //
-    // Write the final numbers, and return it
-    //
+    if (!Run || !PageCount) goto Invalid;
     Buffer->NumberOfRuns = Run;
     Buffer->NumberOfPages = PageCount;
     return Buffer;
+
+Invalid:
+    ExFreePoolWithTag(Buffer, 'lMmM');
+    return NULL;
 }
 
 CODE_SEG("INIT")
@@ -1758,14 +1773,21 @@ MiBuildPagedPool(VOID)
     //
     // Get the page frame number for the system page directory
     //
+#ifdef _X86PAE_
+    ULONG Directory;
+    for (Directory = 0; Directory < PD_COUNT; ++Directory)
+        MmSystemPageDirectory[Directory] =
+            PFN_FROM_PTE(MiAddressToPte(PDE_BASE + Directory * PAGE_SIZE));
+#else
     PointerPte = MiAddressToPte(PDE_BASE);
     ASSERT(PPE_PER_PAGE == 1);
     MmSystemPageDirectory[0] = PFN_FROM_PTE(PointerPte);
+#endif
 
     //
     // Allocate a system PTE which will hold a copy of the page directory
     //
-    PointerPte = MiReserveSystemPtes(1, SystemPteSpace);
+    PointerPte = MiReserveSystemPtes(PPE_PER_PAGE, SystemPteSpace);
     ASSERT(PointerPte);
     MmSystemPagePtes = MiPteToAddress(PointerPte);
 
@@ -1777,9 +1799,17 @@ MiBuildPagedPool(VOID)
     // way).
     //
     TempPte = ValidKernelPte;
+#ifdef _X86PAE_
+    for (Directory = 0; Directory < PD_COUNT; ++Directory)
+    {
+        TempPte.u.Hard.PageFrameNumber = MmSystemPageDirectory[Directory];
+        MI_WRITE_VALID_PTE(PointerPte + Directory, TempPte);
+    }
+#else
     ASSERT(PPE_PER_PAGE == 1);
     TempPte.u.Hard.PageFrameNumber = MmSystemPageDirectory[0];
     MI_WRITE_VALID_PTE(PointerPte, TempPte);
+#endif
 #endif
 
 #ifdef _M_IX86
@@ -2040,7 +2070,12 @@ MiDbgDumpMemoryDescriptors(VOID)
         TotalPages += Md->PageCount;
     }
 
+#ifdef _X86PAE_
+    DPRINT1("Total: %08lX (%lu MB)\n", (ULONG)TotalPages,
+            (ULONG)(((ULONGLONG)TotalPages << PAGE_SHIFT) >> 20));
+#else
     DPRINT1("Total: %08lX (%lu MB)\n", (ULONG)TotalPages, (ULONG)(TotalPages * PAGE_SIZE) / 1024 / 1024);
+#endif
 }
 
 CODE_SEG("INIT")
@@ -2068,11 +2103,9 @@ MmArmInitSystem(IN ULONG Phase,
     // We use the same exclusions that Windows does, in order to try to be
     // compatible with WinLDR-style booting
     //
-    for (i = 0; i < LoaderMaximum; i++) IncludeType[i] = TRUE;
-    IncludeType[LoaderBad] = FALSE;
-    IncludeType[LoaderFirmwarePermanent] = FALSE;
-    IncludeType[LoaderSpecialMemory] = FALSE;
-    IncludeType[LoaderBBTMemory] = FALSE;
+    for (i = 0; i < LoaderMaximum; i++)
+        IncludeType[i] = (i != LoaderBad) &&
+                         !MiIsMemoryTypeInvisible((TYPE_OF_MEMORY)i);
     if (Phase == 0)
     {
         /* Count physical pages on the system */
@@ -2304,7 +2337,8 @@ MmArmInitSystem(IN ULONG Phase,
         MxPfnAllocation++;
 
         /* Initialize the platform-specific parts */
-        MiInitMachineDependent(LoaderBlock);
+        if (!NT_SUCCESS(MiInitMachineDependent(LoaderBlock)))
+            return FALSE;
 
         //
         // x86 uses the loader-gap region
@@ -2345,15 +2379,26 @@ MmArmInitSystem(IN ULONG Phase,
         //
         // Build the physical memory block
         //
-        MmPhysicalMemoryBlock = MmInitializeMemoryLimits(LoaderBlock,
-                                                         IncludeType);
+#ifdef _M_AMD64
+        KiRc95BootTrace("RC95: MM phase zero; building physical memory runs");
+#endif
+        MmPhysicalMemoryBlock = MmInitializeMemoryLimits(LoaderBlock, IncludeType);
+        if (!MmPhysicalMemoryBlock) return FALSE;
+
+        /* RTL_BITMAP uses a 32-bit bit count. Do not truncate high PFNs. */
+        if (MmHighestPhysicalPage >= MAXULONG)
+            KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages,
+                         MmHighestPhysicalPage, MAXULONG, 0x102);
 
         //
         // Allocate enough buffer for the PFN bitmap
         // Align it up to a 32-bit boundary
         //
+#ifdef _M_AMD64
+        KiRc95BootTrace("RC95: MM phase zero; initializing PFN bitmap");
+#endif
         Bitmap = ExAllocatePoolWithTag(NonPagedPool,
-                                       (((MmHighestPhysicalPage + 1) + 31) / 32) * 4,
+                                       (SIZE_T)(((ULONG64)MmHighestPhysicalPage + 32) / 32) * sizeof(ULONG),
                                        TAG_MM);
         if (!Bitmap)
         {
@@ -2396,11 +2441,17 @@ MmArmInitSystem(IN ULONG Phase,
                 //
                 // Set the bits in the PFN bitmap
                 //
+                if (Run->BasePage > MmHighestPhysicalPage ||
+                    Run->PageCount - 1 > MmHighestPhysicalPage - Run->BasePage)
+                    return FALSE;
                 RtlSetBits(&MiPfnBitMap, (ULONG)Run->BasePage, (ULONG)Run->PageCount);
             }
         }
 
         /* Look for large page cache entries that need caching */
+#ifdef _M_AMD64
+        KiRc95BootTrace("RC95: MM phase zero; synchronizing HAL mappings");
+#endif
         MiSyncCachedRanges();
 
         /* Loop for HAL Heap I/O device mappings that need coherency tracking */
@@ -2416,6 +2467,9 @@ MmArmInitSystem(IN ULONG Phase,
         MiInitializeDriverLargePageList();
 
         /* Relocate the boot drivers into system PTE space and fixup their PFNs */
+#ifdef _M_AMD64
+        KiRc95BootTrace("RC95: MM phase zero; adopting boot driver mappings");
+#endif
         MiReloadBootLoadedDrivers(LoaderBlock);
 
         /* FIXME: Call out into Driver Verifier for initialization  */
@@ -2480,6 +2534,9 @@ MmArmInitSystem(IN ULONG Phase,
             MmSystemCacheWsMinimum += 500;
         }
 
+#ifdef _M_AMD64
+        KiRc95BootTrace("RC95: MM phase zero; initializing shared user data");
+#endif
         /* Now setup the shared user data fields */
         ASSERT(SharedUserData->NumberOfPhysicalPages == 0);
         SharedUserData->NumberOfPhysicalPages = MmNumberOfPhysicalPages;
@@ -2563,13 +2620,22 @@ MmArmInitSystem(IN ULONG Phase,
         MmTotalCommitLimitMaximum = MmTotalCommitLimit;
 
         /* Size up paged pool and build the shadow system page directory */
+#ifdef _M_AMD64
+        KiRc95BootTrace("RC95: MM phase zero; building paged pool");
+#endif
         MiBuildPagedPool();
 
         /* Debugger physical memory support is now ready to be used */
         MmDebugPte = MiAddressToPte(MiDebugMapping);
 
         /* Initialize the loaded module list */
-        MiInitializeLoadedModuleList(LoaderBlock);
+#ifdef _M_AMD64
+        KiRc95BootTrace("RC95: MM phase zero; initializing loaded module list");
+#endif
+        if (!MiInitializeLoadedModuleList(LoaderBlock)) return FALSE;
+#ifdef _M_AMD64
+        KiRc95BootTrace("RC95: MM phase zero complete; returning to executive");
+#endif
     }
 
     //
@@ -2579,3 +2645,4 @@ MmArmInitSystem(IN ULONG Phase,
 }
 
 /* EOF */
+

@@ -11,6 +11,10 @@
 /* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
+#include "../bgk/include/bgfx.h"
+#include "../bgk/include/bgfx_animation.h"
+#include "../bgk/include/bgfx_font.h"
+#include "../bgk/include/bgfx_framebuffer.h"
 #include "inbv/logo.h"
 
 /* GLOBALS *******************************************************************/
@@ -150,11 +154,11 @@ FindBitmapResource(
                                        ResourceDataEntry,
                                        &Data,
                                        &Size);
-            if ((Data) && (ResourceId < 3))
+            if (NT_SUCCESS(Status) && Data && Size && ResourceId < 3)
             {
                 KiBugCheckData[4] ^= RtlComputeCrc32(0, Data, Size);
             }
-            if (!NT_SUCCESS(Status)) Data = NULL;
+            if (!NT_SUCCESS(Status) || !Size) Data = NULL;
         }
     }
 
@@ -195,6 +199,11 @@ InbvDriverInitialize(
         /* Reset the video mode in case we do not have a custom boot logo */
         CommandLine = (LoaderBlock->LoadOptions ? _strupr(LoaderBlock->LoadOptions) : NULL);
         ResetMode   = (CommandLine == NULL) || (strstr(CommandLine, "BOOTLOGO") == NULL);
+#ifdef _M_AMD64
+        /* Native BIOS entered with legacy text mode, not a VGA graphics
+         * boot logo. Always program the mode when GUI boot is requested. */
+        if (KiRc95IsNativeBiosBoot()) ResetMode = TRUE;
+#endif
     }
 
     /* Initialize the video */
@@ -319,6 +328,7 @@ InbvSetDisplayOwnership(
 
     InbvDisplayState = DisplayOwned ? INBV_DISPLAY_STATE_OWNED :
                                       INBV_DISPLAY_STATE_LOST;
+    if (!DisplayOwned) InbvDisplayFilter = NULL;
 
     if (InbvBootDriverInstalled)
         InbvReleaseLock();
@@ -345,6 +355,8 @@ NTAPI
 InbvDisplayString(
     _In_ PCSTR String)
 {
+    INBV_DISPLAY_STRING_FILTER Filter;
+
     /* Make sure we own the display */
     if (InbvDisplayState == INBV_DISPLAY_STATE_OWNED)
     {
@@ -353,11 +365,17 @@ InbvDisplayString(
             return TRUE;
 
         /* Check if a filter is installed */
-        if (InbvDisplayFilter)
-            InbvDisplayFilter(&String);
+        Filter = InbvDisplayFilter;
+        if (Filter)
+            Filter(&String);
 
-        /* Acquire the lock */
+        /* The filter can redraw the screen; recheck ownership under lock. */
         InbvAcquireLock();
+        if (InbvDisplayState != INBV_DISPLAY_STATE_OWNED)
+        {
+            InbvReleaseLock();
+            return FALSE;
+        }
 
         /* Make sure we're installed and display the string */
         if (InbvBootDriverInstalled)
@@ -379,6 +397,27 @@ InbvDisplayString(
 
     /* We don't own it, fail */
     return FALSE;
+}
+
+BOOLEAN
+NTAPI
+InbvDrawText(
+    _In_ PCSTR DisplayString)
+{
+    NTSTATUS Status;
+
+    if (!BGFXGraphicsActive)
+        return FALSE;
+
+    /* Go into Bgfx side */
+    Status = BgfxDrawText(10, 10, DisplayString, 0xFFFFFF, 0x000000, 3);
+    if ( !NT_SUCCESS(Status) )
+    {
+        /* Do not print any string if failed */
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 BOOLEAN
@@ -420,6 +459,13 @@ NTAPI
 InbvNotifyDisplayOwnershipLost(
     _In_ INBV_RESET_DISPLAY_PARAMETERS Callback)
 {
+
+    if (BGFXGraphicsActive)
+    {
+        /* Kill the BGFX framework */
+        KillBGFXEngine();
+    }
+
     /* Check if we're installed */
     if (InbvBootDriverInstalled)
     {
@@ -430,6 +476,7 @@ InbvNotifyDisplayOwnershipLost(
         /* Set the reset callback and display state */
         InbvResetDisplayParameters = Callback;
         InbvDisplayState = INBV_DISPLAY_STATE_LOST;
+        InbvDisplayFilter = NULL;
 
         /* Release the lock */
         InbvReleaseLock();
@@ -439,6 +486,7 @@ InbvNotifyDisplayOwnershipLost(
         /* Set the reset callback and display state */
         InbvResetDisplayParameters = Callback;
         InbvDisplayState = INBV_DISPLAY_STATE_LOST;
+        InbvDisplayFilter = NULL;
     }
 }
 
@@ -643,6 +691,12 @@ InbvIndicateProgress(VOID)
 {
     ULONG Percentage;
 
+    /* Advance RC95-OS BGFX indeterminate animation when its display is active. */
+    if ( BGFXGraphicsActive )
+    {
+        BgfxAnimationTick();
+    }
+
     /* Increase progress */
     InbvProgressIndicator.Count++;
 
@@ -707,6 +761,9 @@ InbvUpdateProgressBar(
     _In_ ULONG Percentage)
 {
     ULONG TotalProgress;
+
+    /* Time-throttled; harmless when BGK animation is not active. */
+    BgfxAnimationTick();
 
     /* Make sure the progress bar is enabled, that we own and are installed */
     if (ShowProgressBar &&
@@ -784,6 +841,83 @@ NtDisplayString(IN PUNICODE_STRING DisplayString)
     ExFreePoolWithTag(OemString.Buffer, TAG_OSTR);
 
     Status = STATUS_SUCCESS;
+
+Quit:
+    /* Free the captured string */
+    ReleaseCapturedUnicodeString(&CapturedString, PreviousMode);
+
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+NtDrawText(
+    _In_ PUNICODE_STRING DisplayString)
+{
+    NTSTATUS Status;
+    UNICODE_STRING CapturedString;
+    OEM_STRING OemString;
+    ULONG OemLength;
+    KPROCESSOR_MODE PreviousMode;
+
+    if (!BGFXGraphicsActive)
+    {
+        /* Jump into legacy INBV way of printing text on BOOTVID mode */
+        return NtDisplayString(DisplayString);
+    }
+
+    PAGED_CODE();
+
+    PreviousMode = ExGetPreviousMode();
+
+
+    /* We require the TCB privilege */
+    if (!SeSinglePrivilegeCheck(SeTcbPrivilege, PreviousMode))
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    /* Capture the string */
+    Status = ProbeAndCaptureUnicodeString(&CapturedString, PreviousMode, DisplayString);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* Do not display the string if it is empty */
+    if (CapturedString.Length == 0 || CapturedString.Buffer == NULL)
+    {
+        Status = STATUS_SUCCESS;
+        goto Quit;
+    }
+
+    /*
+     * Convert the string since INBV understands only ANSI/OEM. Allocate the
+     * string buffer in non-paged pool because INBV passes it down to BOOTVID.
+     * We cannot perform the allocation using RtlUnicodeStringToOemString()
+     * since its allocator uses PagedPool.
+     */
+    OemLength = RtlUnicodeStringToOemSize(&CapturedString);
+    if (OemLength > MAXUSHORT)
+    {
+        Status = STATUS_BUFFER_OVERFLOW;
+        goto Quit;
+    }
+    RtlInitEmptyAnsiString((PANSI_STRING)&OemString, NULL, (USHORT)OemLength);
+    OemString.Buffer = ExAllocatePoolWithTag(NonPagedPool, OemLength, TAG_OSTR);
+    if (OemString.Buffer == NULL)
+    {
+        Status = STATUS_NO_MEMORY;
+        goto Quit;
+    }
+    Status = RtlUnicodeStringToOemString(&OemString, &CapturedString, FALSE);
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(OemString.Buffer, TAG_OSTR);
+        goto Quit;
+    }
+
+    /* Display the string */
+    InbvDrawText(OemString.Buffer);
+
+    /* Free the string buffer */
+    ExFreePoolWithTag(OemString.Buffer, TAG_OSTR);
 
 Quit:
     /* Free the captured string */

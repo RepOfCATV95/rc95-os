@@ -90,7 +90,7 @@ GetDefaultServiceName(
     _Out_ PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;
-    static const SIZE_T regPathLength = sizeof(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Wdf01000") - sizeof(WCHAR);
+    static const SIZE_T regPathLength = sizeof(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Wdf01000");
 
     if (RegistryPath == NULL)
     {
@@ -250,7 +250,7 @@ FxLdrQueryUlong(
         }
         else
         {
-            *Value = keyValue.Data[0];
+            RtlCopyMemory(Value, keyValue.Data, sizeof(*Value));
             status = STATUS_SUCCESS;
         }
     }
@@ -278,7 +278,7 @@ FxLdrQueryData(
     for (;;)
     {
         status = ZwQueryValueKey(KeyHandle, ValueName, KeyValuePartialInformation, NULL, 0, &resultLength);
-        if (status != STATUS_BUFFER_TOO_SMALL)
+        if (status != STATUS_BUFFER_TOO_SMALL && status != STATUS_BUFFER_OVERFLOW)
         {
             if (!NT_SUCCESS(status))
             {
@@ -314,13 +314,20 @@ FxLdrQueryData(
 
         if (NT_SUCCESS(status))
         {
+            if (resultLength < FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) ||
+                pKeyInfo->DataLength > resultLength - FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data))
+            {
+                ExFreePoolWithTag(pKeyInfo, Tag);
+                return STATUS_INVALID_BUFFER_SIZE;
+            }
+
             *KeyValPartialInfo = pKeyInfo;
             return status;
         }
 
-        ExFreePoolWithTag(pKeyInfo, WDFLDR_TAG);
+        ExFreePoolWithTag(pKeyInfo, Tag);
 
-        if (status != STATUS_BUFFER_TOO_SMALL)
+        if (status != STATUS_BUFFER_TOO_SMALL && status != STATUS_BUFFER_OVERFLOW)
         {
             __DBGPRINT(("ERROR: ZwQueryValueKey (%wZ) failed with Status 0x%x\n", ValueName, status));
 
@@ -341,49 +348,29 @@ BuildServicePath(
 {
     NTSTATUS status;
     PWCHAR buffer;
-    PWCHAR lastChar;
+    USHORT length;
     UNICODE_STRING name;
     CONST WCHAR regPath[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%wZ";
 
-    if (KeyValueInformation->Type != REG_SZ &&
-        KeyValueInformation->Type != REG_EXPAND_SZ)
-    {
-        status = STATUS_OBJECT_TYPE_MISMATCH;
-        __DBGPRINT(("ERROR: BuildServicePath failed with status 0x%x\n", status));
-        return status;
-    }
+    if (!ServicePath) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(ServicePath, sizeof(*ServicePath));
+    status = FxLdrRegistryString(KeyValueInformation, &name);
+    if (!NT_SUCCESS(status)) return status;
 
-    if (KeyValueInformation->DataLength == 0 ||
-        KeyValueInformation->DataLength > 0xFFFF)
-    {
-        status = STATUS_INVALID_PARAMETER;
-        __DBGPRINT(("ERROR: BuildServicePath failed with status 0x%x\n", status));
-        return status;
-    }
-
-    name.Buffer = (PWCH)KeyValueInformation->Data;
-    name.Length = (USHORT)KeyValueInformation->DataLength;
-    name.MaximumLength = (USHORT)KeyValueInformation->DataLength;
-
-    lastChar = (PWCHAR)KeyValueInformation->Data + KeyValueInformation->DataLength / sizeof(WCHAR);
-    if (KeyValueInformation->DataLength >= sizeof(WCHAR) && *lastChar == UNICODE_NULL)
-    {
-        name.Length = (USHORT)KeyValueInformation->DataLength - sizeof(WCHAR);
-    }
-
-    buffer = ExAllocatePoolZero(PagedPool, name.Length + sizeof(regPath), WDFLDR_TAG);
+    status = RtlUShortAdd(name.Length, sizeof(regPath), &length);
+    if (!NT_SUCCESS(status)) return status;
+    buffer = ExAllocatePoolZero(PagedPool, length, WDFLDR_TAG);
     if (buffer != NULL)
     {
         ServicePath->Length = 0;
-        ServicePath->MaximumLength = name.Length + sizeof(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\");//106;
+        ServicePath->MaximumLength = length;
         ServicePath->Buffer = buffer;
         status = RtlUnicodeStringPrintf(ServicePath, regPath, &name);
 
         if (!NT_SUCCESS(status))
         {
             ExFreePoolWithTag(buffer, WDFLDR_TAG);
-            ServicePath->Length = 0;
-            ServicePath->Buffer = NULL;
+            RtlZeroMemory(ServicePath, sizeof(*ServicePath));
         }
     }
     else

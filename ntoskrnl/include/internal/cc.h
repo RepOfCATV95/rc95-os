@@ -402,6 +402,12 @@ CcRosInitializeFileCache(
     PVOID LazyWriterContext
 );
 
+VOID
+CcRosReleaseCacheMapReference(
+    PROS_SHARED_CACHE_MAP SharedCacheMap,
+    PKIRQL OldIrql
+);
+
 NTSTATUS
 CcRosReleaseFileCache(
     PFILE_OBJECT FileObject

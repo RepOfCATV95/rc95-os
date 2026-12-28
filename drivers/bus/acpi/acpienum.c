@@ -18,6 +18,46 @@
 
 extern struct acpi_device		*acpi_root;
 
+/* Keep this list aligned with the i8042prt bindings in keyboard.inf and
+ * msmouse.inf. A vendor HID can expose one of these IDs through _CID. */
+static BOOLEAN
+Bus_IsPs2Id(const char *Id)
+{
+    static const char *const Ids[] = {
+        "PNP0303", "PNP030B", "PNP0F03", "PNP0F0E",
+        "PNP0F12", "PNP0F13", "PNP0F19", "IBM3780"
+    };
+    ULONG i;
+
+    if (Id)
+    {
+        for (i = 0; i < RTL_NUMBER_OF(Ids); ++i)
+        {
+            if (!strcmp(Id, Ids[i]))
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN
+Bus_IsPs2Device(struct acpi_device *Device)
+{
+    ULONG i;
+
+    if (Bus_IsPs2Id(Device->pnp.hardware_id))
+        return TRUE;
+    if (Device->flags.compatible_ids && Device->pnp.cid_list)
+    {
+        for (i = 0; i < Device->pnp.cid_list->Count; ++i)
+        {
+            if (Bus_IsPs2Id(Device->pnp.cid_list->Ids[i].String))
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 NTSTATUS
 Bus_PlugInDevice (
     struct acpi_device *Device,
@@ -28,6 +68,7 @@ Bus_PlugInDevice (
     PPDO_DEVICE_DATA    pdoData;
     NTSTATUS            status;
     ULONG               index;
+    SIZE_T              idLength;
 	WCHAR               temp[256];
     PLIST_ENTRY         entry;
 
@@ -41,18 +82,26 @@ Bus_PlugInDevice (
     for (entry = FdoData->ListOfPDOs.Flink;
         entry != &FdoData->ListOfPDOs; entry = entry->Flink)
     {
-        struct acpi_device *CurrentDevice;
+        struct acpi_device *CurrentDevice = NULL;
 
         pdoData = CONTAINING_RECORD (entry, PDO_DEVICE_DATA, Link);
 
         //dont duplicate devices
-        if (pdoData->AcpiHandle == Device->handle)
+        if (Device->handle && pdoData->AcpiHandle == Device->handle)
             return STATUS_SUCCESS;
 
+        /* Fixed-feature buttons both have NULL namespace handles. They
+         * are distinct devices unless their hardware IDs match. */
+        if (!pdoData->AcpiHandle && !Device->handle && pdoData->HardwareIDs)
+        {
+            _swprintf(temp, L"ACPI\\%hs", Device->pnp.hardware_id);
+            if (!wcscmp(pdoData->HardwareIDs, temp))
+                return STATUS_SUCCESS;
+        }
+
         //check everything but fixed feature devices
-        if (pdoData->AcpiHandle)
-            acpi_bus_get_device(pdoData->AcpiHandle, &CurrentDevice);
-        else
+        if (!pdoData->AcpiHandle ||
+            acpi_bus_get_device(pdoData->AcpiHandle, &CurrentDevice) || !CurrentDevice)
             continue;
 
         //check if the HID matches
@@ -102,31 +151,29 @@ Bus_PlugInDevice (
 
     pdoData = (PPDO_DEVICE_DATA) pdo->DeviceExtension;
 	pdoData->AcpiHandle = Device->handle;
+    pdoData->IsPs2Device = Bus_IsPs2Device(Device);
 
     //
     // Copy the hardware IDs
     //
-		index = 0;
-		index += _swprintf(&temp[index],
-							L"ACPI\\%hs",
-							Device->pnp.hardware_id);
-		temp[index++] = UNICODE_NULL;
-
-		index += _swprintf(&temp[index],
-							L"*%hs",
-							Device->pnp.hardware_id);
-		temp[index++] = UNICODE_NULL;
-		temp[index++] = UNICODE_NULL;
-
-		pdoData->HardwareIDs = ExAllocatePoolWithTag(NonPagedPool, index*sizeof(WCHAR), 'DpcA');
-
-
-    if (!pdoData->HardwareIDs) {
+    /* ACPI\\ID and *ID, each terminated, plus the MULTI_SZ terminator. */
+    idLength = strlen(Device->pnp.hardware_id);
+    if (idLength > (MAXULONG / sizeof(WCHAR) - 9) / 2)
+    {
+        IoDeleteDevice(pdo);
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    pdoData->HardwareIDs = ExAllocatePoolWithTag(NonPagedPool,
+        (2 * idLength + 9) * sizeof(WCHAR), 'DpcA');
+    if (!pdoData->HardwareIDs)
+    {
         IoDeleteDevice(pdo);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-	RtlCopyMemory (pdoData->HardwareIDs, temp, index*sizeof(WCHAR));
+    index = _swprintf(pdoData->HardwareIDs, L"ACPI\\%hs", Device->pnp.hardware_id) + 1;
+    index += _swprintf(&pdoData->HardwareIDs[index], L"*%hs", Device->pnp.hardware_id) + 1;
+    pdoData->HardwareIDs[index] = UNICODE_NULL;
     Bus_InitializePdo (pdo, FdoData);
 
     //
@@ -153,8 +200,12 @@ ACPIEnumerateDevices(PFDO_DEVICE_DATA DeviceExtension)
         if (Device->status.present && Device->status.enabled &&
             Device->flags.hardware_id)
         {
-            Bus_PlugInDevice(Device, DeviceExtension);
-            Count++;
+            NTSTATUS Status = Bus_PlugInDevice(Device, DeviceExtension);
+            if (NT_SUCCESS(Status))
+                Count++;
+            else
+                DPRINT1("Unable to enumerate ACPI device %s: 0x%08lx\n",
+                        Device->pnp.hardware_id, Status);
         }
 
         if (HAS_CHILDREN(Device)) {

@@ -8,3 +8,7 @@ set_module_type(iexplore win32gui UNICODE)
 add_delay_importlibs(iexplore advpack version user32)
 add_importlibs(iexplore ieframe msvcrt kernel32 ntdll)
 add_cd_file(TARGET iexplore DESTINATION reactos FOR all)
+
+# Package the registered browser location in both WIMs. Retain the system
+# directory source for the existing localized first-boot IE finalization.
+add_wim_file(iexplore "$<TARGET_FILE:iexplore>" "Program Files/Internet Explorer/iexplore.exe")

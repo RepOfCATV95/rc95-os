@@ -6,7 +6,7 @@
  * PROGRAMMERS: Copyright Victor Kirhenshtein (sauros@iname.com)
                 Copyright Jason Filby (jasonfilby@yahoo.com)
                 Copyright Martijn Vernooij (o112w8r02@sneakemail.com)
-                Copyright 2006-2007 Hervé Poussineau (hpoussin@reactos.org)
+                Copyright 2006-2007 HervÃ© Poussineau (hpoussin@reactos.org)
  */
 
 /* INCLUDES ******************************************************************/
@@ -23,17 +23,11 @@ i8042Flush(
 {
 	UCHAR Ignore;
 
-	/* Flush output buffer */
-	while (NT_SUCCESS(i8042ReadData(DeviceExtension, KBD_OBF /* | MOU_OBF*/, &Ignore))) {
+	/* Drain only actual output bytes, with a bounded poll. IBF is
+	 * the controller's busy bit, not a readable input queue. */
+	ULONG Count = DeviceExtension->Settings.PollingIterations;
+	while (Count-- && NT_SUCCESS(i8042ReadData(DeviceExtension, KBD_OBF | MOU_OBF, &Ignore)))
 		KeStallExecutionProcessor(50);
-		TRACE_(I8042PRT, "Output data flushed\n");
-	}
-
-	/* Flush input buffer */
-	while (NT_SUCCESS(i8042ReadData(DeviceExtension, KBD_IBF, &Ignore))) {
-		KeStallExecutionProcessor(50);
-		TRACE_(I8042PRT, "Input data flushed\n");
-	}
 }
 
 BOOLEAN
@@ -66,7 +60,10 @@ i8042ReadData(
 		return Status;
 
 	// If data is available
-	if (PortStatus & StatusFlags)
+	if ((PortStatus & KBD_OBF) &&
+	    (StatusFlags == (KBD_OBF | MOU_OBF) ||
+	     (StatusFlags == MOU_OBF && (PortStatus & MOU_OBF)) ||
+	     (StatusFlags == KBD_OBF && !(PortStatus & MOU_OBF))))
 	{
 		*Data = READ_PORT_UCHAR(DeviceExtension->DataPort);
 		INFO_(I8042PRT, "Read: 0x%02x (status: 0x%x)\n", Data[0], PortStatus);
@@ -91,9 +88,10 @@ i8042ReadStatus(
 /*
  * FUNCTION: Read data from data port
  */
-NTSTATUS
-i8042ReadDataWait(
+static NTSTATUS
+i8042ReadChannelWait(
 	IN PPORT_DEVICE_EXTENSION DeviceExtension,
+	IN UCHAR Channel,
 	OUT PUCHAR Data)
 {
 	ULONG Counter;
@@ -103,7 +101,8 @@ i8042ReadDataWait(
 
 	while (Counter--)
 	{
-		Status = i8042ReadKeyboardData(DeviceExtension, Data);
+		/* Synchronous controller commands may return keyboard or AUX data. */
+		Status = i8042ReadData(DeviceExtension, Channel, Data);
 
 		if (NT_SUCCESS(Status))
 			return Status;
@@ -113,6 +112,12 @@ i8042ReadDataWait(
 
 	/* Timed out */
 	return STATUS_IO_TIMEOUT;
+}
+
+NTSTATUS
+i8042ReadDataWait(IN PPORT_DEVICE_EXTENSION DeviceExtension, OUT PUCHAR Data)
+{
+    return i8042ReadChannelWait(DeviceExtension, KBD_OBF | MOU_OBF, Data);
 }
 
 /*
@@ -133,7 +138,7 @@ i8042SynchReadPort(
 
 	DeviceExtension = (PPORT_DEVICE_EXTENSION)Context;
 
-	return i8042ReadDataWait(DeviceExtension, Value);
+	return i8042ReadChannelWait(DeviceExtension, KBD_OBF, Value);
 }
 
 /*
@@ -155,22 +160,22 @@ i8042SynchWritePort(
 
 	do
 	{
-		if (Port)
-			if (!i8042Write(DeviceExtension, DeviceExtension->DataPort, Port))
-			{
-				WARN_(I8042PRT, "Failed to write Port\n");
-				return STATUS_IO_TIMEOUT;
-			}
-
-		if (!i8042Write(DeviceExtension, DeviceExtension->DataPort, Value))
-		{
-			WARN_(I8042PRT, "Failed to write Value\n");
+		/* A selector goes to the controller command register. Lock both
+		 * writes as one operation if the sibling already owns an IRQ. */
+		PKINTERRUPT Interrupt = DeviceExtension->HighestDIRQLInterrupt;
+		KIRQL Irql = PASSIVE_LEVEL;
+		BOOLEAN Written;
+		if (Interrupt)
+			Irql = KeAcquireInterruptSpinLock(Interrupt);
+		Written = i8042IsrWritePort(DeviceExtension, Value, Port);
+		if (Interrupt)
+			KeReleaseInterruptSpinLock(Interrupt, Irql);
+		if (!Written)
 			return STATUS_IO_TIMEOUT;
-		}
 
 		if (WaitForAck)
 		{
-			Status = i8042ReadDataWait(DeviceExtension, &Ack);
+			Status = i8042ReadChannelWait(DeviceExtension, Port == CTRL_WRITE_MOUSE ? MOU_OBF : KBD_OBF, &Ack);
 			if (!NT_SUCCESS(Status))
 			{
 				WARN_(I8042PRT, "Failed to read Ack\n");
@@ -208,17 +213,15 @@ i8042Write(
 
 	Counter = DeviceExtension->Settings.PollingIterations;
 
-	while ((KBD_IBF & READ_PORT_UCHAR(DeviceExtension->ControlPort)) &&
-	       (Counter--))
+	while (Counter--)
 	{
+		if (!(KBD_IBF & READ_PORT_UCHAR(DeviceExtension->ControlPort)))
+		{
+			WRITE_PORT_UCHAR(addr, data);
+			INFO_(I8042PRT, "Sent 0x%x to port %p\n", data, addr);
+			return TRUE;
+		}
 		KeStallExecutionProcessor(50);
-	}
-
-	if (Counter)
-	{
-		WRITE_PORT_UCHAR(addr, data);
-		INFO_(I8042PRT, "Sent 0x%x to port %p\n", data, addr);
-		return TRUE;
 	}
 	return FALSE;
 }

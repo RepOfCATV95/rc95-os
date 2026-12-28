@@ -106,8 +106,8 @@ BEGIN
     LTEXT "Choisissez un &répertoire où vous voulez installer ReactOS :", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Chargeur de démarrage", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Sélectionnez l'endroit où le chargeur de\ndémarrage FreeLoader doit être installé.\n\nPar défaut, il est installé sur la partition système du disque de démarrage (et sur le Master ou le Volume Boot Record pour les ordinateurs basés sur le BIOS).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Sélectionnez l'endroit où le chargeur de\ndémarrage Republic of CATV 95 OS Loader doit être installé.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Annuler", IDCANCEL, 248, 113, 50, 14
 END
@@ -215,10 +215,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "Ne pas installer"
-    IDS_BOOTLOADER_REMOVABLE "Média amovible"
     IDS_BOOTLOADER_SYSTEM "Partition système (par défaut)"
-    IDS_BOOTLOADER_MBRVBR "MBR et VBR (par défaut)"
+    IDS_BOOTLOADER_MBRVBR "MBR et VBR"
     IDS_BOOTLOADER_VBRONLY "VBR seulement"
 END
 
@@ -310,4 +308,30 @@ le programme d'installation ne peut pas installer ReactOS.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Le programme d'installation ne supporte pas actuellement l'installation du chargeur de démarrage sur l'ordinateur que vous utilisez.\
 \nCliquez sur OK pour continuer quand même."
     IDS_ERROR_BOOTLDR_FAILED "Le programme d'installation n'a pas pu installer le chargeur de démarrage (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Vérification des journaux de récupération des installations précédentes..."
+    IDS_ERROR_RECOVERY_STARTUP "La récupération de l'installation précédente a échoué (0x%08lx). L'installation ne peut pas continuer en toute sécurité. Aucune modification des partitions n'a été appliquée."
+    IDS_ERROR_RECOVERY_PARTITIONS "La récupération du démarrage a échoué (0x%08lx). Les modifications et le formatage des partitions ont été bloqués. Conservez le journal de récupération."
+    IDS_ERROR_RECOVERY_CLEANUP "Certaines opérations de restauration de fichiers ou de nettoyage des sauvegardes ont échoué. Des sauvegardes peuvent rester sur le disque."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "L'installation n'a pas abouti. Les modifications des partitions, y compris le formatage, sont irréversibles. Le programme d'installation ne peut pas restaurer le partitionnement précédent ni les données effacées."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Cette installation ne peut pas être mise à niveau. Une installation propre est nécessaire. Sauvegardez vos fichiers personnels avant de procéder à une installation propre. Le programme d’installation va maintenant s’arrêter."
+    IDS_LEGACY_WIM_TITLE "Archive d’installation abandonnée"
+    IDS_LEGACY_WIM_PROMPT "Le volume d’installation sélectionné contient un dossier rc95wim.dir sans journal. Supprimer définitivement ce dossier et tout fichier install.wim qu’il contient ? Sélectionnez Oui uniquement si vous savez que ces fichiers proviennent d’une installation abandonnée."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Le programme d’installation ne peut pas supprimer en toute sécurité le dossier WIM temporaire précédent (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Initialiser le disque GPT"
+    IDS_GPT_CONFIRM "Initialiser le disque %lu et formater les nouvelles partitions EFI FAT32 et NTFS ? Ces modifications sont irréversibles."
+    IDS_GPT_PREPARE_FAILED "Échec de la préparation automatique GPT (0x%08lx)."
+    IDS_GPT_SUMMARY "Disque %lu - nouvelle disposition GPT"
 END

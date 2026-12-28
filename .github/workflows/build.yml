@@ -6,6 +6,99 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rc95ldr-standalone:
+    name: RC95LDR standalone libraries and regression tests (${{ matrix.compiler }})
+    strategy:
+      matrix:
+        compiler: [gcc, clang]
+      fail-fast: false
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Source checkout
+      uses: actions/checkout@v6
+    - name: Configure
+      env:
+        CC: ${{ matrix.compiler }}
+      run: cmake -S boot/rc95ldr/tests/host -B build/rc95ldr-standalone -DCMAKE_BUILD_TYPE=Debug
+    - name: Build RC95LDR host regression tests
+      run: >-
+        cmake --build build/rc95ldr-standalone --target
+        rc95ldr_bcd_tests
+        rc95ldr_bcd_device_tests
+        rc95ldr_discovery_tests
+        rc95ldr_loaderblock_hive_tests
+        rc95ldr_serviceorder_tests
+        rc95ldr_textui_tests
+        rc95ldr_pe_tests
+        rc95ldr_uefi_disk_tests
+        rc95ldr_uefi_volume_tests
+        rc95ldr_uefi_discovery_tests
+        rc95ldr_uefi_entry_tests
+        rc95ldr_uefi_services_tests
+        rc95ldr_winload_uefi_entry
+        rc95ldr_uefi_memory_tests
+        rc95ldr_winload_entry_tests
+        rc95ldr_bios_tests
+        rc95ldr_bios_amd64bridge_tests
+        rc95ldr_bios_amd64_workspace_tests
+        rc95ldr_bios_amd64_pagetables_tests
+        rc95ldr_bios_disk_tests
+        rc95ldr_bios_firmware_state_tests
+        rc95ldr_bios_module_tests
+        rc95ldr_ramdisk_tests
+        rc95ldr_module_services_tests
+        rc95ldr_fat32_tests
+        rc95ldr_ntfs_geometry_tests
+        rc95ldr_ntfs_runlist_tests
+        rc95ldr_ntfs_record_tests
+        rc95ldr_ntfs_stream_tests
+        rc95ldr_ntfs_volume_tests
+        rc95ldr_ntfs_index_tests
+        rc95ldr_bcd_policy_tests
+        rc95ldr_dependency_tests
+        rc95ldr_handoff_tests
+        rc95ldr_rc95nativeprovider_tests
+        rc95ldr_ntprepare_tests
+        rc95ldr_osprepare_tests
+        rc95ldr_profile_tests
+        rc95ldr_platforminventory_tests
+        rc95ldr_resume_tests
+        rc95ldr_memorymap_tests
+        rc95ldr_volumeprovider_tests
+        rc95ldr_iso9660_tests
+        rc95ldr_module_handoff_tests
+        rc95ldr_veneer_btrfs_tests
+        rc95ldr_btrfs_volume_tests
+        rc95ldr_winload_btrfs_policy_tests
+        rc95ldr_bios_cd_tests
+        rc95ldr_setup_gpt_bcd_identity_tests
+        rc95ldr_efi_state_tests
+    - name: Run RC95LDR host regression tests
+      run: >-
+        ctest --test-dir build/rc95ldr-standalone
+        --output-on-failure
+        -R "rc95ldr_(bcd|bcd_device|discovery|loaderblock_hive|serviceorder|textui|pe|uefi_disk|uefi_volume|uefi_discovery|uefi_entry|uefi_services|uefi_memory|winload_entry|bios|bios_amd64bridge|bios_amd64_workspace|bios_amd64_pagetables|bios_amd64_transition_source|bios_disk|bios_firmware_state|bios_module|ramdisk|module_services|fat32|ntfs_geometry|ntfs_runlist|ntfs_record|ntfs_stream|ntfs_volume|ntfs_index|bcd_policy|dependency|handoff|rc95nativeprovider|ntprepare|osprepare|profile|platforminventory|resume|memorymap|volumeprovider|iso9660|module_handoff|veneer_btrfs|btrfs_volume|winload_btrfs_policy|bios_cd(_stage0)?|bios_stage0|bios_image_packer|setup_gpt_bcd_identity(_contract)?|efi_state)_tests"
+
+
+  rc95ldr-btrfs-fuzz:
+    name: RC95LDR Btrfs parser fuzz smoke test
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Source checkout
+      uses: actions/checkout@v6
+    - name: Configure sanitized libFuzzer target
+      run: >-
+        cmake -S boot/rc95ldr/tests/host -B build/rc95ldr-btrfs-fuzz
+        -DCMAKE_C_COMPILER=clang
+        -DCMAKE_BUILD_TYPE=Debug
+        -DRC95LDR_ENABLE_LIBFUZZER=ON
+    - name: Build Btrfs libFuzzer
+      run: cmake --build build/rc95ldr-btrfs-fuzz --target rc95ldr_veneer_btrfs_fuzz
+    - name: Fuzz Btrfs superblock parser
+      run: >-
+        ./build/rc95ldr-btrfs-fuzz/rc95ldr_veneer_btrfs_fuzz
+        -max_total_time=30 -timeout=2 -max_len=4096
+
   build-linux:
     strategy:
       matrix:
@@ -79,7 +172,7 @@ jobs:
       if: ${{ matrix.compiler == 'gcc' }}
       run: echo "CCACHE_COMPILERCHECK=string:${{steps.get_rosbe_spec.outputs.git-sha}}-${{hashfiles('./build_rosbe_ci.sh')}}" >> $GITHUB_ENV
     - name: Configure
-      run: echo 'cmake -S ${{github.workspace}}/src -B ${{github.workspace}}/build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DDLL_EXPORT_VERSION=${{matrix.dllver}} -DENABLE_CCACHE=1 -DENABLE_ROSTESTS=1 -DENABLE_ROSAPPS=1 ${{env.D_CLANG_VERSION}}' | ${{github.workspace}}/RosBE-CI/RosBE.sh . 0 ${{matrix.arch}}
+      run: echo 'cmake -S ${{github.workspace}}/src -B ${{github.workspace}}/build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DDLL_EXPORT_VERSION=${{matrix.dllver}} -DENABLE_CCACHE=1 -DENABLE_ROSTESTS=1 ${{env.D_CLANG_VERSION}}' | ${{github.workspace}}/RosBE-CI/RosBE.sh . 0 ${{matrix.arch}}
     # GCC and Clang use relative file paths for error messages, use sed to convert these to absolute paths so that GitHub could parse them
     - name: Build
       run: set -o pipefail && echo 'cmake --build ${{github.workspace}}/build -- -k0' | ${{github.workspace}}/RosBE-CI/RosBE.sh . 0 ${{matrix.arch}} 2>&1 | sed 's|^\.\./src/|${{github.workspace}}/src/|'
@@ -138,7 +231,7 @@ jobs:
     - name: Configure problem matchers
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Configure
-      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DDLL_EXPORT_VERSION=${{matrix.dllver}} -DENABLE_ROSTESTS=1 -DENABLE_ROSAPPS=1
+      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DDLL_EXPORT_VERSION=${{matrix.dllver}} -DENABLE_ROSTESTS=1
     - name: Build
       run: cmake --build build -- -k0
     - name: Generate ISOs
@@ -202,7 +295,7 @@ jobs:
     - name: Configure problem matchers
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Configure
-      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1 -DENABLE_ROSAPPS=1
+      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1
     - name: Build base module
       if: ${{ matrix.arch == 'arm' }}
       run: cmake --build build --target base/all
@@ -221,9 +314,6 @@ jobs:
     - name: Build drivers:base
       if: ${{ matrix.arch == 'arm' }}
       run: cmake --build build --target drivers/base/all -- -k0
-    - name: Build rosapps
-      if: ${{ matrix.arch == 'arm' }}
-      run: cmake --build build --target modules/rosapps/all
     - name: Build subsystems
       if: ${{ matrix.arch == 'arm' }}
       run: cmake --build build --target subsystems/all
@@ -244,7 +334,6 @@ jobs:
           build/dll/opengl
           build/dll/shellext
           build/drivers/base
-          build/modules/rosapps
           build/subsystems
           !**/CMakeFiles
           !**/cmake_install.cmake
@@ -309,7 +398,7 @@ jobs:
     - name: Configure problem matchers
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Configure
-      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1 -DENABLE_ROSAPPS=1 -DUSE_CLANG_CL:BOOL=TRUE
+      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1 -DUSE_CLANG_CL:BOOL=TRUE
     - name: Build
       run: cmake --build build -- -k0
     - name: Generate ISOs
@@ -353,6 +442,6 @@ jobs:
         cd build
         $GENERATOR = "Visual Studio 17 2022"
         if ($env:VisualStudioVersion -ge "18") { $GENERATOR = "Visual Studio 18 2026" }
-        cmake -G $GENERATOR -A Win32 -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=i386 -DENABLE_ROSTESTS=1 -DENABLE_ROSAPPS=1 ${{github.workspace}}\src
+        cmake -G $GENERATOR -A Win32 -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=i386 -DENABLE_ROSTESTS=1 ${{github.workspace}}\src
     - name: Build
       run: cmake --build ${{github.workspace}}\build --target bootcd

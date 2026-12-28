@@ -95,37 +95,14 @@ HidParser_GetReportLength(
     IN UCHAR ReportType)
 {
     PHID_REPORT Report;
-    ULONG ReportLength;
-
-    //
-    // get first report
-    //
-    Report = HidParser_GetReportInCollection(CollectionContext, ReportType);
-    if (!Report)
+    ULONG Id, Length = 0;
+    for (Id = 0; Id < 256; ++Id)
     {
-        //
-        // no report found
-        //
-        return 0;
+        Report = HidParser_GetReportById(CollectionContext, ReportType, (UCHAR)Id);
+        if (Report)
+            Length = max(Length, (Report->ReportSize + 7) / 8);
     }
-
-    //
-    // get report length
-    //
-    ReportLength = Report->ReportSize;
-
-    //
-    // done
-    //
-    if (ReportLength)
-    {
-        //
-        // byte aligned length
-        //
-        ASSERT(ReportLength % 8 == 0);
-        return ReportLength / 8;
-    }
-    return ReportLength;
+    return Length;
 }
 
 ULONG
@@ -210,44 +187,26 @@ ULONG
 HidParser_GetMaxUsageListLengthWithReportAndPage(
     IN PVOID CollectionContext,
     IN UCHAR ReportType,
-    IN USAGE  UsagePage  OPTIONAL)
+    IN USAGE UsagePage OPTIONAL)
 {
-    ULONG Index;
+    ULONG Id, Index, Count, Maximum = 0;
     PHID_REPORT Report;
-    ULONG ItemCount = 0;
-    USHORT CurrentUsagePage;
-
-    //
-    // get report
-    //
-    Report = HidParser_GetReportInCollection(CollectionContext, ReportType);
-    if (!Report)
+    for (Id = 0; Id < 256; ++Id)
     {
-        //
-        // no such report
-        //
-        return 0;
-    }
-
-    for(Index = 0; Index < Report->ItemCount; Index++)
-    {
-        //
-        // check usage page
-        //
-        CurrentUsagePage = (Report->Items[Index].UsageMinimum >> 16);
-        if (CurrentUsagePage == UsagePage && Report->Items[Index].HasData)
+        Report = HidParser_GetReportById(CollectionContext, ReportType, (UCHAR)Id);
+        if (!Report)
+            continue;
+        Count = 0;
+        for (Index = 0; Index < Report->ItemCount; ++Index)
         {
-            //
-            // found item
-            //
-            ItemCount++;
+            if ((UsagePage == HID_USAGE_PAGE_UNDEFINED ||
+                 (Report->Items[Index].UsageMinimum >> 16) == UsagePage) &&
+                Report->Items[Index].HasData)
+                ++Count;
         }
+        Maximum = max(Maximum, Count);
     }
-
-    //
-    // done
-    //
-    return ItemCount;
+    return Maximum;
 }
 
 NTSTATUS
@@ -361,7 +320,9 @@ HidParser_GetUsagesWithReport(
     //
     // get report
     //
-    Report = HidParser_GetReportInCollection(CollectionContext, ReportType);
+    if (!ReportDescriptor || !ReportDescriptorLength)
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    Report = HidParser_GetReportById(CollectionContext, ReportType, (UCHAR)ReportDescriptor[0]);
     if (!Report)
     {
         //
@@ -370,7 +331,7 @@ HidParser_GetUsagesWithReport(
         return HIDP_STATUS_REPORT_DOES_NOT_EXIST;
     }
 
-    if (Report->ReportSize / 8 != (ReportDescriptorLength - 1))
+    if ((Report->ReportSize + 7) / 8 > ReportDescriptorLength - 1)
     {
         //
         // invalid report descriptor length
@@ -565,7 +526,9 @@ HidParser_GetUsageValueWithReport(
     //
     // get report
     //
-    Report = HidParser_GetReportInCollection(CollectionContext, ReportType);
+    if (!ReportDescriptor || !ReportDescriptorLength)
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    Report = HidParser_GetReportById(CollectionContext, ReportType, (UCHAR)ReportDescriptor[0]);
     if (!Report)
     {
         //
@@ -574,7 +537,7 @@ HidParser_GetUsageValueWithReport(
         return HIDP_STATUS_REPORT_DOES_NOT_EXIST;
     }
 
-    if (Report->ReportSize / 8 != (ReportDescriptorLength - 1))
+    if ((Report->ReportSize + 7) / 8 > ReportDescriptorLength - 1)
     {
         //
         // invalid report descriptor length
@@ -661,7 +624,9 @@ HidParser_GetScaledUsageValueWithReport(
     //
     // get report
     //
-    Report = HidParser_GetReportInCollection(CollectionContext, ReportType);
+    if (!ReportDescriptor || !ReportDescriptorLength)
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    Report = HidParser_GetReportById(CollectionContext, ReportType, (UCHAR)ReportDescriptor[0]);
     if (!Report)
     {
         //
@@ -670,7 +635,7 @@ HidParser_GetScaledUsageValueWithReport(
         return HIDP_STATUS_REPORT_DOES_NOT_EXIST;
     }
 
-    if (Report->ReportSize / 8 != (ReportDescriptorLength - 1))
+    if ((Report->ReportSize + 7) / 8 > ReportDescriptorLength - 1)
     {
         //
         // invalid report descriptor length

@@ -14,6 +14,7 @@
 
 #include <ntoskrnl.h>
 #include "inbv/logo.h"
+#include "../bgk/include/bgfx.h"
 
 /* GLOBALS *******************************************************************/
 /*
@@ -28,7 +29,8 @@ extern BOOLEAN ShowProgressBar;
 
 static KDPC BootAnimDpc;
 static KTIMER BootAnimTimer;
-static LARGE_INTEGER BootAnimBaseTimer;
+static BOOLEAN BootAnimInitialized;
+static BOOLEAN BootAnimActive;
 
 // These are variables being renamed from Windows 2000 counterparts
 static ULONG AnimBasePosX;
@@ -39,7 +41,6 @@ static ULONG AnimBaseHalfWidth;
 static ULONG AnimBaseProgress;
 static ULONG InTextMode;
 static UCHAR RotLineBuffer[3200];
-static BOOLEAN BootSeqEntered = FALSE;
 static BOOLEAN Haxor = FALSE; // shows ReactOS 0.2.x boot screen if true
 static BOOLEAN HiberHaxor = FALSE;
 
@@ -279,12 +280,10 @@ InbvRotationThread(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    InbvCheckDisplayOwnership();
-    if (InbvGetDisplayState() == INBV_DISPLAY_STATE_OWNED)
+    InbvAcquireLock();
+    if (BootAnimActive &&
+        InbvGetDisplayState() == INBV_DISPLAY_STATE_OWNED)
     {
-        /* Acquire the lock */
-        InbvAcquireLock();
-
         /* Left side of bar */
         InbvBufferToScreenBlt(RotLineBuffer,
                               AnimBasePosX + AnimBaseProgress,
@@ -293,68 +292,64 @@ InbvRotationThread(
                               AnimBaseHeight,
                               AnimBaseHalfWidth);
 
-        /* Right side of bar */
-        InbvBufferToScreenBlt((PUCHAR)RotLineBuffer + ((ULONG)(AnimBaseWidth - AnimBaseProgress) >> 1),
-                              AnimBasePosX,
-                              AnimBasePosY,
-                              AnimBaseProgress,
-                              AnimBaseHeight,
-                              AnimBaseHalfWidth);
+        /* Right side of bar (the first frame has no right side). */
+        if (AnimBaseProgress != 0)
+        {
+            InbvBufferToScreenBlt(RotLineBuffer + ((AnimBaseWidth - AnimBaseProgress) >> 1),
+                                  AnimBasePosX,
+                                  AnimBasePosY,
+                                  AnimBaseProgress,
+                                  AnimBaseHeight,
+                                  AnimBaseHalfWidth);
+        }
 
         /* Increment the anim index */
         AnimBaseProgress+=4;
         if (AnimBaseProgress>=AnimBaseWidth)
             AnimBaseProgress=0;
-
-        /* Release the lock */
-        InbvReleaseLock();
     }
     else
     {
+        BootAnimActive = FALSE;
         KeCancelTimer(&BootAnimTimer);
     }
+    InbvReleaseLock();
+}
+
+/* Do not reinitialize a timer or DPC that may still be queued. */
+static VOID
+StopBootAnimation(VOID)
+{
+    if (!BootAnimInitialized) return;
+
+    InbvAcquireLock();
+    BootAnimActive = FALSE;
+    KeCancelTimer(&BootAnimTimer);
+    KeRemoveQueueDpc(&BootAnimDpc);
+    InbvReleaseLock();
 }
 #endif // INBV_ROTBAR_IMPLEMENTED
 
-CODE_SEG("INIT")
 static
 VOID
 NTAPI
 DisplayFilter(
     _Inout_ PCSTR* String)
 {
-    /* Windows hack to skip first dots displayed by AUTOCHK */
-    static BOOLEAN NoNT4 = FALSE;
-
-    /* If "." is given set *String to empty string */
-    if (NoNT4==FALSE && strcmp(*String, ".") == 0)
+    /* Ignore the initial AUTOCHK polling dots until real text arrives. */
+    if (strcmp(*String, ".") == 0)
         *String = "";
 
-    if (**String)
+    if (**String && KeGetCurrentIrql() <= DISPATCH_LEVEL)
     {
-        /* Remove the filter */
         InbvInstallDisplayStringFilter(NULL);
-
-        /* Turn off hacks */
-        NoNT4 = TRUE;
-
-        /* Avoid drawing progress bar while in process of entering text-mode boot screen */
-        if ( !BootSeqEntered )
-            BootSeqEntered = TRUE;
-
-        /* If ReactOS 0.2.x boot screen is shown in Embedded edition, then clear the flag first */
-        if ( Haxor )
+        if (Haxor)
             Haxor = FALSE;
-
-        /* Stop the timer before entering AUTOCHK boot screen */
-        KeCancelTimer(&BootAnimTimer);
-
-        /* Draw text screen */
         DisplayBootBitmap(TRUE);
     }
 }
 
-CODE_SEG("INIT")
+/* May be called by NtDisplayString after INIT sections are discarded. */
 VOID
 NTAPI
 DisplayBootBitmap(
@@ -363,9 +358,21 @@ DisplayBootBitmap(
     PUCHAR Header = NULL;
     PUCHAR Screen = NULL;
     static BOOLEAN FirstCall = TRUE;
+#ifdef INBV_ROTBAR_IMPLEMENTED
+    LARGE_INTEGER DueTime;
+#endif
+
+    if (!InbvBootDriverInstalled ||
+        InbvGetDisplayState() != INBV_DISPLAY_STATE_OWNED)
+        return;
+
+#ifdef INBV_ROTBAR_IMPLEMENTED
+    StopBootAnimation();
+#endif
 
     if (TextMode)
     {
+        InbvInstallDisplayStringFilter(NULL);
         InTextMode = TRUE;
         if ( Haxor )
             Haxor = FALSE;
@@ -493,23 +500,44 @@ DisplayBootBitmap(
     }
 
 #ifdef INBV_ROTBAR_IMPLEMENTED
-    /* Initialize the animation, store the line region to rotate in global buffer, do the rest and set FirstCall to FALSE */
-    AnimBaseProgress = 0;
-    InbvScreenToBufferBlt(RotLineBuffer,
-                          AnimBasePosX,
-                          AnimBasePosY,
-                          AnimBaseWidth,
-                          AnimBaseHeight,
-                          AnimBaseHalfWidth);
-    KeInitializeDpc(&BootAnimDpc, InbvRotationThread, NULL);
-    KeInitializeTimer(&BootAnimTimer);
-    BootAnimBaseTimer.QuadPart = 50 * 10000LL;
-    KeSetTimerEx(&BootAnimTimer, BootAnimBaseTimer, 50, &BootAnimDpc);
-#endif
-    if ( !BootSeqEntered && FirstCall )
+    /* Capture the new strip before allowing the DPC to draw again. */
+    InbvAcquireLock();
+    if (InbvGetDisplayState() == INBV_DISPLAY_STATE_OWNED &&
+        AnimBasePosX + AnimBaseWidth <= SCREEN_WIDTH &&
+        AnimBasePosY + AnimBaseHeight <= SCREEN_HEIGHT &&
+        AnimBaseHalfWidth * AnimBaseHeight <= sizeof(RotLineBuffer))
     {
-        BootSeqEntered = TRUE;
-        FirstCall = FALSE;
+        AnimBaseProgress = 0;
+        InbvScreenToBufferBlt(RotLineBuffer,
+                              AnimBasePosX,
+                              AnimBasePosY,
+                              AnimBaseWidth,
+                              AnimBaseHeight,
+                              AnimBaseHalfWidth);
+        if (!BootAnimInitialized)
+        {
+            KeInitializeDpc(&BootAnimDpc, InbvRotationThread, NULL);
+            KeInitializeTimer(&BootAnimTimer);
+            BootAnimInitialized = TRUE;
+        }
+        DueTime.QuadPart = -50 * 10000LL;
+        BootAnimActive = TRUE;
+        KeSetTimerEx(&BootAnimTimer, DueTime, 50, &BootAnimDpc);
+    }
+    InbvReleaseLock();
+#endif
+    FirstCall = FALSE;
+}
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+FinalizeBootLogo(VOID)
+{
+    if (BGFXGraphicsActive)
+    {
+        KillBGFXEngine();
+        return;
     }
 }
 
@@ -519,6 +547,11 @@ DisplayHibernationScreen(VOID)
 {
     UCHAR PBColor;
     PUCHAR Logo1, Logo2;
+
+#ifdef INBV_ROTBAR_IMPLEMENTED
+    StopBootAnimation();
+#endif
+    InbvInstallDisplayStringFilter(NULL);
 
     /* Turn off the flag first */
     if ( Haxor )

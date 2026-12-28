@@ -57,6 +57,16 @@
 //
 #define IO_METHOD_FROM_CTL_CODE(c)                      (c & 0x00000003)
 
+/* A driver can publish a partial FAST_IO_DISPATCH, including a table
+ * containing only section callbacks. A cache map does not imply support
+ * for Fast I/O. Check the advertised size before reading any member.
+ * Pass a stable local dispatch-table pointer to this macro. */
+#define IopFastIoRoutineAvailable(Table, Member)                         \
+    ((Table) != NULL &&                                                  \
+     (Table)->SizeOfFastIoDispatch >=                                     \
+         FIELD_OFFSET(FAST_IO_DISPATCH, Member) + sizeof((Table)->Member) && \
+     (Table)->Member != NULL)
+
 //
 // Bugcheck codes for RAM disk booting
 //

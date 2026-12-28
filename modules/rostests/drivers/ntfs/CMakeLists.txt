@@ -1,10 +1,10 @@
 include_directories(../../apitests/include)
 
-list(APPEND SOURCE
+set(NTFS_DRVTEST_SOURCE
     VolumeInfo.c
     testlist.c)
 
-add_executable(ntfs_drvtest ${SOURCE})
+add_executable(ntfs_drvtest ${NTFS_DRVTEST_SOURCE})
 target_link_libraries(ntfs_drvtest wine)
 set_module_type(ntfs_drvtest win32cui)
 add_importlibs(ntfs_drvtest msvcrt kernel32 ntdll)
@@ -34,11 +34,19 @@ set(NTFS_TEST_DRIVER_SOURCE
     ${REACTOS_SOURCE_DIR}/drivers/filesystems/ntfs/rw.c
     ${REACTOS_SOURCE_DIR}/drivers/filesystems/ntfs/volinfo.c
     ${REACTOS_SOURCE_DIR}/drivers/filesystems/ntfs/ntfs.h
-    ${REACTOS_SOURCE_DIR}/sdk/lib/fslib/ntfslib/logfile.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/fslib/ntfslib/logfile_tests.c
     ${CMAKE_CURRENT_SOURCE_DIR}/ntfs_test_entry.c
     ${CMAKE_CURRENT_SOURCE_DIR}/ntfs_test.c
     ${CMAKE_CURRENT_SOURCE_DIR}/ntfs_test_storage.c)
+
+# The parser must be built in kernel mode, not taken from the user-mode
+# ntfslib archive. Give it a distinct target so the linker always receives
+# the bounded parser implementation used by logfile_tests.c.
+add_library(ntfs_test_logfile STATIC
+    ${REACTOS_SOURCE_DIR}/sdk/lib/fslib/ntfslib/logfile.c
+    ${REACTOS_SOURCE_DIR}/sdk/lib/fslib/ntfslib/logfile.h)
+target_compile_definitions(ntfs_test_logfile PRIVATE __KERNEL__ NTFS_LOGFILE_KERNEL_BUILD)
+add_dependencies(ntfs_test_logfile psdk xdk bugcodes)
 
 add_library(ntfs_test MODULE ${NTFS_TEST_DRIVER_SOURCE})
 target_include_directories(ntfs_test PRIVATE
@@ -48,6 +56,7 @@ target_include_directories(ntfs_test PRIVATE
     ${REACTOS_SOURCE_DIR}/sdk/lib/fslib/ntfslib)
 target_compile_definitions(ntfs_test PRIVATE __KERNEL__ NTFS_TEST_BUILD NTFS_LOGFILE_KERNEL_BUILD)
 set_module_type(ntfs_test kernelmodedriver)
-target_link_libraries(ntfs_test ${PSEH_LIB})
+# Use kernel-safe compiler/CRT helpers, including x86 stack probes.
+target_link_libraries(ntfs_test ntfs_test_logfile chkstk libcntpr ${PSEH_LIB})
 add_importlibs(ntfs_test ntoskrnl hal)
 add_rostests_file(TARGET ntfs_test)

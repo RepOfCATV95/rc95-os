@@ -27,11 +27,15 @@ NTAPI
 BootAnimTickProgressBar(
     _In_ ULONG SubPercentTimes100);
 
-CODE_SEG("INIT")
 VOID
 NTAPI
 DisplayBootBitmap(
     _In_ BOOLEAN TextMode);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+FinalizeBootLogo(VOID);
 
 VOID
 NTAPI

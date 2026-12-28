@@ -607,13 +607,95 @@ KiDumpParameterImages(IN PCHAR Message,
     }
 }
 
+#ifdef _M_AMD64
+/* Capture a possible CALL return address while the crashing thread's stack
+ * is still accessible. This is evidence, not proof of driver responsibility. */
+static VOID
+KiDescribeNullExecution(
+    ULONG BugCheckCode,
+    ULONG_PTR Parameter1,
+    ULONG_PTR Parameter2,
+    ULONG_PTR Parameter4,
+    PKTRAP_FRAME TrapFrame,
+    PCHAR Buffer,
+    SIZE_T BufferSize)
+{
+    ULONG_PTR Low, High, StackPointer = 0, ReturnAddress;
+    PLDR_DATA_TABLE_ENTRY Entry;
+    PVOID Base;
+    BOOLEAN InKernel;
+    CHAR Name[32];
+
+    if ((BugCheckCode != KMODE_EXCEPTION_NOT_HANDLED &&
+         BugCheckCode != SYSTEM_THREAD_EXCEPTION_NOT_HANDLED) ||
+        (NTSTATUS)Parameter1 != STATUS_ACCESS_VIOLATION || Parameter2 != 0)
+        return;
+
+    _SEH2_TRY
+    {
+        IoGetStackLimits(&Low, &High);
+        if (BugCheckCode == KMODE_EXCEPTION_NOT_HANDLED &&
+            TrapFrame && TrapFrame->Rip == 0 &&
+            (TrapFrame->SegCs & MODE_MASK) == KernelMode)
+        {
+            StackPointer = TrapFrame->Rsp;
+        }
+        else if (BugCheckCode == SYSTEM_THREAD_EXCEPTION_NOT_HANDLED &&
+                 Parameter4 >= Low && High >= sizeof(CONTEXT) &&
+                 Parameter4 <= High - sizeof(CONTEXT))
+        {
+            PCONTEXT FaultContext = (PCONTEXT)Parameter4;
+            if (FaultContext->Rip == 0 &&
+                (FaultContext->SegCs & MODE_MASK) == KernelMode)
+                StackPointer = FaultContext->Rsp;
+        }
+
+        if (StackPointer < Low || High < sizeof(ULONG_PTR) ||
+            StackPointer > High - sizeof(ULONG_PTR) ||
+            (StackPointer & (sizeof(ULONG_PTR) - 1)) ||
+            !MmIsAddressValid((PVOID)StackPointer))
+        {
+            _SEH2_LEAVE;
+        }
+
+        ReturnAddress = *(PULONG_PTR)StackPointer;
+        if (ReturnAddress < (ULONG_PTR)MmSystemRangeStart)
+            _SEH2_LEAVE;
+
+        /* Preserve the raw candidate even if the loader list cannot be
+         * resolved. Do not use it as the official faulting instruction. */
+        RtlStringCbPrintfA(Buffer, BufferSize,
+                           "RC95: null RIP, possible caller %p\r\n",
+                           (PVOID)ReturnAddress);
+
+        Base = KiPcToFileHeader((PVOID)ReturnAddress, &Entry, FALSE, &InKernel);
+        if (Base)
+        {
+            KeBugCheckUnicodeToAnsi(&Entry->BaseDllName, Name, sizeof(Name));
+            RtlStringCbPrintfA(Buffer, BufferSize,
+                               "RC95: null RIP, possible caller %s+0x%lx\r\n"
+                               "Return address %p\r\n",
+                               Name,
+                               (ULONG)(ReturnAddress - (ULONG_PTR)Base),
+                               (PVOID)ReturnAddress);
+        }
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        /* Diagnostic collection must not replace the original bugcheck. */
+    }
+    _SEH2_END;
+}
+#endif
+
 VOID
 NTAPI
 KiDisplayBlueScreen(IN ULONG MessageId,
                     IN BOOLEAN IsHardError,
                     IN PCHAR HardErrCaption OPTIONAL,
                     IN PCHAR HardErrMessage OPTIONAL,
-                    IN PCHAR Message)
+                    IN PCHAR Message,
+                    IN PCSTR Diagnostic)
 {
     ULONG BugCheckCode = (ULONG)KiBugCheckData[0];
     BOOLEAN Enable = TRUE;
@@ -665,6 +747,17 @@ KiDisplayBlueScreen(IN ULONG MessageId,
                        (PVOID)KiBugCheckData[3],
                        (PVOID)KiBugCheckData[4]);
     InbvDisplayString(AnsiName);
+
+#ifdef _M_AMD64
+    if (KiRc95LastBootPhase[0])
+    {
+        InbvDisplayString("Last boot stage: ");
+        InbvDisplayString(KiRc95LastBootPhase);
+        InbvDisplayString("\r\n");
+    }
+#endif
+    if (Diagnostic[0])
+        InbvDisplayString((PCHAR)Diagnostic);
 
     /* Check if this is the generic message */
     if (MessageId == BUGCODE_PSS_MESSAGE)
@@ -725,6 +818,7 @@ KeBugCheckWithTf(IN ULONG BugCheckCode,
     CONTEXT Context;
     ULONG MessageId;
     CHAR AnsiName[128];
+    CHAR Diagnostic[160] = {0};
     BOOLEAN IsSystem, IsHardError = FALSE, Reboot = FALSE;
     PCHAR HardErrCaption = NULL, HardErrMessage = NULL;
     PVOID Pc = NULL, Memory;
@@ -802,6 +896,13 @@ KeBugCheckWithTf(IN ULONG BugCheckCode,
 
             /* Use the generic corruption message */
             MessageId = BUGCODE_PSS_MESSAGE_SIGNATURE;
+            break;
+
+        /* RC95LDR: Display unique message for RC95LDR-related errors */
+        case RC95LDR_INVALID_SIGNATURE:
+        //case RC95LDR_BGFX_INIT_FAILURE:
+
+            MessageId = RC95LDR_INVALID_SIGNATURE;
             break;
 
         /* All other codes */
@@ -1035,6 +1136,16 @@ KeBugCheckWithTf(IN ULONG BugCheckCode,
         }
     }
 
+#ifdef _M_AMD64
+    KiDescribeNullExecution(BugCheckCode,
+                            BugCheckParameter1,
+                            BugCheckParameter2,
+                            BugCheckParameter4,
+                            TrapFrame,
+                            Diagnostic,
+                            sizeof(Diagnostic));
+#endif
+
     /* Check if we need to save the context for KD */
     if (!KdPitchDebugger) KdDebuggerDataBlock.SavedContext = (ULONG_PTR)&Context;
 
@@ -1093,7 +1204,8 @@ KeBugCheckWithTf(IN ULONG BugCheckCode,
                             IsHardError,
                             HardErrCaption,
                             HardErrMessage,
-                            AnsiName);
+                            AnsiName,
+                            Diagnostic);
 
         // TODO/FIXME: Run the registered reason-callbacks from
         // the KeBugcheckReasonCallbackListHead list with the

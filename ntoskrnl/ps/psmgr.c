@@ -157,12 +157,14 @@ PspMapSystemDll(IN PEPROCESS Process,
     NTSTATUS Status;
     LARGE_INTEGER Offset = {{0, 0}};
     SIZE_T ViewSize = 0;
-    PVOID ImageBase = 0;
+    /* All kernel-to-user dispatcher addresses are resolved in the system
+     * process. Every child must map NTDLL at that identical virtual base. */
+    PVOID ImageBase = PspSystemDllBase;
 
     /* Map the System DLL */
     Status = MmMapViewOfSection(PspSystemDllSection,
                                 Process,
-                                (PVOID*)&ImageBase,
+                                &ImageBase,
                                 0,
                                 0,
                                 &Offset,
@@ -170,10 +172,19 @@ PspMapSystemDll(IN PEPROCESS Process,
                                 ViewShare,
                                 0,
                                 PAGE_READWRITE);
-    if (Status != STATUS_SUCCESS)
+    if (NT_SUCCESS(Status) &&
+        (Status != STATUS_SUCCESS ||
+         (PspSystemDllBase && ImageBase != PspSystemDllBase)))
     {
-        /* Normalize status code */
+        /* A relocated bootstrap DLL cannot be used with the global
+         * dispatcher pointers. Do not leave an unintended view behind. */
+        MmUnmapViewOfSection(Process, ImageBase);
+        ImageBase = NULL;
         Status = STATUS_CONFLICTING_ADDRESSES;
+    }
+    else if (!NT_SUCCESS(Status))
+    {
+        ImageBase = NULL;
     }
 
     /* Write the image base and return status */

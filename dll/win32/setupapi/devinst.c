@@ -5817,6 +5817,12 @@ SetupDiInstallDevice(
     if (hKey == INVALID_HANDLE_VALUE)
         goto cleanup;
 
+    /* Direct SetupDiInstallDevice callers may not have performed
+     * DIF_INSTALLDEVICEFILES first. Use the same verified WIM exception. */
+    if (!(InstallParams.Flags & DI_NOFILECOPY) &&
+        SetupapiIsStagedWimInputPackage(SelectedDriver->Details.InfFileName, SectionName))
+        InstallParams.Flags |= DI_NOFILECOPY;
+
     /* Install main section */
     DoAction = 0;
     if (!(InstallParams.FlagsEx & DI_FLAGSEX_NO_DRVREG_MODIFY))

@@ -216,7 +216,8 @@ MkInit(OUT MK_REC *Rec,
     WR16(Buf, 0x28, 0);                               /* next attr id (set at finalize) */
     WR32(Buf, 0x2C, RecordNumber);                    /* this record number */
 
-    Rec->Offset = 0x38;
+    Rec->Offset = (0x30 + UsaCount * sizeof(USHORT) + 7) & ~7;
+    WR16(Buf, 0x14, (USHORT)Rec->Offset);
 }
 
 static
@@ -786,6 +787,8 @@ WriteAt(IN ULONGLONG Lcn,
         Lcn > (ULONGLONG)MAXLONGLONG / BYTES_PER_CLUSTER)
         return STATUS_INVALID_PARAMETER;
 
+    if (!BYTES_PER_SECTOR || Length % BYTES_PER_SECTOR)
+        return STATUS_INVALID_PARAMETER;
     Offset.QuadPart = (LONGLONG)(Lcn * BYTES_PER_CLUSTER);
     if (Offset.QuadPart < 0 ||
         Offset.QuadPart > DISK_LEN->Length.QuadPart ||
@@ -867,10 +870,15 @@ WriteRegion(IN ULONGLONG    Lcn,
             IN const VOID  *Content,
             IN ULONG        ContentLen)
 {
-    ULONG    Size = Clusters * BYTES_PER_CLUSTER;
+    ULONG    Size;
     PBYTE    Buffer;
     NTSTATUS Status;
 
+    if (!BYTES_PER_CLUSTER || Clusters > MAXULONG / BYTES_PER_CLUSTER)
+        return STATUS_INVALID_PARAMETER;
+    Size = Clusters * BYTES_PER_CLUSTER;
+    if (!Size || ContentLen > Size || (ContentLen && !Content))
+        return STATUS_INVALID_PARAMETER;
     Buffer = RtlAllocateHeap(RtlGetProcessHeap(), 0, Size);
     if (!Buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1437,7 +1445,9 @@ WriteMetafiles(VOID)
     Status = WriteZerosToClusters(LAYOUT.MftLcn, LAYOUT.MftClusters);
     if (!NT_SUCCESS(Status)) { DPRINT1("ERROR: clear $MFT (Status %lx)\n", Status); goto done; }
 
-    Status = WriteAt(LAYOUT.MftLcn, Mft, MREC_COUNT * MFT_RECORD_SIZE);
+    Status = WriteRegion(LAYOUT.MftLcn,
+                         (MREC_COUNT * MFT_RECORD_SIZE + C - 1) / C,
+                         Mft, MREC_COUNT * MFT_RECORD_SIZE);
     if (!NT_SUCCESS(Status)) { DPRINT1("ERROR: write $MFT (Status %lx)\n", Status); goto done; }
 
     /* $MFTMirr = the first four records. */

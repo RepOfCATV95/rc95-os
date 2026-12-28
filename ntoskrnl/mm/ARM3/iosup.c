@@ -37,6 +37,61 @@ MI_PFN_CACHE_ATTRIBUTE MiPlatformCacheAttributes[2][MmMaximumCacheType] =
     {MiNonCached,MiCached,MiWriteCombined,MiCached,MiNonCached,MiWriteCombined},
 };
 
+/* Track page-rounded aliases created by this mapper, including mappings
+ * being installed or removed. Zero-initialized spin lock and records.
+ * Exhaustion fails closed rather than admitting an untracked alias. */
+#define MI_IO_ALIAS_LIMIT 512
+typedef struct _MI_IO_ALIAS {
+    ULONGLONG First, End;
+    PVOID Address;
+    SIZE_T Bytes;
+    MI_PFN_CACHE_ATTRIBUTE Cache;
+    BOOLEAN Removing;
+} MI_IO_ALIAS;
+static KSPIN_LOCK MiIoAliasLock;
+static MI_IO_ALIAS MiIoAliases[MI_IO_ALIAS_LIMIT];
+
+static BOOLEAN
+MiClaimIoAlias(ULONGLONG First, ULONGLONG End, PVOID Address,
+               SIZE_T Bytes, MI_PFN_CACHE_ATTRIBUTE Cache)
+{
+    KIRQL Irql;
+    ULONG i, Free = MI_IO_ALIAS_LIMIT;
+    BOOLEAN Ok = FALSE;
+    KeAcquireSpinLock(&MiIoAliasLock, &Irql);
+    for (i=0; i<MI_IO_ALIAS_LIMIT; ++i)
+    {
+        MI_IO_ALIAS *A = &MiIoAliases[i];
+        if (!A->Address) { if (Free == MI_IO_ALIAS_LIMIT) Free=i; continue; }
+        if (First < A->End && A->First < End && A->Cache != Cache)
+            goto Done;
+    }
+    if (Free != MI_IO_ALIAS_LIMIT)
+    {
+        MI_IO_ALIAS *A = &MiIoAliases[Free];
+        A->First=First; A->End=End; A->Address=Address;
+        A->Bytes=Bytes; A->Cache=Cache; A->Removing=FALSE;
+        Ok=TRUE;
+    }
+Done:
+    KeReleaseSpinLock(&MiIoAliasLock, Irql);
+    return Ok;
+}
+
+static ULONG
+MiBeginIoAliasRemoval(PVOID Address, SIZE_T Bytes)
+{
+    KIRQL Irql;
+    ULONG i;
+    KeAcquireSpinLock(&MiIoAliasLock, &Irql);
+    for(i=0;i<MI_IO_ALIAS_LIMIT;++i)
+        if(MiIoAliases[i].Address==Address && MiIoAliases[i].Bytes==Bytes &&
+           !MiIoAliases[i].Removing)
+        { MiIoAliases[i].Removing=TRUE; break; }
+    KeReleaseSpinLock(&MiIoAliasLock, Irql);
+    return i;
+}
+
 /* PUBLIC FUNCTIONS ***********************************************************/
 
 /*
@@ -61,16 +116,25 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
     //
     // Must be called with a non-zero count
     //
-    ASSERT(NumberOfBytes != 0);
+    if (!NumberOfBytes || PhysicalAddress.QuadPart < 0 ||
+        (ULONGLONG)NumberOfBytes > 0x7fffffffffffffffULL - (ULONGLONG)PhysicalAddress.QuadPart)
+        return NULL;
 
     //
     // Make sure the upper bits are 0 if this system
     // can't describe more than 4 GB of physical memory.
-    // FIXME: This doesn't respect PAE, but we currently don't
-    // define a PAE build flag since there is no such build.
+    // PAE permits high MMIO/RAM within the implemented physical width.
     //
-#if !defined(_M_AMD64)
-    ASSERT(PhysicalAddress.HighPart == 0);
+#if defined(_X86PAE_)
+    {
+        ULONGLONG Limit = MiPaeGetPhysicalAddressLimit();
+        if ((ULONGLONG)PhysicalAddress.QuadPart >= Limit ||
+            NumberOfBytes > Limit - (ULONGLONG)PhysicalAddress.QuadPart)
+            return NULL;
+    }
+#elif !defined(_M_AMD64)
+    if ((ULONGLONG)PhysicalAddress.QuadPart + NumberOfBytes > 0x100000000ULL)
+        return NULL;
 #endif
 
     //
@@ -82,8 +146,14 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
     //
     // Calculate page count
     //
-    PageCount = ADDRESS_AND_SIZE_TO_SPAN_PAGES(PhysicalAddress.LowPart,
-                                               NumberOfBytes);
+    {
+        ULONGLONG Span = (ULONGLONG)NumberOfBytes +
+                         BYTE_OFFSET(PhysicalAddress.LowPart);
+        ULONGLONG Pages = (Span + PAGE_SIZE - 1) >> PAGE_SHIFT;
+        PageCount = (PFN_COUNT)Pages;
+        if (!PageCount || (ULONGLONG)PageCount != Pages)
+            return NULL;
+    }
 
     //
     // Compute the PFN and check if it's a known I/O mapping
@@ -169,6 +239,12 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
     //
     // Do the mapping
     //
+    if (!MiClaimIoAlias((ULONGLONG)Pfn, (ULONGLONG)Pfn + PageCount,
+                        BaseAddress, NumberOfBytes, CacheAttribute))
+    {
+        MiReleaseSystemPtes(PointerPte, PageCount, 0);
+        return NULL;
+    }
     do
     {
         //
@@ -197,9 +273,11 @@ MmUnmapIoSpace(IN PVOID BaseAddress,
     PMMPTE PointerPte;
 
     //
-    // Sanity check
-    //
-    ASSERT(NumberOfBytes != 0);
+    ULONG Alias;
+    KIRQL Irql;
+    if (!BaseAddress || !NumberOfBytes) return;
+    Alias=MiBeginIoAliasRemoval(BaseAddress,NumberOfBytes);
+    if (Alias==MI_IO_ALIAS_LIMIT) return;
 
     //
     // Get the page count
@@ -232,6 +310,10 @@ MmUnmapIoSpace(IN PVOID BaseAddress,
     // Release the PTEs
     //
     MiReleaseSystemPtes(PointerPte, PageCount, 0);
+    KeFlushEntireTb(TRUE, TRUE);
+    KeAcquireSpinLock(&MiIoAliasLock, &Irql);
+    RtlZeroMemory(&MiIoAliases[Alias], sizeof(MiIoAliases[Alias]));
+    KeReleaseSpinLock(&MiIoAliasLock, Irql);
 }
 
 /*
@@ -270,8 +352,21 @@ NTAPI
 MmIsIoSpaceActive(IN PHYSICAL_ADDRESS StartAddress,
                   IN SIZE_T NumberOfBytes)
 {
-    UNIMPLEMENTED;
-    return FALSE;
+    ULONGLONG First, End;
+    KIRQL Irql;
+    ULONG i;
+    LOGICAL Active=FALSE;
+    if (!NumberOfBytes || StartAddress.QuadPart<0 ||
+        (ULONGLONG)NumberOfBytes>0x7fffffffffffffffULL-(ULONGLONG)StartAddress.QuadPart)
+        return FALSE;
+    First=(ULONGLONG)StartAddress.QuadPart >> PAGE_SHIFT;
+    End=((ULONGLONG)StartAddress.QuadPart+NumberOfBytes+PAGE_SIZE-1)>>PAGE_SHIFT;
+    KeAcquireSpinLock(&MiIoAliasLock,&Irql);
+    for(i=0;i<MI_IO_ALIAS_LIMIT;++i)
+        if(MiIoAliases[i].Address && First<MiIoAliases[i].End &&
+           MiIoAliases[i].First<End) { Active=TRUE; break; }
+    KeReleaseSpinLock(&MiIoAliasLock,Irql);
+    return Active;
 }
 
 /* EOF */

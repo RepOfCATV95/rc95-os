@@ -1024,7 +1024,19 @@ VfatGetInternalInformation(
     if (*BufferLength < sizeof(FILE_INTERNAL_INFORMATION))
         return STATUS_BUFFER_OVERFLOW;
 
-    InternalInfo->IndexNumber.QuadPart = (LONGLONG)vfatDirEntryGetFirstCluster(DeviceExt, &Fcb->entry) * DeviceExt->FatInfo.BytesPerCluster;
+    /* An empty file has no first cluster; allocating or truncating its
+     * data changes that cluster number. Identify the directory entry
+     * instead, including the containing directory, so empty files and
+     * journal records retain the same ID throughout ordinary writes.
+     * FAT IDs are location-based and may change on rename or move.
+     * Reserve a nonzero namespace distinct from the old cluster offsets. */
+    InternalInfo->IndexNumber.QuadPart = 0x4000000000000000LL;
+    if (Fcb->parentFcb)
+    {
+        ULONG ParentCluster = vfatDirEntryGetFirstCluster(DeviceExt, &Fcb->parentFcb->entry);
+        InternalInfo->IndexNumber.QuadPart |=
+            ((LONGLONG)(ParentCluster & 0x0fffffffu) << 32) | Fcb->dirIndex;
+    }
 
     *BufferLength -= sizeof(FILE_INTERNAL_INFORMATION);
     return STATUS_SUCCESS;

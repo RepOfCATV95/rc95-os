@@ -227,6 +227,7 @@ do_reg_operation(HANDLE KeyHandle,
   WCHAR EmptyStr = 0;
   ULONG Type;
   ULONG Size;
+  NTSTATUS Status = STATUS_SUCCESS;
 
   if (Flags & FLG_ADDREG_DELVAL)  /* deletion */
     {
@@ -341,7 +342,7 @@ do_reg_operation(HANDLE KeyHandle,
 
           DPRINT("setting dword %wZ to %lx\n", ValueName, dw);
 
-          NtSetValueKey (KeyHandle,
+          Status = NtSetValueKey (KeyHandle,
                          ValueName,
                          0,
                          Type,
@@ -354,7 +355,7 @@ do_reg_operation(HANDLE KeyHandle,
 
           if (Str)
             {
-              NtSetValueKey (KeyHandle,
+              Status = NtSetValueKey (KeyHandle,
                              ValueName,
                              0,
                              Type,
@@ -363,7 +364,7 @@ do_reg_operation(HANDLE KeyHandle,
             }
           else
             {
-              NtSetValueKey (KeyHandle,
+              Status = NtSetValueKey (KeyHandle,
                              ValueName,
                              0,
                              Type,
@@ -390,7 +391,7 @@ do_reg_operation(HANDLE KeyHandle,
           SpInfGetBinaryField(Context, 5, Data, Size, NULL);
         }
 
-      NtSetValueKey (KeyHandle,
+      Status = NtSetValueKey (KeyHandle,
                      ValueName,
                      0,
                      Type,
@@ -400,7 +401,7 @@ do_reg_operation(HANDLE KeyHandle,
       RtlFreeHeap (ProcessHeap, 0, Data);
     }
 
-  return TRUE;
+  return NT_SUCCESS(Status);
 }
 
 /***********************************************************************
@@ -434,7 +435,12 @@ registry_callback(HINF hInf, PCWSTR Section, BOOLEAN Delete)
             continue;
         RootKeyHandle = GetRootKeyByName(Buffer, &RootKeyName);
         if (!RootKeyHandle)
+        {
+            if (!_wcsicmp(Buffer, L"HKLM") || !_wcsicmp(Buffer, L"HKU") ||
+                !_wcsicmp(Buffer, L"HKCR") || !_wcsicmp(Buffer, L"HKCU"))
+                return FALSE;
             continue;
+        }
 
         /* get key */
         if (!SpInfGetStringField(&Context, 2, Buffer, sizeof(Buffer)/sizeof(WCHAR), NULL))
@@ -463,7 +469,9 @@ registry_callback(HINF hInf, PCWSTR Section, BOOLEAN Delete)
             if (!NT_SUCCESS(Status))
             {
                 DPRINT1("NtOpenKey(%wZ) failed (Status %lx)\n", &Name, Status);
-                continue;  /* ignore if it doesn't exist */
+                if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND)
+                    continue;  /* ignore only missing keys */
+                return FALSE;
             }
         }
         else
@@ -475,7 +483,7 @@ registry_callback(HINF hInf, PCWSTR Section, BOOLEAN Delete)
             if (!NT_SUCCESS(Status))
             {
                 DPRINT1("CreateNestedKey(%wZ) failed (Status %lx)\n", &Name, Status);
-                continue;
+                return FALSE;
             }
         }
 
@@ -515,40 +523,28 @@ ImportRegistryFile(
     UINT ErrorLine;
     WCHAR FileNameBuffer[MAX_PATH];
 
-    /* Load the INF file from the installation media */
-    CombinePaths(FileNameBuffer, ARRAYSIZE(FileNameBuffer), 2,
-                 SourcePath, FileName);
+    WCHAR ArchitectureSection[MAX_INF_STRING_LENGTH];
+    INFCONTEXT Context;
 
-    hInf = SpInfOpenInfFile(FileNameBuffer,
-                            NULL,
-                            INF_STYLE_WIN4,
-                            LocaleId,
-                            &ErrorLine);
+    if (!SourcePath || !FileName || !*FileName || !Section || !*Section ||
+        !NT_SUCCESS(CombinePaths(FileNameBuffer, ARRAYSIZE(FileNameBuffer), 2,
+                                SourcePath, FileName)) ||
+        !NT_SUCCESS(RtlStringCchPrintfW(ArchitectureSection, ARRAYSIZE(ArchitectureSection),
+                                       L"%s.NT" INF_ARCH, Section)))
+        return FALSE;
+
+    hInf = SpInfOpenInfFile(FileNameBuffer, NULL, INF_STYLE_WIN4, LocaleId, &ErrorLine);
     if (hInf == INVALID_HANDLE_VALUE)
     {
-        DPRINT1("SpInfOpenInfFile() failed\n");
+        DPRINT1("SpInfOpenInfFile(%S) failed at line %u\n", FileNameBuffer, ErrorLine);
         return FALSE;
     }
 
-#if 0
-    if (!registry_callback(hInf, L"DelReg", FALSE))
+    if (!SpInfFindFirstLine(hInf, Section, NULL, &Context) ||
+        !registry_callback(hInf, Section, Delete) ||
+        !registry_callback(hInf, ArchitectureSection, Delete))
     {
-        DPRINT1("registry_callback() failed\n");
-        SpInfCloseInfFile(hInf);
-        return FALSE;
-    }
-#endif
-
-    if (!registry_callback(hInf, L"AddReg", FALSE))
-    {
-        DPRINT1("registry_callback() failed\n");
-        SpInfCloseInfFile(hInf);
-        return FALSE;
-    }
-
-    if (!registry_callback(hInf, L"AddReg.NT" INF_ARCH, FALSE))
-    {
-        DPRINT1("registry_callback() failed\n");
+        DPRINT1("Registry import failed: %S [%S]\n", FileNameBuffer, Section);
         SpInfCloseInfFile(hInf);
         return FALSE;
     }
@@ -675,456 +671,581 @@ VerifyRegistryHives(
     return Status;
 }
 
-NTSTATUS
-RegInitializeRegistry(
-    IN PUNICODE_STRING NtSystemRoot)
+/* Track only keys and mounts owned by this invocation. Never unload a
+ * hive just because an attempt to mount it failed. */
+static BOOLEAN MountedHives[NUMBER_OF_STANDARD_REGISTRY_HIVES];
+static BOOLEAN LinkedHives[NUMBER_OF_STANDARD_REGISTRY_HIVES];
+static BOOLEAN ControlSetLink;
+static BOOLEAN SetupRootsActive;
+
+static NTSTATUS
+CreateSetupRoot(PCWSTR Path, PHANDLE Root)
 {
-    NTSTATUS Status;
-    HANDLE KeyHandle;
-    UNICODE_STRING KeyName;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    BOOLEAN PrivilegeSet[2] = {FALSE, FALSE};
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
     ULONG Disposition;
+    HANDLE Key = NULL;
+    NTSTATUS Status;
+
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtCreateKey(&Key, KEY_ALL_ACCESS, &Attributes, 0, NULL,
+                         REG_OPTION_VOLATILE, &Disposition);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Disposition != REG_CREATED_NEW_KEY)
+    {
+        NtClose(Key);
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    *Root = Key;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+OpenSetupSubkey(HANDLE Root, PCWSTR Path, BOOLEAN Create, PHANDLE Key)
+{
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, Root, NULL);
+    if (Create)
+        return CreateNestedKey(Key, KEY_ALL_ACCESS, &Attributes, REG_OPTION_NON_VOLATILE);
+    return NtOpenKey(Key, KEY_ALL_ACCESS, &Attributes);
+}
+
+/* Record the first failure while attempting every independent cleanup. */
+static VOID
+RecordRegistryFailure(PNTSTATUS First, NTSTATUS Status)
+{
+    if (NT_SUCCESS(*First) && !NT_SUCCESS(Status))
+        *First = Status;
+}
+
+NTSTATUS
+RegCleanupRegistryEx(IN PUNICODE_STRING NtSystemRoot, IN BOOLEAN SaveHives)
+{
+    NTSTATUS First = STATUS_SUCCESS, Status;
+    BOOLEAN Restore, Backup;
     UINT i;
+    HANDLE Machine = RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle;
+    HANDLE Users = RootKeys[GetPredefKeyIndex(HKEY_USERS)].Handle;
+    HANDLE Key;
+    WCHAR Source[MAX_PATH], Destination[MAX_PATH];
 
-    /* Acquire restore privilege */
-    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &PrivilegeSet[0]);
+    if (!SetupRootsActive)
+        return STATUS_SUCCESS;
+
+    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &Restore);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, TRUE, FALSE, &Backup);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE) failed (Status 0x%08lx)\n", Status);
-        /* Exit prematurely here.... */
+        RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Restore, FALSE, &Restore);
         return Status;
     }
 
-    /* Acquire backup privilege */
-    Status = RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, TRUE, FALSE, &PrivilegeSet[1]);
-    if (!NT_SUCCESS(Status))
+    /* HKCR and HKCU refer to actual keys INSIDE the target hives. Close,
+     * never delete them, before trying a normal hive unload. */
+    i = GetPredefKeyIndex(HKEY_CLASSES_ROOT);
+    if (RootKeys[i].Handle)
     {
-        DPRINT1("RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE) failed (Status 0x%08lx)\n", Status);
-        RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, PrivilegeSet[0], FALSE, &PrivilegeSet[0]);
-        /* Exit prematurely here.... */
-        return Status;
+        NtClose(RootKeys[i].Handle);
+        RootKeys[i].Handle = NULL;
+    }
+    i = GetPredefKeyIndex(HKEY_CURRENT_USER);
+    if (RootKeys[i].Handle)
+    {
+        NtClose(RootKeys[i].Handle);
+        RootKeys[i].Handle = NULL;
     }
 
-    /*
-     * Create the template proto-hive.
-     *
-     * Use a dummy root key name:
-     * - On 2k/XP/2k3, this is "$$$PROTO.HIV"
-     * - On Vista+, this is "CMI-CreateHive{guid}"
-     * See https://github.com/libyal/winreg-kb/blob/main/docs/sources/windows-registry/Files.md
-     * for more information.
-     */
-    RtlInitUnicodeString(&KeyName, L"\\Registry\\Machine\\SYSTEM\\$$$PROTO.HIV");
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-    Status = NtCreateKey(&KeyHandle,
-                         KEY_ALL_ACCESS,
-                         &ObjectAttributes,
-                         0,
-                         NULL,
-                         REG_OPTION_NON_VOLATILE,
-                         NULL);
-    if (!NT_SUCCESS(Status))
+    if (ControlSetLink)
     {
-        DPRINT1("NtCreateKey() failed to create the proto-hive (Status %lx)\n", Status);
-        goto Quit;
+        Status = DeleteSymLinkKey(Machine, L"SYSTEM\\CurrentControlSet");
+        RecordRegistryFailure(&First, Status);
+        if (NT_SUCCESS(Status))
+            ControlSetLink = FALSE;
     }
-    NtFlushKey(KeyHandle);
 
     for (i = 0; i < ARRAYSIZE(RegistryHives); ++i)
     {
-        if (RegistryHives[i].State != Create && RegistryHives[i].State != Repair)
-            continue;
-
-        Status = CreateRegistryFile(NtSystemRoot,
-                                    RegistryHives[i].HiveName,
-                                    RegistryHives[i].State != Repair, // RegistryHives[i].State == Create,
-                                    KeyHandle);
-        if (!NT_SUCCESS(Status))
+        HANDLE Root = RootKeys[GetPredefKeyIndex(RegistryHives[i].PredefKeyHandle)].Handle;
+        if (LinkedHives[i])
         {
-            DPRINT1("CreateRegistryFile(%S) failed, Status 0x%08lx\n", RegistryHives[i].HiveName, Status);
-            /* Exit prematurely here.... */
-            /* That is now done, remove the proto-hive */
-            NtDeleteKey(KeyHandle);
-            NtClose(KeyHandle);
-            goto Quit;
+            if (SaveHives)
+            {
+                Key = NULL;
+                Status = OpenSetupSubkey(Root, RegistryHives[i].RegSymLink, FALSE, &Key);
+                if (NT_SUCCESS(Status))
+                {
+                    Status = NtFlushKey(Key);
+                    NtClose(Key);
+                }
+                RecordRegistryFailure(&First, Status);
+            }
+            Status = DeleteSymLinkKey(Root, RegistryHives[i].RegSymLink);
+            RecordRegistryFailure(&First, Status);
+            if (NT_SUCCESS(Status))
+                LinkedHives[i] = FALSE;
+        }
+
+        if (MountedHives[i])
+        {
+            Status = DisconnectRegistry(NULL, RegistryHives[i].HiveRegistryPath, 0);
+            RecordRegistryFailure(&First, Status);
+            if (NT_SUCCESS(Status))
+                MountedHives[i] = FALSE;
         }
     }
 
-    /* That is now done, remove the proto-hive */
-    NtDeleteKey(KeyHandle);
-    NtClose(KeyHandle);
-
-
-    /*
-     * Prepare the registry root keys. Since we cannot create real registry keys
-     * inside the master keys (\Registry, \Registry\Machine or \Registry\User),
-     * we need to perform some SymLink tricks instead.
-     */
-
-    /* Our offline HKLM '\Registry\Machine' is inside '\Registry\Machine\SYSTEM\USetup_Machine' */
-    RtlInitUnicodeString(&KeyName, RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].MountPoint);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-    KeyHandle = NULL;
-    Status = NtCreateKey(&KeyHandle,
-                         KEY_ALL_ACCESS,
-                         &ObjectAttributes,
-                         0,
-                         NULL,
-                    // FIXME: Using REG_OPTION_VOLATILE works OK on Windows,
-                    // but I need to check whether it works OK on ReactOS too.
-                         REG_OPTION_NON_VOLATILE, // REG_OPTION_VOLATILE,
-                         &Disposition);
-    if (!NT_SUCCESS(Status))
+    if (Machine)
     {
-        DPRINT1("NtCreateKey(%wZ) failed (Status 0x%08lx)\n", &KeyName, Status);
-        // return Status;
+        Status = NtDeleteKey(Machine);
+        RecordRegistryFailure(&First, Status);
+        if (NT_SUCCESS(Status))
+        {
+            NtClose(Machine);
+            RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle = NULL;
+        }
     }
-    RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle = KeyHandle;
-
-    /* Our offline HKU '\Registry\User' is inside '\Registry\Machine\SYSTEM\USetup_User' */
-    RtlInitUnicodeString(&KeyName, RootKeys[GetPredefKeyIndex(HKEY_USERS)].MountPoint);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-    KeyHandle = NULL;
-    Status = NtCreateKey(&KeyHandle,
-                         KEY_ALL_ACCESS,
-                         &ObjectAttributes,
-                         0,
-                         NULL,
-                    // FIXME: Using REG_OPTION_VOLATILE works OK on Windows,
-                    // but I need to check whether it works OK on ReactOS too.
-                         REG_OPTION_NON_VOLATILE, // REG_OPTION_VOLATILE,
-                         &Disposition);
-    if (!NT_SUCCESS(Status))
+    if (Users)
     {
-        DPRINT1("NtCreateKey(%wZ) failed (Status 0x%08lx)\n", &KeyName, Status);
-        // return Status;
+        Status = NtDeleteKey(Users);
+        RecordRegistryFailure(&First, Status);
+        if (NT_SUCCESS(Status))
+        {
+            NtClose(Users);
+            RootKeys[GetPredefKeyIndex(HKEY_USERS)].Handle = NULL;
+        }
     }
-    RootKeys[GetPredefKeyIndex(HKEY_USERS)].Handle = KeyHandle;
 
+    /* The saved copies must reflect the completed and unloaded primary
+     * hives. Do not publish them on an import or unload failure. */
+    if (SaveHives && NT_SUCCESS(First))
+    {
+        for (i = 0; i < ARRAYSIZE(RegistryHives); ++i)
+        {
+            Status = CombinePaths(Source, ARRAYSIZE(Source), 3,
+                                 NtSystemRoot->Buffer, L"System32\\config", RegistryHives[i].HiveName);
+            if (NT_SUCCESS(Status))
+                Status = RtlStringCchPrintfW(Destination, ARRAYSIZE(Destination), L"%s.sav", Source);
+            if (NT_SUCCESS(Status))
+                Status = SetupCopyFile(Source, Destination, FALSE);
+            RecordRegistryFailure(&First, Status);
+        }
+    }
 
-    /*
-     * Now properly mount the offline hive files
-     */
+    /* If cleanup failed, keep ownership information for a retry rather
+     * than accidentally reusing or destroying another mount. */
+    SetupRootsActive = ControlSetLink ||
+        RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle != NULL ||
+        RootKeys[GetPredefKeyIndex(HKEY_USERS)].Handle != NULL;
     for (i = 0; i < ARRAYSIZE(RegistryHives); ++i)
-    {
-        // if (RegistryHives[i].State != Create && RegistryHives[i].State != Repair)
-            // continue;
+        SetupRootsActive = SetupRootsActive || MountedHives[i] || LinkedHives[i];
 
-        if (RegistryHives[i].State == Create || RegistryHives[i].State == Repair)
-        {
-            Status = ConnectRegistry(NULL,
-                                     RegistryHives[i].HiveRegistryPath,
-                                     NtSystemRoot,
-                                     RegistryHives[i].HiveName
-                                     /* SystemSecurity, sizeof(SystemSecurity) */);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("ConnectRegistry(%S) failed, Status 0x%08lx\n",
-                        RegistryHives[i].HiveName, Status);
-            }
-
-            /* Create the registry symlink to this key */
-            Status = CreateSymLinkKey(RootKeys[GetPredefKeyIndex(RegistryHives[i].PredefKeyHandle)].Handle,
-                                      RegistryHives[i].RegSymLink,
-                                      RegistryHives[i].HiveRegistryPath);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("CreateSymLinkKey(%S) failed, Status 0x%08lx\n",
-                        RegistryHives[i].RegSymLink, Status);
-            }
-        }
-        else
-        {
-            /* Create *DUMMY* volatile hives just to make the update procedure working */
-
-            RtlInitUnicodeString(&KeyName, RegistryHives[i].RegSymLink);
-            InitializeObjectAttributes(&ObjectAttributes,
-                                       &KeyName,
-                                       OBJ_CASE_INSENSITIVE,
-                                       RootKeys[GetPredefKeyIndex(RegistryHives[i].PredefKeyHandle)].Handle,
-                                       NULL);
-            KeyHandle = NULL;
-            Status = NtCreateKey(&KeyHandle,
-                                 KEY_ALL_ACCESS,
-                                 &ObjectAttributes,
-                                 0,
-                                 NULL,
-                            // FIXME: Using REG_OPTION_VOLATILE works OK on Windows,
-                            // but I need to check whether it works OK on ReactOS too.
-                                 REG_OPTION_NON_VOLATILE, // REG_OPTION_VOLATILE,
-                                 &Disposition);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("NtCreateKey(%wZ) failed (Status 0x%08lx)\n", &KeyName, Status);
-                // return Status;
-            }
-            NtClose(KeyHandle);
-        }
-    }
-
-
-    /* HKCU is a handle to 'HKU\.DEFAULT' */
-#if 0
-    RtlInitUnicodeString(&KeyName, L".DEFAULT");
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-                               OBJ_CASE_INSENSITIVE,
-                               RootKeys[GetPredefKeyIndex(HKEY_USERS)].Handle,
-                               NULL);
-#else
-    RtlInitUnicodeString(&KeyName, RootKeys[GetPredefKeyIndex(HKEY_CURRENT_USER)].MountPoint);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-#endif
-    KeyHandle = NULL;
-    Status = NtOpenKey(&KeyHandle,
-                       KEY_ALL_ACCESS,
-                       &ObjectAttributes);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtOpenKey(%wZ) failed (Status %lx)\n", &KeyName, Status);
-    }
-    RootKeys[GetPredefKeyIndex(HKEY_CURRENT_USER)].Handle = KeyHandle;
-
-
-    /* HKCR is a handle to 'HKLM\Software\Classes' */
-#if 0
-    RtlInitUnicodeString(&KeyName, L"Software\\Classes");
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-                               OBJ_CASE_INSENSITIVE,
-                               RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle,
-                               NULL);
-#else
-    RtlInitUnicodeString(&KeyName, RootKeys[GetPredefKeyIndex(HKEY_CLASSES_ROOT)].MountPoint);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-#endif
-    KeyHandle = NULL;
-    /* We use NtCreateKey instead of NtOpenKey because Software\Classes doesn't exist originally */
-    Status = NtCreateKey(&KeyHandle,
-                         KEY_ALL_ACCESS,
-                         &ObjectAttributes,
-                         0,
-                         NULL,
-                         REG_OPTION_NON_VOLATILE,
-                         &Disposition);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtCreateKey(%wZ) failed (Status %lx)\n", &KeyName, Status);
-    }
-    else
-    {
-        DPRINT("NtCreateKey() succeeded to %s the %wZ key (Status %lx)\n",
-               Disposition == REG_CREATED_NEW_KEY ? "create" : /* REG_OPENED_EXISTING_KEY */ "open",
-               &KeyName, Status);
-    }
-    RootKeys[GetPredefKeyIndex(HKEY_CLASSES_ROOT)].Handle = KeyHandle;
-
-
-    Status = STATUS_SUCCESS;
-
-
-    /* Create the 'HKLM\SYSTEM\ControlSet001' key */
-    // REGISTRY_SETUP_MACHINE L"SYSTEM\\ControlSet001"
-    RtlInitUnicodeString(&KeyName, L"SYSTEM\\ControlSet001");
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-                               OBJ_CASE_INSENSITIVE,
-                               RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle,
-                               NULL);
-    Status = NtCreateKey(&KeyHandle,
-                         KEY_ALL_ACCESS,
-                         &ObjectAttributes,
-                         0,
-                         NULL,
-                         REG_OPTION_NON_VOLATILE,
-                         &Disposition);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtCreateKey() failed to create the ControlSet001 key (Status %lx)\n", Status);
-        // return Status;
-    }
-    else
-    {
-        DPRINT("NtCreateKey() succeeded to %s the ControlSet001 key (Status %lx)\n",
-               Disposition == REG_CREATED_NEW_KEY ? "create" : /* REG_OPENED_EXISTING_KEY */ "open",
-               Status);
-    }
-    NtClose(KeyHandle);
-
-    /* Create the 'HKLM\SYSTEM\CurrentControlSet' symlink */
-    Status = CreateSymLinkKey(RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle,
-                              L"SYSTEM\\CurrentControlSet",
-                              REGISTRY_SETUP_MACHINE L"SYSTEM\\ControlSet001");
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("CreateSymLinkKey(CurrentControlSet) failed, Status 0x%08lx\n", Status);
-    }
-
-
-    Status = STATUS_SUCCESS;
-
-
-Quit:
-    /* Remove restore and backup privileges */
-    RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, PrivilegeSet[1], FALSE, &PrivilegeSet[1]);
-    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, PrivilegeSet[0], FALSE, &PrivilegeSet[0]);
-
-    return Status;
+    RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, Backup, FALSE, &Backup);
+    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Restore, FALSE, &Restore);
+    return First;
 }
 
 VOID
-RegCleanupRegistry(
-    IN PUNICODE_STRING NtSystemRoot)
+RegCleanupRegistry(IN PUNICODE_STRING NtSystemRoot)
 {
-    NTSTATUS Status;
-    HANDLE KeyHandle;
-    UNICODE_STRING KeyName;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    BOOLEAN PrivilegeSet[2] = {FALSE, FALSE};
+    NTSTATUS Status = RegCleanupRegistryEx(NtSystemRoot, TRUE);
+    if (!NT_SUCCESS(Status))
+        DPRINT1("RegCleanupRegistry failed: 0x%08lx\n", Status);
+}
+
+NTSTATUS
+RegInitializeRegistry(IN PUNICODE_STRING NtSystemRoot)
+{
+    NTSTATUS Status, Cleanup;
+    HANDLE Proto = NULL, Key = NULL;
+    HANDLE *Machine = &RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle;
+    HANDLE *Users = &RootKeys[GetPredefKeyIndex(HKEY_USERS)].Handle;
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    BOOLEAN Restore, Backup;
+    ULONG Disposition;
     UINT i;
-    WCHAR SrcPath[MAX_PATH];
-    WCHAR DstPath[MAX_PATH];
+    WCHAR Config[MAX_PATH];
 
-    /* Acquire restore privilege */
-    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &PrivilegeSet[0]);
-    if (!NT_SUCCESS(Status))
+    if (SetupRootsActive)
     {
-        DPRINT1("RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE) failed (Status 0x%08lx)\n", Status);
-        /* Exit prematurely here.... */
-        return;
+        Status = RegCleanupRegistryEx(NtSystemRoot, FALSE);
+        if (!NT_SUCCESS(Status) || SetupRootsActive)
+            return NT_SUCCESS(Status) ? STATUS_DEVICE_BUSY : Status;
     }
 
-    /* Acquire backup privilege */
-    Status = RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, TRUE, FALSE, &PrivilegeSet[1]);
+    Status = CombinePaths(Config, ARRAYSIZE(Config), 2,
+                          NtSystemRoot->Buffer, L"System32\\config");
     if (!NT_SUCCESS(Status))
+        return Status;
+    if (!DoesDirExist(NULL, Config))
     {
-        DPRINT1("RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE) failed (Status 0x%08lx)\n", Status);
-        RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, PrivilegeSet[0], FALSE, &PrivilegeSet[0]);
-        /* Exit prematurely here.... */
-        return;
+        Status = SetupCreateDirectory(Config);
+        if (!NT_SUCCESS(Status))
+            return Status;
     }
 
-    /*
-     * To keep the running system clean we need first to remove the symlinks
-     * we have created and then unmounting the hives. Finally we delete the
-     * master registry keys.
-     */
+    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &Restore);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, TRUE, FALSE, &Backup);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Restore, FALSE, &Restore);
+        return Status;
+    }
+
+    /* Fresh installation is independent of prior VerifyRegistryHives calls. */
+    SetupRootsActive = TRUE;
+    RtlInitUnicodeString(&Name, L"\\Registry\\Machine\\SYSTEM\\$$$PROTO.HIV");
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtCreateKey(&Proto, KEY_ALL_ACCESS, &Attributes, 0, NULL,
+                         REG_OPTION_NON_VOLATILE, &Disposition);
+    if (!NT_SUCCESS(Status))
+        goto Quit;
+    if (Disposition != REG_CREATED_NEW_KEY)
+    {
+        NtClose(Proto);
+        Proto = NULL;
+        Status = STATUS_OBJECT_NAME_COLLISION;
+        goto Quit;
+    }
 
     for (i = 0; i < ARRAYSIZE(RegistryHives); ++i)
     {
-        if (RegistryHives[i].State == Create || RegistryHives[i].State == Repair)
-        {
-            /* Delete the registry symlink to this key */
-            Status = DeleteSymLinkKey(RootKeys[GetPredefKeyIndex(RegistryHives[i].PredefKeyHandle)].Handle,
-                                      RegistryHives[i].RegSymLink);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("DeleteSymLinkKey(%S) failed, Status 0x%08lx\n",
-                        RegistryHives[i].RegSymLink, Status);
-            }
-
-            /* Unmount the hive */
-            Status = DisconnectRegistry(NULL,
-                                        RegistryHives[i].HiveRegistryPath,
-                                        1 /* REG_FORCE_UNLOAD */);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("Unmounting '%S' failed\n", RegistryHives[i].HiveRegistryPath);
-            }
-
-            /* Switch the hive state to 'Update' */
-            RegistryHives[i].State = Update;
-        }
-        else
-        {
-            /* Delete the *DUMMY* volatile hives created for the update procedure */
-
-            RtlInitUnicodeString(&KeyName, RegistryHives[i].RegSymLink);
-            InitializeObjectAttributes(&ObjectAttributes,
-                                       &KeyName,
-                                       OBJ_CASE_INSENSITIVE,
-                                       RootKeys[GetPredefKeyIndex(RegistryHives[i].PredefKeyHandle)].Handle,
-                                       NULL);
-            KeyHandle = NULL;
-            Status = NtOpenKey(&KeyHandle,
-                               DELETE,
-                               &ObjectAttributes);
-            if (!NT_SUCCESS(Status))
-            {
-                DPRINT1("NtOpenKey(%wZ) failed, Status 0x%08lx\n", &KeyName, Status);
-                // return;
-            }
-
-            NtDeleteKey(KeyHandle);
-            NtClose(KeyHandle);
-        }
-    }
-
-    /*
-     * FIXME: Once force-unloading keys is correctly fixed, I'll fix
-     * this code that closes some of the registry keys that were opened
-     * inside the hives we've just unmounted above...
-     */
-
-    /* Remove the registry root keys */
-    for (i = 0; i < ARRAYSIZE(RootKeys); ++i)
-    {
-        if (RootKeys[i].Handle)
-        {
-            /**/NtFlushKey(RootKeys[i].Handle);/**/ // FIXME: Why does it hang? Answer: because we have some problems in CMAPI!
-            NtDeleteKey(RootKeys[i].Handle);
-            NtClose(RootKeys[i].Handle);
-            RootKeys[i].Handle = NULL;
-        }
-    }
-
-    //
-    // RegBackupRegistry()
-    //
-    /* Now backup the hives into .sav files */
-    for (i = 0; i < ARRAYSIZE(RegistryHives); ++i)
-    {
-        if (RegistryHives[i].State != Create && RegistryHives[i].State != Repair)
-            continue;
-
-        CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 3,
-                     NtSystemRoot->Buffer, L"System32\\config", RegistryHives[i].HiveName);
-        RtlStringCchCopyW(DstPath, ARRAYSIZE(DstPath), SrcPath);
-        RtlStringCchCatW(DstPath, ARRAYSIZE(DstPath), L".sav");
-
-        DPRINT1("Copy hive: %S ==> %S\n", SrcPath, DstPath);
-        Status = SetupCopyFile(SrcPath, DstPath, FALSE);
+        RegistryHives[i].State = Create;
+        Status = CreateRegistryFile(NtSystemRoot, RegistryHives[i].HiveName, TRUE, Proto);
         if (!NT_SUCCESS(Status))
         {
-            DPRINT1("SetupCopyFile() failed (Status %lx)\n", Status);
-            // return Status;
+            DPRINT1("CreateRegistryFile(%S) failed: 0x%08lx\n", RegistryHives[i].HiveName, Status);
+            goto Quit;
         }
     }
+    Status = NtDeleteKey(Proto);
+    NtClose(Proto);
+    Proto = NULL;
+    if (!NT_SUCCESS(Status))
+        goto Quit;
 
-    /* Remove restore and backup privileges */
-    RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, PrivilegeSet[1], FALSE, &PrivilegeSet[1]);
-    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, PrivilegeSet[0], FALSE, &PrivilegeSet[0]);
+    Status = CreateSetupRoot(L"\\Registry\\Machine\\SYSTEM\\USetup_Machine", Machine);
+    if (!NT_SUCCESS(Status))
+        goto Quit;
+    Status = CreateSetupRoot(L"\\Registry\\Machine\\SYSTEM\\USetup_User", Users);
+    if (!NT_SUCCESS(Status))
+        goto Quit;
+
+    for (i = 0; i < ARRAYSIZE(RegistryHives); ++i)
+    {
+        Status = ConnectRegistry(NULL, RegistryHives[i].HiveRegistryPath,
+                                 NtSystemRoot, RegistryHives[i].HiveName);
+        if (!NT_SUCCESS(Status))
+        {
+            DPRINT1("ConnectRegistry(%S) failed: 0x%08lx\n", RegistryHives[i].HiveName, Status);
+            goto Quit;
+        }
+        MountedHives[i] = TRUE;
+        Status = CreateSymLinkKey(RootKeys[GetPredefKeyIndex(RegistryHives[i].PredefKeyHandle)].Handle,
+                                  RegistryHives[i].RegSymLink,
+                                  RegistryHives[i].HiveRegistryPath);
+        if (!NT_SUCCESS(Status))
+            goto Quit;
+        LinkedHives[i] = TRUE;
+    }
+
+    Status = OpenSetupSubkey(*Users, L".DEFAULT", FALSE,
+                             &RootKeys[GetPredefKeyIndex(HKEY_CURRENT_USER)].Handle);
+    if (!NT_SUCCESS(Status))
+        goto Quit;
+    Status = OpenSetupSubkey(*Machine, L"SOFTWARE\\Classes", TRUE,
+                             &RootKeys[GetPredefKeyIndex(HKEY_CLASSES_ROOT)].Handle);
+    if (!NT_SUCCESS(Status))
+        goto Quit;
+    Status = OpenSetupSubkey(*Machine, L"SYSTEM\\ControlSet001", TRUE, &Key);
+    if (!NT_SUCCESS(Status))
+        goto Quit;
+    NtClose(Key);
+    Status = CreateSymLinkKey(*Machine, L"SYSTEM\\CurrentControlSet",
+                              REGISTRY_SETUP_MACHINE L"SYSTEM\\ControlSet001");
+    if (NT_SUCCESS(Status))
+        ControlSetLink = TRUE;
+
+Quit:
+    if (Proto)
+    {
+        NtDeleteKey(Proto);
+        NtClose(Proto);
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("Registry initialization failed: 0x%08lx\n", Status);
+        Cleanup = RegCleanupRegistryEx(NtSystemRoot, FALSE);
+        if (!NT_SUCCESS(Cleanup))
+            DPRINT1("Registry initialization cleanup failed: 0x%08lx\n", Cleanup);
+    }
+    RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, Backup, FALSE, &Backup);
+    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Restore, FALSE, &Restore);
+    return Status;
 }
 
 /* EOF */
+
+/* Upgrade migration uses real offline hives, never the dummy repair roots.
+ * Only OS service registration fields and explicitly owned product entries
+ * are imported. Account, device, profile and application settings are excluded. */
+/* Product identity belongs to the installed OS. Preserve the original
+ * value type, bytes and absence in every migrated control set. This guard
+ * is independent of INF flags and the migration allowlist. */
+static BOOLEAN
+IsPreservedUpgradeProductValue(PCWSTR Value)
+{
+    return !_wcsicmp(Value, L"ReportAsWorkstation") ||
+           !_wcsicmp(Value, L"ProductType") ||
+           !_wcsicmp(Value, L"ProductSuite");
+}
+
+static BOOLEAN
+UpgradeRegistrySection(HINF Inf, PCWSTR Section, HANDLE System, HANDLE Software,
+                       ULONG ControlSet)
+{
+    INFCONTEXT Line;
+    WCHAR Root[16], Key[MAX_INF_STRING_LENGTH], Value[MAX_INF_STRING_LENGTH];
+    WCHAR Target[MAX_INF_STRING_LENGTH];
+    static const PCWSTR Fields[] = {
+        L"Type", L"ImagePath", L"ErrorControl", L"Group",
+        L"DisplayName", L"Description", L"Start", L"ServiceDll"
+    };
+    static const WCHAR ServicePrefix[] = L"SYSTEM\\CurrentControlSet\\Services\\";
+    static const WCHAR ProductPrefix[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    HANDLE Hive, Handle;
+    UNICODE_STRING Name, ValueName;
+    OBJECT_ATTRIBUTES Attributes;
+    ULONG Flags, i, Needed;
+    NTSTATUS Status;
+    BOOLEAN Allowed;
+    PCWSTR Tail, Slash;
+
+    if (!SpInfFindFirstLine(Inf, Section, NULL, &Line)) return TRUE;
+    do
+    {
+        if (!SpInfGetStringField(&Line, 1, Root, ARRAYSIZE(Root), NULL) ||
+            _wcsicmp(Root, L"HKLM") ||
+            !SpInfGetStringField(&Line, 2, Key, ARRAYSIZE(Key), NULL) ||
+            !SpInfGetStringField(&Line, 3, Value, ARRAYSIZE(Value), NULL))
+            continue;
+        /* Never import product identity defaults during an upgrade. */
+        if (IsPreservedUpgradeProductValue(Value))
+            continue;
+        Flags = 0;
+        SpInfGetIntField(&Line, 4, (PINT)&Flags);
+        if (Flags & (FLG_ADDREG_DELVAL | FLG_ADDREG_APPEND | FLG_ADDREG_KEYONLY))
+            continue;
+        if (!_wcsnicmp(Key, ServicePrefix, ARRAYSIZE(ServicePrefix)-1))
+        {
+            Tail = Key + ARRAYSIZE(ServicePrefix)-1;
+            if (!*Tail) continue;
+            Slash = wcschr(Tail, L'\\');
+            if (Slash && (_wcsicmp(Slash, L"\\Parameters") ||
+                          _wcsicmp(Value, L"ServiceDll"))) continue;
+            Allowed = FALSE;
+            for (i = 0; i < ARRAYSIZE(Fields); ++i)
+                if (!_wcsicmp(Value, Fields[i])) Allowed = TRUE;
+            if (!Allowed) continue;
+            if (!NT_SUCCESS(RtlStringCchPrintfW(Target, ARRAYSIZE(Target),
+                                                L"ControlSet%03lu\\Services\\%s",
+                                                ControlSet, Tail))) return FALSE;
+            Hive = System;
+        }
+        else if (!_wcsicmp(Key, ProductPrefix) &&
+                 (!_wcsicmp(Value, L"CurrentVersion") ||
+                  !_wcsicmp(Value, L"CurrentBuildNumber") ||
+                  !_wcsicmp(Value, L"CurrentBuild") ||
+                  !_wcsicmp(Value, L"BuildLab") ||
+                  !_wcsicmp(Value, L"BuildLabEx")))
+        {
+            if (!NT_SUCCESS(RtlStringCchCopyW(Target, ARRAYSIZE(Target), Key + 9)))
+                return FALSE;
+            Hive = Software;
+        }
+        else continue;
+        RtlInitUnicodeString(&Name, Target);
+        InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, Hive, NULL);
+        Status = CreateNestedKey(&Handle, KEY_ALL_ACCESS, &Attributes, REG_OPTION_NON_VOLATILE);
+        if (!NT_SUCCESS(Status)) return FALSE;
+        RtlInitUnicodeString(&ValueName, Value);
+        /* Keep administrator-selected startup modes and explicit no-clobber values. */
+        if (!_wcsicmp(Value, L"Start") || (Flags & FLG_ADDREG_NOCLOBBER))
+        {
+            Status = NtQueryValueKey(Handle, &ValueName, KeyValueBasicInformation,
+                                     NULL, 0, &Needed);
+            if (Status == STATUS_BUFFER_TOO_SMALL || Status == STATUS_BUFFER_OVERFLOW ||
+                NT_SUCCESS(Status))
+            {
+                NtClose(Handle);
+                continue;
+            }
+            if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
+            {
+                NtClose(Handle);
+                return FALSE;
+            }
+        }
+        Allowed = do_reg_operation(Handle, &ValueName, &Line, Flags);
+        NtClose(Handle);
+        if (!Allowed) return FALSE;
+    } while (SpInfFindNextLine(&Line, &Line));
+    return TRUE;
+}
+
+
+/*
+ * Second-stage handoff goes into the installed OS hive, not the
+ * live SYSTEM hive used by the first-stage installer.
+ */
+NTSTATUS
+SetOfflineSetupProgress(PUNICODE_STRING Root, BOOLEAN Upgrade)
+{
+    static const WCHAR Mount[] = L"\\Registry\\Machine\\USetup_StageHandoff";
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Hive = NULL, Key = NULL;
+    BOOLEAN Restore, Mounted = FALSE;
+    NTSTATUS Status, Unload;
+    ULONG Disposition;
+    ULONG Enabled = 1, Disabled = 0;
+
+    if (!Root || !Root->Buffer)
+        return STATUS_INVALID_PARAMETER;
+
+    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &Restore);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = ConnectRegistry(NULL, Mount, Root, L"SYSTEM");
+    if (!NT_SUCCESS(Status))
+        goto RestorePrivilege;
+    Mounted = TRUE;
+
+    RtlInitUnicodeString(&Name, Mount);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenKey(&Hive, KEY_CREATE_SUB_KEY, &Attributes);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    RtlInitUnicodeString(&Name, L"Setup");
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, Hive, NULL);
+    Status = NtCreateKey(&Key, KEY_SET_VALUE, &Attributes, 0, NULL,
+                         REG_OPTION_NON_VOLATILE, &Disposition);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    RtlInitUnicodeString(&Name, L"SystemSetupInProgress");
+    Status = NtSetValueKey(Key, &Name, 0, REG_DWORD,
+                           Upgrade ? &Disabled : &Enabled, sizeof(Enabled));
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    RtlInitUnicodeString(&Name, L"UpgradeInProgress");
+    Status = NtSetValueKey(Key, &Name, 0, REG_DWORD,
+                           Upgrade ? &Enabled : &Disabled, sizeof(Enabled));
+    if (NT_SUCCESS(Status))
+        Status = NtFlushKey(Key);
+
+Done:
+    if (Key) NtClose(Key);
+    if (Hive) NtClose(Hive);
+    if (Mounted)
+    {
+        Unload = DisconnectRegistry(NULL, Mount, 0);
+        if (NT_SUCCESS(Status))
+            Status = Unload;
+    }
+RestorePrivilege:
+    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Restore, FALSE, &Restore);
+    return Status;
+}
+
+NTSTATUS
+MigrateUpgradeRegistry(PUNICODE_STRING Root, PCWSTR Source, LCID Locale)
+{
+    static const WCHAR SystemMount[] = L"\\Registry\\Machine\\USetup_UpgradeSystem";
+    static const WCHAR SoftwareMount[] = L"\\Registry\\Machine\\USetup_UpgradeSoftware";
+    HANDLE System = NULL, Software = NULL, Select = NULL;
+    BOOLEAN Restore, Backup, MountedSystem = FALSE, MountedSoftware = FALSE;
+    NTSTATUS Status, Unload;
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    ULONG Needed, ControlSet, Index;
+    UINT ErrorLine;
+    union { KEY_VALUE_PARTIAL_INFORMATION Info; UCHAR Bytes[64]; } Data;
+    static const PCWSTR SelectValues[] = { L"Default", L"Current", L"LastKnownGood" };
+    WCHAR Path[MAX_PATH];
+    HINF Inf = INVALID_HANDLE_VALUE;
+
+    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &Restore);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, TRUE, FALSE, &Backup);
+    if (!NT_SUCCESS(Status)) goto RestorePrivilege;
+    Status = ConnectRegistry(NULL, SystemMount, Root, L"SYSTEM");
+    if (!NT_SUCCESS(Status)) goto Done;
+    MountedSystem = TRUE;
+    Status = ConnectRegistry(NULL, SoftwareMount, Root, L"SOFTWARE");
+    if (!NT_SUCCESS(Status)) goto Done;
+    MountedSoftware = TRUE;
+    RtlInitUnicodeString(&Name, SystemMount);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenKey(&System, KEY_ALL_ACCESS, &Attributes);
+    if (!NT_SUCCESS(Status)) goto Done;
+    RtlInitUnicodeString(&Name, SoftwareMount);
+    Status = NtOpenKey(&Software, KEY_ALL_ACCESS, &Attributes);
+    if (!NT_SUCCESS(Status)) goto Done;
+    RtlInitUnicodeString(&Name, L"Select");
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, System, NULL);
+    Status = NtOpenKey(&Select, KEY_QUERY_VALUE, &Attributes);
+    if (!NT_SUCCESS(Status)) goto Done;
+    CombinePaths(Path, ARRAYSIZE(Path), 2, Source, L"registry.inf");
+    Inf = SpInfOpenInfFile(Path, NULL, INF_STYLE_WIN4, Locale, &ErrorLine);
+    if (Inf == INVALID_HANDLE_VALUE) { Status = STATUS_UNSUCCESSFUL; goto Done; }
+    for (Index = 0; Index < ARRAYSIZE(SelectValues); ++Index)
+    {
+        RtlInitUnicodeString(&Name, SelectValues[Index]);
+        Status = NtQueryValueKey(Select, &Name, KeyValuePartialInformation,
+                                 &Data, sizeof(Data), &Needed);
+        if (!NT_SUCCESS(Status)) goto Done;
+        if (Data.Info.Type != REG_DWORD || Data.Info.DataLength != sizeof(ULONG))
+        { Status = STATUS_DATA_ERROR; goto Done; }
+        RtlCopyMemory(&ControlSet, Data.Info.Data, sizeof(ControlSet));
+        if (!ControlSet && Index != 0) continue;
+        if (!ControlSet || ControlSet > 999)
+        { Status = STATUS_DATA_ERROR; goto Done; }
+        if (!UpgradeRegistrySection(Inf, L"AddReg", System, Software, ControlSet) ||
+            !UpgradeRegistrySection(Inf, L"AddReg.NT" INF_ARCH, System, Software, ControlSet))
+        { Status = STATUS_UNSUCCESSFUL; goto Done; }
+    }
+    Status = NtFlushKey(System);
+    if (NT_SUCCESS(Status)) Status = NtFlushKey(Software);
+Done:
+    if (Inf != INVALID_HANDLE_VALUE) SpInfCloseInfFile(Inf);
+    if (Select) NtClose(Select);
+    if (Software) NtClose(Software);
+    if (System) NtClose(System);
+    if (MountedSoftware)
+    {
+        Unload = DisconnectRegistry(NULL, SoftwareMount, 0);
+        if (NT_SUCCESS(Status)) Status = Unload;
+    }
+    if (MountedSystem)
+    {
+        Unload = DisconnectRegistry(NULL, SystemMount, 0);
+        if (NT_SUCCESS(Status)) Status = Unload;
+    }
+    RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, Backup, FALSE, &Backup);
+RestorePrivilege:
+    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Restore, FALSE, &Restore);
+    return Status;
+}

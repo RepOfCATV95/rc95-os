@@ -55,6 +55,11 @@ ReadBootCodeByHandle(
         RtlFreeHeap(ProcessHeap, 0, BootCode);
         return Status;
     }
+    if (IoStatusBlock.Information != Length)
+    {
+        RtlFreeHeap(ProcessHeap, 0, BootCode);
+        return STATUS_END_OF_FILE;
+    }
 
     /* Update the bootcode information */
     if (BootCodeInfo->BootCode)

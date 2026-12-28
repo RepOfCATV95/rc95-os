@@ -1,3 +1,9 @@
+/*
+ * PROJECT:    RC95-OS LIBWIM
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    WIM archive reader and verification interfaces
+ * COPYRIGHT:  Copyright 1997-2028 RC95-OS contributors
+ */
 #ifndef _LIBWIM_WIM_READ_H_
 #define _LIBWIM_WIM_READ_H_
 
@@ -31,7 +37,11 @@ typedef struct _WIM_READER_OPTIONS {
 typedef struct _WIM_READER WIM_READER;
 struct _WIM_IMAGE_CATALOGUE;
 
+typedef WIM_READER_STATUS (*WIM_READ_AT)(void *, uint64_t, void *, size_t);
+
 struct _WIM_READER {
+    WIM_READ_AT ReadAt;
+    void *ReadContext;
     const uint8_t *Image;
     size_t ImageSize;
     WIM_HEADER_INFO Header;
@@ -40,6 +50,9 @@ struct _WIM_READER {
     size_t LookupEntryCount;
     WIM_READER_OPTIONS Options;
     struct _WIM_IMAGE_CATALOGUE *Catalogue;
+    /* Optional synchronous notification; must not reenter this reader. */
+    void (*Progress)(void *);
+    void *ProgressContext;
 };
 
 /* The caller owns ImageBytes and must retain it until WimReaderClose(). */
@@ -48,6 +61,20 @@ WIM_READER_STATUS WimReaderOpenMemory(
     const void *ImageBytes,
     size_t ImageSize,
     const WIM_READER_OPTIONS *Options);
+WIM_READER_STATUS WimReaderOpenSource(WIM_READER **Reader, size_t ImageSize,
+    WIM_READ_AT ReadAt, void *Context, const WIM_READER_OPTIONS *Options);
+WIM_READER_STATUS WimReaderReadResourceRange(const WIM_READER *, const WIM_RESOURCE_DESCRIPTOR *, uint64_t, uint8_t *, size_t, size_t *);
+/* Hash the raw header-described resources as a mount identity snapshot;
+ * separately verify every non-free lookup resource against its SHA-1.
+ * The supplied buffer is reused and must not alias reader storage. */
+WIM_READER_STATUS WimReaderHashMetadata(const WIM_READER *, void *, size_t, uint8_t[20]);
+WIM_READER_STATUS WimReaderVerifyResources(WIM_READER *, void *, size_t);
+/* FailedIndex receives the failing lookup index, or SIZE_MAX if no entry
+ * was reached or verification succeeded. */
+WIM_READER_STATUS WimReaderVerifyResourcesEx(WIM_READER *, void *, size_t, size_t *FailedIndex);
+/* Verify the optional archive integrity table against stored WIM bytes.
+ * A missing table is valid; Present distinguishes absent from verified. */
+WIM_READER_STATUS WimReaderVerifyIntegrity(const WIM_READER *, void *, size_t, int *Present);
 void WimReaderClose(WIM_READER *Reader);
 WIM_READER_STATUS WimReaderGetHeaderInfo(
     const WIM_READER *Reader,

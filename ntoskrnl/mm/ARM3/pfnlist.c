@@ -260,6 +260,43 @@ MiUnlinkFreeOrZeroedPage(IN PMMPFN Entry)
 #endif
 }
 
+#ifdef _X86PAE_
+/* CR3 and the legacy KPROCESS hyperspace physical field are 32-bit.
+ * Remove a suitable PFN without truncating an allocation from high RAM.
+ * Caller holds the PFN lock; contents are not guaranteed to be zero. */
+PFN_NUMBER
+MiRemovePaePageBelow(PFN_NUMBER Limit)
+{
+    PMMPFNLIST Lists[] = { &MmZeroedPageListHead, &MmFreePageListHead };
+    PFN_NUMBER Page;
+    ULONG i;
+    MI_ASSERT_PFN_LOCK_HELD();
+    for (i = 0; i < RTL_NUMBER_OF(Lists); ++i)
+    {
+        for (Page = Lists[i]->Flink; Page != LIST_HEAD;
+             Page = MiGetPfnEntry(Page)->u1.Flink)
+        {
+            if (Page && Page < Limit)
+            {
+                PMMPFN Entry = MiGetPfnEntry(Page);
+                USHORT Color = Entry->u3.e1.PageColor;
+                USHORT Cache = Entry->u3.e1.CacheAttribute;
+                if (Entry->u3.e1.Rom || Entry->u3.e1.RemovalRequested)
+                    continue;
+                MiUnlinkFreeOrZeroedPage(Entry);
+                /* Match MiRemovePageByColor: keep color/cache information,
+                   but do not inherit stale page-location or I/O flags. */
+                Entry->u3.e2.ShortFlags = 0;
+                Entry->u3.e1.PageColor = Color;
+                Entry->u3.e1.CacheAttribute = Cache;
+                return Page;
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 VOID
 NTAPI
 MiUnlinkPageFromList(IN PMMPFN Pfn)

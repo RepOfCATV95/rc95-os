@@ -12,9 +12,36 @@ extern LARGE_INTEGER ExpTimeZoneBias;
 extern ULONG ExpTimeZoneId;
 extern ULONG ExpTickCountMultiplier;
 extern ULONG ExpLastTimeZoneBias;
+extern BOOLEAN ExpRealTimeIsUniversal;
 extern POBJECT_TYPE ExEventPairObjectType;
 extern POBJECT_TYPE _ExEventObjectType, _ExSemaphoreObjectType;
 extern FAST_MUTEX ExpEnvironmentLock;
+#if defined(_M_IX86) || defined(_M_AMD64)
+VOID ExpInitializeEfiRuntime(VOID);
+NTSTATUS ExpEfiGetVariable(PWSTR Name, LPGUID Vendor, PVOID Value,
+                           PULONG Length, PULONG Attributes);
+NTSTATUS ExpEfiSetVariable(PWSTR Name, LPGUID Vendor, PVOID Value,
+                           ULONG Length, ULONG Attributes);
+NTSTATUS ExpEfiGetNextVariableName(PULONG Length, PWSTR Name, LPGUID Vendor);
+/* EFI_TIME is sixteen bytes per UEFI, not an NT TIME_FIELDS structure. */
+typedef struct _RC95_KERNEL_EFI_TIME
+{
+    USHORT Year;
+    UCHAR Month, Day, Hour, Minute, Second, Pad1;
+    ULONG Nanosecond;
+    SHORT TimeZone;
+    UCHAR Daylight, Pad2;
+} RC95_KERNEL_EFI_TIME, *PRC95_KERNEL_EFI_TIME;
+NTSTATUS ExpEfiGetTime(PRC95_KERNEL_EFI_TIME Time);
+NTSTATUS ExpEfiSetTime(PRC95_KERNEL_EFI_TIME Time);
+NTSTATUS ExpEfiGetWakeupTime(PBOOLEAN Enabled, PBOOLEAN Pending,
+                             PRC95_KERNEL_EFI_TIME Time);
+NTSTATUS ExpEfiSetWakeupTime(BOOLEAN Enabled, PRC95_KERNEL_EFI_TIME Time);
+NTSTATUS ExpEfiGetNextHighMonotonicCount(PULONG Count);
+NTSTATUS ExpEfiResetSystem(ULONG ResetType);
+NTSTATUS ExpEfiQueryVariableInfo(ULONG Attributes, PULONGLONG MaximumStorage,
+                                PULONGLONG RemainingStorage, PULONGLONG MaximumSize);
+#endif
 extern ERESOURCE ExpFirmwareTableResource;
 extern ERESOURCE ExpTimeRefreshLock;
 extern LIST_ENTRY ExpFirmwareTableProviderListHead;

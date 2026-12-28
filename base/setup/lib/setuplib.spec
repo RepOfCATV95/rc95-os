@@ -65,8 +65,10 @@
 @ stdcall InitDestinationPaths(ptr wstr ptr)
 @ stdcall InitializeSetup(ptr ptr ptr ptr)
 @ stdcall InitSystemPartition(ptr ptr ptr ptr ptr)
+@ stdcall InitSystemPartitionOnInstallDisk(ptr ptr ptr)
 @ stdcall InstallSetupInfFile(ptr)
 @ stdcall UpdateRegistry(ptr long ptr long wstr ptr ptr)
+@ stdcall UpdateRegistryEx(ptr long ptr long wstr ptr ptr ptr)
 
 ;; fsutil
 @ stdcall FsVolCommitOpsQueue(ptr ptr ptr ptr ptr)
@@ -75,7 +77,36 @@
 ;; install
 @ stdcall PrepareFileCopy(ptr ptr)
 @ stdcall DoFileCopy(ptr ptr ptr)
+@ stdcall DoFileCopyEx(ptr ptr ptr ptr)
 
 ;; bootsup
 @ stdcall InstallBootManagerAndBootEntries(long ptr ptr ptr ptr)
+@ stdcall InstallBootManagerAndBootEntriesEx(long ptr ptr ptr ptr ptr ptr long)
 @ stdcall InstallBootcodeToRemovable(long ptr ptr ptr)
+
+@ stdcall DoFileCopyTransactional(ptr ptr ptr ptr ptr)
+@ stdcall ValidateSetupWimSelection(ptr wstr)
+@ stdcall PrepareSetupWimCommit(ptr)
+@ stdcall FinishSetupWimTransaction(ptr long)
+
+@ stdcall RecoverSetupBootJournals()
+@ stdcall CheckLegacySetupWimStage(wstr long ptr)
+
+;; registry stage handoff
+@ cdecl SetOfflineSetupProgress(ptr long)
+
+;; UEFI boot installation and upgrade file preservation
+@ cdecl InstallEfiBootEntries(ptr ptr ptr ptr long long)
+@ cdecl RegisterEfiBootEntry(ptr long)
+@ stdcall WimUpgradePreserve(wstr wstr)
+
+@ cdecl GenerateGptInstallIds(ptr ptr)
+@ cdecl InitializeSelectedGptDisk(ptr ptr long long long long ptr)
+@ cdecl WriteNewGptLayout(ptr ptr long long long long ptr ptr)
+@ cdecl RediscoverGptInstallPartitions(ptr ptr ptr ptr ptr ptr)
+@ cdecl FormatNewGptInstallVolumes(ptr ptr ptr ptr ptr long long long long ptr)
+
+@ cdecl QueryWimInstallImageAtSource(wstr wstr long)
+@ cdecl OpenSetupWimSource(wstr ptr)
+@ cdecl QueryBootDeviceIdentityEx(ptr ptr ptr)
+@ cdecl QueryBootDeviceIdentityRaw(ptr ptr ptr)

@@ -90,7 +90,7 @@
 
 /* MFT / RECORD DEFINES ******************************************************/
 
-#define MFT_RECORD_SIZE    1024
+#define MFT_RECORD_SIZE    ((BYTES_PER_SECTOR > 1024) ? BYTES_PER_SECTOR : 1024)
 #define INDEX_RECORD_SIZE  4096
 
 // Count of MFT records materialized during format (the 16 reserved system records).
@@ -497,7 +497,7 @@ typedef struct _INDEX_ENTRY_HEADER
 
 /* $VOLUME_INFORMATION flags ************************************************/
 
-#define VOLUME_IS_DIRTY             0x0001
+#define NTFS_VOLUME_IS_DIRTY        0x0001
 #define VOLUME_RESIZE_LOG_FILE      0x0002
 #define VOLUME_UPGRADE_ON_MOUNT     0x0004
 #define VOLUME_MOUNTED_ON_NT4       0x0008

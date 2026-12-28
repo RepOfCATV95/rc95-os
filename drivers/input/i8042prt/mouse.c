@@ -52,9 +52,19 @@ i8042MouQueuePacket(
 
 	DeviceExtension = (PI8042_MOUSE_EXTENSION)Context;
 
+	/* Automatic remote polls should not flood mouclass with idle
+	 * reports. Button transitions and wheel/motion reports still pass. */
+	if (DeviceExtension->Common.PortDeviceExtension->PacketAutoPoll &&
+	    DeviceExtension->Common.PortDeviceExtension->Packet.State != Idle &&
+	    DeviceExtension->MouseInBuffer < DeviceExtension->Common.PortDeviceExtension->Settings.MouseDataQueueSize)
+	{
+		PMOUSE_INPUT_DATA Input = DeviceExtension->MouseBuffer + DeviceExtension->MouseInBuffer;
+		if (!Input->LastX && !Input->LastY && !Input->ButtonFlags && !Input->ButtonData)
+			return;
+	}
 	DeviceExtension->MouseComplete = TRUE;
 	DeviceExtension->MouseInBuffer++;
-	if (DeviceExtension->MouseInBuffer >= DeviceExtension->Common.PortDeviceExtension->Settings.MouseDataQueueSize)
+	if (DeviceExtension->MouseInBuffer > DeviceExtension->Common.PortDeviceExtension->Settings.MouseDataQueueSize)
 	{
 		WARN_(I8042PRT, "Mouse buffer overflow\n");
 		DeviceExtension->MouseInBuffer--;
@@ -241,33 +251,24 @@ i8042MouInitialize(
 	IN PI8042_MOUSE_EXTENSION DeviceExtension)
 {
 	NTSTATUS Status;
-	UCHAR Value;
 
-	/* Enable the PS/2 mouse port */
-	i8042Write(DeviceExtension->Common.PortDeviceExtension, DeviceExtension->Common.PortDeviceExtension->ControlPort, MOUSE_ENAB);
-
-	/* Enable the mouse */
-	if(!i8042IsrWritePort(DeviceExtension->Common.PortDeviceExtension, MOU_ENAB, CTRL_WRITE_MOUSE))
+	/* D4 selects the auxiliary channel and permits its clock to run. */
+	Status = i8042SynchWritePort(DeviceExtension->Common.PortDeviceExtension,
+	                            CTRL_WRITE_MOUSE, MOU_ENAB, TRUE);
+	if (NT_SUCCESS(Status))
 	{
-		WARN_(I8042PRT, "Failed to enable mouse!\n");
-		return STATUS_IO_DEVICE_ERROR;
+		if (!DeviceExtension->SavedReportingModeValid)
+		{
+			DeviceExtension->SavedReportingMode = 0xEA;
+			DeviceExtension->SavedReportingModeValid = TRUE;
+		}
+		if (!DeviceExtension->SavedReportingValid)
+		{
+			DeviceExtension->SavedReportingEnabled = TRUE;
+			DeviceExtension->SavedReportingValid = TRUE;
+		}
 	}
-
-	Status = i8042ReadDataWait(DeviceExtension->Common.PortDeviceExtension, &Value);
-	if (!NT_SUCCESS(Status))
-	{
-		WARN_(I8042PRT, "Failed to read the response of MOU_ENAB, status 0x%08lx\n", Status);
-		return Status;
-	}
-
-	if(Value == MOUSE_ACK)
-	{
-		INFO_(I8042PRT, "Mouse was enabled successfully!\n");
-		return STATUS_SUCCESS;
-	}
-
-	WARN_(I8042PRT, "Got 0x%02x instead of 0xFA\n", Value);
-	return STATUS_IO_DEVICE_ERROR;
+	return Status;
 }
 
 static VOID NTAPI
@@ -281,7 +282,10 @@ i8042MouDpcRoutine(
 	PPORT_DEVICE_EXTENSION PortDeviceExtension;
 	ULONG MouseTransferred = 0;
 	ULONG MouseInBufferCopy;
+	ULONG EntriesToMove;
 	KIRQL Irql;
+	PKINTERRUPT Interrupt;
+	CONNECT_DATA Connection;
 	LARGE_INTEGER Timeout;
 
 	UNREFERENCED_PARAMETER(Dpc);
@@ -291,6 +295,12 @@ i8042MouDpcRoutine(
 	__analysis_assume(DeferredContext != NULL);
 	DeviceExtension = DeferredContext;
 	PortDeviceExtension = DeviceExtension->Common.PortDeviceExtension;
+	if (DeviceExtension->Common.Quiescing)
+		return;
+	Interrupt = PortDeviceExtension->HighestDIRQLInterrupt;
+
+	/* Command completion is independent of mouse input and reset timers. */
+	i8042PacketDpc(PortDeviceExtension);
 
 	switch (DeviceExtension->MouseTimeoutState)
 	{
@@ -327,29 +337,33 @@ i8042MouDpcRoutine(
 	}
 
 	/* Should be unlikely */
-	if (!DeviceExtension->MouseComplete)
+	if (!DeviceExtension->MouseComplete || !Interrupt)
 		return;
 
-	Irql = KeAcquireInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt);
+	Irql = KeAcquireInterruptSpinLock(Interrupt);
 
 	DeviceExtension->MouseComplete = FALSE;
 	MouseInBufferCopy = DeviceExtension->MouseInBuffer;
+	Connection = DeviceExtension->MouseData;
 
-	KeReleaseInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt, Irql);
+	KeReleaseInterruptSpinLock(Interrupt, Irql);
 
 	TRACE_(I8042PRT, "Send a mouse packet\n");
 
-	if (!DeviceExtension->MouseData.ClassService)
-		return;
+	if (!Connection.ClassService)
+		MouseTransferred = MouseInBufferCopy;
+	else
+	{
 
 	INFO_(I8042PRT, "Sending %lu mouse move(s)\n", MouseInBufferCopy);
-	(*(PSERVICE_CALLBACK_ROUTINE)DeviceExtension->MouseData.ClassService)(
-		DeviceExtension->MouseData.ClassDeviceObject,
+	(*(PSERVICE_CALLBACK_ROUTINE)Connection.ClassService)(
+		Connection.ClassDeviceObject,
 		DeviceExtension->MouseBuffer,
 		DeviceExtension->MouseBuffer + MouseInBufferCopy,
 		&MouseTransferred);
+	}
 
-	Irql = KeAcquireInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt);
+	Irql = KeAcquireInterruptSpinLock(Interrupt);
 	/* A class callback must never be allowed to consume beyond the
 	 * snapshot that was offered to it, even if it reports a bad count. */
 	if (MouseTransferred > MouseInBufferCopy)
@@ -357,12 +371,20 @@ i8042MouDpcRoutine(
 	if (MouseTransferred > DeviceExtension->MouseInBuffer)
 		MouseTransferred = DeviceExtension->MouseInBuffer;
 	DeviceExtension->MouseInBuffer -= MouseTransferred;
-	if (DeviceExtension->MouseInBuffer)
+	EntriesToMove = DeviceExtension->MouseInBuffer;
+	/* The ISR may have begun assembling the next packet in the slot
+	 * immediately following the completed entries. Preserve it too. */
+	if (DeviceExtension->MouseType != Ps2pp &&
+	    (DeviceExtension->MouseState == XMovement ||
+	     DeviceExtension->MouseState == YMovement ||
+	     DeviceExtension->MouseState == ZMovement))
+		EntriesToMove++;
+	if (MouseTransferred && EntriesToMove)
 		RtlMoveMemory(
 			DeviceExtension->MouseBuffer,
 			DeviceExtension->MouseBuffer + MouseTransferred,
-			DeviceExtension->MouseInBuffer * sizeof(MOUSE_INPUT_DATA));
-	KeReleaseInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt, Irql);
+			EntriesToMove * sizeof(MOUSE_INPUT_DATA));
+	KeReleaseInterruptSpinLock(Interrupt, Irql);
 }
 
 /* This timer DPC will be called when the mouse reset times out.
@@ -379,6 +401,7 @@ i8042DpcRoutineMouseTimeout(
 	PI8042_MOUSE_EXTENSION DeviceExtension;
 	PPORT_DEVICE_EXTENSION PortDeviceExtension;
 	KIRQL Irql;
+	PKINTERRUPT Interrupt;
 
 	UNREFERENCED_PARAMETER(Dpc);
 	UNREFERENCED_PARAMETER(SystemArgument1);
@@ -387,15 +410,153 @@ i8042DpcRoutineMouseTimeout(
 	__analysis_assume(DeferredContext != NULL);
 	DeviceExtension = DeferredContext;
 	PortDeviceExtension = DeviceExtension->Common.PortDeviceExtension;
+	if (DeviceExtension->Common.Quiescing)
+		return;
+	Interrupt = PortDeviceExtension->HighestDIRQLInterrupt;
 
-	Irql = KeAcquireInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt);
+	if (!Interrupt)
+		return;
 
-	WARN_(I8042PRT, "Mouse initialization timeout! (substate %x)\n",
-		DeviceExtension->MouseResetState);
+	Irql = KeAcquireInterruptSpinLock(Interrupt);
 
-	PortDeviceExtension->Flags &= ~MOUSE_PRESENT;
+	DeviceExtension->MouseTimeoutActive = FALSE;
+	if (DeviceExtension->MouseState == MouseResetting)
+	{
+		WARN_(I8042PRT, "Mouse initialization timeout! (substate %x)\n",
+		      DeviceExtension->MouseResetState);
+		PortDeviceExtension->Flags &= ~MOUSE_PRESENT;
+		DeviceExtension->MouseState = MouseIdle;
+		i8042KickCommands(PortDeviceExtension);
+	}
 
-	KeReleaseInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt, Irql);
+	KeReleaseInterruptSpinLock(Interrupt, Irql);
+}
+
+/* Refresh the packet format when the device identifies itself. */
+static VOID
+i8042MouseApplyId(IN PI8042_MOUSE_EXTENSION Mouse, IN UCHAR Id, IN BOOLEAN Reset)
+{
+    if (Reset)
+    {
+        Mouse->MouseType = GenericPS2;
+        Mouse->MouseAttributes.MouseIdentifier = MOUSE_I8042_HARDWARE;
+        Mouse->MouseAttributes.NumberOfButtons =
+            (USHORT)Mouse->Common.PortDeviceExtension->Settings.NumberOfButtons;
+    }
+    switch (Id)
+    {
+        case 0:
+            if (Mouse->MouseType == Ps2pp && !Reset)
+                break;
+            Mouse->MouseType = GenericPS2;
+            Mouse->MouseAttributes.MouseIdentifier = MOUSE_I8042_HARDWARE;
+            Mouse->MouseAttributes.NumberOfButtons =
+                (USHORT)Mouse->Common.PortDeviceExtension->Settings.NumberOfButtons;
+            break;
+        case 3:
+        case 4:
+            Mouse->MouseType = Id == 3 ? Intellimouse : IntellimouseExplorer;
+            Mouse->MouseAttributes.MouseIdentifier = WHEELMOUSE_I8042_HARDWARE;
+            Mouse->MouseAttributes.NumberOfButtons = Id == 3 ? 3 : 5;
+            break;
+    }
+}
+
+VOID
+i8042CacheMouseCommand(IN PI8042_MOUSE_EXTENSION Mouse, IN PUCHAR Bytes, IN ULONG Count,
+                      IN I8042_REPLY Reply, IN PUCHAR Response, IN ULONG ResponseLength)
+{
+    UNREFERENCED_PARAMETER(Count);
+    if (Reply == ReplyMouseEcho)
+        return;
+    switch (Bytes[0])
+    {
+        case 0xF3:
+            Mouse->SavedSampleRate = Bytes[1];
+            Mouse->MouseAttributes.SampleRate = Bytes[1];
+            Mouse->SavedSampleRateValid = TRUE;
+            break;
+        case 0xE8:
+            Mouse->SavedResolution = Bytes[1];
+            Mouse->SavedResolutionValid = TRUE;
+            break;
+        case 0xEA:
+        case 0xF0:
+            Mouse->SavedReportingMode = Bytes[0];
+            Mouse->SavedReportingModeValid = TRUE;
+            break;
+        case 0xF4:
+        case 0xF5:
+            Mouse->SavedReportingEnabled = Bytes[0] == 0xF4;
+            Mouse->SavedReportingValid = TRUE;
+            break;
+        case 0xE6:
+        case 0xE7:
+            Mouse->SavedScaling = Bytes[0];
+            Mouse->SavedScalingValid = TRUE;
+            break;
+        case 0xEE:
+        case 0xEC:
+            Mouse->SavedWrapMode = Bytes[0] == 0xEE;
+            Mouse->WrapActive = Mouse->SavedWrapMode;
+            break;
+        case 0xF2:
+            if (ResponseLength == 1)
+                i8042MouseApplyId(Mouse, Response[0], FALSE);
+            break;
+        case 0xFF:
+            if (ResponseLength == 2)
+                i8042MouseApplyId(Mouse, Response[1], TRUE);
+            /* Reset and set-defaults select stream mode, reporting off,
+             * 100 samples/sec, 4 counts/mm and 1:1 scaling. */
+            /* fall through */
+        case 0xF6:
+            Mouse->SavedSampleRate = 100;
+            Mouse->MouseAttributes.SampleRate = 100;
+            Mouse->SavedSampleRateValid = TRUE;
+            Mouse->SavedResolution = 2;
+            Mouse->SavedResolutionValid = TRUE;
+            Mouse->SavedScaling = 0xE6;
+            Mouse->SavedScalingValid = TRUE;
+            Mouse->SavedReportingMode = 0xEA;
+            Mouse->SavedReportingModeValid = TRUE;
+            Mouse->SavedReportingEnabled = FALSE;
+            Mouse->SavedReportingValid = TRUE;
+            Mouse->SavedWrapMode = FALSE;
+            Mouse->WrapActive = FALSE;
+            Mouse->MouseState = MouseIdle;
+            break;
+        case 0xE9:
+            /* Status reports the actual mode, reporting, scaling, resolution
+             * and sample rate. Button bits describe input, not configuration. */
+            if (ResponseLength == 3)
+            {
+                Mouse->SavedReportingMode = (Response[0] & 0x40) ? 0xF0 : 0xEA;
+                Mouse->SavedReportingModeValid = TRUE;
+                Mouse->SavedReportingEnabled = !!(Response[0] & 0x20);
+                Mouse->SavedReportingValid = TRUE;
+                Mouse->SavedScaling = (Response[0] & 0x10) ? 0xE7 : 0xE6;
+                Mouse->SavedScalingValid = TRUE;
+                if (Response[1] <= 3)
+                {
+                    Mouse->SavedResolution = Response[1];
+                    Mouse->SavedResolutionValid = TRUE;
+                }
+                if (Response[2] >= 10 && Response[2] <= 200)
+                {
+                    Mouse->SavedSampleRate = Response[2];
+                    Mouse->SavedSampleRateValid = TRUE;
+                    Mouse->MouseAttributes.SampleRate = Response[2];
+                }
+            }
+            break;
+    }
+}
+
+VOID NTAPI
+i8042MouStartIo(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
+{
+    i8042StartRawPacket(DeviceObject->DeviceExtension, Irp);
 }
 
 /*
@@ -423,10 +584,39 @@ i8042MouInternalDeviceControl(
 			PI8042_HOOK_WORKITEM WorkItemData = NULL;
 
 			TRACE_(I8042PRT, "IRP_MJ_INTERNAL_DEVICE_CONTROL / IOCTL_INTERNAL_MOUSE_CONNECT\n");
-			if (Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(CONNECT_DATA))
+			if (Irp->RequestorMode != KernelMode ||
+			    Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(CONNECT_DATA) ||
+			    !Stack->Parameters.DeviceIoControl.Type3InputBuffer ||
+			    !((PCONNECT_DATA)Stack->Parameters.DeviceIoControl.Type3InputBuffer)->ClassService ||
+			    !((PCONNECT_DATA)Stack->Parameters.DeviceIoControl.Type3InputBuffer)->ClassDeviceObject)
 			{
 				Status = STATUS_INVALID_PARAMETER;
-				goto cleanup;
+				break;
+			}
+			if (DeviceExtension->MouseBuffer)
+			{
+				PPORT_DEVICE_EXTENSION Port = DeviceExtension->Common.PortDeviceExtension;
+				KIRQL CancelIrql, InterruptIrql = PASSIVE_LEVEL;
+				PKINTERRUPT Interrupt;
+				IoAcquireCancelSpinLock(&CancelIrql);
+				Interrupt = Port->HighestDIRQLInterrupt;
+				if (Interrupt)
+					InterruptIrql = KeAcquireInterruptSpinLock(Interrupt);
+				if (DeviceExtension->MouseData.ClassService)
+					Status = STATUS_SHARING_VIOLATION;
+				else if (DeviceExtension->Common.PnpState == dsRemoved ||
+				         DeviceExtension->Common.PnpState == dsSurpriseRemoved)
+					Status = STATUS_DEVICE_REMOVED;
+				else
+				{
+					DeviceExtension->MouseInBuffer = 0;
+					DeviceExtension->MouseData = *((PCONNECT_DATA)Stack->Parameters.DeviceIoControl.Type3InputBuffer);
+					Status = STATUS_SUCCESS;
+				}
+				if (Interrupt)
+					KeReleaseInterruptSpinLock(Interrupt, InterruptIrql);
+				IoReleaseCancelSpinLock(CancelIrql);
+				break;
 			}
 
 			DeviceExtension->MouseData =
@@ -468,7 +658,14 @@ i8042MouInternalDeviceControl(
 			}
 			RtlZeroMemory(DeviceExtension->MouseBuffer, Size);
 			DeviceExtension->MouseAttributes.InputDataQueueLength =
-				DeviceExtension->Common.PortDeviceExtension->Settings.MouseDataQueueSize;
+				DeviceExtension->Common.PortDeviceExtension->Settings.MouseDataQueueSize * sizeof(MOUSE_INPUT_DATA);
+			/* The reset sequence reads these, and only refines the
+			 * identifier and button count if the mouse reports more. */
+			DeviceExtension->MouseAttributes.MouseIdentifier = MOUSE_I8042_HARDWARE;
+			DeviceExtension->MouseAttributes.NumberOfButtons =
+				(USHORT)DeviceExtension->Common.PortDeviceExtension->Settings.NumberOfButtons;
+			DeviceExtension->MouseAttributes.SampleRate =
+				(USHORT)DeviceExtension->Common.PortDeviceExtension->Settings.SampleRate;
 			KeInitializeDpc(
 				&DeviceExtension->DpcMouse,
 				i8042MouDpcRoutine,
@@ -478,6 +675,9 @@ i8042MouInternalDeviceControl(
 				i8042DpcRoutineMouseTimeout,
 				DeviceExtension);
 			KeInitializeTimer(&DeviceExtension->TimerMouseTimeout);
+			Status = IoAcquireRemoveLock(&DeviceExtension->Common.CommandRemoveLock, Irp);
+			if (!NT_SUCCESS(Status))
+				goto cleanup;
 			DeviceExtension->Common.PortDeviceExtension->MouseExtension = DeviceExtension;
 			DeviceExtension->Common.PortDeviceExtension->Flags |= MOUSE_CONNECTED;
 
@@ -496,7 +696,11 @@ i8042MouInternalDeviceControl(
 
 cleanup:
 			if (DeviceExtension->MouseBuffer)
+			{
 				ExFreePoolWithTag(DeviceExtension->MouseBuffer, I8042PRT_TAG);
+				DeviceExtension->MouseBuffer = NULL;
+			}
+			RtlZeroMemory(&DeviceExtension->MouseData, sizeof(DeviceExtension->MouseData));
 			if (WorkItem)
 				IoFreeWorkItem(WorkItem);
 			if (WorkItemData)
@@ -506,11 +710,8 @@ cleanup:
 		case IOCTL_INTERNAL_MOUSE_DISCONNECT:
 		{
 			TRACE_(I8042PRT, "IRP_MJ_INTERNAL_DEVICE_CONTROL / IOCTL_INTERNAL_MOUSE_DISCONNECT\n");
-			/* MSDN says that operation is to implemented.
-			 * To implement it, we just have to do:
-			 * DeviceExtension->MouseData.ClassService = NULL;
-			 */
-			Status = STATUS_NOT_IMPLEMENTED;
+			Status = Irp->RequestorMode == KernelMode ?
+			         i8042DisconnectClass(&DeviceExtension->Common) : STATUS_ACCESS_DENIED;
 			break;
 		}
 		case IOCTL_INTERNAL_I8042_HOOK_MOUSE:
@@ -533,14 +734,13 @@ cleanup:
 		}
 		case IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER:
 		{
-			DPRINT1("IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER not implemented\n");
-			Status = STATUS_NOT_IMPLEMENTED;
-			break;
+			IoMarkIrpPending(Irp);
+			i8042StartIo(DeviceObject, Irp);
+			return STATUS_PENDING;
 		}
 		case IOCTL_INTERNAL_I8042_MOUSE_START_INFORMATION:
 		{
-			DPRINT1("IOCTL_INTERNAL_I8042_MOUSE_START_INFORMATION not implemented\n");
-			Status = STATUS_NOT_IMPLEMENTED;
+			Status = STATUS_SUCCESS;
 			break;
 		}
 		case IOCTL_MOUSE_QUERY_ATTRIBUTES:
@@ -674,6 +874,13 @@ i8042MouResetIsr(
 	}
 	else if (MouseResetting != DeviceExtension->MouseState)
 		return FALSE;
+	else if (0xAA == Value &&
+	         !(DeviceExtension->Common.PortDeviceExtension->Flags & MOUSE_PRESENT))
+	{
+		/* The previous reset timed out halfway and the mouse has reset
+		 * again, so start the sequence over. */
+		DeviceExtension->MouseResetState = ExpectingReset;
+	}
 
 	DeviceExtension->MouseTimeoutState = TimeoutStart;
 	PortDeviceExtension = DeviceExtension->Common.PortDeviceExtension;
@@ -710,6 +917,13 @@ i8042MouResetIsr(
 			{
 				DeviceExtension->MouseResetState++;
 				DeviceExtension->MouseType = GenericPS2;
+				DeviceExtension->WrapActive = FALSE;
+				/* A reset selects stream; preserve an acknowledged desired mode for replay. */
+				if (!DeviceExtension->SavedReportingModeValid)
+				{
+					DeviceExtension->SavedReportingMode = 0xEA;
+					DeviceExtension->SavedReportingModeValid = TRUE;
+				}
 				DeviceExtension->MouseHook.IsrWritePort(DeviceExtension->MouseHook.CallContext, 0xF2);
 			}
 			else
@@ -869,6 +1083,9 @@ i8042MouResetIsr(
 			DeviceExtension->MouseResetState++;
 			return TRUE;
 		case 1027:
+			/* The device ID follows the ACK of the Get Device ID command */
+			if (MOUSE_ACK == Value)
+				return TRUE;
 			if (0x04 == Value)
 			{
 				DeviceExtension->MouseAttributes.NumberOfButtons = 5;
@@ -886,33 +1103,72 @@ i8042MouResetIsr(
 			DeviceExtension->MouseResetState++;
 			return TRUE;
 		case ExpectingSetSamplingRateValueACK:
+			if (Value == MOUSE_ACK)
+			{
+				DeviceExtension->SavedSampleRate = (UCHAR)DeviceExtension->MouseAttributes.SampleRate;
+				DeviceExtension->SavedSampleRateValid = TRUE;
+			}
 			if (MOUSE_NACK == Value)
 			{
 				DeviceExtension->MouseHook.IsrWritePort(DeviceExtension->MouseHook.CallContext, 0x3C);
-				DeviceExtension->MouseAttributes.SampleRate = (USHORT)PortDeviceExtension->Settings.SampleRate;
 				DeviceExtension->MouseResetState = 1040;
 				return TRUE;
 			}
-		case 1040:  /* Fallthrough */
+			goto SetFinalResolution;
+		case 1040:
+			if (Value == MOUSE_ACK)
+			{
+				DeviceExtension->SavedSampleRate = 0x3C;
+				DeviceExtension->MouseAttributes.SampleRate = 0x3C;
+				DeviceExtension->SavedSampleRateValid = TRUE;
+			}
+SetFinalResolution:
 			DeviceExtension->MouseHook.IsrWritePort(DeviceExtension->MouseHook.CallContext, 0xE8);
 			DeviceExtension->MouseResetState = ExpectingFinalResolutionACK;
 			return TRUE;
 		case ExpectingFinalResolutionACK:
 			DeviceExtension->MouseHook.IsrWritePort(
 				DeviceExtension->MouseHook.CallContext,
+				DeviceExtension->SavedResolutionValid ? DeviceExtension->SavedResolution :
 				(UCHAR)(PortDeviceExtension->Settings.MouseResolution & 0xff));
 			INFO_(I8042PRT, "Mouse resolution %lu\n",
 				PortDeviceExtension->Settings.MouseResolution);
 			DeviceExtension->MouseResetState = ExpectingFinalResolutionValueACK;
 			return TRUE;
 		case ExpectingFinalResolutionValueACK:
+			if (Value == MOUSE_ACK)
+			{
+				if (!DeviceExtension->SavedResolutionValid)
+					DeviceExtension->SavedResolution = (UCHAR)(PortDeviceExtension->Settings.MouseResolution & 0xff);
+				DeviceExtension->SavedResolutionValid = TRUE;
+			}
 			DeviceExtension->MouseHook.IsrWritePort(DeviceExtension->MouseHook.CallContext, 0xF4);
 			DeviceExtension->MouseResetState = ExpectingEnableACK;
 			return TRUE;
 		case ExpectingEnableACK:
+			if (Value != MOUSE_ACK)
+			{
+				PortDeviceExtension->Flags &= ~MOUSE_PRESENT;
+				DeviceExtension->MouseState = MouseIdle;
+				DeviceExtension->MouseTimeoutState = TimeoutCancel;
+				i8042KickCommands(PortDeviceExtension);
+				return TRUE;
+			}
+			if (!DeviceExtension->SavedReportingValid)
+			{
+				DeviceExtension->SavedReportingEnabled = TRUE;
+				DeviceExtension->SavedReportingValid = TRUE;
+			}
 			PortDeviceExtension->Flags |= MOUSE_PRESENT;
 			DeviceExtension->MouseState = MouseIdle;
 			DeviceExtension->MouseTimeoutState = TimeoutCancel;
+			if (DeviceExtension->SavedReportingMode == 0xF0 || DeviceExtension->SavedWrapMode ||
+			    (DeviceExtension->SavedScalingValid && DeviceExtension->SavedScaling == 0xE7) ||
+			    (DeviceExtension->SavedReportingValid && !DeviceExtension->SavedReportingEnabled))
+				InterlockedOr(&PortDeviceExtension->RestorePowerPorts, MOUSE_STARTED);
+			else
+				PortDeviceExtension->RemotePollBlocked = FALSE;
+			i8042KickCommands(PortDeviceExtension);
 			INFO_(I8042PRT, "Mouse type = %u\n", DeviceExtension->MouseType);
 			return TRUE;
 		default:
@@ -938,6 +1194,9 @@ i8042MouInterruptService(
 	__analysis_assume(Context != NULL);
 	DeviceExtension = Context;
 	PortDeviceExtension = DeviceExtension->Common.PortDeviceExtension;
+	/* Surprise removal must not access the vanished controller. */
+	if (DeviceExtension->Common.Quiescing)
+		return FALSE;
 	Counter = PortDeviceExtension->Settings.PollStatusIterations;
 
 	while (Counter)
@@ -962,16 +1221,23 @@ i8042MouInterruptService(
 
 	INFO_(I8042PRT, "Got: 0x%02x\n", Output);
 
-	if (i8042PacketIsr(PortDeviceExtension, Output))
+	if (PortDeviceExtension->PacketPort == CTRL_WRITE_MOUSE &&
+	    i8042PacketIsr(PortDeviceExtension, Output))
 	{
 		if (PortDeviceExtension->PacketComplete)
 		{
 			TRACE_(I8042PRT, "Packet complete\n");
-			KeInsertQueueDpc(&DeviceExtension->DpcMouse, NULL, NULL);
+			i8042KickCommands(PortDeviceExtension);
 		}
 		TRACE_(I8042PRT, "Irq eaten by packet\n");
 		return TRUE;
 	}
+
+	/* A timed-out remote read may leave trailing report bytes in
+	 * the controller. Do not interpret them as stream input or ACKs
+	 * during the short quiet interval before the next command. */
+	if (PortDeviceExtension->MouseDrainUntil > KeQueryInterruptTime())
+		return TRUE;
 
 	TRACE_(I8042PRT, "Irq is mouse input\n");
 
@@ -983,6 +1249,12 @@ i8042MouInterruptService(
 		if (NoChange != DeviceExtension->MouseTimeoutState) {
 			KeInsertQueueDpc(&DeviceExtension->DpcMouse, NULL, NULL);
 		}
+		return TRUE;
+	}
+
+	if (DeviceExtension->MouseInBuffer >= PortDeviceExtension->Settings.MouseDataQueueSize)
+	{
+		DeviceExtension->MouseState = MouseIdle;
 		return TRUE;
 	}
 

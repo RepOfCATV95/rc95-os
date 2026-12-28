@@ -51,7 +51,7 @@ LzmsDecodeRawBlock(const uint8_t *In,size_t InSize,uint8_t *Out,size_t OutSize,s
  LZMS_ADAPTIVE_HUFFMAN H[LZMS_HUFFMAN_ALPHABET_COUNT];LZMS_DICTIONARY D;
  LZMS_TOKEN_DECODER T;uint16_t NS,Sym;size_t Pos=0,Used;LZMS_TOKEN Tok;
  if(OutUsed)*OutUsed=0;
- if(!In||!Out||!OutUsed||!OutSize||OutSize>(1u<<30)||(InSize&1)||InSize<4)
+ if(!In||!Out||!OutUsed||!OutSize||OutSize>(UINT64_C(1)<<30)||(InSize&1)||InSize<4)
   return LZMS_BLOCK_INVALID_ARGUMENT;
  if(BuffersOverlap(In,InSize,Out,OutSize))
   return LZMS_BLOCK_INPUT_OVERLAP;

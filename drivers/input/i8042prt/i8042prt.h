@@ -73,6 +73,24 @@ typedef struct _I8042_MOUSE_EXTENSION *PI8042_MOUSE_EXTENSION;
 #define MOUSE_CONNECTED      0x20 /* Mouse received IOCTL_INTERNAL_MOUSE_CONNECT */
 #define MOUSE_STARTED        0x40 /* Mouse FDO received IRP_MN_START_DEVICE */
 #define MOUSE_INITIALIZED    0x80 /* Mouse interrupt is connected */
+#define CONTROLLER_DETECTED  0x100 /* Controller detection completed */
+
+/* Wire-level replies are independent of the public OUTPUT_PACKET layout. */
+typedef enum _I8042_REPLY
+{
+    ReplyAck,
+    ReplyMouseData,
+    ReplyMouseStatus,
+    ReplyMouseId,
+    ReplyMouseReset,
+    ReplyKeyboardId,
+    ReplyKeyboardReset,
+    ReplyKeyboardScanSet,
+    ReplyKeyboardEcho,
+    ReplyMouseEcho
+} I8042_REPLY;
+
+#define I8042_MAX_REPLY 4
 
 typedef struct _PORT_DEVICE_EXTENSION
 {
@@ -80,6 +98,10 @@ typedef struct _PORT_DEVICE_EXTENSION
 	PUCHAR ControlPort; /* Usually 0x64 */
 	I8042_SETTINGS Settings;
 	ULONG Flags;
+	UCHAR ControllerMode; /* Cached command byte after detection */
+	/* Active children share the controller; never infer controller power from one FDO. */
+	volatile LONG ActivePowerPorts;
+	volatile LONG PendingPowerPorts;
 
 	PI8042_KEYBOARD_EXTENSION KeyboardExtension;
 	INTERRUPT_DATA KeyboardInterrupt;
@@ -88,6 +110,7 @@ typedef struct _PORT_DEVICE_EXTENSION
 	PKINTERRUPT HighestDIRQLInterrupt;
 	KSPIN_LOCK SpinLock;
 	KIRQL HighestDirql;
+	KMUTEX PnpMutex; /* serializes start/stop of the shared controller */
 
 	OUTPUT_PACKET Packet;
 	ULONG PacketResends;
@@ -95,6 +118,20 @@ typedef struct _PORT_DEVICE_EXTENSION
 	NTSTATUS PacketResult;
 	UCHAR PacketBuffer[16];
 	UCHAR PacketPort;
+	ULONGLONG PacketDeadline;
+	ULONG PacketResponseBytes;
+	I8042_REPLY PacketReply;
+	UCHAR PacketResponse[I8042_MAX_REPLY];
+	ULONG PacketResponseLength;
+	BOOLEAN PacketAutoPoll;
+	ULONGLONG NextRemotePoll;
+	ULONG RemotePollFailures;
+	BOOLEAN RemotePollBlocked;
+	ULONGLONG MouseDrainUntil;
+	LIST_ENTRY CommandQueue; /* protected by the cancel spin lock */
+	KTIMER CommandTimer;
+	KDPC CommandDpc;
+	volatile LONG RestorePowerPorts;
 
 	PIRP CurrentIrp;
 	PDEVICE_OBJECT CurrentIrpDevice;
@@ -132,18 +169,27 @@ typedef struct _FDO_DEVICE_EXTENSION
 	DEVICE_STATE PnpState;
 
 	PPORT_DEVICE_EXTENSION PortDeviceExtension;
+	IO_REMOVE_LOCK CommandRemoveLock;
+	PIRP DeferredPowerIrp;
+	BOOLEAN Quiescing;
 } FDO_DEVICE_EXTENSION, *PFDO_DEVICE_EXTENSION;
 
 typedef struct _I8042_KEYBOARD_EXTENSION
 {
 	FDO_DEVICE_EXTENSION Common;
 	CONNECT_DATA KeyboardData;
-	INTERNAL_I8042_HOOK_KEYBOARD KeyboardHook; /* FIXME: IsrWritePort ignored */
+	INTERNAL_I8042_HOOK_KEYBOARD KeyboardHook;
 	KDPC DpcKeyboard;
 
 	KEYBOARD_ATTRIBUTES KeyboardAttributes;
 
 	KEYBOARD_INDICATOR_PARAMETERS KeyboardIndicators;
+	KEYBOARD_TYPEMATIC_PARAMETERS KeyboardTypematic;
+	BOOLEAN KeyboardTypematicValid;
+	BOOLEAN KeyboardIndicatorsValid;
+	UCHAR SavedTypematicByte;
+	BOOLEAN SavedScanningValid;
+	BOOLEAN SavedScanningEnabled;
 
 	KEYBOARD_SCAN_STATE KeyboardScanState;
 	BOOLEAN KeyComplete;
@@ -156,6 +202,7 @@ typedef struct _I8042_KEYBOARD_EXTENSION
 	ULONG LastPowerKey;
 	UNICODE_STRING PowerInterfaceName;
 	PIO_WORKITEM PowerWorkItem;
+	volatile LONG PowerWorkQueued;
 	PIRP PowerIrp;
 
 	/* Debug items */
@@ -180,6 +227,18 @@ typedef struct _I8042_MOUSE_EXTENSION
 	KDPC DpcMouse;
 
 	MOUSE_ATTRIBUTES MouseAttributes;
+	UCHAR SavedSampleRate;
+	UCHAR SavedResolution;
+	BOOLEAN SavedSampleRateValid;
+	BOOLEAN SavedResolutionValid;
+	BOOLEAN SavedReportingEnabled;
+	BOOLEAN SavedReportingValid;
+	UCHAR SavedReportingMode; /* 0xEA stream, 0xF0 remote */
+	BOOLEAN SavedReportingModeValid;
+	UCHAR SavedScaling; /* E6 or E7 */
+	BOOLEAN SavedScalingValid;
+	BOOLEAN SavedWrapMode;
+	BOOLEAN WrapActive;
 
 	MOUSE_STATE MouseState;
 	BOOLEAN MouseComplete;
@@ -312,6 +371,19 @@ i8042SynchWritePortKbd(
 	IN BOOLEAN WaitForAck);
 
 DRIVER_STARTIO i8042KbdStartIo;
+DRIVER_STARTIO i8042MouStartIo;
+DRIVER_STARTIO i8042StartIo;
+
+VOID i8042KickCommands(IN PPORT_DEVICE_EXTENSION Port);
+VOID i8042QuiesceCommands(IN PFDO_DEVICE_EXTENSION Extension, IN DEVICE_STATE State);
+VOID i8042RemoveCommands(IN PFDO_DEVICE_EXTENSION Extension);
+VOID i8042SendStartInformation(IN PFDO_DEVICE_EXTENSION Extension);
+NTSTATUS i8042DisconnectClass(IN PFDO_DEVICE_EXTENSION Extension);
+VOID i8042CancelPowerEvent(IN PI8042_KEYBOARD_EXTENSION Extension, IN NTSTATUS Status);
+VOID i8042FreeKeyboardResources(IN PI8042_KEYBOARD_EXTENSION Extension);
+VOID i8042CacheMouseCommand(IN PI8042_MOUSE_EXTENSION Mouse, IN PUCHAR Bytes, IN ULONG Count,
+                           IN I8042_REPLY Reply, IN PUCHAR Response, IN ULONG ResponseLength);
+NTSTATUS i8042StartRawPacket(IN PFDO_DEVICE_EXTENSION Extension, IN PIRP Irp);
 
 DRIVER_DISPATCH i8042KbdDeviceControl;
 
@@ -327,6 +399,10 @@ BOOLEAN
 i8042PacketIsr(
 	IN PPORT_DEVICE_EXTENSION DeviceExtension,
 	IN UCHAR Output);
+
+VOID
+i8042PacketDpc(
+	IN PPORT_DEVICE_EXTENSION DeviceExtension);
 
 NTSTATUS
 i8042StartPacket(

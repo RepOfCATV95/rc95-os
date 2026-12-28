@@ -396,6 +396,11 @@ NtQuerySystemEnvironmentValue(IN PUNICODE_STRING VariableName,
     KPROCESSOR_MODE PreviousMode;
     NTSTATUS Status;
     PAGED_CODE();
+#if defined(_M_IX86) || defined(_M_AMD64)
+    /* The NT legacy name-only API cannot identify an EFI vendor GUID. */
+    if (KiRc95IsNativeUefiBoot()) return STATUS_NOT_SUPPORTED;
+#endif
+
 
     /* Check if the call came from user mode */
     PreviousMode = ExGetPreviousMode();
@@ -493,6 +498,10 @@ NtSetSystemEnvironmentValue(IN PUNICODE_STRING VariableName,
     NTSTATUS Status;
 
     PAGED_CODE();
+#if defined(_M_IX86) || defined(_M_AMD64)
+    if (KiRc95IsNativeUefiBoot()) return STATUS_NOT_SUPPORTED;
+#endif
+
 
     PreviousMode = ExGetPreviousMode();
 
@@ -562,6 +571,171 @@ NtEnumerateSystemEnvironmentValuesEx(IN ULONG InformationClass,
     return STATUS_NOT_IMPLEMENTED;
 }
 
+#if defined(_M_IX86) || defined(_M_AMD64)
+#define RC95_EFI_VARIABLE_MAX (1024u * 1024u)
+#define RC95_EFI_VARIABLE_TAG 'vrER'
+
+static NTSTATUS
+ExpCaptureEfiName(PUNICODE_STRING VariableName, KPROCESSOR_MODE Mode,
+                  PWSTR *Name)
+{
+    UNICODE_STRING Captured;
+    NTSTATUS Status;
+    ULONG i;
+    *Name = NULL;
+    if (!VariableName) return STATUS_INVALID_PARAMETER;
+    Status = ProbeAndCaptureUnicodeString(&Captured, Mode, VariableName);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (!Captured.Length || (Captured.Length & 1u) || !Captured.Buffer)
+        Status = STATUS_INVALID_PARAMETER;
+    else
+    {
+        *Name = ExAllocatePoolWithTag(NonPagedPool,
+            (SIZE_T)Captured.Length + sizeof(WCHAR), RC95_EFI_VARIABLE_TAG);
+        if (!*Name)
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+        else
+        {
+            RtlCopyMemory(*Name, Captured.Buffer, Captured.Length);
+            (*Name)[Captured.Length / sizeof(WCHAR)] = UNICODE_NULL;
+            for (i = 0; i < Captured.Length / sizeof(WCHAR); ++i)
+                if ((*Name)[i] == UNICODE_NULL)
+                {
+                    ExFreePoolWithTag(*Name, RC95_EFI_VARIABLE_TAG);
+                    *Name = NULL;
+                    Status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+        }
+    }
+    ReleaseCapturedUnicodeString(&Captured, Mode);
+    return Status;
+}
+
+static NTSTATUS
+ExpQueryEfiEnvironmentValue(PUNICODE_STRING VariableName, LPGUID VendorGuid,
+                            PVOID Value, PULONG ReturnLength, PULONG Attributes)
+{
+    KPROCESSOR_MODE Mode = ExGetPreviousMode();
+    GUID Vendor;
+    ULONG Capacity = 0, Length, Flags = 0;
+    PVOID Buffer = NULL;
+    PWSTR Name;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    if (!SeSinglePrivilegeCheck(SeSystemEnvironmentPrivilege, Mode))
+        return STATUS_PRIVILEGE_NOT_HELD;
+    if (!VendorGuid || !ReturnLength) return STATUS_INVALID_PARAMETER;
+    _SEH2_TRY
+    {
+        if (Mode != KernelMode)
+        {
+            ProbeForRead(VendorGuid, sizeof(GUID), sizeof(ULONG));
+            ProbeForWriteUlong(ReturnLength);
+            if (Attributes) ProbeForWriteUlong(Attributes);
+        }
+        Vendor = *VendorGuid;
+        Capacity = *ReturnLength;
+        if (Capacity > RC95_EFI_VARIABLE_MAX || (Capacity && !Value))
+            _SEH2_YIELD(return STATUS_INVALID_PARAMETER);
+        if (Capacity && Mode != KernelMode)
+            ProbeForWrite(Value, Capacity, 1);
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+
+    Status = ExpCaptureEfiName(VariableName, Mode, &Name);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Capacity)
+    {
+        Buffer = ExAllocatePoolWithTag(NonPagedPool, Capacity, RC95_EFI_VARIABLE_TAG);
+        if (!Buffer)
+        {
+            ExFreePoolWithTag(Name, RC95_EFI_VARIABLE_TAG);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlZeroMemory(Buffer, Capacity);
+    }
+    Length = Capacity;
+    Status = ExpEfiGetVariable(Name, &Vendor, Buffer, &Length, &Flags);
+    if (NT_SUCCESS(Status) && Length > Capacity)
+        Status = STATUS_DATA_ERROR;
+    if (NT_SUCCESS(Status) || Status == STATUS_BUFFER_TOO_SMALL)
+    {
+        _SEH2_TRY
+        {
+            if (NT_SUCCESS(Status))
+            {
+                if (Length) RtlCopyMemory(Value, Buffer, Length);
+                if (Attributes) *Attributes = Flags;
+            }
+            *ReturnLength = Length;
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            Status = _SEH2_GetExceptionCode();
+        }
+        _SEH2_END;
+    }
+    if (Buffer) ExFreePoolWithTag(Buffer, RC95_EFI_VARIABLE_TAG);
+    ExFreePoolWithTag(Name, RC95_EFI_VARIABLE_TAG);
+    return Status;
+}
+
+static NTSTATUS
+ExpSetEfiEnvironmentValue(PUNICODE_STRING VariableName, LPGUID VendorGuid,
+                          PVOID Value, ULONG Length, ULONG Attributes)
+{
+    KPROCESSOR_MODE Mode = ExGetPreviousMode();
+    GUID Vendor;
+    PVOID Buffer = NULL;
+    PWSTR Name;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    if (!SeSinglePrivilegeCheck(SeSystemEnvironmentPrivilege, Mode))
+        return STATUS_PRIVILEGE_NOT_HELD;
+    if (!VendorGuid || Length > RC95_EFI_VARIABLE_MAX || (Length && !Value))
+        return STATUS_INVALID_PARAMETER;
+    Status = ExpCaptureEfiName(VariableName, Mode, &Name);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Length)
+    {
+        Buffer = ExAllocatePoolWithTag(NonPagedPool, Length, RC95_EFI_VARIABLE_TAG);
+        if (!Buffer)
+        {
+            ExFreePoolWithTag(Name, RC95_EFI_VARIABLE_TAG);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    _SEH2_TRY
+    {
+        if (Mode != KernelMode)
+        {
+            ProbeForRead(VendorGuid, sizeof(GUID), sizeof(ULONG));
+            if (Length) ProbeForRead(Value, Length, 1);
+        }
+        Vendor = *VendorGuid;
+        if (Length) RtlCopyMemory(Buffer, Value, Length);
+        Status = STATUS_SUCCESS;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+    if (NT_SUCCESS(Status))
+        Status = ExpEfiSetVariable(Name, &Vendor, Buffer, Length, Attributes);
+    if (Buffer) ExFreePoolWithTag(Buffer, RC95_EFI_VARIABLE_TAG);
+    ExFreePoolWithTag(Name, RC95_EFI_VARIABLE_TAG);
+    return Status;
+}
+#endif
+
 NTSTATUS
 NTAPI
 NtQuerySystemEnvironmentValueEx(
@@ -571,6 +745,15 @@ NtQuerySystemEnvironmentValueEx(
     _Inout_ PULONG ReturnLength,
     _Out_opt_ PULONG Attributes)
 {
+#if defined(_M_IX86) || defined(_M_AMD64)
+    BOOLEAN Uefi;
+    if (KiRc95QueryCurrentBootFirmware(&Uefi))
+    {
+        if (!Uefi) return STATUS_INVALID_DEVICE_REQUEST;
+        return ExpQueryEfiEnvironmentValue(VariableName, VendorGuid, Value,
+                                           ReturnLength, Attributes);
+    }
+#endif
     UNIMPLEMENTED;
     return STATUS_NOT_IMPLEMENTED;
 }
@@ -584,6 +767,15 @@ NtSetSystemEnvironmentValueEx(
     _In_ ULONG ValueLength,
     _In_ ULONG Attributes)
 {
+#if defined(_M_IX86) || defined(_M_AMD64)
+    BOOLEAN Uefi;
+    if (KiRc95QueryCurrentBootFirmware(&Uefi))
+    {
+        if (!Uefi) return STATUS_INVALID_DEVICE_REQUEST;
+        return ExpSetEfiEnvironmentValue(VariableName, VendorGuid, Value,
+                                         ValueLength, Attributes);
+    }
+#endif
     UNIMPLEMENTED;
     return STATUS_NOT_IMPLEMENTED;
 }
@@ -3001,6 +3193,23 @@ QSI_DEF(SystemProcessorBrandString)
     return STATUS_SUCCESS;
 }
 
+/* Report the firmware of the consumed native loader block, independent of
+ * whether the architecture has EFI runtime variable support yet. */
+QSI_DEF(SystemBootEnvironmentInformation)
+{
+    struct { GUID BootIdentifier; ULONG FirmwareType; } Info;
+    BOOLEAN Uefi;
+    *ReqSize = sizeof(Info);
+    if (Size < sizeof(Info))
+        return STATUS_INFO_LENGTH_MISMATCH;
+    if (!KiRc95QueryCurrentBootFirmware(&Uefi))
+        return STATUS_NOT_SUPPORTED;
+    RtlZeroMemory(&Info, sizeof(Info));
+    Info.FirmwareType = Uefi ? 2 : 1;
+    RtlCopyMemory(Buffer, &Info, sizeof(Info));
+    return STATUS_SUCCESS;
+}
+
 /* Query/Set Calls Table */
 typedef
 struct _QSSI_CALLS
@@ -3106,6 +3315,7 @@ CallQS[] =
     SI_QX(SystemProcessorIdleCycleTimeInformation),
     SI_QX(SystemProcessorBrandString),
     SI_QS(SystemDynamicTimeZoneInformation),
+    SI_QX(SystemBootEnvironmentInformation),
 };
 
 C_ASSERT(SystemBasicInformation == 0);

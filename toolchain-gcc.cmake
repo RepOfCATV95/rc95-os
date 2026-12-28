@@ -7,7 +7,8 @@ macro(require_program varname execname)
 endmacro()
 
 # pass variables necessary for the toolchain (needed for try_compile)
-set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ARCH)
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ARCH MINGW_TOOLCHAIN_PREFIX MINGW_TOOLCHAIN_SUFFIX)
+list(REMOVE_DUPLICATES CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)
 
 # Choose the right MinGW toolchain prefix
 if(NOT DEFINED MINGW_TOOLCHAIN_PREFIX)
@@ -32,7 +33,13 @@ endif()
 
 # The name of the target operating system
 set(CMAKE_SYSTEM_NAME Windows)
-set(CMAKE_SYSTEM_PROCESSOR i686)
+if(ARCH STREQUAL "amd64")
+    set(CMAKE_SYSTEM_PROCESSOR x86_64)
+elseif(ARCH STREQUAL "arm")
+    set(CMAKE_SYSTEM_PROCESSOR arm)
+else()
+    set(CMAKE_SYSTEM_PROCESSOR i686)
+endif()
 
 # Which tools to use
 require_program(CMAKE_C_COMPILER ${MINGW_TOOLCHAIN_PREFIX}gcc${MINGW_TOOLCHAIN_SUFFIX})
@@ -40,10 +47,29 @@ require_program(CMAKE_CXX_COMPILER ${MINGW_TOOLCHAIN_PREFIX}g++${MINGW_TOOLCHAIN
 require_program(CMAKE_ASM_COMPILER ${MINGW_TOOLCHAIN_PREFIX}gcc${MINGW_TOOLCHAIN_SUFFIX})
 set(CMAKE_ASM_COMPILER_ID "GNU")
 set(CMAKE_MC_COMPILER native-windmc)
-require_program(CMAKE_RC_COMPILER ${MINGW_TOOLCHAIN_PREFIX}windres)
-require_program(CMAKE_DLLTOOL ${MINGW_TOOLCHAIN_PREFIX}dlltool)
-#set(CMAKE_AR ${MINGW_TOOLCHAIN_PREFIX}gcc-ar${MINGW_TOOLCHAIN_SUFFIX})
-require_program(CMAKE_OBJCOPY ${MINGW_TOOLCHAIN_PREFIX}objcopy)
+# Native MSYS2 installations may ship unprefixed binutils beside GCC.
+# Only accept that fallback from the selected, architecture-matched compiler directory.
+get_filename_component(_mingw_bin "${CMAKE_C_COMPILER}" DIRECTORY)
+execute_process(COMMAND "${CMAKE_C_COMPILER}" -dumpmachine
+    OUTPUT_VARIABLE _mingw_machine OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _mingw_machine_result)
+macro(require_mingw_binutil varname tool)
+    find_program(${varname} NAMES ${MINGW_TOOLCHAIN_PREFIX}${tool}
+        HINTS "${_mingw_bin}" NO_CMAKE_FIND_ROOT_PATH)
+    if(NOT ${varname} AND CMAKE_HOST_WIN32 AND
+       _mingw_machine_result EQUAL 0 AND
+       ((ARCH STREQUAL "amd64" AND _mingw_machine MATCHES "^x86_64-.*mingw") OR
+        (ARCH STREQUAL "i386" AND _mingw_machine MATCHES "^i[3-6]86-.*mingw")))
+        find_program(${varname} NAMES ${tool}
+            PATHS "${_mingw_bin}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    endif()
+    if(NOT ${varname})
+        message(FATAL_ERROR "${MINGW_TOOLCHAIN_PREFIX}${tool} not found; install matching MinGW binutils or set ${varname}")
+    endif()
+endmacro()
+require_mingw_binutil(CMAKE_RC_COMPILER windres)
+require_mingw_binutil(CMAKE_DLLTOOL dlltool)
+require_mingw_binutil(CMAKE_OBJCOPY objcopy)
 
 set(CMAKE_C_CREATE_STATIC_LIBRARY "<CMAKE_AR> crT <TARGET> <LINK_FLAGS> <OBJECTS>")
 set(CMAKE_CXX_CREATE_STATIC_LIBRARY ${CMAKE_C_CREATE_STATIC_LIBRARY})

@@ -141,8 +141,6 @@ CcPerformReadAhead(
     BOOLEAN Locked;
     BOOLEAN Success;
 
-    SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
-
     /* Critical:
      * PrivateCacheMap might disappear in-between if the handle
      * to the file is closed (private is attached to the handle not to
@@ -150,9 +148,10 @@ CcPerformReadAhead(
      * it. It won't disappear without attempting to lock such lock.
      */
     OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
+    SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
     PrivateCacheMap = FileObject->PrivateCacheMap;
     /* If the handle was closed since the read ahead was scheduled, just quit */
-    if (PrivateCacheMap == NULL)
+    if (SharedCacheMap == NULL || PrivateCacheMap == NULL)
     {
         KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
         ObDereferenceObject(FileObject);
@@ -165,6 +164,9 @@ CcPerformReadAhead(
         CurrentOffset = PrivateCacheMap->ReadAheadOffset[1].QuadPart;
         Length = PrivateCacheMap->ReadAheadLength[1];
         KeReleaseSpinLockFromDpcLevel(&PrivateCacheMap->ReadAheadSpinLock);
+        /* A file-object reference alone does not prevent IRP_MJ_CLEANUP.
+         * Match the lazy-writer's OpenCount pin until the callback returns. */
+        SharedCacheMap->OpenCount++;
     }
     KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
 
@@ -185,7 +187,7 @@ CcPerformReadAhead(
     {
         goto Clear;
     }
-    if (CurrentOffset + Length > SharedCacheMap->FileSize.QuadPart)
+    if (Length > SharedCacheMap->FileSize.QuadPart - CurrentOffset)
     {
         Length = SharedCacheMap->FileSize.QuadPart - CurrentOffset;
     }
@@ -268,6 +270,10 @@ CcPerformReadAhead(
     }
 
 Clear:
+    /* Keep the shared map pinned until the filesystem callback has returned. */
+    if (Locked)
+        SharedCacheMap->Callbacks->ReleaseFromReadAhead(SharedCacheMap->LazyWriteContext);
+
     /* See previous comment about private cache map */
     OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
     PrivateCacheMap = FileObject->PrivateCacheMap;
@@ -278,13 +284,8 @@ Clear:
         InterlockedAnd((volatile long *)&PrivateCacheMap->UlongFlags, ~PRIVATE_CACHE_MAP_READ_AHEAD_ACTIVE);
         KeReleaseSpinLockFromDpcLevel(&PrivateCacheMap->ReadAheadSpinLock);
     }
+    CcRosReleaseCacheMapReference(SharedCacheMap, &OldIrql);
     KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
-
-    /* If file was locked, release it */
-    if (Locked)
-    {
-        SharedCacheMap->Callbacks->ReleaseFromReadAhead(SharedCacheMap->LazyWriteContext);
-    }
 
     /* And drop our extra reference (See: CcScheduleReadAhead) */
     ObDereferenceObject(FileObject);

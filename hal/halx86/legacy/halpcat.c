@@ -34,6 +34,10 @@ NTSTATUS
 NTAPI
 HalpSetupAcpiPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
+#ifdef RC95_HAL_NATIVE_EFI
+    /* A legacy PC HAL is not a valid native IA-32 UEFI platform. */
+    if (HalpNativeEfiBoot) return STATUS_NOT_SUPPORTED;
+#endif
     /* There is no ACPI on these HALs */
     return STATUS_SUCCESS;
 }

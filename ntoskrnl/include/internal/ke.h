@@ -773,6 +773,49 @@ KiSystemStartup(
     IN PLOADER_PARAMETER_BLOCK LoaderBlock
 );
 
+PLOADER_PARAMETER_BLOCK
+NTAPI
+KiRc95ConsumeLoaderBlock(
+    IN PVOID BootBlock
+);
+
+BOOLEAN NTAPI
+KiRc95QueryNlsSizes(
+    IN PLOADER_PARAMETER_BLOCK LoaderBlock,
+    OUT ULONG Sizes[3]
+);
+
+/* Firmware identity survives conversion into the NT 5.x loader block. */
+BOOLEAN NTAPI
+KiRc95QueryBootFirmware(
+    IN PLOADER_PARAMETER_BLOCK LoaderBlock,
+    OUT PBOOLEAN IsUefi
+);
+
+BOOLEAN NTAPI KiRc95IsNativeUefiBoot(VOID);
+BOOLEAN NTAPI KiRc95QueryCurrentBootFirmware(PBOOLEAN IsUefi);
+#if defined(_M_IX86) || defined(_M_AMD64)
+BOOLEAN NTAPI KiRc95HasEfiRuntimeMapping(VOID);
+VOID NTAPI KiRc95CaptureEfiRuntime(const VOID *NativeLoaderBlock);
+#endif
+
+BOOLEAN NTAPI
+KiRc95HasHighHalfBlock(
+    IN PLOADER_PARAMETER_BLOCK LoaderBlock
+);
+
+#ifdef _M_AMD64
+VOID NTAPI KiRc95BootTrace(const CHAR *Message);
+VOID NTAPI KiRc95RememberBootPhase(const CHAR *Message);
+extern CHAR KiRc95LastBootPhase[96];
+BOOLEAN NTAPI KiRc95IsNativeBiosBoot(VOID);
+BOOLEAN NTAPI KiRc95IsBootTraceEnabled(VOID);
+PVOID NTAPI KiRc95GetBootVgaAddress(VOID);
+VOID NTAPI KiRc95ReleaseBootVgaMapping(VOID);
+VOID NTAPI KiRc95ResumeBootTrace(VOID);
+VOID NTAPI KiRc95FinishBootTrace(VOID);
+#endif
+
 BOOLEAN
 NTAPI
 KiDeliverUserApc(PKTRAP_FRAME TrapFrame);
@@ -1153,3 +1196,4 @@ private:
 }
 
 #endif
+

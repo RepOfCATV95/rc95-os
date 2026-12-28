@@ -182,26 +182,32 @@ CcScheduleReadAhead (
     PPRIVATE_CACHE_MAP PrivateCacheMap;
 
     ULONGLONG RoundedLength;
+    PWORK_QUEUE_ENTRY WorkItem = NULL;
     if (!FileObject || !FileObject->SectionObjectPointer || !FileOffset ||
         FileOffset->QuadPart < 0 || !Length)
         return;
+    /* Cleanup frees private maps under the master lock. Keep it held until
+     * all private-map accesses (including allocation failure) are complete. */
+    OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
     SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
     PrivateCacheMap = FileObject->PrivateCacheMap;
 
     /* If file isn't cached, or if read ahead is disabled, this is no op */
     if (SharedCacheMap == NULL || PrivateCacheMap == NULL ||
-        BooleanFlagOn(SharedCacheMap->Flags, READAHEAD_DISABLED))
+        BooleanFlagOn(SharedCacheMap->Flags, READAHEAD_DISABLED | SHARED_CACHE_MAP_IN_CREATION))
     {
+        KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
         return;
     }
 
-    KeAcquireSpinLock(&PrivateCacheMap->ReadAheadSpinLock, &OldIrql);
+    KeAcquireSpinLockAtDpcLevel(&PrivateCacheMap->ReadAheadSpinLock);
     RoundedLength = ((ULONGLONG)Length + PrivateCacheMap->ReadAheadMask) &
                     ~(ULONGLONG)PrivateCacheMap->ReadAheadMask;
     if (!RoundedLength || RoundedLength > MAXULONG ||
         FileOffset->QuadPart > MAXLONGLONG - (LONGLONG)RoundedLength)
     {
-        KeReleaseSpinLock(&PrivateCacheMap->ReadAheadSpinLock, OldIrql);
+        KeReleaseSpinLockFromDpcLevel(&PrivateCacheMap->ReadAheadSpinLock);
+        KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
         return;
     }
     Length = (ULONG)RoundedLength;
@@ -212,7 +218,8 @@ CcScheduleReadAhead (
         /* If we went backward, this is no go! */
         if (NewOffset.QuadPart < PrivateCacheMap->ReadAheadOffset[1].QuadPart)
         {
-            KeReleaseSpinLock(&PrivateCacheMap->ReadAheadSpinLock, OldIrql);
+            KeReleaseSpinLockFromDpcLevel(&PrivateCacheMap->ReadAheadSpinLock);
+            KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
             return;
         }
 
@@ -236,47 +243,33 @@ CcScheduleReadAhead (
         else
         {
             /* FIXME: handle the other cases */
-            KeReleaseSpinLock(&PrivateCacheMap->ReadAheadSpinLock, OldIrql);
+            KeReleaseSpinLockFromDpcLevel(&PrivateCacheMap->ReadAheadSpinLock);
+            KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
             UNIMPLEMENTED_ONCE;
             return;
         }
     }
 
-    /* If read ahead isn't active yet */
+    /* Publish active only after allocation succeeds. The nonpaged work
+     * queue entry is allocated at DISPATCH_LEVEL, as in CcScanDpc. */
     if (!PrivateCacheMap->Flags.ReadAheadActive)
     {
-        PWORK_QUEUE_ENTRY WorkItem;
-
-        /* It's active now!
-         * Be careful with the mask, you don't want to mess with node code
-         */
-        InterlockedOr((volatile long *)&PrivateCacheMap->UlongFlags, PRIVATE_CACHE_MAP_READ_AHEAD_ACTIVE);
-        KeReleaseSpinLock(&PrivateCacheMap->ReadAheadSpinLock, OldIrql);
-
-        /* Get a work item */
         WorkItem = ExAllocateFromNPagedLookasideList(&CcTwilightLookasideList);
         if (WorkItem != NULL)
         {
-            /* Reference our FO so that it doesn't go in between */
+            InterlockedOr((volatile long *)&PrivateCacheMap->UlongFlags,
+                          PRIVATE_CACHE_MAP_READ_AHEAD_ACTIVE);
             ObReferenceObject(FileObject);
-
-            /* We want to do read ahead! */
             WorkItem->Function = ReadAhead;
             WorkItem->Parameters.Read.FileObject = FileObject;
-
-            /* Queue in the read ahead dedicated queue */
-            CcPostWorkQueue(WorkItem, &CcExpressWorkQueue);
-
-            return;
         }
-
-        /* Fail path: lock again, and revert read ahead active */
-        KeAcquireSpinLock(&PrivateCacheMap->ReadAheadSpinLock, &OldIrql);
-        InterlockedAnd((volatile long *)&PrivateCacheMap->UlongFlags, ~PRIVATE_CACHE_MAP_READ_AHEAD_ACTIVE);
     }
 
-    /* Done (fail) */
-    KeReleaseSpinLock(&PrivateCacheMap->ReadAheadSpinLock, OldIrql);
+    KeReleaseSpinLockFromDpcLevel(&PrivateCacheMap->ReadAheadSpinLock);
+    KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
+
+    if (WorkItem != NULL)
+        CcPostWorkQueue(WorkItem, &CcExpressWorkQueue);
 }
 
 /*

@@ -107,8 +107,8 @@ MmGetPhysicalMemoryRanges(VOID)
         //
         // Copy the data, but format it into bytes
         //
-        Entry->BaseAddress.QuadPart = MmPhysicalMemoryBlock->Run[i].BasePage << PAGE_SHIFT;
-        Entry->NumberOfBytes.QuadPart = MmPhysicalMemoryBlock->Run[i].PageCount << PAGE_SHIFT;
+        Entry->BaseAddress.QuadPart = (ULONGLONG)MmPhysicalMemoryBlock->Run[i].BasePage << PAGE_SHIFT;
+        Entry->NumberOfBytes.QuadPart = (ULONGLONG)MmPhysicalMemoryBlock->Run[i].PageCount << PAGE_SHIFT;
         Entry++;
     }
 
