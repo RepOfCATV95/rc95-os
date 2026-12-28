@@ -16,91 +16,86 @@ HvpAddBin(
 {
     PHMAP_ENTRY BlockList;
     PHBIN Bin;
-    ULONG BinSize;
-    ULONG i;
-    ULONG BitmapSize;
-    ULONG BlockCount;
-    ULONG OldBlockListSize;
+    ULONG BinSize, i, BitmapSize = 0, BlockCount, OldBlockListSize, NewBlockListSize;
+    PULONG BitmapBuffer = NULL;
     PHCELL Block;
+
+    if (Storage >= HTYPE_COUNT || Size > ((ULONG)MAXULONG >> 1) - sizeof(HBIN) - (HBLOCK_SIZE - 1))
+        return NULL;
 
     BinSize = ROUND_UP(Size + sizeof(HBIN), HBLOCK_SIZE);
     BlockCount = BinSize / HBLOCK_SIZE;
+    OldBlockListSize = RegistryHive->Storage[Storage].Length;
+
+    /* Cell indices reserve the high bit for volatile storage. */
+    if (OldBlockListSize > ((ULONG)MAXULONG >> 1) / HBLOCK_SIZE ||
+        BlockCount > ((ULONG)MAXULONG >> 1) / HBLOCK_SIZE - OldBlockListSize)
+        return NULL;
+    NewBlockListSize = OldBlockListSize + BlockCount;
 
     Bin = RegistryHive->Allocate(BinSize, TRUE, TAG_CM);
-    if (Bin == NULL)
+    if (!Bin)
         return NULL;
     RtlZeroMemory(Bin, BinSize);
 
-    Bin->Signature = HV_HBIN_SIGNATURE;
-    Bin->FileOffset = RegistryHive->Storage[Storage].Length *
-                      HBLOCK_SIZE;
-    Bin->Size = BinSize;
-
-    /* Allocate new block list */
-    OldBlockListSize = RegistryHive->Storage[Storage].Length;
-    BlockList = RegistryHive->Allocate(sizeof(HMAP_ENTRY) *
-                                       (OldBlockListSize + BlockCount),
-                                       TRUE,
-                                       TAG_CM);
-    if (BlockList == NULL)
+    BlockList = RegistryHive->Allocate(sizeof(HMAP_ENTRY) * NewBlockListSize,
+                                       TRUE, TAG_CM);
+    if (!BlockList)
     {
         RegistryHive->Free(Bin, 0);
         return NULL;
     }
-
-    if (OldBlockListSize > 0)
-    {
+    if (OldBlockListSize)
         RtlCopyMemory(BlockList, RegistryHive->Storage[Storage].BlockList,
                       OldBlockListSize * sizeof(HMAP_ENTRY));
-        RegistryHive->Free(RegistryHive->Storage[Storage].BlockList, 0);
-    }
-
-    RegistryHive->Storage[Storage].BlockList = BlockList;
-    RegistryHive->Storage[Storage].Length += BlockCount;
-
-    for (i = 0; i < BlockCount; i++)
-    {
-        RegistryHive->Storage[Storage].BlockList[OldBlockListSize + i].BlockAddress =
-            ((ULONG_PTR)Bin + (i * HBLOCK_SIZE));
-        RegistryHive->Storage[Storage].BlockList[OldBlockListSize + i].BinAddress = (ULONG_PTR)Bin;
-    }
-
-    /* Initialize a free block in this heap. */
-    Block = (PHCELL)(Bin + 1);
-    Block->Size = (LONG)(BinSize - sizeof(HBIN));
 
     if (Storage == Stable)
     {
-        /* Calculate bitmap size in bytes (always a multiple of 32 bits). */
-        BitmapSize = ROUND_UP(RegistryHive->Storage[Stable].Length,
-                              sizeof(ULONG) * 8) / 8;
-
-        /* Grow bitmap if necessary. */
+        BitmapSize = ROUND_UP(NewBlockListSize, sizeof(ULONG) * 8) / 8;
         if (BitmapSize > RegistryHive->DirtyVector.SizeOfBitMap / 8)
         {
-            PULONG BitmapBuffer;
-
             BitmapBuffer = RegistryHive->Allocate(BitmapSize, TRUE, TAG_CM);
-            RtlZeroMemory(BitmapBuffer, BitmapSize);
-            if (RegistryHive->DirtyVector.SizeOfBitMap > 0)
+            if (!BitmapBuffer)
             {
-                ASSERT(RegistryHive->DirtyVector.Buffer);
-                RtlCopyMemory(BitmapBuffer,
-                              RegistryHive->DirtyVector.Buffer,
-                              RegistryHive->DirtyVector.SizeOfBitMap / 8);
-                RegistryHive->Free(RegistryHive->DirtyVector.Buffer, 0);
+                RegistryHive->Free(BlockList, 0);
+                RegistryHive->Free(Bin, 0);
+                return NULL;
             }
-            RtlInitializeBitMap(&RegistryHive->DirtyVector, BitmapBuffer,
-                                BitmapSize * 8);
+            RtlZeroMemory(BitmapBuffer, BitmapSize);
+            if (RegistryHive->DirtyVector.SizeOfBitMap)
+                RtlCopyMemory(BitmapBuffer, RegistryHive->DirtyVector.Buffer,
+                              RegistryHive->DirtyVector.SizeOfBitMap / 8);
         }
+    }
 
-        /* Mark new bin dirty. */
-        RtlSetBits(&RegistryHive->DirtyVector,
-                   Bin->FileOffset / HBLOCK_SIZE,
-                   BlockCount);
+    /* No fallible allocation remains. Publish all new storage together. */
+    Bin->Signature = HV_HBIN_SIGNATURE;
+    Bin->FileOffset = OldBlockListSize * HBLOCK_SIZE;
+    Bin->Size = BinSize;
+    Block = (PHCELL)(Bin + 1);
+    Block->Size = (LONG)(BinSize - sizeof(HBIN));
+    for (i = 0; i < BlockCount; ++i)
+    {
+        BlockList[OldBlockListSize + i].BlockAddress = (ULONG_PTR)Bin + i * HBLOCK_SIZE;
+        BlockList[OldBlockListSize + i].BinAddress = (ULONG_PTR)Bin;
+    }
 
-        /* Update size in the base block */
-        RegistryHive->BaseBlock->Length += BinSize;
+    if (OldBlockListSize)
+        RegistryHive->Free(RegistryHive->Storage[Storage].BlockList, 0);
+    RegistryHive->Storage[Storage].BlockList = BlockList;
+    RegistryHive->Storage[Storage].Length = NewBlockListSize;
+
+    if (Storage == Stable)
+    {
+        if (BitmapBuffer)
+        {
+            if (RegistryHive->DirtyVector.Buffer)
+                RegistryHive->Free(RegistryHive->DirtyVector.Buffer, 0);
+            RtlInitializeBitMap(&RegistryHive->DirtyVector, BitmapBuffer, BitmapSize * 8);
+        }
+        RtlSetBits(&RegistryHive->DirtyVector, OldBlockListSize, BlockCount);
+        RegistryHive->DirtyCount += BlockCount;
+        RegistryHive->BaseBlock->Length = NewBlockListSize * HBLOCK_SIZE;
     }
 
     return Bin;

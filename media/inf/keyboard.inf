@@ -28,8 +28,8 @@ HKR, , UpperFilters,   0x00010000, "kbdclass"
 %StdMfg% = StdMfg
 
 [StdMfg]
-%*PNP0303.DeviceDesc%    = PS2_Inst.NT,*PNP0303
-%*PNP030B.DeviceDesc%    = PS2_Inst.NT,*PNP030B
+%*PNP0303.DeviceDesc%    = PS2_Inst.NT,*PNP0303,ACPI\PNP0303
+%*PNP030B.DeviceDesc%    = PS2_Inst.NT,*PNP030B,ACPI\PNP030B
 %HID.KeyboardDevice%     = HID_Keyboard_Inst,,HID_DEVICE_SYSTEM_KEYBOARD
 
 ;------------------------------ HID DRIVER ------------------------------
@@ -48,8 +48,8 @@ kbdhid.sys
 kbdclass.sys
 
 [HID_Keyboard_Inst.NT.Services]
-AddService = kbdhid, 0x00000002,KbdHid_Service_Inst
-AddService = kbdclass,, kbdclass_Service_Inst
+AddService = kbdhid, 0x00000012,KbdHid_Service_Inst
+AddService = kbdclass, 0x00000010, kbdclass_Service_Inst
 
 [KbdHid_Service_Inst]
 ServiceType    = 1
@@ -59,7 +59,7 @@ ServiceBinary  = %12%\kbdhid.sys
 LoadOrderGroup = Keyboard Port
 
 [KbdClass.Services]
-AddService = kbdclass,, kbdclass_Service_Inst
+AddService = kbdclass, 0x00000010, kbdclass_Service_Inst
 
 ;------------------------------ PS/2 DRIVER -----------------------------
 
@@ -71,8 +71,8 @@ AddReg = PS2_AddReg
 i8042prt.sys
 
 [PS2_Inst.NT.Services]
-AddService = i8042prt, 0x00000002, i8042prt_Service_Inst
-AddService = kbdclass, , kbdclass_Service_Inst
+AddService = i8042prt, 0x00000012, i8042prt_Service_Inst
+AddService = kbdclass, 0x00000010, kbdclass_Service_Inst
 
 [i8042prt_Service_Inst]
 ServiceType   = 1

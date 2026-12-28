@@ -252,6 +252,16 @@ Fat16Format(IN HANDLE FileHandle,
     ULONG TmpVal3;
     NTSTATUS Status;
 
+    if (DiskGeometry->BytesPerSector < 512 || DiskGeometry->BytesPerSector > 4096 ||
+        (DiskGeometry->BytesPerSector & (DiskGeometry->BytesPerSector - 1)) ||
+        PartitionInfo->PartitionLength.QuadPart <= 0 ||
+        PartitionInfo->PartitionLength.QuadPart % DiskGeometry->BytesPerSector ||
+        (ULONGLONG)PartitionInfo->PartitionLength.QuadPart / DiskGeometry->BytesPerSector > MAXULONG)
+        return STATUS_INVALID_PARAMETER;
+    if (ClusterSize && (ClusterSize < DiskGeometry->BytesPerSector ||
+        ClusterSize > 32768 || (ClusterSize & (ClusterSize - 1))))
+        return STATUS_INVALID_PARAMETER;
+
     /* Calculate cluster size */
     if (ClusterSize == 0)
     {
@@ -276,6 +286,9 @@ Fat16Format(IN HANDLE FileHandle,
             ClusterSize = 8192;
         }
     }
+
+    if (ClusterSize < DiskGeometry->BytesPerSector)
+        ClusterSize = DiskGeometry->BytesPerSector;
 
     SectorCount = PartitionInfo->PartitionLength.QuadPart >>
         GetShiftCount(DiskGeometry->BytesPerSector); /* Use shifting to avoid 64-bit division */
@@ -323,10 +336,15 @@ Fat16Format(IN HANDLE FileHandle,
 
     /* Calculate number of FAT sectors */
     /* (BootSector.BytesPerSector / 2) FAT entries (16bit) fit into one sector */
+    if (SectorCount <= BootSector.ReservedSectors + RootDirSectors) return STATUS_INVALID_PARAMETER;
     TmpVal1 = SectorCount - (BootSector.ReservedSectors + RootDirSectors);
     TmpVal2 = ((BootSector.BytesPerSector / 2) * BootSector.SectorsPerCluster) + BootSector.FATCount;
     TmpVal3 = (TmpVal1 + (TmpVal2 - 1)) / TmpVal2;
-    BootSector.FATSectors = (unsigned short)(TmpVal3 & 0xffff);
+    if (!TmpVal3 || TmpVal3 > 0xffff || TmpVal1 <= 2 * TmpVal3 ||
+        (TmpVal1 - 2 * TmpVal3) / BootSector.SectorsPerCluster < 4085 ||
+        (TmpVal1 - 2 * TmpVal3) / BootSector.SectorsPerCluster >= 65525)
+        return STATUS_INVALID_PARAMETER;
+    BootSector.FATSectors = (unsigned short)TmpVal3;
     DPRINT("BootSector.FATSectors = %hu\n", BootSector.FATSectors);
 
     /* Init context data */

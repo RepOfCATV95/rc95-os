@@ -482,51 +482,109 @@ LdrRelocateImageWithBias(
     PIMAGE_NT_HEADERS NtHeaders;
     PIMAGE_DATA_DIRECTORY RelocationDDir;
     PIMAGE_BASE_RELOCATION RelocationDir, RelocationEnd;
-    ULONG Count;
+    ULONG Count, SizeOfImage, DirectoryRva, DirectorySize, BlockSize, PageRva, i, Width;
+    USHORT OptionalSize, Magic, Type;
     ULONG_PTR Address;
     PUSHORT TypeOffset;
+    ULONG64 PreferredBase;
     LONGLONG Delta;
 
     UNREFERENCED_PARAMETER(LoaderName);
 
     NtHeaders = RtlImageNtHeader(BaseAddress);
-
     if (NtHeaders == NULL)
         return Invalid;
 
     if (SWAPW(NtHeaders->FileHeader.Characteristics) & IMAGE_FILE_RELOCS_STRIPPED)
-    {
         return Conflict;
-    }
 
-    RelocationDDir = &NtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-
-    if (SWAPD(RelocationDDir->VirtualAddress) == 0 || SWAPD(RelocationDDir->Size) == 0)
+    OptionalSize = SWAPW(NtHeaders->FileHeader.SizeOfOptionalHeader);
+    if (OptionalSize < sizeof(USHORT)) return Invalid;
+    Magic = SWAPW(NtHeaders->OptionalHeader.Magic);
+    if (Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
     {
-        return Success;
-    }
-
-    Delta = (ULONG_PTR)BaseAddress - SWAPD(NtHeaders->OptionalHeader.ImageBase) + AdditionalBias;
-    RelocationDir = (PIMAGE_BASE_RELOCATION)((ULONG_PTR)BaseAddress + SWAPD(RelocationDDir->VirtualAddress));
-    RelocationEnd = (PIMAGE_BASE_RELOCATION)((ULONG_PTR)RelocationDir + SWAPD(RelocationDDir->Size));
-
-    while (RelocationDir < RelocationEnd &&
-            SWAPW(RelocationDir->SizeOfBlock) > 0)
-    {
-        Count = (SWAPW(RelocationDir->SizeOfBlock) - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(USHORT);
-        Address = (ULONG_PTR)RVA(BaseAddress, SWAPD(RelocationDir->VirtualAddress));
-        TypeOffset = (PUSHORT)(RelocationDir + 1);
-
-        RelocationDir = LdrProcessRelocationBlockLongLong(Address,
-                        Count,
-                        TypeOffset,
-                        Delta);
-
-        if (RelocationDir == NULL)
-        {
-            DPRINT1("Error during call to LdrProcessRelocationBlockLongLong()!\n");
+        PIMAGE_OPTIONAL_HEADER64 Header = &((PIMAGE_NT_HEADERS64)NtHeaders)->OptionalHeader;
+        if (OptionalSize < FIELD_OFFSET(IMAGE_OPTIONAL_HEADER64, DataDirectory))
             return Invalid;
+        PreferredBase = SWAPQ(Header->ImageBase);
+        SizeOfImage = SWAPD(Header->SizeOfImage);
+        if (SWAPD(Header->NumberOfRvaAndSizes) <= IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            return Success;
+        if (OptionalSize < FIELD_OFFSET(IMAGE_OPTIONAL_HEADER64, DataDirectory) +
+                           (IMAGE_DIRECTORY_ENTRY_BASERELOC + 1) * sizeof(IMAGE_DATA_DIRECTORY))
+            return Invalid;
+        RelocationDDir = &Header->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    }
+    else if (Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+    {
+        PIMAGE_OPTIONAL_HEADER32 Header = &((PIMAGE_NT_HEADERS32)NtHeaders)->OptionalHeader;
+        if (OptionalSize < FIELD_OFFSET(IMAGE_OPTIONAL_HEADER32, DataDirectory))
+            return Invalid;
+        PreferredBase = SWAPD(Header->ImageBase);
+        SizeOfImage = SWAPD(Header->SizeOfImage);
+        if (SWAPD(Header->NumberOfRvaAndSizes) <= IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            return Success;
+        if (OptionalSize < FIELD_OFFSET(IMAGE_OPTIONAL_HEADER32, DataDirectory) +
+                           (IMAGE_DIRECTORY_ENTRY_BASERELOC + 1) * sizeof(IMAGE_DATA_DIRECTORY))
+            return Invalid;
+        RelocationDDir = &Header->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    }
+    else return Invalid;
+
+    DirectoryRva = SWAPD(RelocationDDir->VirtualAddress);
+    DirectorySize = SWAPD(RelocationDDir->Size);
+    if (!DirectoryRva && !DirectorySize) return Success;
+    if (!DirectoryRva || !DirectorySize || DirectoryRva >= SizeOfImage ||
+        DirectorySize > SizeOfImage - DirectoryRva ||
+        (ULONG_PTR)BaseAddress > (~(ULONG_PTR)0) - SizeOfImage)
+        return Invalid;
+
+    /* PE32+ bases and DIR64 relocation deltas must retain all 64 bits. */
+    Delta = (LONGLONG)((ULONG64)(ULONG_PTR)BaseAddress - PreferredBase +
+                       (ULONG64)AdditionalBias);
+    RelocationDir = (PIMAGE_BASE_RELOCATION)((ULONG_PTR)BaseAddress + DirectoryRva);
+    RelocationEnd = (PIMAGE_BASE_RELOCATION)((ULONG_PTR)RelocationDir + DirectorySize);
+
+    while (RelocationDir < RelocationEnd)
+    {
+        if ((ULONG_PTR)RelocationEnd - (ULONG_PTR)RelocationDir < sizeof(*RelocationDir))
+            return Invalid;
+
+        BlockSize = SWAPD(RelocationDir->SizeOfBlock);
+        PageRva = SWAPD(RelocationDir->VirtualAddress);
+        /* Some linkers append a zero-filled terminator. */
+        if (!BlockSize && !PageRva) break;
+        if (PageRva >= SizeOfImage ||
+            BlockSize < sizeof(*RelocationDir) ||
+            BlockSize > (ULONG_PTR)RelocationEnd - (ULONG_PTR)RelocationDir ||
+            (BlockSize - sizeof(*RelocationDir)) % sizeof(USHORT))
+            return Invalid;
+
+        Count = (BlockSize - sizeof(*RelocationDir)) / sizeof(USHORT);
+        TypeOffset = (PUSHORT)(RelocationDir + 1);
+        for (i = 0; i < Count; ++i)
+        {
+            ULONG Offset = SWAPW(TypeOffset[i]) & 0xFFF;
+            Type = SWAPW(TypeOffset[i]) >> 12;
+            switch (Type)
+            {
+                case IMAGE_REL_BASED_ABSOLUTE: continue;
+                case IMAGE_REL_BASED_HIGH:
+                case IMAGE_REL_BASED_LOW: Width = sizeof(USHORT); break;
+                case IMAGE_REL_BASED_HIGHLOW: Width = sizeof(ULONG); break;
+                case IMAGE_REL_BASED_DIR64: Width = sizeof(ULONG64); break;
+                default: return Invalid;
+            }
+            if (PageRva >= SizeOfImage || Offset > SizeOfImage - PageRva ||
+                Width > SizeOfImage - PageRva - Offset)
+                return Invalid;
         }
+
+        Address = (ULONG_PTR)BaseAddress + PageRva;
+        if (!LdrProcessRelocationBlockLongLong(Address, Count, TypeOffset, Delta))
+            return Invalid;
+
+        RelocationDir = (PIMAGE_BASE_RELOCATION)((ULONG_PTR)RelocationDir + BlockSize);
     }
 
     return Success;

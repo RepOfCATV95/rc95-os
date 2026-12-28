@@ -531,6 +531,75 @@ static VOID Test_SpareCode(VOID)
     _SEH2_END;
 }
 
+/* MSVC /Ox emits epilogs before the end of the runtime function,
+ * including returns followed by cold exception-handling paths. */
+static VOID Test_InteriorRet(VOID)
+{
+    CONTEXT Ctx;
+    KNONVOLATILE_CONTEXT_POINTERS Ptrs;
+    TEST_UNWIND_INFO *Info;
+    ULONG_PTR Stack = (ULONG_PTR)g_StackBuffer;
+    const UCHAR Epilog[] = {0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3};
+
+    RtlZeroMemory(g_Image.Code, sizeof(g_Image.Code));
+    RtlCopyMemory(g_Image.Code + 0x20, Epilog, sizeof(Epilog));
+    RtlZeroMemory(g_StackBuffer, sizeof(g_StackBuffer));
+    g_StackBuffer[4] = 0x1122334455667788ULL;
+    g_StackBuffer[5] = 0x8765432187654321ULL;
+
+    Info = ResetUnwindInfo(1, 5, 2);
+    SetCode(Info, 0, 5, UWOP_ALLOC_SMALL, 3);
+    SetCode(Info, 1, 1, UWOP_PUSH_NONVOL, REG_RBX);
+
+    RtlZeroMemory(&Ptrs, sizeof(Ptrs));
+    RunUnwind(&Ctx, Stack, 0x20, &Ptrs);
+    ok_eq_hex64(Ctx.Rip, g_StackBuffer[5]);
+    ok_eq_hex64(Ctx.Rsp, Stack + 48);
+    ok_eq_pointer(Ptrs.Rbx, &g_StackBuffer[4]);
+
+    /* Control PC at the POP or RET means earlier stack adjustment
+     * instructions already ran. Do not apply them again. */
+    RunUnwind(&Ctx, Stack + 32, 0x24, NULL);
+    ok_eq_hex64(Ctx.Rip, g_StackBuffer[5]);
+    ok_eq_hex64(Ctx.Rsp, Stack + 48);
+    ok_eq_hex64(Ctx.Rbx, g_StackBuffer[4]);
+
+    InitContext(&Ctx, Stack + 40);
+    Ctx.Rbx = g_StackBuffer[4];
+    DoUnwind(&Ctx, 0x25, NULL);
+    ok_eq_hex64(Ctx.Rip, g_StackBuffer[5]);
+    ok_eq_hex64(Ctx.Rsp, Stack + 48);
+    ok_eq_hex64(Ctx.Rbx, g_StackBuffer[4]);
+    RtlZeroMemory(g_Image.Code, sizeof(g_Image.Code));
+}
+
+static VOID Test_RejectedEpilog(VOID)
+{
+    CONTEXT Ctx;
+    KNONVOLATILE_CONTEXT_POINTERS Ptrs;
+    TEST_UNWIND_INFO *Info;
+    ULONG_PTR Stack = (ULONG_PTR)g_StackBuffer;
+
+    RtlZeroMemory(g_Image.Code, sizeof(g_Image.Code));
+    /* A POP followed by something other than an epilog instruction must
+     * not publish speculative context pointers. */
+    g_Image.Code[0x20] = 0x5e;
+    g_Image.Code[0x21] = 0x90;
+    RtlZeroMemory(g_StackBuffer, sizeof(g_StackBuffer));
+    g_StackBuffer[0] = 0x1111222233334444ULL;
+    g_StackBuffer[1] = 0x5555666677778888ULL;
+
+    Info = ResetUnwindInfo(1, 1, 1);
+    SetCode(Info, 0, 1, UWOP_PUSH_NONVOL, REG_RBX);
+    RtlZeroMemory(&Ptrs, sizeof(Ptrs));
+    RunUnwind(&Ctx, Stack, 0x20, &Ptrs);
+    ok_eq_hex64(Ctx.Rip, g_StackBuffer[1]);
+    ok_eq_hex64(Ctx.Rsp, Stack + 16);
+    ok_eq_pointer(Ptrs.Rbx, &g_StackBuffer[0]);
+    ok_eq_pointer(Ptrs.Rsi, NULL);
+    RtlZeroMemory(g_Image.Code, sizeof(g_Image.Code));
+}
+
 START_TEST(RtlVirtualUnwind)
 {
     RtlpInitialize();
@@ -550,4 +619,6 @@ START_TEST(RtlVirtualUnwind)
     Test_SaveXmm128Far();
     Test_Epilog();
     Test_SpareCode();
+    Test_InteriorRet();
+    Test_RejectedEpilog();
 }

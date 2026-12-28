@@ -24,6 +24,7 @@ typedef struct _NTFS_TEST_STORAGE
 {
     PUCHAR Image;
     ULONG ImageLength;
+    ULONG RequiredSectorSize;
     volatile LONG RequestCount;
     volatile LONG FaultRequest;
     volatile LONG FaultMode;
@@ -70,7 +71,9 @@ NtfsTestStorageDispatch(
         goto Complete;
     }
 
-    if (Offset < 0 ||
+    if ((Storage->RequiredSectorSize &&
+         (Offset % Storage->RequiredSectorSize || Length % Storage->RequiredSectorSize)) ||
+        Offset < 0 ||
         (ULONGLONG)Offset > Storage->ImageLength ||
         Length > Storage->ImageLength - (ULONG)Offset ||
         Irp->MdlAddress == NULL)
@@ -115,6 +118,89 @@ Complete:
     Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = Information;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
+/* Native 4Kn lower device: reject every unaligned physical request. */
+static NTSTATUS
+NtfsTestRun4Kn(PDEVICE_OBJECT DeviceObject, PNTFS_TEST_STORAGE Storage)
+{
+    PUCHAR Buffer;
+    PDEVICE_EXTENSION Vcb;
+    PNTFS_RECORD_HEADER Record;
+    ULONG i, Type;
+    NTSTATUS Status = STATUS_DATA_ERROR;
+
+    Buffer = ExAllocatePoolWithTag(NonPagedPool, 4096, TAG_NTFS);
+    Vcb = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Vcb), TAG_NTFS);
+    if (!Buffer || !Vcb)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Cleanup;
+    }
+
+    Storage->RequiredSectorSize = 4096;
+    RtlFillMemory(Storage->Image, 8192, 0xA5);
+    RtlFillMemory(Buffer, 512, 0x3C);
+    Status = NtfsWriteDisk(DeviceObject, 4096 + 512, 512, 4096, Buffer);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+    Status = STATUS_DATA_ERROR;
+    for (i = 0; i < 8192; ++i)
+        if (Storage->Image[i] != ((i >= 4608 && i < 5120) ? 0x3C : 0xA5))
+            goto Cleanup;
+
+    RtlZeroMemory(Buffer, 512);
+    Status = NtfsReadDisk(DeviceObject, 4608, 512, 4096, Buffer, FALSE);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+    Status = STATUS_DATA_ERROR;
+    for (i = 0; i < 512; ++i)
+        if (Buffer[i] != 0x3C)
+            goto Cleanup;
+
+    RtlZeroMemory(Vcb, sizeof(*Vcb));
+    Vcb->NtfsInfo.BytesPerSector = 4096;
+    Vcb->NtfsInfo.BytesPerCluster = 4096;
+    Vcb->NtfsInfo.BytesPerFileRecord = 4096;
+    Vcb->NtfsInfo.BytesPerIndexRecord = 4096;
+    Record = (PNTFS_RECORD_HEADER)Buffer;
+    for (Type = 0; Type < 2; ++Type)
+    {
+        RtlZeroMemory(Buffer, 4096);
+        Record->Type = Type ? NRH_INDX_TYPE : NRH_FILE_TYPE;
+        Record->UsaOffset = 0x30;
+        Record->UsaCount = 9;
+        for (i = 1; i <= 8; ++i)
+            *(PUSHORT)(Buffer + i * 512 - 2) = (USHORT)i;
+        if (!NT_SUCCESS(AddFixupArray(Vcb, Record)))
+            goto Cleanup;
+        for (i = 1; i <= 8; ++i)
+            if (*(PUSHORT)(Buffer + i * 512 - 2) != 1)
+                goto Cleanup;
+
+        /* A bad final trailer must not restore earlier trailers. */
+        *(PUSHORT)(Buffer + 4094) = 0xFFFF;
+        if (NT_SUCCESS(FixupUpdateSequenceArray(Vcb, Record)) ||
+            *(PUSHORT)(Buffer + 1022) != 1)
+            goto Cleanup;
+        *(PUSHORT)(Buffer + 4094) = 1;
+        if (!NT_SUCCESS(FixupUpdateSequenceArray(Vcb, Record)))
+            goto Cleanup;
+        for (i = 1; i <= 8; ++i)
+            if (*(PUSHORT)(Buffer + i * 512 - 2) != i)
+                goto Cleanup;
+
+        Record->UsaCount = 2;
+        if (NT_SUCCESS(AddFixupArray(Vcb, Record)))
+            goto Cleanup;
+    }
+    Status = STATUS_SUCCESS;
+
+Cleanup:
+    Storage->RequiredSectorSize = 0;
+    if (Buffer) ExFreePoolWithTag(Buffer, TAG_NTFS);
+    if (Vcb) ExFreePoolWithTag(Vcb, TAG_NTFS);
     return Status;
 }
 
@@ -2033,6 +2119,10 @@ NtfsTestRunStorageIo(
         goto CleanupRunList;
 
     Status = NtfsTestRunSparseAllocation(DeviceObject, Storage);
+    if (!NT_SUCCESS(Status))
+        goto CleanupRunList;
+
+    Status = NtfsTestRun4Kn(DeviceObject, Storage);
     if (!NT_SUCCESS(Status))
         goto CleanupRunList;
 

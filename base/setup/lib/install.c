@@ -1,10 +1,10 @@
 /*
- * COPYRIGHT:       See COPYING in the top level directory
- * PROJECT:         ReactOS Setup Library
- * FILE:            base/setup/lib/install.c
- * PURPOSE:         Installation functions
- * PROGRAMMERS:     Hervé Poussineau (hpoussin@reactos.org)
- *                  Hermes Belusca-Maito (hermes.belusca@sfr.fr)
+ * PROJECT:     CATV 95 Setup Library
+ * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:     WIM installation and loose-file queue preparation
+ * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ *              Hervé Poussineau (hpoussin@reactos.org)
+ *              Hermes Belusca-Maito (hermes.belusca@sfr.fr)
  */
 
 /* INCLUDES *****************************************************************/
@@ -16,6 +16,7 @@
 #include "setuplib.h" // HACK for USETUP_DATA
 
 #include "install.h"
+#include "utils/wimoperator.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -228,158 +229,6 @@ GetSourceFileAndTargetLocation(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-BuildFullDirectoryPath(
-    IN PCWSTR RootPath,
-    IN PCWSTR BasePath,
-    IN PCWSTR RelativePath,
-    OUT PWSTR FullPath,
-    IN SIZE_T cchFullPathSize)
-{
-    NTSTATUS Status;
-
-    if ((RelativePath[0] == UNICODE_NULL) || (RelativePath[0] == L'\\' && RelativePath[1] == UNICODE_NULL))
-    {
-        /* Installation path */
-        DPRINT("InstallationPath: '%S'\n", RelativePath);
-
-        Status = CombinePaths(FullPath, cchFullPathSize, 2,
-                              RootPath, BasePath);
-
-        DPRINT("InstallationPath(2): '%S'\n", FullPath);
-    }
-    else if (RelativePath[0] == L'\\')
-    {
-        /* Absolute path */
-        DPRINT("AbsolutePath: '%S'\n", RelativePath);
-
-        Status = CombinePaths(FullPath, cchFullPathSize, 2,
-                              RootPath, RelativePath);
-
-        DPRINT("AbsolutePath(2): '%S'\n", FullPath);
-    }
-    else // if (RelativePath[0] != L'\\')
-    {
-        /* Path relative to the installation path */
-        DPRINT("RelativePath: '%S'\n", RelativePath);
-
-        Status = CombinePaths(FullPath, cchFullPathSize, 3,
-                              RootPath, BasePath, RelativePath);
-
-        DPRINT("RelativePath(2): '%S'\n", FullPath);
-    }
-
-    return Status;
-}
-
-
-/*
- * This code enumerates the list of files in reactos.dff / reactos.inf
- * that need to be extracted from reactos.cab and be installed in their
- * respective directories.
- */
-/*
- * IMPORTANT NOTE: The INF file specification used for the .CAB in ReactOS
- * is not compliant with respect to TXTSETUP.SIF syntax or the standard syntax.
- */
-static BOOLEAN
-AddSectionToCopyQueueCab(
-    IN PUSETUP_DATA pSetupData,
-    IN HINF InfFile,
-    IN PCWSTR SectionName,
-    IN PCWSTR SourceCabinet,
-    IN PCUNICODE_STRING DestinationPath)
-{
-    BOOLEAN Success;
-    NTSTATUS Status;
-    INFCONTEXT FilesContext;
-    INFCONTEXT DirContext;
-    PCWSTR SourceFileName;
-    PCWSTR TargetDirId;
-    PCWSTR TargetDir;
-    PCWSTR TargetFileName;
-    WCHAR FileDstPath[MAX_PATH];
-
-    /* Search for the SectionName section */
-    if (!SpInfFindFirstLine(InfFile, SectionName, NULL, &FilesContext))
-    {
-        DPRINT1("AddSectionToCopyQueueCab(): Unable to find section '%S' in cabinet file\n", SectionName);
-        return FALSE;
-    }
-
-    /*
-     * Enumerate the files in the section and add them to the file queue.
-     */
-    do
-    {
-        /* Get source file name and target directory id */
-        if (!INF_GetData(&FilesContext, &SourceFileName, &TargetDirId))
-        {
-            /* FIXME: Handle error! */
-            DPRINT1("INF_GetData() failed\n");
-            break;
-        }
-
-        /* Get optional target file name */
-        if (!INF_GetDataField(&FilesContext, 2, &TargetFileName))
-        {
-            TargetFileName = NULL;
-        }
-        else if (!*TargetFileName)
-        {
-            INF_FreeData(TargetFileName);
-            TargetFileName = NULL;
-        }
-
-        /* Lookup target directory */
-        Success = LookupDirectoryById(InfFile, &DirContext, TargetDirId, &TargetDir);
-        INF_FreeData(TargetDirId);
-        if (!Success)
-        {
-            /* FIXME: Handle error! */
-            INF_FreeData(TargetFileName);
-            INF_FreeData(SourceFileName);
-            break;
-        }
-
-        DPRINT("GetSourceTargetFromCab(%S) = "
-               "SrcRootDir: '%S', SrcRelPath: '%S' --> TargetDir: '%S', TargetFileName: '%S'\n",
-               SourceFileName,
-               pSetupData->SourcePath.Buffer,
-               pSetupData->SourceRootDir.Buffer,
-               TargetDir, TargetFileName);
-
-        Status = CombinePaths(FileDstPath, ARRAYSIZE(FileDstPath), 2,
-                              pSetupData->DestinationPath.Buffer,
-                              TargetDir);
-        UNREFERENCED_PARAMETER(Status);
-        DPRINT("  --> FileDstPath = '%S'\n", FileDstPath);
-
-        INF_FreeData(TargetDir);
-
-        if (!SpFileQueueCopy((HSPFILEQ)pSetupData->SetupFileQueue,
-                             pSetupData->SourcePath.Buffer, // SourcePath == SourceRootPath ++ SourceRootDir
-                             NULL,
-                             SourceFileName,
-                             NULL,
-                             SourceCabinet,
-                             NULL,
-                             FileDstPath,
-                             TargetFileName,
-                             0 /* FIXME */))
-        {
-            /* FIXME: Handle error! */
-            DPRINT1("SpFileQueueCopy() failed\n");
-        }
-
-        INF_FreeData(TargetFileName);
-        INF_FreeData(SourceFileName);
-
-    } while (SpInfFindNextLine(&FilesContext, &FilesContext));
-
-    return TRUE;
-}
-
 // Note: Modeled after the SetupQueueCopySection() API
 /*
 BOOL SetupQueueCopySection(
@@ -409,14 +258,15 @@ AddSectionToCopyQueue(
     WCHAR FileDstPath[MAX_PATH];
 
     /*
-     * This code enumerates the list of files in txtsetup.sif
+     * This code enumerates the loose files listed in the Setup catalog
      * that need to be installed in their respective directories.
      */
 
     /* Search for the SectionName section */
     if (!SpInfFindFirstLine(InfFile, SectionName, NULL, &FilesContext))
     {
-        DPRINT1("AddSectionToCopyQueue(): Unable to find section '%S' in TXTSETUP.SIF\n", SectionName);
+        DPRINT1("AddSectionToCopyQueue(): Unable to find section '%S' in setupdata.inf\n", SectionName);
+        pSetupData->LastErrorNumber = ERROR_TXTSETUP_SECTION;
         return FALSE;
     }
 
@@ -428,9 +278,9 @@ AddSectionToCopyQueue(
         /* Get source file name */
         if (!INF_GetDataField(&FilesContext, 0, &SourceFileName))
         {
-            /* FIXME: Handle error! */
             DPRINT1("INF_GetData() failed\n");
-            break;
+            pSetupData->LastErrorNumber = ERROR_TXTSETUP_SECTION;
+            return FALSE;
         }
 
         Status = GetSourceFileAndTargetLocation(InfFile,
@@ -453,394 +303,299 @@ AddSectionToCopyQueue(
             // break;
         }
         /*
-         * SourcePath: '\Device\CdRom0\I386'
+         * SourcePath: '\Device\CdRom0\sources'
          * SourceRootPath: '\Device\CdRom0'
-         * SourceRootDir: '\I386'
+         * SourceRootDir: '\sources'
          */
 
         Status = CombinePaths(FileSrcRootPath, ARRAYSIZE(FileSrcRootPath), 2,
-                              pSetupData->SourceRootPath.Buffer,
-                              SourceRootPath);
-        UNREFERENCED_PARAMETER(Status);
-        // DPRINT1("Could not build the full path for '%S', skipping...\n", SourceRootPath);
-        DPRINT("  --> FileSrcRootPath = '%S'\n", FileSrcRootPath);
+                              pSetupData->SourceRootPath.Buffer, SourceRootPath);
+        if (NT_SUCCESS(Status))
+            Status = CombinePaths(FileDstPath, ARRAYSIZE(FileDstPath), 2,
+                                  DestinationPath->Buffer, TargetDirectory);
 
         INF_FreeData(SourceRootPath);
-
-        Status = CombinePaths(FileDstPath, ARRAYSIZE(FileDstPath), 2,
-                              pSetupData->DestinationPath.Buffer,
-                              TargetDirectory);
-        UNREFERENCED_PARAMETER(Status);
-        // DPRINT1("Could not build the full path for '%S', skipping...\n", TargetDirectory);
-        DPRINT("  --> FileDstPath = '%S'\n", FileDstPath);
-
         INF_FreeData(TargetDirectory);
 
-        if (!SpFileQueueCopy((HSPFILEQ)pSetupData->SetupFileQueue,
-                             FileSrcRootPath,
-                             SourcePath,
-                             SourceFileName,
-                             NULL,
-                             NULL, // No SourceCabinet
-                             NULL,
-                             FileDstPath,
-                             TargetFileName,
-                             0 /* FIXME */))
-        {
-            /* FIXME: Handle error! */
-            DPRINT1("SpFileQueueCopy() failed\n");
-        }
+        if (NT_SUCCESS(Status) &&
+            !SpFileQueueCopy((HSPFILEQ)pSetupData->SetupFileQueue,
+                             FileSrcRootPath, SourcePath, SourceFileName,
+                             NULL, NULL, NULL, FileDstPath, TargetFileName, 0))
+            Status = STATUS_UNSUCCESSFUL;
 
         INF_FreeData(TargetFileName);
         INF_FreeData(SourcePath);
         INF_FreeData(SourceFileName);
+
+        if (!NT_SUCCESS(Status))
+        {
+            DPRINT1("Failed to queue loose file in '%S': 0x%08lx\n", SectionName, Status);
+            pSetupData->LastErrorNumber = ERROR_COPY_QUEUE;
+            return FALSE;
+        }
 
     } while (SpInfFindNextLine(&FilesContext, &FilesContext));
 
     return TRUE;
 }
 
-BOOLEAN // ERROR_NUMBER
-PrepareCopyInfFile(
-    IN OUT PUSETUP_DATA pSetupData,
-    IN HINF InfFile,
-    IN PCWSTR SourceCabinet OPTIONAL)
+/* The setup catalog is the authority for the selected kernel and HAL.
+ * Validate plain filenames, require both canonical destinations, and
+ * refuse unknown rename operations instead of silently skipping them. */
+static BOOLEAN
+ValidHardwareLeaf(PCWSTR Name)
 {
-    BOOLEAN Success;
-    NTSTATUS Status;
-    INFCONTEXT DirContext;
-    PWCHAR AdditionalSectionName = NULL;
-    PCWSTR DirKeyValue;
-    WCHAR PathBuffer[MAX_PATH];
-
-    if (SourceCabinet == NULL)
+    SIZE_T i;
+    if (!Name || !*Name || !wcscmp(Name, L".") || !wcscmp(Name, L"..")) return FALSE;
+    for (i = 0; Name[i]; ++i)
     {
-        /* Add common files -- Search for the SourceDisksFiles section */
-        /* Search in the optional platform-specific first (currently hardcoded; make it runtime-dependent?) */
-        Success = AddSectionToCopyQueue(pSetupData, InfFile,
-                                        L"SourceDisksFiles." INF_ARCH,
-                                        &pSetupData->DestinationPath);
-        if (!Success)
-        {
-            DPRINT1("AddSectionToCopyQueue(%S) failed!\n", L"SourceDisksFiles." INF_ARCH);
-        }
-        /* Search in the global section */
-        Success = AddSectionToCopyQueue(pSetupData, InfFile,
-                                        L"SourceDisksFiles",
-                                        &pSetupData->DestinationPath);
-        if (!Success)
-        {
-            DPRINT1("AddSectionToCopyQueue(%S) failed!\n", L"SourceDisksFiles");
-            pSetupData->LastErrorNumber = ERROR_TXTSETUP_SECTION;
-            if (pSetupData->ErrorRoutine)
-                pSetupData->ErrorRoutine(pSetupData, L"SourceDisksFiles");
+        WCHAR Ch = Name[i];
+        if (i >= 63 || !((Ch >= L'a' && Ch <= L'z') || (Ch >= L'A' && Ch <= L'Z') ||
+                         (Ch >= L'0' && Ch <= L'9') || Ch == L'.' || Ch == L'_' || Ch == L'-'))
             return FALSE;
-        }
-
-        /* Add specific files depending of computer type */
-        {
-        PGENERIC_LIST_ENTRY Entry;
-        Entry = GetCurrentListEntry(pSetupData->ComputerList);
-        ASSERT(Entry);
-        pSetupData->ComputerType = ((PGENENTRY)GetListEntryData(Entry))->Id;
-        ASSERT(pSetupData->ComputerType);
-
-        if (!ProcessComputerFiles(InfFile, pSetupData->ComputerType, &AdditionalSectionName))
-            return FALSE;
-        }
-
-        if (AdditionalSectionName &&
-            !AddSectionToCopyQueue(pSetupData, InfFile,
-                                   AdditionalSectionName,
-                                   &pSetupData->DestinationPath))
-        {
-            pSetupData->LastErrorNumber = ERROR_TXTSETUP_SECTION;
-            if (pSetupData->ErrorRoutine)
-                pSetupData->ErrorRoutine(pSetupData, AdditionalSectionName);
-            return FALSE;
-        }
     }
-    else
-    {
-        /* Process a cabinet INF */
-        Success = AddSectionToCopyQueueCab(pSetupData, InfFile,
-                                           L"SourceFiles",
-                                           SourceCabinet,
-                                           &pSetupData->DestinationPath);
-        if (!Success)
-        {
-            DPRINT1("AddSectionToCopyQueueCab(%S) failed!\n", SourceCabinet);
-            pSetupData->LastErrorNumber = ERROR_CABINET_SECTION;
-            if (pSetupData->ErrorRoutine)
-                pSetupData->ErrorRoutine(pSetupData, L"SourceFiles");
-            return FALSE;
-        }
-    }
+    return Name[i - 1] != L'.';
+}
 
-    /* Create directories */
-
-    /*
-     * NOTE: This is technically optional since SpFileQueueCommit()
-     * does that. This is however needed if one wants to create
-     * empty directories.
-     */
-
-    /*
-     * FIXME:
-     * Copying files to pSetupData->DestinationRootPath should be done from within
-     * the SystemPartitionFiles section.
-     * At the moment we check whether we specify paths like '\foo' or '\\' for that.
-     * For installing to pSetupData->DestinationPath specify just '\' .
-     */
-
-    /* Get destination path */
-    RtlStringCchCopyW(PathBuffer, ARRAYSIZE(PathBuffer),
-                      pSetupData->DestinationPath.Buffer);
-
-    DPRINT("FullPath(1): '%S'\n", PathBuffer);
-
-    /* Create the install directory */
-    Status = SetupCreateDirectory(PathBuffer);
-    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_COLLISION)
-    {
-        DPRINT1("Creating directory '%S' failed: Status = 0x%08lx\n", PathBuffer, Status);
-        pSetupData->LastErrorNumber = ERROR_CREATE_INSTALL_DIR;
-        if (pSetupData->ErrorRoutine)
-            pSetupData->ErrorRoutine(pSetupData, PathBuffer);
-        return FALSE;
-    }
-
-    /* Search for the 'Directories' section */
-    // ReactOS-specific
-    if (!SpInfFindFirstLine(InfFile, L"Directories", NULL, &DirContext))
-    {
-        // Windows-compatible
-        if (!SpInfFindFirstLine(InfFile, L"WinntDirectories", NULL, &DirContext))
-        {
-            if (SourceCabinet)
-                pSetupData->LastErrorNumber = ERROR_CABINET_SECTION;
-            else
-                pSetupData->LastErrorNumber = ERROR_TXTSETUP_SECTION;
-
-            if (pSetupData->ErrorRoutine)
-                pSetupData->ErrorRoutine(pSetupData, L"Directories");
-            return FALSE;
-        }
-    }
-
-    /* Enumerate the directory values and create the subdirectories */
+static NTSTATUS
+ReadHardwareSelection(PUSETUP_DATA Data, HINF InfFile, WIM_HARDWARE_SELECTION *Selection)
+{
+    PGENERIC_LIST_ENTRY Entry;
+    PWCHAR Section = NULL;
+    INFCONTEXT Context;
+    RtlZeroMemory(Selection, sizeof(*Selection));
+    if (!Data->ComputerList) return STATUS_INVALID_PARAMETER;
+    Entry = GetCurrentListEntry(Data->ComputerList);
+    if (!Entry) return STATUS_INVALID_PARAMETER;
+    Data->ComputerType = ((PGENENTRY)GetListEntryData(Entry))->Id;
+    if (!ProcessComputerFiles(InfFile, Data->ComputerType, &Section) || !Section ||
+        !SpInfFindFirstLine(InfFile, Section, NULL, &Context)) return STATUS_INVALID_IMAGE_FORMAT;
     do
     {
-        if (!INF_GetData(&DirContext, NULL, &DirKeyValue))
+        PCWSTR Source = NULL, Target = NULL, Directory = NULL, Effective;
+        PWSTR Slot = NULL;
+        NTSTATUS Status = STATUS_INVALID_IMAGE_FORMAT;
+        if (!INF_GetDataField(&Context, 0, &Source) ||
+            !INF_GetDataField(&Context, 8, &Directory)) goto Next;
+        INF_GetDataField(&Context, 11, &Target);
+        Effective = Target && *Target ? Target : Source;
+        if (!ValidHardwareLeaf(Source) || !ValidHardwareLeaf(Effective)) goto Next;
+        if (!wcscmp(Directory, L"2") && !_wcsicmp(Effective, L"ntoskrnl.exe")) Slot = Selection->Kernel;
+        else if (!wcscmp(Directory, L"2") && !_wcsicmp(Effective, L"hal.dll")) Slot = Selection->Hal;
+        else if (!wcscmp(Directory, L"4") && !_wcsicmp(Source, L"vfatfs.sys") &&
+                 !_wcsicmp(Effective, Source) && !Selection->RequireVfat)
         {
-            DPRINT1("break\n");
-            break;
+            Selection->RequireVfat = TRUE;
+            Status = STATUS_SUCCESS;
+            goto Next;
         }
-
-        Status = BuildFullDirectoryPath(pSetupData->DestinationRootPath.Buffer,
-                                        pSetupData->InstallPath.Buffer,
-                                        DirKeyValue,
-                                        PathBuffer,
-                                        ARRAYSIZE(PathBuffer));
-        if (!NT_SUCCESS(Status))
+        if (Slot && !*Slot)
         {
-            DPRINT1("Could not build the full path for '%S', skipping...\n", DirKeyValue);
-            INF_FreeData(DirKeyValue);
-            continue;
+            SIZE_T Length = wcslen(Source);
+            PCWSTR Extension = Slot == Selection->Kernel ? L".exe" : L".dll";
+            if (Length > 4 && !_wcsicmp(Source + Length - 4, Extension))
+                Status = RtlStringCchCopyW(Slot, ARRAYSIZE(Selection->Kernel), Source);
         }
+Next:
+        INF_FreeData(Source);
+        INF_FreeData(Target);
+        INF_FreeData(Directory);
+        if (!NT_SUCCESS(Status)) return Status;
+    } while (SpInfFindNextLine(&Context, &Context));
+    return Selection->Kernel[0] && Selection->Hal[0] ? STATUS_SUCCESS : STATUS_INVALID_IMAGE_FORMAT;
+}
 
-        if ((DirKeyValue[0] == UNICODE_NULL) || (DirKeyValue[0] == L'\\' && DirKeyValue[1] == UNICODE_NULL))
-        {
-            /*
-             * Installation path -- No need to create it
-             * because it has been already created above.
-             */
-        }
-        else
-        {
-            /* Arbitrary path -- Create it */
-            Status = SetupCreateDirectory(PathBuffer);
-            if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_COLLISION)
-            {
-                INF_FreeData(DirKeyValue);
-                DPRINT1("Creating directory '%S' failed: Status = 0x%08lx\n", PathBuffer, Status);
-                pSetupData->LastErrorNumber = ERROR_CREATE_DIR;
-                if (pSetupData->ErrorRoutine)
-                    pSetupData->ErrorRoutine(pSetupData, PathBuffer);
-                return FALSE;
-            }
-        }
+NTSTATUS NTAPI
+ValidateSetupWimSelection(PUSETUP_DATA Data, PCWSTR Directory)
+{
+    WIM_HARDWARE_SELECTION Selection;
+    NTSTATUS Status = ReadHardwareSelection(Data, Data->SetupInf, &Selection);
+    if (!NT_SUCCESS(Status)) return Status;
+    return QueryWimInstallSelectedImageAtSource(Data->SourceRootPath.Buffer, Directory,
+                Data->Answer.Enabled ? Data->Answer.ImageIndex : 1, &Selection);
+}
 
-        INF_FreeData(DirKeyValue);
-    } while (SpInfFindNextLine(&DirContext, &DirContext));
-
+/* Only optional, explicitly registered loose custom additions still use
+ * SetupAPI. Every standard hardware file is selected inside install.wim. */
+static BOOLEAN
+PrepareCopyInfFile(PUSETUP_DATA pSetupData, HINF InfFile)
+{
+    INFCONTEXT Overrides;
+    WIM_HARDWARE_SELECTION Selection;
+    if (!NT_SUCCESS(ReadHardwareSelection(pSetupData, InfFile, &Selection)))
+    {
+        pSetupData->LastErrorNumber = ERROR_LOAD_COMPUTER;
+        return FALSE;
+    }
+    if (SpInfFindFirstLine(InfFile, L"WimLooseFiles", NULL, &Overrides) &&
+        !AddSectionToCopyQueue(pSetupData, InfFile, L"WimLooseFiles",
+                               &pSetupData->DestinationPath))
+        return FALSE;
     return TRUE;
 }
 
-
-// #define USE_CABINET_INF
-
-BOOLEAN // ERROR_NUMBER
+BOOLEAN
 NTAPI
 PrepareFileCopy(
     IN OUT PUSETUP_DATA pSetupData,
     IN PFILE_COPY_STATUS_ROUTINE StatusRoutine OPTIONAL)
 {
-    HINF InfHandle;
-    INFCONTEXT CabinetsContext;
-    PCWSTR CabinetName;
-    UINT ErrorLine;
-#if defined(__REACTOS__) && defined(USE_CABINET_INF)
-    ULONG InfFileSize;
-    PVOID InfFileData;
-    CABINET_CONTEXT CabinetContext;
-#endif
-    WCHAR PathBuffer[MAX_PATH];
+    NTSTATUS WimStatus;
 
-    /* Create the file queue */
-    pSetupData->SetupFileQueue = (PVOID)SpFileQueueOpen();
-    if (pSetupData->SetupFileQueue == NULL)
+    UNREFERENCED_PARAMETER(StatusRoutine);
+    pSetupData->UseInstallWim = FALSE;
+    pSetupData->SetupFileQueue = NULL;
+    pSetupData->FileCopyStatus = STATUS_UNSUCCESSFUL;
+    pSetupData->FileCopyWin32Error = 0;
+
+    WimStatus = ValidateSetupWimSelection(pSetupData, pSetupData->InstallPath.Buffer);
+    if (!NT_SUCCESS(WimStatus))
     {
+        pSetupData->FileCopyStatus = WimStatus;
+        pSetupData->FileCopyWin32Error = RtlNtStatusToDosError(WimStatus);
+        DPRINT1("Required installation WIM validation failed: 0x%08lx\n", WimStatus);
+        pSetupData->LastErrorNumber = ERROR_COPY_QUEUE;
+        return FALSE;
+    }
+
+    RtlSetLastWin32Error(0);
+    pSetupData->SetupFileQueue = SpFileQueueOpen();
+    if (!pSetupData->SetupFileQueue || pSetupData->SetupFileQueue == INVALID_HANDLE_VALUE)
+    {
+        pSetupData->FileCopyWin32Error = RtlGetLastWin32Error();
+        if (!pSetupData->FileCopyWin32Error)
+            pSetupData->FileCopyWin32Error = ERROR_GEN_FAILURE;
+        pSetupData->SetupFileQueue = NULL;
         pSetupData->LastErrorNumber = ERROR_COPY_QUEUE;
         if (pSetupData->ErrorRoutine)
             pSetupData->ErrorRoutine(pSetupData);
         return FALSE;
     }
 
-    /* Prepare the copy of the common files that are not in installation cabinets */
-    if (!PrepareCopyInfFile(pSetupData, pSetupData->SetupInf, NULL))
+    RtlSetLastWin32Error(0);
+    if (!PrepareCopyInfFile(pSetupData, pSetupData->SetupInf))
     {
-        /* FIXME: show an error dialog */
+        pSetupData->FileCopyWin32Error = RtlGetLastWin32Error();
+        if (!pSetupData->FileCopyWin32Error)
+            pSetupData->FileCopyWin32Error = ERROR_GEN_FAILURE;
+        SpFileQueueClose((HSPFILEQ)pSetupData->SetupFileQueue);
+        pSetupData->SetupFileQueue = NULL;
         return FALSE;
     }
 
-    /* Search for the 'Cabinets' section */
-    if (!SpInfFindFirstLine(pSetupData->SetupInf, L"Cabinets", NULL, &CabinetsContext))
-    {
-        /* Skip this step and return success if no cabinet file is listed */
-        return TRUE;
-    }
-
-    /*
-     * Enumerate the installation cabinets listed in the
-     * 'Cabinets' section and parse their inf files.
-     */
-    do
-    {
-        if (!INF_GetData(&CabinetsContext, NULL, &CabinetName))
-            break;
-
-        CombinePaths(PathBuffer, ARRAYSIZE(PathBuffer), 2,
-                     pSetupData->SourcePath.Buffer, CabinetName);
-
-#if defined(__REACTOS__) && defined(USE_CABINET_INF)
-        INF_FreeData(CabinetName);
-
-        CabinetInitialize(&CabinetContext);
-        CabinetSetEventHandlers(&CabinetContext, NULL, NULL, NULL);
-        CabinetSetCabinetName(&CabinetContext, PathBuffer);
-
-        if (CabinetOpen(&CabinetContext) == CAB_STATUS_SUCCESS)
-        {
-            DPRINT("Cabinet %S\n", PathBuffer);
-
-            InfFileData = CabinetGetCabinetReservedArea(&CabinetContext, &InfFileSize);
-            if (InfFileData == NULL)
-            {
-                CabinetCleanup(&CabinetContext);
-
-                pSetupData->LastErrorNumber = ERROR_CABINET_SCRIPT;
-                if (pSetupData->ErrorRoutine)
-                    pSetupData->ErrorRoutine(pSetupData, PathBuffer);
-                return FALSE;
-            }
-        }
-        else
-        {
-            DPRINT("Cannot open cabinet: %S.\n", PathBuffer);
-            CabinetCleanup(&CabinetContext);
-
-            pSetupData->LastErrorNumber = ERROR_CABINET_MISSING;
-            if (pSetupData->ErrorRoutine)
-                pSetupData->ErrorRoutine(pSetupData, PathBuffer);
-            return FALSE;
-        }
-
-        InfHandle = INF_OpenBufferedFileA((PSTR)InfFileData,
-                                          InfFileSize,
-                                          NULL,
-                                          INF_STYLE_WIN4,
-                                          pSetupData->LanguageId,
-                                          &ErrorLine);
-
-        CabinetCleanup(&CabinetContext);
-#else
-        {
-        PWCHAR ptr;
-
-        /* First find the filename */
-        ptr = wcsrchr(PathBuffer, L'\\');
-        if (!ptr) ptr = PathBuffer;
-
-        /* Then find its extension */
-        ptr = wcsrchr(ptr, L'.');
-        if (!ptr)
-            ptr = PathBuffer + wcslen(PathBuffer);
-
-        /* Replace it by '.inf' */
-        wcscpy(ptr, L".inf");
-
-        InfHandle = SpInfOpenInfFile(PathBuffer,
-                                     NULL,
-                                     INF_STYLE_WIN4,
-                                     pSetupData->LanguageId,
-                                     &ErrorLine);
-        }
-#endif
-
-        if (InfHandle == INVALID_HANDLE_VALUE)
-        {
-            pSetupData->LastErrorNumber = ERROR_INVALID_CABINET_INF;
-            if (pSetupData->ErrorRoutine)
-                pSetupData->ErrorRoutine(pSetupData, PathBuffer);
-            return FALSE;
-        }
-
-        if (!PrepareCopyInfFile(pSetupData, InfHandle, CabinetName))
-        {
-#if !(defined(__REACTOS__) && defined(USE_CABINET_INF))
-            SpInfCloseInfFile(InfHandle);
-#endif
-            /* FIXME: show an error dialog */
-            return FALSE;
-        }
-
-#if !(defined(__REACTOS__) && defined(USE_CABINET_INF))
-        SpInfCloseInfFile(InfHandle);
-#endif
-    } while (SpInfFindNextLine(&CabinetsContext, &CabinetsContext));
-
+    pSetupData->UseInstallWim = TRUE;
+    pSetupData->FileCopyStatus = STATUS_SUCCESS;
+    DPRINT1("Setup deployment mode: native installation WIM with selected hardware binaries\n");
     return TRUE;
 }
 
 BOOLEAN
 NTAPI
-DoFileCopy(
+DoFileCopyTransactional(
     IN OUT PUSETUP_DATA pSetupData,
     IN PSP_FILE_CALLBACK_W MsgHandler,
-    IN PVOID Context OPTIONAL)
+    IN PVOID Context OPTIONAL,
+    PFILE_WIM_PROGRESS Progress, PVOID *Transaction)
 {
     BOOLEAN Success;
+    PVOID LocalTransaction = NULL;
+    PVOID *ActiveTransaction = Transaction ? Transaction : &LocalTransaction;
 
-    Success = SpFileQueueCommit(NULL,
-                                (HSPFILEQ)pSetupData->SetupFileQueue,
-                                MsgHandler,
-                                Context);
+    if (Transaction) *Transaction = NULL;
+    pSetupData->FileCopyStatus = STATUS_INVALID_DEVICE_STATE;
+    pSetupData->FileCopyWin32Error = RtlNtStatusToDosError(STATUS_INVALID_DEVICE_STATE);
+    if (!pSetupData->UseInstallWim || !pSetupData->SetupFileQueue ||
+        pSetupData->SetupFileQueue == INVALID_HANDLE_VALUE)
+    {
+        pSetupData->LastErrorNumber = ERROR_COPY_QUEUE;
+        return FALSE;
+    }
+
+    pSetupData->FileCopyWin32Error = 0;
+    pSetupData->FileCopyOperation[0] = UNICODE_NULL;
+    pSetupData->FileCopyPath[0] = UNICODE_NULL;
+    {
+        WIM_HARDWARE_SELECTION Selection;
+        NTSTATUS Status = ReadHardwareSelection(pSetupData, pSetupData->SetupInf, &Selection);
+        if (NT_SUCCESS(Status))
+            Status = ExtractSelectedStagedWimInstallImageTransactionalEx(
+                pSetupData->SourceRootPath.Buffer,
+                pSetupData->DestinationRootPath.Buffer,
+                pSetupData->InstallPath.Buffer, Progress, Context, ActiveTransaction,
+                pSetupData->UpgradeWimBackup,
+                pSetupData->Answer.Enabled ? pSetupData->Answer.ImageIndex : 1,
+                &Selection, pSetupData->FileCopyOperation, ARRAYSIZE(pSetupData->FileCopyOperation),
+                pSetupData->FileCopyPath, ARRAYSIZE(pSetupData->FileCopyPath));
+        if (!NT_SUCCESS(Status))
+        {
+            pSetupData->FileCopyStatus = Status;
+            pSetupData->FileCopyWin32Error = RtlNtStatusToDosError(Status);
+            DPRINT1("Installation WIM deployment failed: 0x%08lx\n", Status);
+            pSetupData->LastErrorNumber = ERROR_COPY_QUEUE;
+            SpFileQueueClose((HSPFILEQ)pSetupData->SetupFileQueue);
+            pSetupData->SetupFileQueue = NULL;
+            return FALSE;
+        }
+    }
+
+    /* Standard installations have no loose file-copy operations. */
+    pSetupData->FileCopyStatus = STATUS_UNSUCCESSFUL;
+    RtlSetLastWin32Error(0);
+    {
+        INFCONTEXT Overrides;
+        Success = TRUE;
+        if (SpInfFindFirstLine(pSetupData->SetupInf, L"WimLooseFiles", NULL, &Overrides))
+            Success = SpFileQueueCommit(NULL, (HSPFILEQ)pSetupData->SetupFileQueue,
+                                        MsgHandler, Context);
+    }
+    if (!Success)
+    {
+        pSetupData->FileCopyWin32Error = RtlGetLastWin32Error();
+        if (!pSetupData->FileCopyWin32Error)
+            pSetupData->FileCopyWin32Error = ERROR_GEN_FAILURE;
+        if (pSetupData->FileCopyWin32Error == ERROR_CANCELLED)
+            pSetupData->FileCopyStatus = STATUS_CANCELLED;
+        DPRINT1("Loose-file queue deployment failed: %lu\n", pSetupData->FileCopyWin32Error);
+    }
 
     SpFileQueueClose((HSPFILEQ)pSetupData->SetupFileQueue);
     pSetupData->SetupFileQueue = NULL;
 
+    if (!Transaction)
+    {
+        NTSTATUS FinalStatus = FinishWimTransaction(LocalTransaction, !Success);
+        if (!NT_SUCCESS(FinalStatus))
+        {
+            pSetupData->FileCopyStatus = FinalStatus;
+            pSetupData->FileCopyWin32Error = RtlNtStatusToDosError(FinalStatus);
+            Success = FALSE;
+        }
+    }
+    if (Success) pSetupData->FileCopyStatus = STATUS_SUCCESS;
+    else pSetupData->LastErrorNumber = ERROR_COPY_QUEUE;
     return Success;
+}
+
+BOOLEAN NTAPI
+DoFileCopyEx(PUSETUP_DATA Data, PSP_FILE_CALLBACK_W Handler, PVOID Context, PFILE_WIM_PROGRESS Progress)
+{
+    return DoFileCopyTransactional(Data, Handler, Context, Progress, NULL);
+}
+
+NTSTATUS NTAPI PrepareSetupWimCommit(PVOID Transaction)
+{
+    return PrepareWimTransaction(Transaction);
+}
+
+NTSTATUS NTAPI FinishSetupWimTransaction(PVOID Transaction, BOOLEAN Rollback)
+{
+    return FinishWimTransaction(Transaction, Rollback);
+}
+
+BOOLEAN NTAPI
+DoFileCopy(PUSETUP_DATA pSetupData, PSP_FILE_CALLBACK_W MsgHandler, PVOID Context)
+{
+    return DoFileCopyEx(pSetupData, MsgHandler, Context, NULL);
 }
 
 /* EOF */

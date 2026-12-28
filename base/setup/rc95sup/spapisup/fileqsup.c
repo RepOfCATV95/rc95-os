@@ -1,44 +1,49 @@
 /*
- * COPYRIGHT:       See COPYING in the top level directory
- * PROJECT:         ReactOS GUI first stage setup application
- * FILE:            base/setup/lib/fileqsup.c
- * PURPOSE:         Interfacing with Setup* API File Queue support functions
- * PROGRAMMERS:     Hermes Belusca-Maito (hermes.belusca@sfr.fr)
+ * PROJECT:     CATV 95 Setup
+ * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:     Native Win32 SetupAPI loose-file queue adapters
+ * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ *              Hermes Belusca-Maito (hermes.belusca@sfr.fr)
  */
-
-/* INCLUDES *****************************************************************/
 
 #include "rc95sup_header.h"
 
-#define NDEBUG
-#include <debug.h>
+/*
+ * Keep device paths in the Win32 GLOBALROOT namespace, rather than using
+ * drive letter aliases. In particular, the upgrade filter and rollback
+ * snapshots must see the same destination as the native WIM extractor.
+ */
+static BOOL
+QueuePathToWin32(PCWSTR Path, PWSTR Buffer, SIZE_T Capacity)
+{
+    if (!Path || !*Path)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
 
-#ifndef WINE_SETUPAPI_CAB_EXTRACTION_IS_NOT_SLOW_ANYMORE
+    if (!_wcsnicmp(Path, L"\\Device\\", 8))
+    {
+        if (FAILED(StringCchPrintfW(Buffer, Capacity, L"\\\\?\\GLOBALROOT%s", Path)))
+        {
+            SetLastError(ERROR_FILENAME_EXCED_RANGE);
+            return FALSE;
+        }
+        return TRUE;
+    }
 
-#define _USETUP_PCH_ // Disable USetup header inclusion
+    if (!ConvertNtPathToWin32Path(&SetupData.MappingList, Buffer, (DWORD)Capacity, Path))
+    {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
 
-#define NTOS_MODE_USER
-#include <ndk/mmfuncs.h>
-#include <ndk/obfuncs.h>
-
-#include <ntstrsafe.h>
-
-#include "../../usetup/spapisup/cabinet.h"
-#include "../../usetup/spapisup/cabinet.c"
-
-#define SetupOpenFileQueue      _SetupOpenFileQueue
-#define SetupCloseFileQueue     _SetupCloseFileQueue
-#define SetupQueueDeleteW       _SetupQueueDeleteW
-#define SetupQueueRenameW       _SetupQueueRenameW
-#define SetupCommitFileQueueW   _SetupCommitFileQueueW
-
-#include "../../usetup/spapisup/fileqsup.c"
-
-#else
+    return TRUE;
+}
 
 /* SETUP* API COMPATIBILITY FUNCTIONS ****************************************/
 
-/* A simplified version of SetupQueueCopyW that wraps Cabinet support around */
+/* The callback ABI retains SourceCabinet, but installation archives are WIM-only. */
 BOOL
 WINAPI
 SpFileQueueCopy_NtToWin32(
@@ -56,47 +61,26 @@ SpFileQueueCopy_NtToWin32(
     WCHAR Win32SourceRootPath[MAX_PATH];
     WCHAR Win32TargetDirectory[MAX_PATH];
 
-    /*
-     * SpFileQueueCopy is called within setuplib with NT paths, however
-     * the Win32 SetupQueueCopyW API only takes Win32 paths. We therefore
-     * map the NT path to Win32 path and then call the Win32 API.
-     */
-    if (!ConvertNtPathToWin32Path(&SetupData.MappingList,
-                                  Win32SourceRootPath,
-                                  _countof(Win32SourceRootPath),
-                                  SourceRootPath))
+    if (SourceCabinet && *SourceCabinet)
     {
+        SetLastError(ERROR_NOT_SUPPORTED);
         return FALSE;
     }
-    /* SourcePath, SourceFileName and SourceCabinet are appended to SourceRootPath by the SetupApi function */
 
-    if (!ConvertNtPathToWin32Path(&SetupData.MappingList,
-                                  Win32TargetDirectory,
-                                  _countof(Win32TargetDirectory),
-                                  TargetDirectory))
-    {
+    if (!QueuePathToWin32(SourceRootPath, Win32SourceRootPath, _countof(Win32SourceRootPath)) ||
+        !QueuePathToWin32(TargetDirectory, Win32TargetDirectory, _countof(Win32TargetDirectory)))
         return FALSE;
-    }
-    /* TargetFileName is appended to TargetDirectory by the SetupApi function */
 
-    /*
-     * Use the undocumented way of copying files from within a given cabinet file
-     * *ONLY IF* the files do not already exist in the same directory where
-     * the cabinet file resides!!
-     */
+    /* Copy loose files without any compressed-file or cabinet fallback. */
     return SetupQueueCopyW(QueueHandle,
                            Win32SourceRootPath,
                            SourcePath,
                            SourceFileName,
-    // Undocumented on MSDN is the fact that this parameter is mandatory *IF* one wants to take the TagFile into account!
-                           L"ReactOS",
-    // SourceTagFile -- Special behaviour: use cabinet file present in ArchiveDir path! The API does not check for a ".cab" extension.
-                           SourceCabinet,
+                           SourceDescription,
+                           SourceTagFile,
                            Win32TargetDirectory,
                            TargetFileName,
-    // We choose to decompress the archive, so do NOT specify SP_COPY_NODECOMP !
-                           SP_COPY_NOOVERWRITE /* | SP_COPY_SOURCE_ABSOLUTE | SP_COPY_SOURCEPATH_ABSOLUTE */
-                           );
+                           CopyStyle | SP_COPY_NODECOMP);
 }
 
 BOOL
@@ -113,10 +97,7 @@ SpFileQueueDelete_NtToWin32(
      * the Win32 SetupQueueDeleteW API only takes Win32 paths. We therefore
      * map the NT path to Win32 path and then call the Win32 API.
      */
-    if (!ConvertNtPathToWin32Path(&SetupData.MappingList,
-                                  Win32PathPart1,
-                                  _countof(Win32PathPart1),
-                                  PathPart1))
+    if (!QueuePathToWin32(PathPart1, Win32PathPart1, _countof(Win32PathPart1)))
     {
         return FALSE;
     }
@@ -142,10 +123,7 @@ SpFileQueueRename_NtToWin32(
      * the Win32 SetupQueueRenameW API only takes Win32 paths. We therefore
      * map the NT path to Win32 path and then call the Win32 API.
      */
-    if (!ConvertNtPathToWin32Path(&SetupData.MappingList,
-                                  Win32SourcePath,
-                                  _countof(Win32SourcePath),
-                                  SourcePath))
+    if (!QueuePathToWin32(SourcePath, Win32SourcePath, _countof(Win32SourcePath)))
     {
         return FALSE;
     }
@@ -153,10 +131,7 @@ SpFileQueueRename_NtToWin32(
 
     if (TargetPath)
     {
-        if (!ConvertNtPathToWin32Path(&SetupData.MappingList,
-                                      Win32TargetPath,
-                                      _countof(Win32TargetPath),
-                                      TargetPath))
+        if (!QueuePathToWin32(TargetPath, Win32TargetPath, _countof(Win32TargetPath)))
         {
             return FALSE;
         }
@@ -182,7 +157,5 @@ SPFILE_EXPORTS SpFileExports =
     SpFileQueueRename_NtToWin32,
     SetupCommitFileQueueW
 };
-
-#endif
 
 /* EOF */

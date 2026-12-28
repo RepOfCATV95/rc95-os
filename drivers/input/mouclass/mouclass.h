@@ -23,7 +23,8 @@ typedef enum
 typedef struct _READ_DATA
 {
     KSPIN_LOCK SpinLock;
-    PIRP PendingIrp;
+    LIST_ENTRY PendingReads;
+    BOOLEAN Removing;
     SIZE_T InputCount;
     PMOUSE_INPUT_DATA PortData;
 } READ_DATA, *PREAD_DATA;
@@ -52,8 +53,10 @@ typedef struct _PORT_DEVICE_EXTENSION
     LIST_ENTRY ListEntry;
     PDEVICE_OBJECT DeviceObject;
     PORT_DEVICE_STATE PnpState;
+    PULONG PowerIdleCounter;
     PDEVICE_OBJECT LowerDevice;
     PDEVICE_OBJECT ClassDO;
+    BOOLEAN Connected;
     HANDLE FileHandle;
     UNICODE_STRING InterfaceName;
 } PORT_DEVICE_EXTENSION, *PPORT_DEVICE_EXTENSION;
@@ -67,6 +70,7 @@ typedef struct _CLASS_DEVICE_EXTENSION
     LIST_ENTRY ListHead;
     KSPIN_LOCK ListSpinLock;
     PREAD_DATA ReadData;
+    READ_DATA ReadStorage;
     LPCWSTR DeviceName;
 } CLASS_DEVICE_EXTENSION, *PCLASS_DEVICE_EXTENSION;
 

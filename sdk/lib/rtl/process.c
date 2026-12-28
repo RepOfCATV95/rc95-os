@@ -76,6 +76,7 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
     SIZE_T EnviroSize;
     SIZE_T Size;
     PWCHAR Environment = NULL;
+    PVOID LocalEnvironment = ProcessParameters->Environment;
     DPRINT("RtlpInitEnvironment(ProcessHandle: %p, Peb: %p Params: %p)\n",
             ProcessHandle, Peb, ProcessParameters);
 
@@ -104,10 +105,11 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
         while (*Environment++) while (*Environment++);
 
         /* Calculate the size of the block */
-        EnviroSize = (ULONG)((ULONG_PTR)Environment -
-                             (ULONG_PTR)ProcessParameters->Environment);
+        EnviroSize = (SIZE_T)((ULONG_PTR)Environment -
+                              (ULONG_PTR)LocalEnvironment);
 
         /* Allocate and Initialize new Environment Block */
+        BaseAddress = NULL;
         Size = EnviroSize;
         Status = ZwAllocateVirtualMemory(ProcessHandle,
                                          &BaseAddress,
@@ -122,11 +124,13 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
         }
 
         /* Write the Environment Block */
-        ZwWriteVirtualMemory(ProcessHandle,
-                             BaseAddress,
-                             ProcessParameters->Environment,
-                             EnviroSize,
-                             NULL);
+        Status = ZwWriteVirtualMemory(ProcessHandle,
+                                      BaseAddress,
+                                      LocalEnvironment,
+                                      EnviroSize,
+                                      NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
 
         /* Save pointer */
         ProcessParameters->Environment = BaseAddress;
@@ -139,10 +143,11 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
                                      &BaseAddress,
                                      0,
                                      &Size,
-                                     MEM_COMMIT,
+                                     MEM_RESERVE | MEM_COMMIT,
                                      PAGE_READWRITE);
     if (!NT_SUCCESS(Status))
     {
+        ProcessParameters->Environment = LocalEnvironment;
         DPRINT1("Failed to allocate Parameter Block\n");
         return Status;
     }
@@ -153,6 +158,8 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
                                   ProcessParameters,
                                   ProcessParameters->Length,
                                   NULL);
+    /* The remote pointer belongs only in the child parameter block. */
+    ProcessParameters->Environment = LocalEnvironment;
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Failed to write the Parameter Block\n");

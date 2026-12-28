@@ -24,29 +24,31 @@ WINE_DEFAULT_DEBUG_CHANNEL(rpcss);
 /* FUNCTIONS ****************************************************************/
 
 static BOOL
+ReadSetupFlag(HKEY hKey, LPCWSTR Name)
+{
+    DWORD Data = 0, Type = REG_NONE, Size = sizeof(Data);
+
+    return RegQueryValueExW(hKey, Name, NULL, &Type,
+                            (LPBYTE)&Data, &Size) == ERROR_SUCCESS &&
+           Type == REG_DWORD && Size == sizeof(Data) && Data == 1;
+}
+
+static BOOL
 SetupIsActive(VOID)
 {
-    LONG lResult;
     HKEY hKey;
-    DWORD dwData = 0;
-    DWORD cbData = sizeof(dwData);
-    DWORD dwType = REG_NONE;
+    BOOL Active;
 
-    lResult = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0, KEY_QUERY_VALUE, &hKey);
-    if (lResult != ERROR_SUCCESS)
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0,
+                      KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
         return FALSE;
 
-    lResult = RegQueryValueExW(hKey, L"SystemSetupInProgress", NULL,
-                               &dwType, (LPBYTE)&dwData, &cbData);
+    /* First-stage Setup sets these flags independently: upgrades clear
+     * SystemSetupInProgress and set UpgradeInProgress instead. */
+    Active = ReadSetupFlag(hKey, L"SystemSetupInProgress") ||
+             ReadSetupFlag(hKey, L"UpgradeInProgress");
     RegCloseKey(hKey);
-
-    if ((lResult == ERROR_SUCCESS) && (dwType == REG_DWORD) &&
-        (cbData == sizeof(dwData)) && (dwData == 1))
-    {
-        return TRUE;
-    }
-
-    return FALSE;
+    return Active;
 }
 
 static BOOL
@@ -129,7 +131,7 @@ RpcSsConfigureAsNetworkService(VOID)
     CloseServiceHandle(hSCManager);
 }
 
-static VOID
+static BOOL
 AddImpersonatePrivilege(VOID)
 {
     /* S-1-5-6 -- "Service" group */
@@ -147,7 +149,7 @@ AddImpersonatePrivilege(VOID)
     if (!NT_SUCCESS(Status))
     {
         ERR("LsaOpenPolicy() failed with Status 0x%08lx\n", Status);
-        return;
+        return FALSE;
     }
 
     RtlInitUnicodeString(&RightString, L"SeImpersonatePrivilege");
@@ -158,12 +160,14 @@ AddImpersonatePrivilege(VOID)
     }
 
     LsaClose(PolicyHandle);
+    return NT_SUCCESS(Status);
 }
 
 VOID DoRpcSsSetupConfiguration(VOID)
 {
     /*
-     * On first run during the setup phase, the RPCSS service runs under
+     * On first run during fresh setup or an upgrade from a legacy system,
+     * the RPCSS service may run under
      * the LocalSystem account. RPCSS then re-configures itself to run
      * under the NetworkService account and adds the Impersonate privilege
      * to the "Service" group.
@@ -173,7 +177,9 @@ VOID DoRpcSsSetupConfiguration(VOID)
      */
     if (SetupIsActive() && RunningAsSYSTEM())
     {
-        RpcSsConfigureAsNetworkService();
-        AddImpersonatePrivilege();
+        /* Do not switch the service account until its required right has
+         * been installed successfully. A later setup-time start can retry. */
+        if (AddImpersonatePrivilege())
+            RpcSsConfigureAsNetworkService();
     }
 }

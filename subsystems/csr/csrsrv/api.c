@@ -167,7 +167,8 @@ CsrApiHandleConnectionRequest(IN PCSR_API_MESSAGE ApiMessage)
             CsrLockedReferenceProcess(CsrProcess);
 
             /* Attach the Shared Section */
-            Status = CsrSrvAttachSharedSection(CsrProcess, ConnectInfo);
+            Status = CsrProcess->ClientPort ? STATUS_INVALID_PARAMETER :
+                     CsrSrvAttachSharedSection(CsrProcess, ConnectInfo);
             if (NT_SUCCESS(Status))
             {
                 /* Allow the connection and return debugging flag */
@@ -175,8 +176,7 @@ CsrApiHandleConnectionRequest(IN PCSR_API_MESSAGE ApiMessage)
                 AllowConnection = TRUE;
             }
 
-            /* Dereference the Process */
-            CsrLockedDereferenceProcess(CsrProcess);
+            /* Keep the reference until the port handshake has finished. */
         }
     }
 
@@ -214,17 +214,32 @@ CsrApiHandleConnectionRequest(IN PCSR_API_MESSAGE ApiMessage)
                     RemotePortView.ViewSize);
         }
 
-        /* Set some Port Data in the Process */
-        CsrProcess->ClientPort = ServerPort;
-        CsrProcess->ClientViewBase = (ULONG_PTR)RemotePortView.ViewBase;
-        CsrProcess->ClientViewBounds = (ULONG_PTR)((ULONG_PTR)RemotePortView.ViewBase +
-                                                   (ULONG_PTR)RemotePortView.ViewSize);
+        /* Publish a complete, non-wrapping view before waking the client. */
+        CsrAcquireProcessLock();
+        if (CsrProcess->ClientPort ||
+            RemotePortView.ViewSize > MAXULONG_PTR - (ULONG_PTR)RemotePortView.ViewBase)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        else
+        {
+            CsrProcess->ClientPort = ServerPort;
+            CsrProcess->ClientViewBase = (ULONG_PTR)RemotePortView.ViewBase;
+            CsrProcess->ClientViewBounds = CsrProcess->ClientViewBase + RemotePortView.ViewSize;
+            Status = NtCompleteConnectPort(ServerPort);
+            if (!NT_SUCCESS(Status))
+            {
+                CsrProcess->ClientPort = NULL;
+                CsrProcess->ClientViewBase = 0;
+                CsrProcess->ClientViewBounds = 0;
+            }
+        }
+        CsrReleaseProcessLock();
 
-        /* Complete the connection */
-        Status = NtCompleteConnectPort(ServerPort);
         if (!NT_SUCCESS(Status))
         {
-            DPRINT1("CSRSS: NtCompleteConnectPort - failed.  Status == %X\n", Status);
+            DPRINT1("CSRSS: Connection completion failed: %lx\n", Status);
+            NtClose(ServerPort);
         }
     }
     else
@@ -233,6 +248,9 @@ CsrApiHandleConnectionRequest(IN PCSR_API_MESSAGE ApiMessage)
                 ApiMessage->Header.ClientId.UniqueProcess,
                 ApiMessage->Header.ClientId.UniqueThread);
     }
+
+    if (CsrProcess)
+        CsrDereferenceProcess(CsrProcess);
 
     /* Return status to caller */
     return Status;
@@ -966,7 +984,13 @@ CsrApiPortInitialize(VOID)
             if (NT_SUCCESS(Status))
             {
                 /* Add this as a static thread to CSRSRV */
-                CsrAddStaticServerThread(hThread, &ClientId, CsrThreadIsServerThread);
+                if (!CsrAddStaticServerThread(hThread, &ClientId, CsrThreadIsServerThread))
+                {
+                    NtTerminateThread(hThread, STATUS_NO_MEMORY);
+                    NtClose(hThread);
+                    NtClose(hRequestEvent);
+                    return STATUS_NO_MEMORY;
+                }
 
                 /* Get the Thread List Pointers */
                 ListHead = &CsrRootProcess->ThreadList;
@@ -980,22 +1004,24 @@ CsrApiPortInitialize(VOID)
 
                     /* Start it up */
                     Status = NtResumeThread(ServerThread->ThreadHandle, NULL);
+                    if (!NT_SUCCESS(Status))
+                        break;
 
                     /* Is this a Server Thread? */
                     if (ServerThread->Flags & CsrThreadIsServerThread)
                     {
                         /* If so, then wait for it to initialize */
                         Status = NtWaitForSingleObject(hRequestEvent, FALSE, NULL);
-                        ASSERT(NT_SUCCESS(Status));
+                        if (!NT_SUCCESS(Status))
+                            break;
                     }
 
                     /* Next thread */
                     NextEntry = NextEntry->Flink;
                 }
 
-                /* We don't need this anymore */
-                NtClose(hRequestEvent);
             }
+            NtClose(hRequestEvent);
         }
     }
 
@@ -1132,6 +1158,10 @@ CsrCaptureArguments(IN PCSR_THREAD CsrThread,
     ULONG PointerCount;
     PULONG_PTR OffsetPointer;
     ULONG_PTR CurrentOffset;
+    ULONG_PTR ClientAddress;
+    ULONG MessageLength = ApiMessage->Header.u1.s1.TotalLength;
+    BOOLEAN Seen[sizeof(CSR_API_MESSAGE) / sizeof(PVOID)] = {0};
+    ULONG i;
 
     /* Get the buffer we got from whoever called NTDLL */
     ClientCaptureBuffer = ApiMessage->CsrCaptureData;
@@ -1140,9 +1170,11 @@ CsrCaptureArguments(IN PCSR_THREAD CsrThread,
     _SEH2_TRY
     {
         /* Check whether at least the buffer's header is inside our mapped section */
-        if (  ((ULONG_PTR)ClientCaptureBuffer < CsrProcess->ClientViewBase) ||
-             (((ULONG_PTR)ClientCaptureBuffer + FIELD_OFFSET(CSR_CAPTURE_BUFFER, PointerOffsetsArray))
-                    >= CsrProcess->ClientViewBounds) )
+        ClientAddress = (ULONG_PTR)ClientCaptureBuffer;
+        if (ClientAddress < CsrProcess->ClientViewBase ||
+            ClientAddress > CsrProcess->ClientViewBounds ||
+            CsrProcess->ClientViewBounds - ClientAddress <
+                FIELD_OFFSET(CSR_CAPTURE_BUFFER, PointerOffsetsArray))
         {
 #ifdef CSR_DBG
             DPRINT1("*** CSRSS: CaptureBuffer outside of ClientView 1\n");
@@ -1161,8 +1193,8 @@ CsrCaptureArguments(IN PCSR_THREAD CsrThread,
          * Take also care for any possible wrap-around of the buffer end-address.
          */
         EndOfClientBuffer = (ULONG_PTR)ClientCaptureBuffer + Length;
-        if ( (EndOfClientBuffer < (ULONG_PTR)ClientCaptureBuffer) ||
-             (EndOfClientBuffer >= CsrProcess->ClientViewBounds) )
+        if (EndOfClientBuffer < ClientAddress ||
+            EndOfClientBuffer > CsrProcess->ClientViewBounds)
         {
 #ifdef CSR_DBG
             DPRINT1("*** CSRSS: CaptureBuffer outside of ClientView 2\n");
@@ -1247,55 +1279,46 @@ CsrCaptureArguments(IN PCSR_THREAD CsrThread,
      * All the pointer offsets correspond to pointers that point
      * to the server data buffer instead of the client one.
      */
-    // PointerCount  = ServerCaptureBuffer->PointerCount;
+    /* Validate all offsets first, so a malformed later entry cannot
+     * leave a previously relocated pointer targeting freed server memory. */
     OffsetPointer = ServerCaptureBuffer->PointerOffsetsArray;
-    while (PointerCount--)
+    if (MessageLength > sizeof(CSR_API_MESSAGE))
+        MessageLength = sizeof(CSR_API_MESSAGE);
+    for (i = 0; i < PointerCount; ++i)
     {
-        CurrentOffset = *OffsetPointer;
+        ULONG_PTR PointerValue;
+        CurrentOffset = OffsetPointer[i];
+        if (!CurrentOffset)
+            continue;
 
-        if (CurrentOffset != 0)
+        if ((CurrentOffset & (sizeof(PVOID) - 1)) ||
+            CurrentOffset < FIELD_OFFSET(CSR_API_MESSAGE, Data.ApiMessageData) ||
+            CurrentOffset > MessageLength ||
+            MessageLength - CurrentOffset < sizeof(PVOID) ||
+            Seen[CurrentOffset / sizeof(PVOID)])
         {
-            /*
-             * Check whether the offset is pointer-aligned and whether
-             * it points inside CSR_API_MESSAGE::Data.ApiMessageData.
-             */
-            if ( ((CurrentOffset & (sizeof(PVOID)-1)) != 0) ||
-                 (CurrentOffset < FIELD_OFFSET(CSR_API_MESSAGE, Data.ApiMessageData)) ||
-                 (CurrentOffset >= sizeof(CSR_API_MESSAGE)) )
-            {
-#ifdef CSR_DBG
-                DPRINT1("*** CSRSS: CaptureBuffer MessagePointer outside of message\n");
-                if (NtCurrentPeb()->BeingDebugged) DbgBreakPoint();
-#endif
-                /* Invalid pointer, fail */
-                ApiMessage->Status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-
-            /* Get the pointer corresponding to the offset */
-            CurrentOffset += (ULONG_PTR)ApiMessage;
-
-            /* Validate the bounds of the current pointed pointer */
-            if ( (*(PULONG_PTR)CurrentOffset >= ((ULONG_PTR)ClientCaptureBuffer +
-                                                 SizeOfBufferThroughOffsetsArray)) &&
-                 (*(PULONG_PTR)CurrentOffset <= (EndOfClientBuffer - sizeof(PVOID))) )
-            {
-                /* Modify the pointed pointer to take into account its new position */
-                *(PULONG_PTR)CurrentOffset += BufferDistance;
-            }
-            else
-            {
-#ifdef CSR_DBG
-                DPRINT1("*** CSRSS: CaptureBuffer MessagePointer outside of ClientView\n");
-                if (NtCurrentPeb()->BeingDebugged) DbgBreakPoint();
-#endif
-                /* Invalid pointer, fail */
-                ApiMessage->Status = STATUS_INVALID_PARAMETER;
-                break;
-            }
+            ApiMessage->Status = STATUS_INVALID_PARAMETER;
+            break;
         }
 
-        ++OffsetPointer;
+        Seen[CurrentOffset / sizeof(PVOID)] = TRUE;
+        PointerValue = *(PULONG_PTR)((ULONG_PTR)ApiMessage + CurrentOffset);
+        if (PointerValue < ClientAddress + SizeOfBufferThroughOffsetsArray ||
+            PointerValue >= EndOfClientBuffer)
+        {
+            ApiMessage->Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+    }
+
+    if (ApiMessage->Status == STATUS_SUCCESS)
+    {
+        for (i = 0; i < PointerCount; ++i)
+        {
+            CurrentOffset = OffsetPointer[i];
+            if (CurrentOffset)
+                *(PULONG_PTR)((ULONG_PTR)ApiMessage + CurrentOffset) += BufferDistance;
+        }
     }
 
     /* Check if we got success */
@@ -1465,8 +1488,16 @@ CsrValidateMessageBuffer(IN PCSR_API_MESSAGE ApiMessage,
     else
     {
         /* Make sure that there is still space left in the capture buffer */
-        if ((CaptureBuffer->Size - (ULONG_PTR)*Buffer + (ULONG_PTR)CaptureBuffer) >=
-            (ElementCount * ElementSize))
+        ULONG_PTR CaptureBase = (ULONG_PTR)CaptureBuffer;
+        ULONG_PTR BufferAddress = (ULONG_PTR)*Buffer;
+        SIZE_T DataOffset = FIELD_OFFSET(CSR_CAPTURE_BUFFER, PointerOffsetsArray) +
+                            (SIZE_T)CaptureBuffer->PointerCount * sizeof(PVOID);
+
+        if (BufferAddress >= CaptureBase &&
+            BufferAddress - CaptureBase >= DataOffset &&
+            BufferAddress - CaptureBase <= CaptureBuffer->Size &&
+            (SIZE_T)ElementCount * ElementSize <=
+                CaptureBuffer->Size - (BufferAddress - CaptureBase))
         {
             /* Perform the validation test */
             PointerCount  = CaptureBuffer->PointerCount;
@@ -1517,17 +1548,28 @@ NTAPI
 CsrValidateMessageString(IN PCSR_API_MESSAGE ApiMessage,
                          IN PWSTR *MessageString)
 {
-    if (MessageString)
-    {
-        return CsrValidateMessageBuffer(ApiMessage,
-                                        (PVOID*)MessageString,
-                                        wcslen(*MessageString) + 1,
-                                        sizeof(WCHAR));
-    }
-    else
-    {
+    PCSR_CAPTURE_BUFFER CaptureBuffer = ApiMessage->CsrCaptureData;
+    SIZE_T Remaining, i;
+
+    if (!MessageString ||
+        !CsrValidateMessageBuffer(ApiMessage, (PVOID*)MessageString, 1, sizeof(WCHAR)) ||
+        !*MessageString)
         return FALSE;
+
+    if (!CaptureBuffer)
+        return TRUE; /* Only an in-process, trusted caller can reach here. */
+
+    if ((ULONG_PTR)*MessageString & (sizeof(WCHAR) - 1))
+        return FALSE;
+
+    Remaining = (CaptureBuffer->Size -
+                 ((ULONG_PTR)*MessageString - (ULONG_PTR)CaptureBuffer)) / sizeof(WCHAR);
+    for (i = 0; i < Remaining; ++i)
+    {
+        if ((*MessageString)[i] == UNICODE_NULL)
+            return TRUE;
     }
+    return FALSE;
 }
 
 /* EOF */

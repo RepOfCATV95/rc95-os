@@ -2,7 +2,8 @@
 #define _HIDCLASS_PCH_
 
 #define _HIDPI_NO_FUNCTION_MACROS_
-#include <wdm.h>
+/* Provides IoAttachDeviceToDeviceStackSafe and ZwWaitForSingleObject. */
+#include <ntifs.h>
 #include <hidpddi.h>
 #include <stdio.h>
 #include <hidport.h>
@@ -77,6 +78,25 @@ typedef struct
     //
     PDEVICE_RELATIONS DeviceRelations;
 
+    /* Parent storage is shared by collection devices and open files. */
+    LONG References;
+    IO_REMOVE_LOCK RemoveLock;
+    KMUTEX RelationsMutex;
+    KMUTEX ControlMutex;
+    BOOLEAN Removed;
+
+    /* The cancel spin lock protects the read queue, state and counters. */
+    LIST_ENTRY ReadQueue;
+    LIST_ENTRY OpenFiles;
+    KEVENT ReadReady;
+    KEVENT StopEvent;
+    HANDLE ReadThread;
+    PUCHAR ReadBuffer;
+    ULONG ReadBufferLength;
+    BOOLEAN Started;
+    ULONG PollInterval;
+
+
 } HIDCLASS_FDO_EXTENSION, *PHIDCLASS_FDO_EXTENSION;
 
 typedef struct
@@ -110,6 +130,10 @@ typedef struct
     // fdo device extension
     //
     PHIDCLASS_FDO_EXTENSION FDODeviceExtension;
+    BOOLEAN Started;
+    BOOLEAN Removed;
+    ULONG ReadCount;
+    KEVENT ReadsIdle;
 
 } HIDCLASS_PDO_DEVICE_EXTENSION, *PHIDCLASS_PDO_DEVICE_EXTENSION;
 
@@ -120,66 +144,25 @@ typedef struct __HIDCLASS_FILEOP_CONTEXT__
     //
     PHIDCLASS_PDO_DEVICE_EXTENSION DeviceExtension;
 
-    //
-    // spin lock
-    //
-    KSPIN_LOCK Lock;
-
-    //
-    // read irp pending list
-    //
-    LIST_ENTRY ReadPendingIrpListHead;
-
-    //
-    // completed irp list
-    //
-    LIST_ENTRY IrpCompletedListHead;
-
-    //
-    // stop in progress indicator
-    //
-    BOOLEAN StopInProgress;
-
-    //
-    // read complete event
-    //
-    KEVENT IrpReadComplete;
-
+    PDEVICE_OBJECT ParentObject;
+    PDEVICE_OBJECT CollectionObject;
+    LIST_ENTRY FileLink;
+    BOOLEAN Closing;
+    PUCHAR ReportQueue;
+    ULONG ReportLength;
+    ULONG ReportCapacity;
+    ULONG ReportHead;
+    ULONG ReportCount;
+    ULONG ReadCount;
+    KEVENT ReadsIdle;
 } HIDCLASS_FILEOP_CONTEXT, *PHIDCLASS_FILEOP_CONTEXT;
 
-typedef struct
-{
-    //
-    // original request
-    //
-    PIRP OriginalIrp;
-
-    //
-    // file op
-    //
-    PHIDCLASS_FILEOP_CONTEXT FileOp;
-
-    //
-    // buffer for reading report
-    //
-    PVOID InputReportBuffer;
-
-    //
-    // buffer length
-    //
-    ULONG InputReportBufferLength;
-
-    //
-    // work item
-    //
-    PIO_WORKITEM CompletionWorkItem;
-
-    //
-    // link in the pending read list; the IRP itself belongs to the lower driver until it completes
-    //
-    LIST_ENTRY PendingLink;
-
-} HIDCLASS_IRP_CONTEXT, *PHIDCLASS_IRP_CONTEXT;
+/* hidclass.c: parent storage and report queue lifetime */
+VOID HidClassReferenceParent(PDEVICE_OBJECT ParentObject);
+VOID HidClassReleaseParent(PDEVICE_OBJECT ParentObject);
+NTSTATUS HidClassStartReads(PDEVICE_OBJECT ParentObject);
+VOID HidClassStopReads(PDEVICE_OBJECT ParentObject);
+VOID HidClassStopCollection(PHIDCLASS_PDO_DEVICE_EXTENSION Extension, BOOLEAN Removing);
 
 /* fdo.c */
 NTSTATUS
@@ -198,6 +181,7 @@ HidClassFDO_DispatchRequestSynchronous(
     IN PIRP Irp);
 
 /* pdo.c */
+NTSTATUS HidClassPDO_RefreshPDOs(PDEVICE_OBJECT DeviceObject);
 NTSTATUS
 HidClassPDO_CreatePDO(
     IN PDEVICE_OBJECT DeviceObject,

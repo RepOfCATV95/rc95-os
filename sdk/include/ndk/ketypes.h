@@ -679,11 +679,8 @@ typedef struct _KUSER_SHARED_DATA
 
     ULONG DataFlagsPad[1];                                  // 0x2f4
     ULONGLONG TestRetInstruction;                           // 0x2f8
-#if defined(_M_IX86)
-    ULONG SystemCall;                                       // 0x300
-    ULONG SystemCallReturn;                                 // 0x304
-#elif (NTDDI_VERSION >= NTDDI_WIN8)
-    ULONGLONG QpcFrequency;                                 // 0x300
+#if (NTDDI_VERSION >= NTDDI_WIN8)
+    LONGLONG QpcFrequency;                                  // 0x300
 #else
     ULONG SystemCall;                                       // 0x300
     ULONG SystemCallReturn;                                 // 0x304
@@ -2227,7 +2224,7 @@ typedef struct _KTHREAD
     ULONG64 NpxState;
 #endif
 #endif
-#if defined(__REACTOS__) && defined(_M_IX86)
+#if defined(__REACTOS__) && defined(_M_IX86) && (NTDDI_VERSION >= NTDDI_WIN10)
     /* ReactOS-private state absent from the public NT10 x86 layout. */
     KSPIN_LOCK ApcQueueLock;
     PKAPC_STATE ApcStatePointer[2];

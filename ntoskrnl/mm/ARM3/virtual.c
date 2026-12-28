@@ -5695,7 +5695,12 @@ MmGetPhysicalAddress(PVOID Address)
         (MiAddressToPde(Address)->u.Hard.Valid))
     {
         /* Check for large pages */
+#ifdef _X86PAE_
+        TempPde = MiPaeReadPte(MiAddressToPde(Address));
+        if (!TempPde.u.Hard.Valid) goto InvalidPhysicalAddress;
+#else
         TempPde = *MiAddressToPde(Address);
+#endif
         if (TempPde.u.Hard.LargePage)
         {
             /* Physical address is base page + large page offset */
@@ -5705,7 +5710,11 @@ MmGetPhysicalAddress(PVOID Address)
         }
 
         /* Check if the PTE is valid */
+#ifdef _X86PAE_
+        TempPte = MiPaeReadPte(MiAddressToPte(Address));
+#else
         TempPte = *MiAddressToPte(Address);
+#endif
         if (TempPte.u.Hard.Valid)
         {
             /* Physical address is base page + page offset */
@@ -5715,6 +5724,9 @@ MmGetPhysicalAddress(PVOID Address)
         }
     }
 
+#ifdef _X86PAE_
+InvalidPhysicalAddress:
+#endif
     KeRosDumpStackFrames(NULL, 20);
     DPRINT1("MM:MmGetPhysicalAddressFailed base address was %p\n", Address);
     PhysicalAddress.QuadPart = 0;

@@ -10,6 +10,9 @@ add_library(wimage_lib STATIC
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_image.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_xpress.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_xpress_huffman.c
+    ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/xpress_huff.c
+    ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wimcore.c
+    ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wimboot.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_lzx.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/wim_lzms.c
     ${REACTOS_SOURCE_DIR}/sdk/lib/libwim/lzms_bitstream.c
@@ -28,3 +31,12 @@ target_include_directories(wimage_lib PUBLIC
 
 add_host_tool(wimage wimage.c)
 target_link_libraries(wimage PRIVATE wimage_lib)
+
+
+# Host-side CRT offsets must remain 64-bit even when building IA-32 media.
+if(WIN32)
+    target_link_libraries(wimage_lib PUBLIC advapi32)
+else()
+    target_compile_definitions(wimage_lib PRIVATE _FILE_OFFSET_BITS=64)
+    target_compile_definitions(wimage PRIVATE _FILE_OFFSET_BITS=64)
+endif()

@@ -316,6 +316,10 @@ PartMgrUpdatePartitionDevices(
         }
 
         // find the first free PDO index
+        BOOLEAN occupied;
+        do
+        {
+        occupied = FALSE;
         for (PSINGLE_LIST_ENTRY curEntry = FdoExtension->PartitionList.Next;
              curEntry != NULL;
              curEntry = curEntry->Next)
@@ -327,10 +331,12 @@ PartMgrUpdatePartitionDevices(
             if (partExt->DetectedNumber == pdoNumber)
             {
                 // found a matching pdo number - restart the search
-                curEntry = FdoExtension->PartitionList.Next;
                 pdoNumber++;
+                occupied = TRUE;
+                break;
             }
         }
+        } while (occupied);
 
         partEntry->PartitionNumber = partNumber;
 
@@ -392,6 +398,233 @@ PartMgrUpdatePartitionDevices(
     FdoExtension->EnumeratedPartitionsTotal = totalPartitions;
 }
 
+/* Driver-wide identity reservations, serialized independently of layout locks. */
+typedef struct _PARTMGR_IDENTITY {
+    LIST_ENTRY Link;
+    PFDO_EXTENSION Owner;
+    PARTITION_STYLE Style;
+    ULONG Signature;
+    GUID Guid;
+} PARTMGR_IDENTITY;
+
+static LIST_ENTRY PartMgrIdentities;
+static FAST_MUTEX PartMgrIdentityLock;
+static KMUTEX PartMgrIdentityTransaction;
+/* An unverifiable write blocks new identity admissions until reboot. */
+static BOOLEAN PartMgrIdentityUncertain;
+
+static NTSTATUS
+PartMgrClaimIdentity(PFDO_EXTENSION Owner, PDRIVE_LAYOUT_INFORMATION_EX Layout)
+{
+    PARTMGR_IDENTITY *Entry, *Previous = NULL;
+    PLIST_ENTRY Link;
+    const GUID Zero = {0};
+    BOOLEAN Valid = (Layout->PartitionStyle == PARTITION_STYLE_MBR &&
+                     Layout->Mbr.Signature != 0) ||
+                    (Layout->PartitionStyle == PARTITION_STYLE_GPT &&
+                     !RtlEqualMemory(&Layout->Gpt.DiskId, &Zero, sizeof(GUID)));
+    if (PartMgrIdentityUncertain) return STATUS_DEVICE_NOT_READY;
+    Entry = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Entry), TAG_PARTMGR);
+    if (!Entry) return STATUS_INSUFFICIENT_RESOURCES;
+    ExAcquireFastMutex(&PartMgrIdentityLock);
+    for (Link = PartMgrIdentities.Flink; Link != &PartMgrIdentities; Link = Link->Flink)
+    {
+        PARTMGR_IDENTITY *Other = CONTAINING_RECORD(Link, PARTMGR_IDENTITY, Link);
+        if (Other->Owner == Owner)
+        {
+            Previous = Other;
+            continue;
+        }
+        if (Valid && Other->Style == Layout->PartitionStyle &&
+            ((Other->Style == PARTITION_STYLE_MBR && Other->Signature == Layout->Mbr.Signature) ||
+             (Other->Style == PARTITION_STYLE_GPT &&
+              RtlEqualMemory(&Other->Guid, &Layout->Gpt.DiskId, sizeof(GUID)))))
+        {
+            ExReleaseFastMutex(&PartMgrIdentityLock);
+            ExFreePoolWithTag(Entry, TAG_PARTMGR);
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+    }
+    if (Previous) RemoveEntryList(&Previous->Link);
+    if (Valid)
+    {
+        Entry->Owner = Owner;
+        Entry->Style = Layout->PartitionStyle;
+        if (Entry->Style == PARTITION_STYLE_MBR) Entry->Signature = Layout->Mbr.Signature;
+        else Entry->Guid = Layout->Gpt.DiskId;
+        InsertTailList(&PartMgrIdentities, &Entry->Link);
+    }
+    ExReleaseFastMutex(&PartMgrIdentityLock);
+    if (Previous) ExFreePoolWithTag(Previous, TAG_PARTMGR);
+    if (!Valid) ExFreePoolWithTag(Entry, TAG_PARTMGR);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+PartMgrReleaseIdentity(PFDO_EXTENSION Owner)
+{
+    PLIST_ENTRY Link;
+    PARTMGR_IDENTITY *Entry = NULL;
+    ExAcquireFastMutex(&PartMgrIdentityLock);
+    for (Link = PartMgrIdentities.Flink; Link != &PartMgrIdentities; Link = Link->Flink)
+    {
+        PARTMGR_IDENTITY *Other = CONTAINING_RECORD(Link, PARTMGR_IDENTITY, Link);
+        if (Other->Owner == Owner)
+        {
+            Entry = Other;
+            RemoveEntryList(Link);
+            break;
+        }
+    }
+    ExReleaseFastMutex(&PartMgrIdentityLock);
+    if (Entry) ExFreePoolWithTag(Entry, TAG_PARTMGR);
+}
+
+/* Serialize identity admission with metadata writes at PASSIVE_LEVEL.
+ * Keep the transaction lock across the write and readback. */
+/* Compare semantic partition metadata, ignoring transient PDO numbers. */
+static BOOLEAN
+PartMgrSameIdentityLayout(PDRIVE_LAYOUT_INFORMATION_EX A,
+                          PDRIVE_LAYOUT_INFORMATION_EX B)
+{
+    ULONG Index;
+    if (A->PartitionStyle != B->PartitionStyle ||
+        A->PartitionCount != B->PartitionCount)
+        return FALSE;
+    if (A->PartitionStyle == PARTITION_STYLE_MBR &&
+        A->Mbr.Signature != B->Mbr.Signature)
+        return FALSE;
+    if (A->PartitionStyle == PARTITION_STYLE_GPT &&
+        !RtlEqualMemory(&A->Gpt.DiskId, &B->Gpt.DiskId, sizeof(GUID)))
+        return FALSE;
+    for (Index = 0; Index < A->PartitionCount; ++Index)
+    {
+        PPARTITION_INFORMATION_EX X = &A->PartitionEntry[Index];
+        PPARTITION_INFORMATION_EX Y = &B->PartitionEntry[Index];
+        if (X->PartitionStyle != Y->PartitionStyle ||
+            X->StartingOffset.QuadPart != Y->StartingOffset.QuadPart ||
+            X->PartitionLength.QuadPart != Y->PartitionLength.QuadPart)
+            return FALSE;
+        if (X->PartitionStyle == PARTITION_STYLE_GPT &&
+            (!RtlEqualMemory(&X->Gpt.PartitionId, &Y->Gpt.PartitionId, sizeof(GUID)) ||
+             !RtlEqualMemory(&X->Gpt.PartitionType, &Y->Gpt.PartitionType, sizeof(GUID)) ||
+             X->Gpt.Attributes != Y->Gpt.Attributes ||
+             !RtlEqualMemory(X->Gpt.Name, Y->Gpt.Name, sizeof(X->Gpt.Name))))
+            return FALSE;
+        if (X->PartitionStyle == PARTITION_STYLE_MBR &&
+            (X->Mbr.PartitionType != Y->Mbr.PartitionType ||
+             X->Mbr.BootIndicator != Y->Mbr.BootIndicator ||
+             X->Mbr.HiddenSectors != Y->Mbr.HiddenSectors))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static NTSTATUS
+PartMgrRollbackIdentityLayout(PFDO_EXTENSION Owner,
+                              PDRIVE_LAYOUT_INFORMATION_EX Original)
+{
+    NTSTATUS Status;
+    ULONG Index;
+    PDRIVE_LAYOUT_INFORMATION_EX Verified = NULL;
+    CREATE_DISK Create = {0};
+    Create.PartitionStyle = Original->PartitionStyle;
+    if (Create.PartitionStyle == PARTITION_STYLE_MBR)
+        Create.Mbr.Signature = Original->Mbr.Signature;
+    else if (Create.PartitionStyle == PARTITION_STYLE_GPT)
+    {
+        Create.Gpt.DiskId = Original->Gpt.DiskId;
+        Create.Gpt.MaxPartitionCount = Original->Gpt.MaxPartitionCount;
+    }
+    if (Original->PartitionCount == 0 || Original->PartitionStyle == PARTITION_STYLE_RAW)
+        Status = IoCreateDisk(Owner->LowerDevice, &Create);
+    else
+    {
+        for (Index = 0; Index < Original->PartitionCount; ++Index)
+            Original->PartitionEntry[Index].RewritePartition = TRUE;
+        Status = IoWritePartitionTableEx(Owner->LowerDevice, Original);
+    }
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = IoReadPartitionTableEx(Owner->LowerDevice, &Verified);
+    if (NT_SUCCESS(Status))
+    {
+        if (!PartMgrSameIdentityLayout(Original, Verified))
+            Status = STATUS_WRONG_VOLUME;
+        else
+            Status = PartMgrClaimIdentity(Owner, Verified);
+        ExFreePool(Verified);
+    }
+    return Status;
+}
+
+static NTSTATUS
+PartMgrWriteIdentityLayout(PFDO_EXTENSION Owner,
+                           PDRIVE_LAYOUT_INFORMATION_EX Proposed,
+                           PCREATE_DISK Create)
+{
+    NTSTATUS Status, ReadStatus;
+    PDRIVE_LAYOUT_INFORMATION_EX Actual = NULL, Original = NULL;
+    DRIVE_LAYOUT_INFORMATION_EX Requested = {0};
+    if (Create)
+    {
+        Requested.PartitionStyle = Create->PartitionStyle;
+        if (Create->PartitionStyle == PARTITION_STYLE_MBR)
+            Requested.Mbr.Signature = Create->Mbr.Signature;
+        else if (Create->PartitionStyle == PARTITION_STYLE_GPT)
+            Requested.Gpt.DiskId = Create->Gpt.DiskId;
+        Proposed = &Requested;
+    }
+    KeWaitForSingleObject(&PartMgrIdentityTransaction, Executive, KernelMode, FALSE, NULL);
+    Status = IoReadPartitionTableEx(Owner->LowerDevice, &Original);
+    if (NT_SUCCESS(Status))
+        Status = PartMgrClaimIdentity(Owner, Original);
+    if (NT_SUCCESS(Status))
+        Status = PartMgrClaimIdentity(Owner, Proposed);
+    if (NT_SUCCESS(Status))
+    {
+        Status = Create ? IoCreateDisk(Owner->LowerDevice, Create) :
+                          IoWritePartitionTableEx(Owner->LowerDevice, Proposed);
+        ReadStatus = IoReadPartitionTableEx(Owner->LowerDevice, &Actual);
+        if (NT_SUCCESS(ReadStatus))
+        {
+            if (NT_SUCCESS(Status))
+            {
+                if (Create)
+                {
+                    if (Actual->PartitionStyle != Proposed->PartitionStyle ||
+                        (Actual->PartitionStyle == PARTITION_STYLE_MBR &&
+                         Actual->Mbr.Signature != Proposed->Mbr.Signature) ||
+                        (Actual->PartitionStyle == PARTITION_STYLE_GPT &&
+                         !RtlEqualMemory(&Actual->Gpt.DiskId, &Proposed->Gpt.DiskId, sizeof(GUID))))
+                        ReadStatus = STATUS_WRONG_VOLUME;
+                }
+                else if (!PartMgrSameIdentityLayout(Proposed, Actual))
+                    ReadStatus = STATUS_WRONG_VOLUME;
+            }
+            else if (!PartMgrSameIdentityLayout(Original, Actual))
+                ReadStatus = STATUS_WRONG_VOLUME;
+            if (NT_SUCCESS(ReadStatus))
+                ReadStatus = PartMgrClaimIdentity(Owner, Actual);
+            ExFreePool(Actual);
+        }
+        if (!NT_SUCCESS(ReadStatus))
+        {
+            NTSTATUS RollbackStatus;
+            if (NT_SUCCESS(Status)) Status = ReadStatus;
+            RollbackStatus = PartMgrRollbackIdentityLayout(Owner, Original);
+            if (!NT_SUCCESS(RollbackStatus))
+            {
+                PartMgrIdentityUncertain = TRUE;
+                ERR("Disk layout rollback failed: %lx\n", RollbackStatus);
+            }
+        }
+        Owner->LayoutValid = FALSE;
+    }
+    if (Original) ExFreePool(Original);
+    KeReleaseMutex(&PartMgrIdentityTransaction, FALSE);
+    return Status;
+}
+
 /**
  * @brief
  * Retrieves the disk partition layout from the given disk FDO.
@@ -410,6 +643,7 @@ PartMgrGetDriveLayout(
 {
     PAGED_CODE();
 
+    if (PartMgrIdentityUncertain) return STATUS_DEVICE_NOT_READY;
     if (FdoExtension->LayoutValid)
     {
         *DriveLayout = FdoExtension->LayoutCache;
@@ -420,6 +654,15 @@ PartMgrGetDriveLayout(
     NTSTATUS status = IoReadPartitionTableEx(FdoExtension->LowerDevice, &layoutEx);
     if (!NT_SUCCESS(status))
         return status;
+
+    KeWaitForSingleObject(&PartMgrIdentityTransaction, Executive, KernelMode, FALSE, NULL);
+    status = PartMgrClaimIdentity(FdoExtension, layoutEx);
+    KeReleaseMutex(&PartMgrIdentityTransaction, FALSE);
+    if (!NT_SUCCESS(status))
+    {
+        ExFreePool(layoutEx);
+        return status;
+    }
 
     if (FdoExtension->LayoutCache)
         ExFreePool(FdoExtension->LayoutCache);
@@ -699,16 +942,15 @@ FdoIoctlDiskSetDriveLayout(
     if (FdoExtension->IsSuperFloppy && (layoutEx->PartitionCount > 1))
     {
         PartMgrReleaseLayoutLock(FdoExtension);
+        ExFreePool(layoutEx);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    // this in fact updates the bus relations
-    PartMgrUpdatePartitionDevices(FdoExtension, layoutEx);
-
     // write the partition table to the disk
-    NTSTATUS status = IoWritePartitionTableEx(FdoExtension->LowerDevice, layoutEx);
+    NTSTATUS status = PartMgrWriteIdentityLayout(FdoExtension, layoutEx, NULL);
     if (NT_SUCCESS(status))
     {
+        PartMgrUpdatePartitionDevices(FdoExtension, layoutEx);
         // save the layout cache
         if (FdoExtension->LayoutCache)
         {
@@ -730,6 +972,7 @@ FdoIoctlDiskSetDriveLayout(
     else
     {
         FdoExtension->LayoutValid = FALSE;
+        ExFreePool(layoutEx);
     }
 
     PartMgrReleaseLayoutLock(FdoExtension);
@@ -750,8 +993,8 @@ FdoIoctlDiskSetDriveLayout(
                                            NULL,
                                            NULL);
 
-    Irp->IoStatus.Information = layoutSize;
-    return STATUS_SUCCESS;
+    Irp->IoStatus.Information = NT_SUCCESS(status) ? layoutSize : 0;
+    return status;
 }
 
 static
@@ -798,6 +1041,7 @@ FdoIoctlDiskSetDriveLayoutEx(
          (layoutEx->PartitionCount > 1)))
     {
         PartMgrReleaseLayoutLock(FdoExtension);
+        ExFreePool(layoutEx);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
@@ -815,17 +1059,15 @@ FdoIoctlDiskSetDriveLayoutEx(
             createDisk.Gpt.DiskId = layoutEx->Gpt.DiskId;
         }
 
-        status = IoCreateDisk(FdoExtension->LowerDevice, &createDisk);
+        status = PartMgrWriteIdentityLayout(FdoExtension, NULL, &createDisk);
     }
     else
     {
-        // this in fact updates the bus relations
-        PartMgrUpdatePartitionDevices(FdoExtension, layoutEx);
-
         // write the partition table to the disk
-        status = IoWritePartitionTableEx(FdoExtension->LowerDevice, layoutEx);
+        status = PartMgrWriteIdentityLayout(FdoExtension, layoutEx, NULL);
         if (NT_SUCCESS(status))
         {
+            PartMgrUpdatePartitionDevices(FdoExtension, layoutEx);
             // set updated partition numbers
             for (UINT32 i = 0; i < layoutEx->PartitionCount; i++)
             {
@@ -851,6 +1093,7 @@ FdoIoctlDiskSetDriveLayoutEx(
     else
     {
         FdoExtension->LayoutValid = FALSE;
+        ExFreePool(layoutEx);
     }
 
     PartMgrReleaseLayoutLock(FdoExtension);
@@ -871,8 +1114,8 @@ FdoIoctlDiskSetDriveLayoutEx(
                                            NULL,
                                            NULL);
 
-    Irp->IoStatus.Information = layoutSize;
-    return STATUS_SUCCESS;
+    Irp->IoStatus.Information = NT_SUCCESS(status) ? layoutSize : 0;
+    return status;
 }
 
 static
@@ -909,7 +1152,7 @@ FdoIoctlDiskCreateDisk(
 
     PartMgrAcquireLayoutLock(FdoExtension);
 
-    NTSTATUS status = IoCreateDisk(FdoExtension->LowerDevice, createDisk);
+    NTSTATUS status = PartMgrWriteIdentityLayout(FdoExtension, NULL, createDisk);
 
     FdoExtension->LayoutValid = FALSE;
     PartMgrReleaseLayoutLock(FdoExtension);
@@ -931,7 +1174,7 @@ FdoIoctlDiskDeleteDriveLayout(
 
     PartMgrAcquireLayoutLock(FdoExtension);
 
-    NTSTATUS status = IoCreateDisk(FdoExtension->LowerDevice, &createDisk);
+    NTSTATUS status = PartMgrWriteIdentityLayout(FdoExtension, NULL, &createDisk);
 
     FdoExtension->LayoutValid = FALSE;
     PartMgrReleaseLayoutLock(FdoExtension);
@@ -964,6 +1207,13 @@ FdoHandleStartDevice(
 
     FdoExtension->DiskData.DeviceNumber = deviceNumber.DeviceNumber;
 
+    /* Reserve identity before exposing a newly arrived disk. */
+    PDRIVE_LAYOUT_INFORMATION_EX IdentityLayout = NULL;
+    PartMgrAcquireLayoutLock(FdoExtension);
+    status = PartMgrGetDriveLayout(FdoExtension, &IdentityLayout);
+    PartMgrReleaseLayoutLock(FdoExtension);
+    if (!NT_SUCCESS(status)) return status;
+
     // Register the disk interface.
     // partmgr.sys from Windows 8.1 also registers a mysterious GUID_DEVINTERFACE_HIDDEN_DISK here.
     UNICODE_STRING interfaceName;
@@ -973,6 +1223,8 @@ FdoHandleStartDevice(
                                        &interfaceName);
     if(!NT_SUCCESS(status))
     {
+        PartMgrReleaseIdentity(FdoExtension);
+        FdoExtension->LayoutValid = FALSE;
         ERR("Failed to register GUID_DEVINTERFACE_DISK, status %x\n", status);
         return status;
     }
@@ -982,6 +1234,8 @@ FdoHandleStartDevice(
     status = IoSetDeviceInterfaceState(&interfaceName, TRUE);
     if (!NT_SUCCESS(status))
     {
+        PartMgrReleaseIdentity(FdoExtension);
+        FdoExtension->LayoutValid = FALSE;
         RtlFreeUnicodeString(&interfaceName);
         RtlInitUnicodeString(&FdoExtension->DiskInterfaceName, NULL);
     }
@@ -1050,10 +1304,10 @@ FdoHandleDeviceRelations(
         if (!NT_SUCCESS(status))
         {
             PartMgrReleaseLayoutLock(FdoExtension);
-            Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+            Irp->IoStatus.Status = status;
             Irp->IoStatus.Information = 0;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return Irp->IoStatus.Status;
+            return status;
         }
 
         INFO("Partition style %u\n", FdoExtension->DiskData.PartitionStyle);
@@ -1070,9 +1324,9 @@ FdoHandleDeviceRelations(
 
         PDEVICE_RELATIONS deviceRelations =
             ExAllocatePoolWithTag(PagedPool,
-                                  sizeof(DEVICE_RELATIONS)
+                                  FIELD_OFFSET(DEVICE_RELATIONS, Objects)
                                   + sizeof(PDEVICE_OBJECT)
-                                  * (FdoExtension->EnumeratedPartitionsTotal - 1),
+                                  * (SIZE_T)FdoExtension->EnumeratedPartitionsTotal,
                                   TAG_PARTMGR);
 
         if (!deviceRelations)
@@ -1134,6 +1388,12 @@ FdoHandleRemoveDevice(
     Irp->IoStatus.Status = STATUS_SUCCESS;
     NTSTATUS status = IoCallDriver(FdoExtension->LowerDevice, Irp);
 
+    PartMgrReleaseIdentity(FdoExtension);
+    if (FdoExtension->LayoutCache)
+    {
+        ExFreePool(FdoExtension->LayoutCache);
+        FdoExtension->LayoutCache = NULL;
+    }
     IoDetachDevice(FdoExtension->LowerDevice);
     IoDeleteDevice(FdoExtension->DeviceObject);
     return status;
@@ -1148,21 +1408,28 @@ FdoHandleSurpriseRemoval(
 {
     PAGED_CODE();
 
-    // all enumerated child devices should receive IRP_MN_REMOVE_DEVICE
-    // removing only non-enumerated ones here
-    for (PSINGLE_LIST_ENTRY curEntry = FdoExtension->PartitionList.Next;
-         curEntry != NULL;
-         curEntry = curEntry->Next)
+    /* Enumerated children are owned by PnP until their remove IRP.
+     * Unlink unreported children before deleting their device objects. */
+    PartMgrAcquireLayoutLock(FdoExtension);
+    PSINGLE_LIST_ENTRY Previous = &FdoExtension->PartitionList;
+    while (Previous->Next != NULL)
     {
-        PPARTITION_EXTENSION partExt = CONTAINING_RECORD(curEntry,
-                                                         PARTITION_EXTENSION,
-                                                         ListEntry);
-
-        if (partExt->IsEnumerated)
+        PPARTITION_EXTENSION Part = CONTAINING_RECORD(Previous->Next,
+                                                       PARTITION_EXTENSION,
+                                                       ListEntry);
+        if (!Part->IsEnumerated)
         {
-            PartitionHandleRemove(partExt, TRUE);
+            Previous->Next = Part->ListEntry.Next;
+            Part->Attached = FALSE;
+            PartitionHandleRemove(Part, TRUE);
+        }
+        else
+        {
+            Previous = &Part->ListEntry;
         }
     }
+    FdoExtension->LayoutValid = FALSE;
+    PartMgrReleaseLayoutLock(FdoExtension);
 
     // Send the IRP down the stack
     IoSkipCurrentIrpStackLocation(Irp);
@@ -1491,6 +1758,9 @@ DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
     _In_ PUNICODE_STRING RegistryPath)
 {
+    InitializeListHead(&PartMgrIdentities);
+    ExInitializeFastMutex(&PartMgrIdentityLock);
+    KeInitializeMutex(&PartMgrIdentityTransaction, 0);
     DriverObject->DriverUnload = PartMgrUnload;
     DriverObject->DriverExtension->AddDevice = PartMgrAddDevice;
     DriverObject->MajorFunction[IRP_MJ_CREATE]         = ForwardIrpAndForget;

@@ -298,14 +298,6 @@ AcpiEvTerminate (
                 "Could not disable GPEs in GPE block"));
         }
 
-        Status = AcpiEvRemoveGlobalLockHandler ();
-        if (ACPI_FAILURE (Status))
-        {
-            ACPI_EXCEPTION ((AE_INFO, Status,
-                "Could not remove Global Lock handler"));
-        }
-
-        AcpiGbl_EventsInitialized = FALSE;
     }
 
     /* Remove SCI handlers */
@@ -315,6 +307,21 @@ AcpiEvTerminate (
     {
         ACPI_ERROR ((AE_INFO,
             "Could not remove SCI handler"));
+    }
+
+    /* The OSL can have queued SCI DPCs and asynchronous AML work.
+     * Drain them before deleting the global lock or GPE/namespace state. */
+    AcpiOsWaitEventsComplete ();
+
+    if (AcpiGbl_EventsInitialized)
+    {
+        Status = AcpiEvRemoveGlobalLockHandler ();
+        if (ACPI_FAILURE (Status))
+        {
+            ACPI_EXCEPTION ((AE_INFO, Status,
+                "Could not remove Global Lock handler"));
+        }
+        AcpiGbl_EventsInitialized = FALSE;
     }
 
     /* Deallocate all handler objects installed within GPE info structs */

@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <windef.h>
 #include <winbase.h>
+#include <wchar.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -28,57 +29,57 @@ RunInstallReactOS(INT argc, WCHAR* argv[])
     hDll = LoadLibraryW(L"syssetup.dll");
     if (hDll == NULL)
     {
-        DPRINT("Failed to load 'syssetup.dll'!\n");
-        return GetLastError();
+        RetVal = GetLastError();
+        DPRINT1("Failed to load 'syssetup.dll' (error %ld)!\n", RetVal);
+        return RetVal ? RetVal : ERROR_MOD_NOT_FOUND;
     }
-    DPRINT("Loaded 'syssetup.dll'!\n");
 
     /* Call the standard Windows-compatible export */
     InstallReactOS = (PINSTALL_REACTOS)GetProcAddress(hDll, "InstallWindowsNt");
     if (InstallReactOS == NULL)
     {
         RetVal = GetLastError();
-        DPRINT("Failed to get address for 'InstallWindowsNt()'!\n");
+        DPRINT1("Failed to resolve 'InstallWindowsNt' (error %ld)!\n", RetVal);
+        if (!RetVal)
+            RetVal = ERROR_PROC_NOT_FOUND;
     }
     else
     {
         RetVal = InstallReactOS(argc, argv);
     }
 
+    FreeLibrary(hDll);
     return RetVal;
 }
-
 
 /* Called from wmainCRTStartup */
 INT wmain(INT argc, WCHAR* argv[])
 {
-    LPWSTR CmdLine, p;
+    INT i;
 
-    // NOTE: Temporary, until we correctly use argc/argv.
-    CmdLine = GetCommandLineW();
-    DPRINT("CmdLine: <%S>\n", CmdLine);
-
-    p = wcschr(CmdLine, L'-');
-    if (p == NULL)
+    if (argc <= 1 || argv == NULL)
         return ERROR_INVALID_PARAMETER;
-    p++;
 
-    // NOTE: On Windows, "mini" means "minimal UI", and can be used
-    // in addition to "newsetup"; these options are not exclusive.
-    if (_wcsicmp(p, L"newsetup") == 0 || _wcsicmp(p, L"mini") == 0)
+    /* Parse argv rather than looking for a dash in the raw command line:
+     * the executable's own path may contain dashes or quoted arguments. */
+    for (i = 1; i < argc; ++i)
     {
-        RunInstallReactOS(argc, argv);
+        PCWSTR Option = argv[i];
+        if (Option == NULL || Option[0] == L'\0')
+            continue;
+
+        if (Option[0] == L'-' || Option[0] == L'/')
+            ++Option;
+
+        if (_wcsicmp(Option, L"newsetup") == 0 ||
+            _wcsicmp(Option, L"mini") == 0)
+        {
+            return RunInstallReactOS(argc, argv);
+        }
     }
 
-#if 0
-    /* Add new setup types here */
-    else if (...)
-    {
-
-    }
-#endif
-
-    return 0;
+    DPRINT1("No supported setup option specified\n");
+    return ERROR_INVALID_PARAMETER;
 }
 
 /* EOF */

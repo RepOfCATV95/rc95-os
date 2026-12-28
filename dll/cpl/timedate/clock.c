@@ -17,6 +17,5 @@ VOID TdDrawClock(HDC dc, const RECT *rect, const SYSTEMTIME *time)
     bounds = *rect;
     InflateRect(&bounds, -4, -4);
     ClockCoreDraw(dc, &bounds, time,
-                  CLOCK_RENDER_MINUTE_TICKS | CLOCK_RENDER_SECONDS |
-                  CLOCK_RENDER_SYSTEM_SECOND, 0);
+                  CLOCK_RENDER_MINUTE_TICKS | CLOCK_RENDER_SECONDS, 0);
 }

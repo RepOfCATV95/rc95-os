@@ -752,6 +752,17 @@ Ke386CallBios(IN ULONG Int,
     PVDM_PROCESS_OBJECTS VdmProcessObjects;
     USHORT OldOffset, OldBase;
 
+    /* Native UEFI has no real-mode BIOS interrupt contract. */
+    if (KiRc95IsNativeUefiBoot())
+        return STATUS_NOT_SUPPORTED;
+
+    /* APM is an IA-32, non-ACPI BIOS service. Reject the entire 53xx
+     * function family before touching low-memory trampoline state. Other
+     * BIOS services (for example VGA/VBE INT 10h) retain their existing path. */
+    if (Int == 0x15 && (Context->Eax & 0xff00u) == 0x5300u &&
+        !PopIsLegacyApmAllowed())
+        return STATUS_NOT_SUPPORTED;
+
     /* Start with a clean TEB */
     RtlZeroMemory(VdmTeb, sizeof(TEB));
 

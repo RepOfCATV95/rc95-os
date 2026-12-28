@@ -71,6 +71,52 @@ static KSPIN_LOCK PopDeviceIdleLock;
 static LIST_ENTRY PopDeviceIdleList;
 static BOOLEAN PopPhase0Initialized;
 
+#if defined(_M_IX86)
+static BOOLEAN PopLegacyApmFirmwareAllowed;
+
+BOOLEAN
+PopIsLegacyApmAllowed(VOID)
+{
+    KAFFINITY Processors;
+
+    if (!PopPhase0Initialized || PopAcpiPresent || !PopLegacyApmFirmwareAllowed)
+        return FALSE;
+
+    Processors = KeQueryActiveProcessors();
+    return Processors != 0 && !(Processors & (Processors - 1));
+}
+
+/* Both native and legacy BIOS handoffs publish firmware buses immediately
+ * under the ARC System node. Snapshot the loader tree while it is owned by
+ * the kernel; the APM runtime must never depend on reclaimed loader memory. */
+static BOOLEAN
+PopHasLoaderFirmwareBus(IN PCONFIGURATION_COMPONENT_DATA Root,
+                        IN PCSTR Identifier)
+{
+    PCONFIGURATION_COMPONENT_DATA Node;
+    SIZE_T Length = strlen(Identifier);
+    ULONG Count = 0;
+
+    if (!Root)
+        return FALSE;
+    for (Node = Root->Child; Node && Count < 4096; Node = Node->Sibling, ++Count)
+    {
+        PCONFIGURATION_COMPONENT Component = &Node->ComponentEntry;
+
+        if (Component->Class == AdapterClass &&
+            Component->Type == MultiFunctionAdapter &&
+            Component->Identifier &&
+            (Component->IdentifierLength == Length ||
+             Component->IdentifierLength == Length + 1) &&
+            _strnicmp(Component->Identifier, Identifier, Length) == 0 &&
+            (Component->IdentifierLength == Length ||
+             Component->Identifier[Length] == '\0'))
+            return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
 typedef struct _POP_DEVICE_IDLE_REGISTRATION
 {
     LIST_ENTRY ListEntry;
@@ -1137,6 +1183,8 @@ PoInitSystem(_In_ ULONG BootPhase)
     ULONG ProcessorNumber;
     PKPRCB Prcb;
     BOOLEAN ForceAcpiDisable = FALSE;
+    BOOLEAN IsUefi = FALSE;
+    BOOLEAN AcpiFound;
 
     /* Check if this is phase 1 init */
     if (BootPhase == 1)
@@ -1284,18 +1332,34 @@ PoInitSystem(_In_ ULONG BootPhase)
         }
     }
 
-    if (ForceAcpiDisable)
+    /* Native RC95LDR preserves the firmware type outside the NT5 LPB.
+     * UEFI always uses ACPI; /NOACPI must not select a legacy BIOS path. */
+    if (KeLoaderBlock && !KiRc95QueryBootFirmware(KeLoaderBlock, &IsUefi))
     {
-        /* Set the ACPI State to False if it's been forced that way */
-        PopAcpiPresent = FALSE;
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+        IsUefi = !!KeLoaderBlock->FirmwareInformation.FirmwareTypeEfi;
+#endif
     }
-    else
+
+    AcpiFound = (KeLoaderBlock != NULL &&
+                 KeLoaderBlock->Extension != NULL &&
+                 KeLoaderBlock->Extension->AcpiTable != NULL);
+#if defined(_M_IX86)
+    if (KeLoaderBlock)
     {
-        /* Otherwise check if the LoaderBlock has a ACPI Table  */
-        PopAcpiPresent = (KeLoaderBlock != NULL &&
-                         KeLoaderBlock->Extension != NULL &&
-                         KeLoaderBlock->Extension->AcpiTable != NULL);
+        /* RC95LDR provides ACPI through the ARC resource node, not the
+         * synthesized NT loader extension. ACPI wins even if an old BIOS
+         * loader supplied both firmware bus identifiers. */
+        AcpiFound = AcpiFound ||
+            PopHasLoaderFirmwareBus(KeLoaderBlock->ConfigurationRoot, "ACPI BIOS");
+        PopLegacyApmFirmwareAllowed = !IsUefi && !AcpiFound &&
+            PopHasLoaderFirmwareBus(KeLoaderBlock->ConfigurationRoot, "APM");
     }
+#endif
+    PopAcpiPresent = IsUefi || (!ForceAcpiDisable && AcpiFound);
+
+    if (IsUefi && ForceAcpiDisable)
+        DPRINT1("Ignoring NOACPI on UEFI: ACPI is required\n");
 
     /*
      * The unified policy registry is initialized exactly once in phase 0.
@@ -1507,9 +1571,9 @@ PoRegisterDeviceForIdleDetection(_In_ PDEVICE_OBJECT DeviceObject,
         PerformanceIdleTime < IdleThreshold)
         IdleThreshold = PerformanceIdleTime;
 
-    /* Both policies disabled: there is no idle transition to register. */
-    if (IdleThreshold == MAXULONG)
-        return NULL;
+    /* MAXULONG for both policies registers a tracked, always-active device.
+     * Input stacks use this to report activity without risking loss of
+     * keyboard or mouse input through an unsupported idle D-state. */
 
     Registration = ExAllocatePoolWithTag(NonPagedPool,
                                          sizeof(*Registration),
@@ -1567,8 +1631,11 @@ PoRegisterDeviceForIdleDetection(_In_ PDEVICE_OBJECT DeviceObject,
      * worker rearms it after each scan, avoiding concurrent reuse of the
      * embedded work item.
      */
-    DueTime.QuadPart = -10000000LL;
-    KeSetTimerEx(&Registration->Timer, DueTime, 0, &Registration->Dpc);
+    if (IdleThreshold != MAXULONG)
+    {
+        DueTime.QuadPart = -10000000LL;
+        KeSetTimerEx(&Registration->Timer, DueTime, 0, &Registration->Dpc);
+    }
     KeReleaseSpinLock(&PopDeviceIdleLock, OldIrql);
 
     return (PULONG)&Registration->IdleCount;
@@ -2407,7 +2474,12 @@ PopResyncSystemTimeAfterResume(VOID)
         return;
     }
 
-    ExLocalTimeToSystemTime(&LocalTime, &SystemTime);
+#ifdef _M_IX86
+    if (KiRc95IsNativeUefiBoot() && ExpRealTimeIsUniversal)
+        SystemTime = LocalTime;
+    else
+#endif
+        ExLocalTimeToSystemTime(&LocalTime, &SystemTime);
     KeSetSystemTime(&SystemTime, &OldTime, FALSE, NULL);
     PoNotifySystemTimeSet();
 }

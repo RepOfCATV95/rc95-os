@@ -111,23 +111,57 @@ HvMarkCellDirty(
     HCELL_INDEX CellIndex,
     BOOLEAN HoldingLock)
 {
-    ULONG CellBlock;
-    ULONG CellLastBlock;
+    ULONG CellBlock, CellLastBlock, CellSize, Offset, i;
+    LONG SignedSize;
+    PHBIN Bin;
 
     ASSERT(RegistryHive->ReadOnly == FALSE);
 
     CMLTRACE(CMLIB_HCELL_DEBUG, "%s - Hive 0x%p, CellIndex 0x%x, HoldingLock %u\n",
              __FUNCTION__, RegistryHive, CellIndex, HoldingLock);
 
+    if (CellIndex == HCELL_NIL || RegistryHive->ReadOnly)
+        return FALSE;
     if (HvGetCellType(CellIndex) != Stable)
         return TRUE;
 
-    CellBlock     = HvGetCellBlock(CellIndex);
-    CellLastBlock = HvGetCellBlock(CellIndex + HBLOCK_SIZE - 1);
+    CellBlock = HvGetCellBlock(CellIndex);
+    if (CellBlock >= RegistryHive->Storage[Stable].Length ||
+        !RegistryHive->Storage[Stable].BlockList ||
+        !RegistryHive->Storage[Stable].BlockList[CellBlock].BlockAddress)
+        return FALSE;
 
-    RtlSetBits(&RegistryHive->DirtyVector,
-               CellBlock, CellLastBlock - CellBlock);
-    RegistryHive->DirtyCount++;
+    Bin = (PHBIN)RegistryHive->Storage[Stable].BlockList[CellBlock].BinAddress;
+    if (!Bin || CellIndex < Bin->FileOffset ||
+        CellIndex - Bin->FileOffset < sizeof(HBIN) ||
+        CellIndex - Bin->FileOffset > Bin->Size ||
+        Bin->Size - (CellIndex - Bin->FileOffset) < sizeof(HCELL))
+        return FALSE;
+    Offset = CellIndex - Bin->FileOffset;
+    SignedSize = HvpGetCellHeader(RegistryHive, CellIndex)->Size;
+    if (!SignedSize || SignedSize == (-2147483647L - 1))
+        return FALSE;
+    CellSize = SignedSize < 0 ? (ULONG)-SignedSize : (ULONG)SignedSize;
+    if (CellSize < sizeof(HCELL) || CellSize > Bin->Size - Offset ||
+        CellSize - 1 > MAXULONG - CellIndex)
+        return FALSE;
+
+    /* The cell includes its header, and may span any number of blocks.
+     * Include the final block and count only newly dirtied bits. */
+    CellLastBlock = HvGetCellBlock(CellIndex + CellSize - 1);
+    if (CellLastBlock < CellBlock ||
+        CellLastBlock >= RegistryHive->Storage[Stable].Length ||
+        CellLastBlock >= RegistryHive->DirtyVector.SizeOfBitMap ||
+        !RegistryHive->DirtyVector.Buffer)
+        return FALSE;
+    for (i = CellBlock; i <= CellLastBlock; ++i)
+    {
+        if (!RtlCheckBit(&RegistryHive->DirtyVector, i))
+        {
+            RtlSetBits(&RegistryHive->DirtyVector, i, 1);
+            ++RegistryHive->DirtyCount;
+        }
+    }
 
     /*
      * FIXME: Querying a lazy flush operation is needed to
@@ -331,19 +365,25 @@ HvpCreateHiveFreeCellList(
         FreeOffset = sizeof(HBIN);
         while (FreeOffset < Bin->Size)
         {
+            ULONG CellSize;
+            LONG SignedSize;
+            if (Bin->Size - FreeOffset < sizeof(HCELL))
+                return STATUS_REGISTRY_CORRUPT;
             FreeBlock = (PHCELL)((ULONG_PTR)Bin + FreeOffset);
-            if (FreeBlock->Size > 0)
+            SignedSize = FreeBlock->Size;
+            if (!SignedSize || SignedSize == (-2147483647L - 1))
+                return STATUS_REGISTRY_CORRUPT;
+            CellSize = SignedSize < 0 ? (ULONG)-SignedSize : (ULONG)SignedSize;
+            if (CellSize < sizeof(HCELL) + sizeof(HCELL_INDEX) ||
+                (CellSize & 7) || CellSize > Bin->Size - FreeOffset)
+                return STATUS_REGISTRY_CORRUPT;
+            if (SignedSize > 0)
             {
                 Status = HvpAddFree(Hive, FreeBlock, Bin->FileOffset + FreeOffset);
                 if (!NT_SUCCESS(Status))
                     return Status;
-
-                FreeOffset += FreeBlock->Size;
             }
-            else
-            {
-                FreeOffset -= FreeBlock->Size;
-            }
+            FreeOffset += CellSize;
         }
 
         BlockIndex += Bin->Size / HBLOCK_SIZE;
@@ -370,7 +410,9 @@ HvAllocateCell(
     CMLTRACE(CMLIB_HCELL_DEBUG, "%s - Hive 0x%p, Size 0x%x, %s, Vicinity 0x%x\n",
              __FUNCTION__, RegistryHive, Size, (Storage == 0) ? "Stable" : "Volatile", Vicinity);
 
-    /* Round to 16 bytes multiple. */
+    /* Round to 16 bytes without wrapping a caller-supplied length. */
+    if (Size > ((ULONG)MAXULONG >> 1) - sizeof(HCELL) - 15)
+        return HCELL_NIL;
     Size = ROUND_UP(Size + sizeof(HCELL), 16);
 
     /* First search in free blocks. */

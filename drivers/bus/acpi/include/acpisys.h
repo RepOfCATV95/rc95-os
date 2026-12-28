@@ -43,6 +43,7 @@ typedef struct _PDO_DEVICE_DATA
     // The array itself also null terminated
     PWCHAR      HardwareIDs;
     BOOLEAN     DockDevice;
+    BOOLEAN     IsPs2Device;
     // Link point to hold all the PDOs for a single bus together
     LIST_ENTRY  Link;
     ULONG       InterfaceRefCount;
@@ -87,6 +88,9 @@ typedef struct _FDO_DEVICE_DATA
 
 #define RESTORE_PREVIOUS_PNP_STATE(_Data_)   \
         (_Data_).DevicePnPState =   (_Data_).PreviousPnPState;\
+
+/* osl.c */
+NTSTATUS AcpiOsSetInterruptResources(PCM_RESOURCE_LIST Resources);
 
 /* acpienum.c */
 

@@ -20,6 +20,7 @@ EXTERN KiGeneralProtectionFaultHandler:PROC
 EXTERN KiXmmExceptionHandler:PROC
 EXTERN KiDeliverApc:PROC
 EXTERN KiDpcInterruptHandler:PROC
+EXTERN KiIpiInterruptHandler:PROC
 EXTERN PsConvertToGuiThread:PROC
 EXTERN MmCreateKernelStack:PROC
 EXTERN MmDeleteKernelStack:PROC
@@ -134,7 +135,11 @@ FUNC InternalDispatchException
     mov byte ptr [rsp + KEXCEPTION_FRAME_P5], 1 // FirstChance
     call KiDispatchException
 
-    /* Restore registers */
+    /* A handled exception can modify these nonvolatile registers in
+     * KeContextToTrapFrame. Restore all of them, not just R12-R15. */
+    mov rbx, [rsp + KEXCEPTION_FRAME_Rbx]
+    mov rsi, [rsp + KEXCEPTION_FRAME_Rsi]
+    mov rdi, [rsp + KEXCEPTION_FRAME_Rdi]
     mov r12, [rsp + KEXCEPTION_FRAME_R12]
     mov r13, [rsp + KEXCEPTION_FRAME_R13]
     mov r14, [rsp + KEXCEPTION_FRAME_R14]
@@ -469,7 +474,7 @@ PageFaultError:
     and r9d, 9
 
     /* Set parameter 2 to faulting address */
-    mov r10, cr2  // Param2 = faulting address
+    mov r10, [rbp + KTRAP_FRAME_FaultAddress] // Original CR2, not a nested fault
 
     cmp eax, STATUS_ACCESS_VIOLATION
     je AccessViolation
@@ -511,7 +516,6 @@ FUNC KiFloatingErrorFault
     EnterTrap TF_SAVE_ALL
 
     UNIMPLEMENTED KiFloatingErrorFault
-    int 3
 
     /* Return */
     ExitTrap TF_SAVE_ALL
@@ -692,7 +696,8 @@ PUBLIC KiIpiInterrupt
     /* End the interrupt */
     mov dword ptr [APIC_EOI], 0
 
-    int 3
+    /* Service the generic IPI rendezvous after acknowledging the APIC. */
+    call KiIpiInterruptHandler
 
     /* Return */
     ExitTrap (TF_SAVE_ALL or TF_IRQL)

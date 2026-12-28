@@ -446,6 +446,10 @@ VOID
 PopResyncSystemTimeAfterResume(VOID);
 
 #if defined(_M_IX86)
+/* Immutable boot eligibility plus the current single-processor requirement. */
+BOOLEAN
+PopIsLegacyApmAllowed(VOID);
+
 ULONG
 PopQueryLegacyPowerCapabilities(
     VOID

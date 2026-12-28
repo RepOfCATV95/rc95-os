@@ -15,6 +15,8 @@
 
 extern KI_INTERRUPT_DISPATCH_ENTRY KiUnexpectedRange[256];
 
+VOID NTAPI ExpRecordInitialUserFault(_In_ PEXCEPTION_RECORD ExceptionRecord);
+
 /* GLOBALS *******************************************************************/
 
 KIDT_INIT KiInterruptInitTable[] =
@@ -103,10 +105,16 @@ KiDispatchExceptionToUser(
     ULONG64 UserRsp;
     PKUSER_EXCEPTION_STACK UserStack;
 
+    /* The system DLL may not have published its dispatcher yet. */
+    if (!KeUserExceptionDispatcher)
+        return FALSE;
+
     /* Make sure we have a valid SS */
     if (TrapFrame->SegSs != (KGDT64_R3_DATA | RPL_MASK))
     {
         /* Raise an access violation instead */
+        RtlZeroMemory(&LocalExceptRecord, sizeof(LocalExceptRecord));
+        LocalExceptRecord.ExceptionAddress = (PVOID)Context->Rip;
         LocalExceptRecord.ExceptionCode = STATUS_ACCESS_VIOLATION;
         LocalExceptRecord.ExceptionFlags = 0;
         LocalExceptRecord.NumberParameters = 0;
@@ -114,7 +122,8 @@ KiDispatchExceptionToUser(
     }
 
     /* Get new stack pointer and align it to 16 bytes */
-    UserRsp = (Context->Rsp - sizeof(KUSER_EXCEPTION_STACK)) & ~15;
+    if (Context->Rsp < sizeof(KUSER_EXCEPTION_STACK)) return FALSE;
+    UserRsp = (Context->Rsp - sizeof(KUSER_EXCEPTION_STACK)) & ~15ULL;
 
     /* Get pointer to the usermode context, exception record and machine frame */
     UserStack = (PKUSER_EXCEPTION_STACK)UserRsp;
@@ -287,6 +296,9 @@ KiDispatchException(IN PEXCEPTION_RECORD ExceptionRecord,
             break;
     }
 
+    if (PreviousMode == UserMode && FirstChance)
+        ExpRecordInitialUserFault(ExceptionRecord);
+
     /* Handle kernel-mode first, it's simpler */
     if (PreviousMode == KernelMode)
     {
@@ -321,12 +333,16 @@ KiDispatchException(IN PEXCEPTION_RECORD ExceptionRecord,
             goto Handled;
         }
 
-        /* Third strike; you're out */
-        KeBugCheckEx(KMODE_EXCEPTION_NOT_HANDLED,
-                     ExceptionRecord->ExceptionCode,
-                     (ULONG_PTR)ExceptionRecord->ExceptionAddress,
-                     (ULONG_PTR)TrapFrame,
-                     0);
+        /* Keep the architectural fault parameters in the STOP code and
+         * pass the actual trap frame separately for crash diagnostics. */
+        KeBugCheckWithTf(KMODE_EXCEPTION_NOT_HANDLED,
+                         ExceptionRecord->ExceptionCode,
+                         (ULONG_PTR)ExceptionRecord->ExceptionAddress,
+                         ExceptionRecord->NumberParameters > 0 ?
+                             ExceptionRecord->ExceptionInformation[0] : 0,
+                         ExceptionRecord->NumberParameters > 1 ?
+                             ExceptionRecord->ExceptionInformation[1] : 0,
+                         TrapFrame);
     }
     else
     {

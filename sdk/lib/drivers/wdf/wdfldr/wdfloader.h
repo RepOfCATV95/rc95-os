@@ -279,6 +279,15 @@ GetImageName(
     _In_ PCUNICODE_STRING ServicePath,
     _In_ PUNICODE_STRING ImageName);
 
+BOOLEAN
+FxLdrValidPath(
+    _In_opt_ PCUNICODE_STRING Path);
+
+NTSTATUS
+FxLdrRegistryString(
+    _In_ PKEY_VALUE_PARTIAL_INFORMATION Value,
+    _Out_ PUNICODE_STRING String);
+
 VOID
 GetNameFromPath(
     _In_ PCUNICODE_STRING Path,

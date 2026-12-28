@@ -101,8 +101,8 @@ BEGIN
     LTEXT "选择 ReactOS 的安装目录(&D)：", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "引导程序", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "选择 FreeLoader 引导程序\n的安装位置。\n\n默认安装在启动磁盘的系统分区上；对于使用 BIOS 的计算机，还会写入主引导记录或卷引导记录。", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "选择 Republic of CATV 95 OS Loader 引导程序\n的安装位置。", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "确定", IDOK, 193, 113, 50, 14
     PUSHBUTTON "取消", IDCANCEL, 248, 113, 50, 14
 END
@@ -210,10 +210,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "不安装"
-    IDS_BOOTLOADER_REMOVABLE "可移动介质"
     IDS_BOOTLOADER_SYSTEM "系统分区 (默认)"
-    IDS_BOOTLOADER_MBRVBR "MBR 和 VBR (默认)"
+    IDS_BOOTLOADER_MBRVBR "MBR 和 VBR"
     IDS_BOOTLOADER_VBRONLY "仅 VBR"
 END
 
@@ -294,4 +292,30 @@ BEGIN
     IDS_ERROR_INSTALL_BOOTCODE_REMOVABLE "安装程序无法在可移动介质上安装引导代码。"
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "安装程序目前不支持在此计算机上安装引导程序。\n单击“确定”仍然继续安装。"
     IDS_ERROR_BOOTLDR_FAILED "安装程序无法安装引导程序 (状态码 0x%08lx)。"
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "正在检查以前安装的恢复日志..."
+    IDS_ERROR_RECOVERY_STARTUP "以前的安装恢复失败 (0x%08lx)。安装程序无法安全继续。未对分区进行任何更改。"
+    IDS_ERROR_RECOVERY_PARTITIONS "引导恢复失败 (0x%08lx)。已阻止分区更改和格式化。请保留恢复日志。"
+    IDS_ERROR_RECOVERY_CLEANUP "部分文件还原或备份清理操作失败。磁盘上可能仍有恢复备份。"
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "安装未完成。包括格式化在内的分区更改不可撤销。安装程序无法恢复原有分区布局或已删除的数据。"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "无法升级此安装。必须执行全新安装。请在执行全新安装之前备份个人文件。安装程序现在将中止。"
+    IDS_LEGACY_WIM_TITLE "已放弃的安装存档"
+    IDS_LEGACY_WIM_PROMPT "选定的安装卷包含一个没有日志的 rc95wim.dir 文件夹。是否永久删除该文件夹及其中的 install.wim 文件（如果存在）？仅当您确认这些文件属于已放弃的安装时，才选择“是”。"
+    IDS_ERROR_LEGACY_WIM_CLEANUP "安装程序无法安全删除之前的 WIM 临时文件夹 (0x%08lx)。"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "初始化 GPT 磁盘"
+    IDS_GPT_CONFIRM "是否初始化磁盘 %lu 并格式化新的 FAT32 EFI 分区和 NTFS 安装分区？这些更改无法撤销。"
+    IDS_GPT_PREPARE_FAILED "自动准备 GPT 失败 (0x%08lx)。"
+    IDS_GPT_SUMMARY "磁盘 %lu - 新 GPT 布局"
 END

@@ -102,8 +102,8 @@ BEGIN
     LTEXT "ReactOS をインストールするディレクトリを選択してください(&D)", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "ブートローダー", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "FreeLoader ブートローダーのインストール位置:\n\nデフォルトでは、ブート ディスクのシステム パーティション (および BIOS ベースのコンピュータの場合はマスター ブート レコードまたはボリューム ブート レコード) にインストールされます。", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Republic of CATV 95 OS Loader ブートローダーのインストール位置:", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "キャンセル", IDCANCEL, 248, 113, 50, 14
 END
@@ -211,10 +211,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "インストールなし"
-    IDS_BOOTLOADER_REMOVABLE "リムーバブル メディア"
     IDS_BOOTLOADER_SYSTEM "システム パーティション (デフォルト)"
-    IDS_BOOTLOADER_MBRVBR "MBRとVBR (デフォルト)"
+    IDS_BOOTLOADER_MBRVBR "MBRとVBR"
     IDS_BOOTLOADER_VBRONLY "VBRのみ"
 END
 
@@ -304,4 +302,30 @@ BEGIN
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "セットアップでは現在、使用しているコンピューターへのブートローダーのインストールはサポートされていません。\
 \nそれでも続行するには、「OK」をクリックしてください。"
     IDS_ERROR_BOOTLDR_FAILED "セットアップはブートローダーをインストールできませんでした (ステータス 0x%08lx)。"
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "以前のインストールの回復ジャーナルを確認しています..."
+    IDS_ERROR_RECOVERY_STARTUP "以前のインストールの回復に失敗しました (0x%08lx)。セットアップを安全に続行できません。パーティションは変更されていません。"
+    IDS_ERROR_RECOVERY_PARTITIONS "ブートの回復に失敗しました (0x%08lx)。パーティションの変更とフォーマットは中止されました。回復ジャーナルを保存してください。"
+    IDS_ERROR_RECOVERY_CLEANUP "一部のファイルの復元またはバックアップの削除に失敗しました。回復用バックアップがディスクに残っている可能性があります。"
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "インストールは完了しませんでした。フォーマットを含むパーティションの変更は元に戻せません。以前のパーティション構成や消去されたデータは復元できません。"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "このインストールをアップグレードすることはできません。クリーン インストールが必要です。クリーン インストールを実行する前に、個人用ファイルをバックアップしてください。セットアップを中止します。"
+    IDS_LEGACY_WIM_TITLE "中断されたインストール アーカイブ"
+    IDS_LEGACY_WIM_PROMPT "選択したインストール ボリュームにジャーナルのない rc95wim.dir フォルダーがあります。このフォルダーと内部の install.wim ファイルを完全に削除しますか? 中断されたセットアップのファイルであることが分かっている場合にのみ、はいを選択してください。"
+    IDS_ERROR_LEGACY_WIM_CLEANUP "セットアップは以前の WIM 一時フォルダーを安全に削除できません (0x%08lx)。"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT ディスクの初期化"
+    IDS_GPT_CONFIRM "ディスク %lu を初期化し、新しい FAT32 EFI パーティションと NTFS インストール パーティションをフォーマットしますか？ この変更は元に戻せません。"
+    IDS_GPT_PREPARE_FAILED "GPT の自動準備に失敗しました (0x%08lx)。"
+    IDS_GPT_SUMMARY "ディスク %lu - 新しい GPT レイアウト"
 END

@@ -38,6 +38,37 @@ _HalpAPEntry16:
     data32 lidt cs:[ZERO_OFFSET(Idtr)]
 #endif
 
+#ifdef _X86PAE_
+    /* Every AP starts with its own CR4 and EFER reset. NX must be enabled
+       before the first page walk through the BSP's kernel mappings. */
+    mov eax, 1
+    cpuid
+    and edx, HEX(00000171) /* FPU | TSC | MSR | PAE | CMPXCHG8B */
+    cmp edx, HEX(00000171)
+    jne PaeApUnsupported
+    mov eax, HEX(80000000)
+    cpuid
+    cmp eax, HEX(80000001)
+    jb PaeApUnsupported
+    mov eax, HEX(80000001)
+    cpuid
+    test edx, HEX(00100000)
+    jz PaeApUnsupported
+    mov eax, cr4
+    or eax, CR4_PAE
+    mov cr4, eax
+    mov ecx, HEX(c0000080)
+    rdmsr
+    or eax, HEX(800)
+    wrmsr
+    jmp PaeApReady
+PaeApUnsupported:
+    cli
+    hlt
+    jmp PaeApUnsupported
+PaeApReady:
+#endif
+
     /* Load temp page table */
     mov eax, cs:[ZERO_OFFSET(PageTableRoot)]
     mov cr3, eax

@@ -389,9 +389,16 @@ IntVideoPortDispatchOpen(
         if (!NT_SUCCESS(Status))
         {
             ERR_(VIDEOPRT, "IntInitializeInt10(CSR) failed: 0x%lx\n", Status);
+#ifndef _M_AMD64
             ObDereferenceObject(CsrProcess);
             CsrProcess = NULL;
+            Irp->IoStatus.Status = Status;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return Status;
+#endif
+            /* Native AMD64 miniports (including VGA Save) do not require
+             * BIOS emulation. The Int10 callbacks reject unavailable services. */
         }
     }
 
@@ -415,7 +422,7 @@ IntVideoPortDispatchOpen(
     }
 
     Irp->IoStatus.Status = Status;
-    Irp->IoStatus.Information = FILE_OPENED;
+    Irp->IoStatus.Information = NT_SUCCESS(Status) ? FILE_OPENED : 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 
     return Status;

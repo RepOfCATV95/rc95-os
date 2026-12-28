@@ -13,6 +13,68 @@
 #define NDEBUG
 #include <debug.h>
 
+VOID NTAPI HidParser_FreeCollectionDescription(PHIDP_DEVICE_DESC DeviceDescription);
+
+/* Retain actual report identifiers and lengths, not the collection index.
+ * The temporary table is indexed by the one-byte report ID. */
+static NTSTATUS
+HidParserCollectReportIds(PHID_COLLECTION Collection, PHIDP_REPORT_IDS Table)
+{
+    ULONG Index, Bytes;
+    PHID_REPORT Report;
+    PHIDP_REPORT_IDS Entry;
+    NTSTATUS Status;
+
+    for (Index = 0; Index < Collection->ReportCount; ++Index)
+    {
+        Report = Collection->Reports[Index];
+        if (!Report->ReportSize)
+            continue;
+        if (Report->ReportSize > (MAXUSHORT - 1) * 8u)
+            return HIDP_STATUS_INVALID_REPORT_LENGTH;
+        Bytes = (Report->ReportSize + 7) / 8 + (Report->ReportID != 0);
+        Entry = &Table[Report->ReportID];
+        Entry->ReportID = Report->ReportID;
+        switch (Report->Type)
+        {
+            case HID_REPORT_TYPE_INPUT:
+                Entry->InputLength = (USHORT)Bytes;
+                break;
+            case HID_REPORT_TYPE_OUTPUT:
+                Entry->OutputLength = (USHORT)Bytes;
+                break;
+            case HID_REPORT_TYPE_FEATURE:
+                Entry->FeatureLength = (USHORT)Bytes;
+                break;
+        }
+    }
+
+    for (Index = 0; Index < Collection->NodeCount; ++Index)
+    {
+        Status = HidParserCollectReportIds(Collection->Nodes[Index], Table);
+        if (Status != HIDP_STATUS_SUCCESS)
+            return Status;
+    }
+    return HIDP_STATUS_SUCCESS;
+}
+
+static VOID
+HidParserReleaseTree(PHID_COLLECTION Collection)
+{
+    ULONG Index;
+    if (!Collection)
+        return;
+    for (Index = 0; Index < Collection->NodeCount; ++Index)
+        HidParserReleaseTree(Collection->Nodes[Index]);
+    for (Index = 0; Index < Collection->ReportCount; ++Index)
+        FreeFunction(Collection->Reports[Index]);
+    if (Collection->Nodes)
+        FreeFunction(Collection->Nodes);
+    if (Collection->Reports)
+        FreeFunction(Collection->Reports);
+    FreeFunction(Collection);
+}
+
 NTSTATUS
 NTAPI
 HidParser_GetCollectionDescription(
@@ -21,170 +83,130 @@ HidParser_GetCollectionDescription(
     IN POOL_TYPE PoolType,
     OUT PHIDP_DEVICE_DESC DeviceDescription)
 {
-    NTSTATUS ParserStatus;
-    ULONG CollectionCount;
-    ULONG Index;
-    PVOID ParserContext;
+    NTSTATUS Status;
+    ULONG CollectionCount, Index, Id, Capacity, ContextSize;
+    PVOID ParserContext = NULL;
+    PHID_PARSER_CONTEXT Parser;
+    PHIDP_REPORT_IDS Table = NULL, Entry;
+    PHIDP_COLLECTION_DESC Desc;
 
-    //
-    // first parse the report descriptor
-    //
-    ParserStatus = HidParser_ParseReportDescriptor(ReportDesc, DescLength, &ParserContext);
-    if (ParserStatus != HIDP_STATUS_SUCCESS)
+    UNREFERENCED_PARAMETER(PoolType);
+    ZeroFunction(DeviceDescription, sizeof(*DeviceDescription));
+    Status = HidParser_ParseReportDescriptor(ReportDesc, DescLength, &ParserContext);
+    if (Status != HIDP_STATUS_SUCCESS)
+        return Status;
+
+    Parser = ParserContext;
+    CollectionCount = HidParser_NumberOfTopCollections(Parser);
+    if (!CollectionCount || CollectionCount > MAXUCHAR)
     {
-        //
-        // failed to parse report descriptor
-        //
-        DebugFunction("[HIDPARSER] Failed to parse report descriptor with %x\n", ParserStatus);
-        return ParserStatus;
+        Status = STATUS_DEVICE_DATA_ERROR;
+        goto done;
     }
 
-    //
-    // get collection count
-    //
-    CollectionCount = HidParser_NumberOfTopCollections(ParserContext);
-    if (CollectionCount == 0)
-    {
-        //
-        // no top level collections found
-        //
-        ASSERT(FALSE);
-        return STATUS_NO_DATA_DETECTED;
-    }
-
-    //
-    // zero description
-    //
-    ZeroFunction(DeviceDescription, sizeof(HIDP_DEVICE_DESC));
-
-    //
-    // allocate collection
-    //
-    DeviceDescription->CollectionDesc = (PHIDP_COLLECTION_DESC)AllocFunction(sizeof(HIDP_COLLECTION_DESC) * CollectionCount);
+    DeviceDescription->CollectionDesc = AllocFunction(sizeof(HIDP_COLLECTION_DESC) * CollectionCount);
     if (!DeviceDescription->CollectionDesc)
     {
-        //
-        // no memory
-        //
-        return STATUS_INSUFFICIENT_RESOURCES;
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
     }
+    ZeroFunction(DeviceDescription->CollectionDesc, sizeof(HIDP_COLLECTION_DESC) * CollectionCount);
 
-    //
-    // allocate report description
-    //
-    DeviceDescription->ReportIDs = (PHIDP_REPORT_IDS)AllocFunction(sizeof(HIDP_REPORT_IDS) * CollectionCount);
+    /* Bounded by the number of top-level collections and report IDs.
+     * Count actual entries before allocating the final report array. */
+    Table = AllocFunction(sizeof(HIDP_REPORT_IDS) * 256);
+    if (!Table)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+    }
+    Capacity = 0;
+    for (Index = 0; Index < CollectionCount; ++Index)
+    {
+        ZeroFunction(Table, sizeof(HIDP_REPORT_IDS) * 256);
+        Status = HidParserCollectReportIds(Parser->RootCollection->Nodes[Index], Table);
+        if (Status != HIDP_STATUS_SUCCESS)
+            goto done;
+        for (Id = 0; Id < 256; ++Id)
+            if (Table[Id].InputLength || Table[Id].OutputLength || Table[Id].FeatureLength)
+                ++Capacity;
+    }
+    if (!Capacity)
+    {
+        Status = STATUS_DEVICE_DATA_ERROR;
+        goto done;
+    }
+    DeviceDescription->ReportIDs = AllocFunction(sizeof(HIDP_REPORT_IDS) * Capacity);
     if (!DeviceDescription->ReportIDs)
     {
-        //
-        // no memory
-        //
-        FreeFunction(DeviceDescription->CollectionDesc);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
     }
 
-    for(Index = 0; Index < CollectionCount; Index++)
+    for (Index = 0; Index < CollectionCount; ++Index)
     {
-        //
-        // set preparsed data length
-        //
-        DeviceDescription->CollectionDesc[Index].PreparsedDataLength = HidParser_GetContextSize(ParserContext, Index);
-        ParserStatus = HidParser_BuildContext(ParserContext, Index, DeviceDescription->CollectionDesc[Index].PreparsedDataLength, (PVOID*)&DeviceDescription->CollectionDesc[Index].PreparsedData);
-        if (ParserStatus != HIDP_STATUS_SUCCESS)
+        Desc = &DeviceDescription->CollectionDesc[Index];
+        ContextSize = HidParser_GetContextSize(Parser, Index);
+        if (!ContextSize || ContextSize > MAXUSHORT)
         {
-            //
-            // no memory
-            //
-            FreeFunction(DeviceDescription->CollectionDesc);
-            FreeFunction(DeviceDescription->ReportIDs);
-            return ParserStatus;
+            Status = HIDP_STATUS_INVALID_REPORT_LENGTH;
+            goto done;
         }
+        Desc->PreparsedDataLength = (USHORT)ContextSize;
+        Status = HidParser_BuildContext(Parser, Index, ContextSize, (PVOID*)&Desc->PreparsedData);
+        if (Status != HIDP_STATUS_SUCCESS)
+            goto done;
+        ++DeviceDescription->CollectionDescLength;
+        Desc->CollectionNumber = (UCHAR)(Index + 1);
+        Status = HidParser_GetCollectionUsagePage(Desc->PreparsedData, &Desc->Usage, &Desc->UsagePage);
+        if (Status != HIDP_STATUS_SUCCESS)
+            goto done;
 
-        //
-        // init report description
-        //
-        DeviceDescription->ReportIDs[Index].CollectionNumber = Index + 1;
-        DeviceDescription->ReportIDs[Index].ReportID = Index; //FIXME
-        DeviceDescription->ReportIDs[Index].InputLength = HidParser_GetReportLength((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_INPUT);
-        DeviceDescription->ReportIDs[Index].OutputLength = HidParser_GetReportLength((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_OUTPUT);
-        DeviceDescription->ReportIDs[Index].FeatureLength = HidParser_GetReportLength((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_FEATURE);
-
-
-        DeviceDescription->ReportIDs[Index].InputLength += (HidParser_UsesReportId((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_INPUT) ? 1 : 0);
-        DeviceDescription->ReportIDs[Index].OutputLength += (HidParser_UsesReportId((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_OUTPUT) ? 1 : 0);
-        DeviceDescription->ReportIDs[Index].FeatureLength += (HidParser_UsesReportId((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_FEATURE) ? 1 : 0);
-
-
-        //
-        // init collection description
-        //
-        DeviceDescription->CollectionDesc[Index].CollectionNumber = Index + 1;
-
-        //
-        // get collection usage page
-        //
-        ParserStatus = HidParser_GetCollectionUsagePage((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, &DeviceDescription->CollectionDesc[Index].Usage, &DeviceDescription->CollectionDesc[Index].UsagePage);
-        if (ParserStatus != HIDP_STATUS_SUCCESS)
+        ZeroFunction(Table, sizeof(HIDP_REPORT_IDS) * 256);
+        Status = HidParserCollectReportIds(Parser->RootCollection->Nodes[Index], Table);
+        if (Status != HIDP_STATUS_SUCCESS)
+            goto done;
+        for (Id = 0; Id < 256; ++Id)
         {
-            // collection not found
-            FreeFunction(DeviceDescription->CollectionDesc);
-            FreeFunction(DeviceDescription->ReportIDs);
-            return ParserStatus;
+            Entry = &Table[Id];
+            if (!Entry->InputLength && !Entry->OutputLength && !Entry->FeatureLength)
+                continue;
+            Entry->CollectionNumber = Desc->CollectionNumber;
+            DeviceDescription->ReportIDs[DeviceDescription->ReportIDsLength++] = *Entry;
+            /* Class-facing reports always contain a report-ID byte. */
+            if (Entry->InputLength)
+                Desc->InputLength = max(Desc->InputLength, Entry->InputLength + (Id == 0));
+            if (Entry->OutputLength)
+                Desc->OutputLength = max(Desc->OutputLength, Entry->OutputLength + (Id == 0));
+            if (Entry->FeatureLength)
+                Desc->FeatureLength = max(Desc->FeatureLength, Entry->FeatureLength + (Id == 0));
         }
-
-        //
-        // windows seems to prepend the report id, regardless if it is required
-        //
-        DeviceDescription->CollectionDesc[Index].CollectionNumber = Index + 1;
-        DeviceDescription->CollectionDesc[Index].InputLength = DeviceDescription->ReportIDs[Index].InputLength;
-        DeviceDescription->CollectionDesc[Index].OutputLength = DeviceDescription->ReportIDs[Index].OutputLength;
-        DeviceDescription->CollectionDesc[Index].FeatureLength = DeviceDescription->ReportIDs[Index].FeatureLength;
-
-        DeviceDescription->CollectionDesc[Index].InputLength += (HidParser_UsesReportId((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_INPUT) == FALSE ? 1 : 0);
-        DeviceDescription->CollectionDesc[Index].OutputLength += (HidParser_UsesReportId((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_OUTPUT) == FALSE ? 1 : 0);
-        DeviceDescription->CollectionDesc[Index].FeatureLength += (HidParser_UsesReportId((PVOID)DeviceDescription->CollectionDesc[Index].PreparsedData, HID_REPORT_TYPE_FEATURE) == FALSE ? 1 : 0);
-
-
     }
+    Status = STATUS_SUCCESS;
 
-    //
-    // store collection & report count
-    //
-    DeviceDescription->CollectionDescLength = CollectionCount;
-    DeviceDescription->ReportIDsLength = CollectionCount;
-
-    //
-    // done
-    //
-    return STATUS_SUCCESS;
+done:
+    if (Table)
+        FreeFunction(Table);
+    HidParserReleaseTree(Parser->RootCollection);
+    FreeFunction(Parser);
+    if (Status != STATUS_SUCCESS)
+        HidParser_FreeCollectionDescription(DeviceDescription);
+    return Status;
 }
 
 VOID
 NTAPI
 HidParser_FreeCollectionDescription(
-    IN PHIDP_DEVICE_DESC   DeviceDescription)
+    IN PHIDP_DEVICE_DESC DeviceDescription)
 {
     ULONG Index;
-
-    //
-    // first free all context
-    //
-    for(Index = 0; Index < DeviceDescription->CollectionDescLength; Index++)
-    {
-        //
-        // free collection context
-        //
+    for (Index = 0; Index < DeviceDescription->CollectionDescLength; ++Index)
         FreeFunction(DeviceDescription->CollectionDesc[Index].PreparsedData);
-    }
-
-    //
-    // now free collection description
-    //
-    FreeFunction(DeviceDescription->CollectionDesc);
-
-    //
-    // free report description
-    //
-    FreeFunction(DeviceDescription->ReportIDs);
+    if (DeviceDescription->CollectionDesc)
+        FreeFunction(DeviceDescription->CollectionDesc);
+    if (DeviceDescription->ReportIDs)
+        FreeFunction(DeviceDescription->ReportIDs);
+    ZeroFunction(DeviceDescription, sizeof(*DeviceDescription));
 }
 
 HIDAPI

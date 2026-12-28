@@ -9,6 +9,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "smss.h"
+#include <winioctl.h> /* Partition information and disk IOCTLs */
 
 #define NDEBUG
 #include <debug.h>
@@ -46,6 +47,8 @@ BOOLEAN MiniNTBoot = FALSE;
     SmpInitProgressByLine = __LINE__;   \
     SmpInitReturnStatus = (y);          \
     SmpInitLastCall = (x);              \
+    DPRINT1("SMSS: initialization checkpoint %lu status %lx (%p)\n", \
+            SmpInitProgressByLine, SmpInitReturnStatus, SmpInitLastCall); \
 }
 
 /* REGISTRY CONFIGURATION *****************************************************/
@@ -991,6 +994,207 @@ SmpTranslateSystemPartitionInformation(VOID)
         DPRINT1("SMSS: couldn't write BootDir value: 0x%x\n", Status);
     }
     NtClose(KeyHandle);
+}
+
+
+/*
+ * Mount the BCD of the system partition identified by the kernel's ARC
+ * system-device mapping, not Setup\BootDir (which can fall back to the OS
+ * drive when an ESP has no letter). Installed RC95LDR uses Boot\BCD on MBR
+ * and EFI\catv95\Boot\BCD on a GPT EFI system partition. Do not mount a
+ * foreign Microsoft BCD or guess a store if the partition is unresolved.
+ */
+static NTSTATUS
+SmpMountBootConfigurationData(VOID)
+{
+    static const GUID EspType =
+        {0xc12a7328, 0xf81f, 0x11d2, {0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b}};
+    NTSTATUS Status;
+    UNICODE_STRING KeyName, ValueName, TargetName, SourceName, ArcTarget, VolumeTarget;
+    OBJECT_ATTRIBUTES KeyAttributes, TargetAttributes, SourceAttributes;
+    HANDLE KeyHandle, VolumeHandle, LinkHandle, BcdHandle;
+    IO_STATUS_BLOCK IoStatus;
+    FILE_STANDARD_INFORMATION BcdInfo;
+    ULONG ResultLength, Characters, Signature;
+    LARGE_INTEGER Offset;
+    WCHAR PartitionName[MAX_PATH], BcdPath[MAX_PATH * 2];
+    WCHAR FirmwareDevice[MAX_PATH], ArcName[MAX_PATH * 2], ArcTargetBuffer[MAX_PATH];
+    WCHAR VolumeTargetBuffer[MAX_PATH];
+    PCWSTR RelativePath;
+    PARTITION_INFORMATION_EX Partition;
+    BOOLEAN OldRestore, Ignored;
+    struct
+    {
+        KEY_VALUE_PARTIAL_INFORMATION Information;
+        WCHAR Data[MAX_PATH];
+    } ValueBuffer;
+
+    RtlInitUnicodeString(&KeyName, L"\\Registry\\Machine\\System\\Setup");
+    InitializeObjectAttributes(&KeyAttributes, &KeyName,
+                               OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenKey(&KeyHandle, KEY_QUERY_VALUE, &KeyAttributes);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    RtlInitUnicodeString(&ValueName, L"SystemPartition");
+    Status = NtQueryValueKey(KeyHandle, &ValueName,
+                             KeyValuePartialInformation, &ValueBuffer,
+                             sizeof(ValueBuffer), &ResultLength);
+    NtClose(KeyHandle);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (ValueBuffer.Information.Type != REG_SZ ||
+        ValueBuffer.Information.DataLength < sizeof(WCHAR) ||
+        ValueBuffer.Information.DataLength > sizeof(PartitionName) ||
+        ValueBuffer.Information.DataLength % sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+
+    Characters = ValueBuffer.Information.DataLength / sizeof(WCHAR);
+    RtlCopyMemory(PartitionName, ValueBuffer.Information.Data,
+                  ValueBuffer.Information.DataLength);
+    if (PartitionName[Characters - 1] != UNICODE_NULL ||
+        wcslen(PartitionName) != Characters - 1 ||
+        _wcsnicmp(PartitionName, L"\\Device\\Harddisk", 16))
+        return STATUS_INVALID_PARAMETER;
+
+    /* SystemPartition lives in a persistent key. Confirm that it still
+       matches this boot's firmware ARC device, not a previous installation. */
+    RtlInitUnicodeString(&KeyName,
+                         L"\\Registry\\Machine\\System\\CurrentControlSet\\Control");
+    InitializeObjectAttributes(&KeyAttributes, &KeyName,
+                               OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenKey(&KeyHandle, KEY_QUERY_VALUE, &KeyAttributes);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlInitUnicodeString(&ValueName, L"FirmwareBootDevice");
+    Status = NtQueryValueKey(KeyHandle, &ValueName, KeyValuePartialInformation,
+                             &ValueBuffer, sizeof(ValueBuffer), &ResultLength);
+    NtClose(KeyHandle);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (ValueBuffer.Information.Type != REG_SZ ||
+        ValueBuffer.Information.DataLength < sizeof(WCHAR) ||
+        ValueBuffer.Information.DataLength >= sizeof(FirmwareDevice) ||
+        ValueBuffer.Information.DataLength % sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+    Characters = ValueBuffer.Information.DataLength / sizeof(WCHAR);
+    RtlCopyMemory(FirmwareDevice, ValueBuffer.Information.Data,
+                  ValueBuffer.Information.DataLength);
+    FirmwareDevice[Characters] = UNICODE_NULL;
+    if (wcslen(FirmwareDevice) != Characters &&
+        wcslen(FirmwareDevice) != Characters - 1)
+        return STATUS_INVALID_PARAMETER;
+    Status = RtlStringCchPrintfW(ArcName, RTL_NUMBER_OF(ArcName),
+                                L"\\ArcName\\%s", FirmwareDevice);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlInitUnicodeString(&SourceName, ArcName);
+    InitializeObjectAttributes(&SourceAttributes, &SourceName,
+                               OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenSymbolicLinkObject(&LinkHandle, SYMBOLIC_LINK_QUERY, &SourceAttributes);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlInitEmptyUnicodeString(&ArcTarget, ArcTargetBuffer, sizeof(ArcTargetBuffer));
+    Status = NtQuerySymbolicLinkObject(LinkHandle, &ArcTarget, NULL);
+    NtClose(LinkHandle);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlInitUnicodeString(&SourceName, PartitionName);
+    if (!RtlEqualUnicodeString(&SourceName, &ArcTarget, TRUE))
+    {
+        /* ARC names may point to HarddiskN\PartitionN, which is itself
+           the partition alias resolved by IopStoreSystemPartitionInformation. */
+        InitializeObjectAttributes(&SourceAttributes, &ArcTarget,
+                                   OBJ_CASE_INSENSITIVE, NULL, NULL);
+        Status = NtOpenSymbolicLinkObject(&LinkHandle, SYMBOLIC_LINK_QUERY, &SourceAttributes);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        RtlInitEmptyUnicodeString(&VolumeTarget, VolumeTargetBuffer, sizeof(VolumeTargetBuffer));
+        Status = NtQuerySymbolicLinkObject(LinkHandle, &VolumeTarget, NULL);
+        NtClose(LinkHandle);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (!RtlEqualUnicodeString(&SourceName, &VolumeTarget, TRUE))
+            return STATUS_INVALID_PARAMETER;
+    }
+
+    InitializeObjectAttributes(&SourceAttributes, &SourceName,
+                               OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&VolumeHandle, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        &SourceAttributes, &IoStatus,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = NtDeviceIoControlFile(VolumeHandle, NULL, NULL, NULL, &IoStatus,
+                                  IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0,
+                                  &Partition, sizeof(Partition));
+    NtClose(VolumeHandle);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (IoStatus.Information < sizeof(Partition) || !Partition.PartitionNumber)
+        return STATUS_INVALID_PARAMETER;
+
+    if (Partition.PartitionStyle == PARTITION_STYLE_GPT &&
+        RtlCompareMemory(&Partition.Gpt.PartitionType, &EspType, sizeof(GUID)) == sizeof(GUID))
+        RelativePath = L"\\EFI\\catv95\\Boot\\BCD";
+    else if (Partition.PartitionStyle == PARTITION_STYLE_MBR)
+        RelativePath = L"\\Boot\\BCD";
+    else
+        return STATUS_NOT_SUPPORTED;
+
+    Status = RtlStringCchPrintfW(BcdPath, RTL_NUMBER_OF(BcdPath),
+                                L"%s%s", PartitionName, RelativePath);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    RtlInitUnicodeString(&TargetName, L"\\Registry\\Machine\\BCD00000000");
+    InitializeObjectAttributes(&TargetAttributes, &TargetName,
+                               OBJ_CASE_INSENSITIVE, NULL, NULL);
+    RtlInitUnicodeString(&SourceName, BcdPath);
+    InitializeObjectAttributes(&SourceAttributes, &SourceName,
+                               OBJ_CASE_INSENSITIVE, NULL, NULL);
+
+    /* NtLoadKey can create a hive if its source does not exist. A missing
+       BCD is a boot-recovery problem, not permission to create a blank one. */
+    Status = NtOpenFile(&BcdHandle, FILE_READ_DATA | SYNCHRONIZE,
+                        &SourceAttributes, &IoStatus, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtQueryInformationFile(BcdHandle, &IoStatus, &BcdInfo,
+                                    sizeof(BcdInfo), FileStandardInformation);
+    if (NT_SUCCESS(Status))
+    {
+        if (BcdInfo.EndOfFile.QuadPart < 4096)
+            Status = STATUS_INVALID_PARAMETER;
+        else
+        {
+            Offset.QuadPart = 0;
+            Status = NtReadFile(BcdHandle, NULL, NULL, NULL, &IoStatus,
+                                &Signature, sizeof(Signature), &Offset, NULL);
+            if (NT_SUCCESS(Status) &&
+                (IoStatus.Information != sizeof(Signature) || Signature != 0x66676572))
+                Status = STATUS_INVALID_PARAMETER;
+        }
+    }
+    NtClose(BcdHandle);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* NtLoadKey requires restore privilege, even for Session Manager. */
+    Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &OldRestore);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtLoadKey(&TargetAttributes, &SourceAttributes);
+    RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, OldRestore, FALSE, &Ignored);
+
+    if (NT_SUCCESS(Status))
+        DPRINT1("SMSS: Mounted BCD store from %wZ\n", &SourceName);
+    else
+        DPRINT1("SMSS: Could not mount BCD store %wZ (0x%lx)\n", &SourceName, Status);
+    return Status;
 }
 
 NTSTATUS
@@ -2373,6 +2577,15 @@ SmpLoadDataFromRegistry(OUT PUNICODE_STRING InitialCommand)
         return Status;
     }
 
+    /*
+     * Resolve the boot/system partition now that DOS-device links exist,
+     * then mount its BCD hive before starting boot-execute commands.
+     */
+    SmpTranslateSystemPartitionInformation();
+    Status = SmpMountBootConfigurationData();
+    if (!NT_SUCCESS(Status))
+        DPRINT("SMSS: Continuing without a mounted BCD hive (0x%lx)\n", Status);
+
     /* Next create the session directory... */
     RtlInitUnicodeString(&DestinationString, L"\\Sessions");
     InitializeObjectAttributes(&ObjectAttributes,
@@ -2529,7 +2742,11 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
                           sizeof(SB_CONNECTION_INFO),
                           sizeof(SM_API_MSG),
                           sizeof(SB_API_MSG) * 32);
-    ASSERT(NT_SUCCESS(Status));
+    if (!NT_SUCCESS(Status))
+    {
+        SMSS_CHECKPOINT(NtCreatePort, Status);
+        return Status;
+    }
     SmpDebugPort = PortHandle;
 
     /* Create two SM API threads */
@@ -2543,7 +2760,11 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
                                  PortHandle,
                                  NULL,
                                  NULL);
-    ASSERT(NT_SUCCESS(Status));
+    if (!NT_SUCCESS(Status))
+    {
+        SMSS_CHECKPOINT(RtlCreateUserThread, Status);
+        return Status;
+    }
     Status = RtlCreateUserThread(NtCurrentProcess(),
                                  NULL,
                                  FALSE,
@@ -2554,7 +2775,11 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
                                  PortHandle,
                                  NULL,
                                  NULL);
-    ASSERT(NT_SUCCESS(Status));
+    if (!NT_SUCCESS(Status))
+    {
+        SMSS_CHECKPOINT(RtlCreateUserThread, Status);
+        return Status;
+    }
 
     /* Create the write event that autochk can set after running */
     RtlInitUnicodeString(&EventName, L"\\Device\\VolumesSafeForWriteAccess");
@@ -2573,7 +2798,8 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
         /* Should never really fail */
         DPRINT1("SMSS: Unable to create %wZ event - Status == %lx\n",
                 &EventName, Status2);
-        ASSERT(NT_SUCCESS(Status2));
+        SMSS_CHECKPOINT(NtCreateEvent, Status2);
+        return Status2;
     }
 
     /* Now initialize everything else based on the registry parameters */

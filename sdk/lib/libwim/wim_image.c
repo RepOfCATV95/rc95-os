@@ -1,3 +1,9 @@
+/*
+ * PROJECT:    RC95-OS LIBWIM
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    WIM image metadata parsing and directory tree construction
+ * COPYRIGHT:  Copyright 1997-2028 RC95-OS contributors
+ */
 #include <string.h>
 #include <stdlib.h>
 #include <libwim/wim_image.h>
@@ -150,6 +156,21 @@ WIM_READER_STATUS WimReaderLoadImageCatalogue(WIM_READER *r)
     if(st!=WIM_READER_OK||!d.OriginalSize||d.OriginalSize>WIM_MAX_XML_SIZE||d.OriginalSize>(uint64_t)(size_t)-1) return WIM_READER_BAD_RESOURCE;
     cap=(size_t)d.OriginalSize; xml=(uint8_t*)A(r,cap+1); if(!xml) return WIM_READER_OUT_OF_MEMORY;
     st=WimReaderReadResource(r,&d,xml,cap,&used); if(st!=WIM_READER_OK) { F(r,xml); return st; }
+    if (used >= 2 && xml[0] == 0xff && xml[1] == 0xfe) {
+        char *decoded;
+        /* Some WIM producers include a single UTF-16 terminating NUL.
+         * It belongs to the XML resource, not to its text content. */
+        if (used >= 4 && !(used & 1) && !xml[used-2] && !xml[used-1])
+            used -= 2;
+        decoded = DecodeUtf16Name(r, xml + 2, used - 2);
+        F(r, xml);
+        if (!decoded) return WIM_READER_CORRUPT_DATA;
+        xml = (uint8_t *)decoded;
+        used = strlen(decoded);
+    } else if (used >= 3 && xml[0] == 0xef && xml[1] == 0xbb && xml[2] == 0xbf) {
+        memmove(xml, xml + 3, used - 3);
+        used -= 3;
+    }
     xml[used]=0; p=xml; end=xml+used;
     while((p=FindTag(p,end,"IMAGE"))!=NULL) { const uint8_t *gt=TagEnd(p,end); if(!gt) break; ++count; p=gt+1; }
     if(count!=r->Header.ImageCount || count==0) { F(r,xml); return WIM_READER_CORRUPT_DATA; }
@@ -167,7 +188,7 @@ WIM_READER_STATUS WimReaderLoadImageCatalogue(WIM_READER *r)
         char closeTag[]="</IMAGE>";
         if(!gt) { st=WIM_READER_CORRUPT_DATA; goto fail; }
         close=(const uint8_t*)FindBytes(gt+1,end,closeTag,8);
-        if(!close) { st=WIM_READER_CORRUPT_DATA; goto fail; }
+        if(!close || FindTag(gt+1,close,"IMAGE")) { st=WIM_READER_CORRUPT_DATA; goto fail; }
         indexText=GetAttribute(r,p,gt,"INDEX");
         imageIndex=ParseU64(indexText); F(r,indexText);
         if(imageIndex!=idx+1) { st=WIM_READER_CORRUPT_DATA; goto fail; }
@@ -181,6 +202,7 @@ WIM_READER_STATUS WimReaderLoadImageCatalogue(WIM_READER *r)
         records[idx].LookupIndex=(size_t)-1;
         p=close+8; ++idx;
     }
+    if(idx!=count) { st=WIM_READER_CORRUPT_DATA; goto fail; }
     for(i=0;i<lookupCount;i++) {
         WIM_LOOKUP_ENTRY e;
         st=WimReaderGetLookupEntry(r,i,&e); if(st!=WIM_READER_OK) goto fail;
@@ -192,6 +214,21 @@ WIM_READER_STATUS WimReaderLoadImageCatalogue(WIM_READER *r)
         }
     }
     if(meta!=count) { st=WIM_READER_CORRUPT_DATA; goto fail; }
+    if(r->Header.BootIndex>count) { st=WIM_READER_CORRUPT_DATA; goto fail; }
+    if(r->Header.TotalParts==1) {
+        const WIM_RESOURCE_DESCRIPTOR *boot=&r->Resources[WIM_RESOURCE_BOOT_METADATA];
+        if(r->Header.BootIndex) {
+            WIM_LOOKUP_ENTRY e;
+            st=WimReaderGetLookupEntry(r,records[r->Header.BootIndex-1].LookupIndex,&e);
+            if(st!=WIM_READER_OK) goto fail;
+            if(boot->Offset!=e.Resource.Offset || boot->OriginalSize!=e.Resource.OriginalSize ||
+               boot->CompressedSize!=e.Resource.CompressedSize || boot->Flags!=e.Resource.Flags) {
+                st=WIM_READER_CORRUPT_DATA; goto fail;
+            }
+        } else if(boot->OriginalSize || boot->CompressedSize) {
+            st=WIM_READER_CORRUPT_DATA; goto fail;
+        }
+    }
     F(r,xml);
     r->Catalogue=(WIM_IMAGE_CATALOGUE*)A(r,sizeof(*r->Catalogue));
     if(!r->Catalogue) { for(i=0;i<count;i++) FreeInfo(r,&records[i].Info); F(r,records); return WIM_READER_OUT_OF_MEMORY; }
@@ -230,19 +267,23 @@ static void FreeNode(WIM_READER *r,WIM_DIRECTORY_NODE *n)
 {
     size_t i; if(!n) return; for(i=0;i<n->ChildCount;i++) FreeNode(r,n->Children[i]);
     { size_t j; for(j=0;j<n->NamedStreamCount;j++) F(r,n->NamedStreams[j].Name); }
+    for(i=0;i<n->SecurityDescriptorCount;i++) F(r,n->SecurityDescriptors[i].Data);
+    F(r,n->SecurityDescriptors);
     F(r,n->NamedStreams); F(r,n->Children); F(r,n->Name); F(r,n);
 }
 void WimImageDirectoryTreeFree(WIM_READER *r,WIM_DIRECTORY_NODE *root) { if(r) FreeNode(r,root); }
+
+static int IsZeroSha1(const uint8_t hash[20]);
 
 static WIM_READER_STATUS ParseDentry(WIM_READER *r,const uint8_t *buf,size_t len,
                                       uint64_t *offset,WIM_DIRECTORY_NODE *parent,
                                       WIM_DIRECTORY_NODE **out)
 {
     uint64_t start=*offset, dlen, pos; uint16_t shortLen,nameLen,streams; uint32_t attrs;
-    WIM_DIRECTORY_NODE *n; size_t i;
+    WIM_DIRECTORY_NODE *n; size_t i; int mainFound, reparseFound=0;
     *out=NULL;
     if(start>len || len-start<8) return WIM_READER_CORRUPT_DATA;
-    dlen=R64(buf+(size_t)start); if(dlen<=8) { *offset=start+8; return WIM_READER_OK; }
+    dlen=R64(buf+(size_t)start); if(dlen==0 || dlen==8) { *offset=start+8; return WIM_READER_OK; }
     if(dlen< WIM_DENTRY_FIXED_SIZE || (dlen&7) || dlen>len-start) return WIM_READER_CORRUPT_DATA;
     attrs=R32(buf+(size_t)start+8); shortLen=R16(buf+(size_t)start+98); nameLen=R16(buf+(size_t)start+100);
     streams=R16(buf+(size_t)start+96);
@@ -251,8 +292,18 @@ static WIM_READER_STATUS ParseDentry(WIM_READER *r,const uint8_t *buf,size_t len
     if((uint64_t)nameLen+((nameLen)?2:0)+(uint64_t)shortLen+((shortLen)?2:0)>dlen-WIM_DENTRY_FIXED_SIZE) return WIM_READER_CORRUPT_DATA;
     n=(WIM_DIRECTORY_NODE*)A(r,sizeof(*n)); if(!n) return WIM_READER_OUT_OF_MEMORY;
     memset(n,0,sizeof(*n)); n->Attributes=attrs; n->SecurityId=R32(buf+(size_t)start+12);
+    n->MetadataOffset=start;
     n->SubdirectoryOffset=R64(buf+(size_t)start+16); n->CreationTime=R64(buf+(size_t)start+40); n->LastAccessTime=R64(buf+(size_t)start+48); n->LastWriteTime=R64(buf+(size_t)start+56);
-    memcpy(n->MainSha1,buf+(size_t)start+64,20); n->HardLinkGroupId=R64(buf+(size_t)start+88); n->Parent=parent; n->IsDirectory=(attrs&WIM_FILE_ATTRIBUTE_DIRECTORY)!=0;
+    memcpy(n->MainSha1,buf+(size_t)start+64,20); n->Parent=parent; n->IsDirectory=(attrs&WIM_FILE_ATTRIBUTE_DIRECTORY)!=0;
+    mainFound=!IsZeroSha1(n->MainSha1);
+    n->ReparseLookupIndex=(size_t)-1;
+    if(attrs&0x400u) {
+        n->ReparseTag=R32(buf+(size_t)start+88);
+        n->ReparseReserved=R16(buf+(size_t)start+92);
+        n->ReparseFlags=R16(buf+(size_t)start+94);
+        if(!n->ReparseTag || n->SubdirectoryOffset) { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
+        if(mainFound) { memcpy(n->ReparseSha1,n->MainSha1,20); memset(n->MainSha1,0,20); reparseFound=1; mainFound=0; }
+    } else n->HardLinkGroupId=R64(buf+(size_t)start+88);
     if(nameLen) {
         if(buf[(size_t)pos+nameLen]!=0 || buf[(size_t)pos+nameLen+1]!=0) { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
         n->Name=DecodeUtf16Name(r,buf+(size_t)pos,nameLen);
@@ -271,30 +322,51 @@ static WIM_READER_STATUS ParseDentry(WIM_READER *r,const uint8_t *buf,size_t len
     n->MainStreamLookupIndex=(size_t)-1;
     pos=start+dlen;
     if(streams) {
-        if((size_t)streams>SIZE_MAX/sizeof(*n->NamedStreams)) { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
+        if(SIZE_MAX/(size_t)streams<sizeof(*n->NamedStreams)) { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
         n->NamedStreams=(WIM_NAMED_STREAM*)A(r,(size_t)streams*sizeof(*n->NamedStreams));
         if(!n->NamedStreams) { FreeNode(r,n); return WIM_READER_OUT_OF_MEMORY; }
         memset(n->NamedStreams,0,(size_t)streams*sizeof(*n->NamedStreams));
     }
     for(i=0;i<streams;i++) {
-        uint64_t slen; uint16_t sn; WIM_NAMED_STREAM *stream=&n->NamedStreams[i];
+        uint64_t slen; uint16_t sn;
+        WIM_NAMED_STREAM *stream=&n->NamedStreams[n->NamedStreamCount];
+        const uint8_t *entry;
         if(pos>len||len-pos<WIM_EXTRA_STREAM_FIXED_SIZE) { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
-        slen=R64(buf+(size_t)pos); sn=R16(buf+(size_t)pos+36);
+        entry=buf+(size_t)pos; slen=R64(entry); sn=R16(entry+36);
         if(slen<WIM_EXTRA_STREAM_FIXED_SIZE || (slen&7) || slen>len-pos ||
-           (sn&1) || (uint64_t)sn>slen-WIM_EXTRA_STREAM_FIXED_SIZE || sn==0) {
+           (sn&1) || (uint64_t)sn>slen-WIM_EXTRA_STREAM_FIXED_SIZE) {
             FreeNode(r,n); return WIM_READER_CORRUPT_DATA;
         }
-        memcpy(stream->Sha1,buf+(size_t)pos+8,20); stream->Size=R64(buf+(size_t)pos+28);
-        stream->LookupIndex=(size_t)-1;
-        stream->Name=DecodeUtf16Name(r,buf+(size_t)pos+38,sn);
-        if(!stream->Name||!stream->Name[0]) { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
-        ++n->NamedStreamCount; pos+=slen;
+        /* Standard WIM has an eight-byte reserved field, then SHA-1. Older
+         * RC95 capture used SHA-1 followed by size. Keep legacy named streams
+         * readable, but never interpret that extension as unnamed data. */
+        if(R64(entry+8)==0 && !(sn>=2 && R16(entry+38)==':')) {
+            if(sn && ((uint64_t)sn+2>slen-WIM_EXTRA_STREAM_FIXED_SIZE ||
+                      entry[38+sn] || entry[39+sn])) { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
+            memcpy(stream->Sha1,entry+16,20);
+        }
+        else {
+            if(sn<2 || R16(entry+38)!=':') { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
+            memcpy(stream->Sha1,entry+8,20); stream->Size=R64(entry+28); stream->LegacySize=1;
+        }
+        if(!sn) {
+            if(n->ReparseTag && !reparseFound) { memcpy(n->ReparseSha1,stream->Sha1,20); reparseFound=1; }
+            else if(!mainFound) { memcpy(n->MainSha1,stream->Sha1,20); mainFound=1; }
+            else { FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
+            memset(stream,0,sizeof(*stream));
+        } else {
+            stream->LookupIndex=(size_t)-1;
+            stream->Name=DecodeUtf16Name(r,entry+38,sn);
+            if(!stream->Name||!stream->Name[0]) { F(r,stream->Name); FreeNode(r,n); return WIM_READER_CORRUPT_DATA; }
+            ++n->NamedStreamCount;
+        }
+        pos+=slen;
     }
     *offset=pos; *out=n; return WIM_READER_OK;
 }
 static WIM_READER_STATUS ParseChildren(WIM_READER *r,const uint8_t *buf,size_t len,
                                         uint64_t minimumOffset,
-                                        WIM_DIRECTORY_NODE *dir,unsigned depth)
+                                        WIM_DIRECTORY_NODE *dir,unsigned depth,uint8_t *visited)
 {
     uint64_t off=dir->SubdirectoryOffset;
     if(depth>=WIM_MAX_TREE_DEPTH) return WIM_READER_CORRUPT_DATA;
@@ -303,12 +375,20 @@ static WIM_READER_STATUS ParseChildren(WIM_READER *r,const uint8_t *buf,size_t l
     for(;;) {
         WIM_DIRECTORY_NODE *child=NULL, **array;
         uint64_t before=off;
-        WIM_READER_STATUS st=ParseDentry(r,buf,len,&off,dir,&child);
+        WIM_READER_STATUS st;
+        uint64_t p;
+        if(off>=len || (visited[off/64]&(1u<<((off/8)%8)))) return WIM_READER_CORRUPT_DATA;
+        st=ParseDentry(r,buf,len,&off,dir,&child);
         if(st!=WIM_READER_OK) return st;
+        for(p=before;p<off;p+=8) {
+            uint8_t bit=(uint8_t)(1u<<((p/8)%8));
+            if(visited[p/64]&bit) { FreeNode(r,child); return WIM_READER_CORRUPT_DATA; }
+            visited[p/64]|=bit;
+        }
         if(!child) return WIM_READER_OK;
         if(off<=before) { FreeNode(r,child); return WIM_READER_CORRUPT_DATA; }
         if(!child->Name || !child->Name[0] || !strcmp(child->Name,".") ||
-           !strcmp(child->Name,"..")) { FreeNode(r,child); continue; }
+           !strcmp(child->Name,"..")) { FreeNode(r,child); return WIM_READER_CORRUPT_DATA; }
         if(dir->ChildCount==dir->ChildCapacity) {
             size_t newCapacity=dir->ChildCapacity?dir->ChildCapacity*2:8;
             if(newCapacity<dir->ChildCapacity || newCapacity>SIZE_MAX/sizeof(*array)) {
@@ -321,7 +401,7 @@ static WIM_READER_STATUS ParseChildren(WIM_READER *r,const uint8_t *buf,size_t l
         }
         dir->Children[dir->ChildCount++]=child;
         if(child->SubdirectoryOffset && child->IsDirectory) {
-            st=ParseChildren(r,buf,len,minimumOffset,child,depth+1);
+            st=ParseChildren(r,buf,len,minimumOffset,child,depth+1,visited);
             if(st!=WIM_READER_OK) return st;
         }
     }
@@ -346,6 +426,7 @@ static WIM_READER_STATUS ResolveMainStream(WIM_READER *r,WIM_DIRECTORY_NODE *nod
     size_t count,i;
     WIM_READER_STATUS st;
     if(!node) return WIM_READER_OK;
+    if(node->IsDirectory && !IsZeroSha1(node->MainSha1)) return WIM_READER_CORRUPT_DATA;
     if(!node->IsDirectory && !IsZeroSha1(node->MainSha1)) {
         st=WimReaderGetLookupEntryCount(r,&count);
         if(st!=WIM_READER_OK) return st;
@@ -354,7 +435,7 @@ static WIM_READER_STATUS ResolveMainStream(WIM_READER *r,WIM_DIRECTORY_NODE *nod
             st=WimReaderGetLookupEntry(r,i,&e);
             if(st!=WIM_READER_OK) return st;
             if(!(e.Resource.Flags&WIM_RESOURCE_FLAG_METADATA) &&
-               !(e.Resource.Flags&WIM_RESOURCE_FLAG_FREE) &&
+               !(e.Resource.Flags&WIM_RESOURCE_FLAG_FREE) && e.ReferenceCount &&
                memcmp(e.Sha1,node->MainSha1,20)==0) {
                 node->MainStreamLookupIndex=i;
                 node->MainStreamSize=e.Resource.OriginalSize;
@@ -364,6 +445,20 @@ static WIM_READER_STATUS ResolveMainStream(WIM_READER *r,WIM_DIRECTORY_NODE *nod
         }
         if(!node->HasMainStream || node->MainStreamSize==0) return WIM_READER_CORRUPT_DATA;
     }
+    if(node->ReparseTag && !IsZeroSha1(node->ReparseSha1)) {
+        st=WimReaderGetLookupEntryCount(r,&count); if(st!=WIM_READER_OK) return st;
+        for(i=0;i<count;i++) {
+            WIM_LOOKUP_ENTRY e;
+            st=WimReaderGetLookupEntry(r,i,&e); if(st!=WIM_READER_OK) return st;
+            if(!(e.Resource.Flags&(WIM_RESOURCE_FLAG_METADATA|WIM_RESOURCE_FLAG_FREE)) &&
+               e.ReferenceCount && e.PartNumber==r->Header.PartNumber && !memcmp(e.Sha1,node->ReparseSha1,20)) {
+                if(e.Resource.OriginalSize>16376) return WIM_READER_CORRUPT_DATA;
+                node->ReparseSize=e.Resource.OriginalSize; node->ReparseLookupIndex=i;
+                node->HasReparseStream=1; break;
+            }
+        }
+        if(!node->HasReparseStream) return WIM_READER_CORRUPT_DATA;
+    }
     for(i=0;i<node->NamedStreamCount;i++) {
         size_t j; WIM_NAMED_STREAM *stream=&node->NamedStreams[i];
         if(IsZeroSha1(stream->Sha1)) { if(stream->Size!=0) return WIM_READER_CORRUPT_DATA; continue; }
@@ -372,8 +467,8 @@ static WIM_READER_STATUS ResolveMainStream(WIM_READER *r,WIM_DIRECTORY_NODE *nod
             WIM_LOOKUP_ENTRY e; st=WimReaderGetLookupEntry(r,j,&e); if(st!=WIM_READER_OK) return st;
             if(!(e.Resource.Flags&(WIM_RESOURCE_FLAG_METADATA|WIM_RESOURCE_FLAG_FREE)) &&
                e.ReferenceCount!=0 && memcmp(e.Sha1,stream->Sha1,20)==0 &&
-               e.Resource.OriginalSize==stream->Size) {
-                stream->LookupIndex=j; stream->HasLookup=1; break;
+               (!stream->LegacySize || e.Resource.OriginalSize==stream->Size)) {
+                stream->LookupIndex=j; stream->HasLookup=1; stream->Size=e.Resource.OriginalSize; break;
             }
         }
         if(!stream->HasLookup) return WIM_READER_CORRUPT_DATA;
@@ -383,6 +478,44 @@ static WIM_READER_STATUS ResolveMainStream(WIM_READER *r,WIM_DIRECTORY_NODE *nod
         if(st!=WIM_READER_OK) return st;
     }
     return WIM_READER_OK;
+}
+
+/* Validate the public SECURITY_DESCRIPTOR_RELATIVE, SID, ACL and ACE
+ * layouts without dereferencing untrusted offsets or requiring Win32 APIs.
+ * ACE bodies are deliberately opaque here; native restoration additionally
+ * uses the platform's security descriptor validator. */
+static int ValidSecurityDescriptor(const uint8_t *data,uint32_t size)
+{
+    unsigned i;
+    uint16_t control;
+    if(size<20 || data[0]!=1) return 0;
+    control=R16(data+2);
+    if(!(control&0x8000u)) return 0; /* SE_SELF_RELATIVE */
+    for(i=0;i<4;i++) {
+        uint32_t offset=R32(data+4+i*4);
+        uint32_t length,at,count;
+        if(!offset) continue; /* absent or NULL ACL */
+        if(offset<20 || (offset&3) || offset>size || size-offset<8) return 0;
+        if(i<2) {
+            if(data[offset]!=1 || data[offset+1]>15 ||
+               8u+4u*data[offset+1]>size-offset) return 0;
+            continue;
+        }
+        if(!(control&(i==2?0x10u:0x04u))) return 0; /* SACL/DACL_PRESENT */
+        length=R16(data+offset+2);
+        count=R16(data+offset+4);
+        if(data[offset]<2 || data[offset]>4 || length<8 ||
+           (length&3) || length>size-offset) return 0;
+        at=8;
+        while(count--) {
+            uint32_t aceSize;
+            if(length-at<4) return 0;
+            aceSize=R16(data+offset+at+2);
+            if(aceSize<4 || (aceSize&3) || aceSize>length-at) return 0;
+            at+=aceSize;
+        }
+    }
+    return 1;
 }
 
 WIM_READER_STATUS WimReaderLoadImageDirectoryTree(WIM_READER *r,size_t imageIndex,WIM_DIRECTORY_NODE **root)
@@ -410,15 +543,247 @@ WIM_READER_STATUS WimReaderLoadImageDirectoryTree(WIM_READER *r,size_t imageInde
     }
     rootOff=secLen; off=rootOff;
     st=ParseDentry(r,buf,used,&off,NULL,&node);
-    if(st!=WIM_READER_OK || !node || !node->IsDirectory) { FreeNode(r,node); F(r,buf); return st==WIM_READER_OK?WIM_READER_CORRUPT_DATA:st; }
+    if(st!=WIM_READER_OK || !node || !node->IsDirectory || node->ReparseTag) { FreeNode(r,node); F(r,buf); return st==WIM_READER_OK?WIM_READER_CORRUPT_DATA:st; }
     node->Parent=node;
-    st=ParseChildren(r,buf,used,rootOff,node,0);
+    {
+        size_t mapSize=(used-1)/64+1;
+        uint8_t *visited=(uint8_t*)A(r,mapSize);
+        uint64_t p;
+        if(!visited) { FreeNode(r,node); F(r,buf); return WIM_READER_OUT_OF_MEMORY; }
+        memset(visited,0,mapSize);
+        for(p=rootOff;p<off;p+=8) visited[p/64]|=(uint8_t)(1u<<((p/8)%8));
+        st=ParseChildren(r,buf,used,off,node,0,visited);
+        F(r,visited);
+    }
     if(st==WIM_READER_OK) st=ValidateSecurityIds(node,R32(buf+4));
     if(st==WIM_READER_OK) st=ResolveMainStream(r,node);
+    if(st==WIM_READER_OK && R32(buf+4)) {
+        uint32_t count=R32(buf+4), j;
+        uint64_t pos=8+(uint64_t)count*8;
+        if(SIZE_MAX/(size_t)count<sizeof(*node->SecurityDescriptors)) st=WIM_READER_OUT_OF_MEMORY;
+        else {
+            node->SecurityDescriptors=(WIM_SECURITY_DESCRIPTOR*)A(r,(size_t)count*sizeof(*node->SecurityDescriptors));
+            if(!node->SecurityDescriptors) st=WIM_READER_OUT_OF_MEMORY;
+            else {
+                memset(node->SecurityDescriptors,0,(size_t)count*sizeof(*node->SecurityDescriptors));
+                node->SecurityDescriptorCount=count;
+                for(j=0;j<count;j++) {
+                    uint32_t size=(uint32_t)R64(buf+8+(size_t)j*8);
+                    WIM_SECURITY_DESCRIPTOR *sd=&node->SecurityDescriptors[j];
+                    if(!ValidSecurityDescriptor(buf+(size_t)pos,size)) { st=WIM_READER_CORRUPT_DATA; break; }
+                    sd->Data=(uint8_t*)A(r,size);
+                    if(!sd->Data) { st=WIM_READER_OUT_OF_MEMORY; break; }
+                    memcpy(sd->Data,buf+(size_t)pos,size); sd->Size=size; pos+=size;
+                }
+            }
+        }
+    }
     if(st!=WIM_READER_OK) { FreeNode(r,node); F(r,buf); return st; }
     F(r,buf);
     *root=node;
     return WIM_READER_OK;
+}
+
+WIM_READER_STATUS WimReaderLoadImageDirectoryTreeByNumber(
+    WIM_READER *r,uint32_t imageNumber,WIM_DIRECTORY_NODE **root)
+{
+    if(!root) return WIM_READER_INVALID_ARGUMENT;
+    *root=NULL;
+    if(!r || !imageNumber || imageNumber>r->Header.ImageCount)
+        return WIM_READER_INVALID_ARGUMENT;
+    return WimReaderLoadImageDirectoryTree(r,(size_t)(imageNumber-1u),root);
+}
+
+WIM_READER_STATUS WimImageGetSecurity(const WIM_DIRECTORY_NODE *root,uint32_t id,
+                                    const uint8_t **data,uint32_t *size)
+{
+    if(!root || !data || !size || root->Parent!=root) return WIM_READER_INVALID_ARGUMENT;
+    *data=NULL; *size=0;
+    if(id==UINT32_MAX) return WIM_READER_OK;
+    if(id>=root->SecurityDescriptorCount || !root->SecurityDescriptors[id].Data)
+        return WIM_READER_CORRUPT_DATA;
+    *data=root->SecurityDescriptors[id].Data; *size=root->SecurityDescriptors[id].Size;
+    return WIM_READER_OK;
+}
+
+/* The two native path-bearing tags contain counted UTF-16 ranges.
+ * Validate every offset before returning a buffer to the kernel. Never
+ * interpret or dereference opaque tag-specific payloads here. */
+static int ValidReparsePath(uint32_t tag,const uint8_t *data,size_t size)
+{
+    size_t fixed,i,offset,length;
+    if(tag==UINT32_C(0xA000000C)) fixed=12;
+    else if(tag==UINT32_C(0xA0000003)) fixed=8;
+    else return 1;
+    if(size<fixed || ((size-fixed)&1)) return 0;
+    if(fixed==12 && (R32(data+8)&~UINT32_C(1))) return 0;
+    for(i=0;i<2;i++) {
+        offset=R16(data+i*4); length=R16(data+i*4+2);
+        if((offset&1)||(length&1)||(!i&&!length)||offset>size-fixed||
+           length>size-fixed-offset) return 0;
+        if(!i) {
+            size_t j;
+            for(j=0;j<length;j+=2) if(!R16(data+fixed+offset+j)) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Native REPARSE_DATA_BUFFER header is 8 bytes; a non-Microsoft tag also
+ * carries a 16-byte GUID preceding its opaque data (not counted in length). */
+WIM_READER_STATUS WimImageReadReparsePoint(WIM_READER *r,const WIM_DIRECTORY_NODE *node,
+                                         uint8_t *out,size_t capacity,size_t *used)
+{
+    size_t size, dataSize, actual=0;
+    WIM_READER_STATUS st;
+    if(!used) return WIM_READER_INVALID_ARGUMENT;
+    *used=0;
+    if(!r || !node || !node->ReparseTag || (!out && capacity)) return WIM_READER_INVALID_ARGUMENT;
+    if(node->ReparseSize>16376 || (node->ReparseSize && !node->HasReparseStream)) return WIM_READER_CORRUPT_DATA;
+    size=(size_t)node->ReparseSize; dataSize=size;
+    if(!(node->ReparseTag&UINT32_C(0x80000000))) {
+        if(size<16) return WIM_READER_CORRUPT_DATA;
+        dataSize-=16;
+    }
+    if(capacity<8+size) { *used=8+size; return WIM_READER_BUFFER_TOO_SMALL; }
+    if(size) {
+        st=WimReaderReadLookupResource(r,node->ReparseLookupIndex,out+8,size,&actual);
+        if(st!=WIM_READER_OK) return st;
+        if(actual!=size) return WIM_READER_CORRUPT_DATA;
+    }
+    if(!ValidReparsePath(node->ReparseTag,out+8,size)) return WIM_READER_CORRUPT_DATA;
+    out[0]=(uint8_t)node->ReparseTag; out[1]=(uint8_t)(node->ReparseTag>>8);
+    out[2]=(uint8_t)(node->ReparseTag>>16); out[3]=(uint8_t)(node->ReparseTag>>24);
+    out[4]=(uint8_t)dataSize; out[5]=(uint8_t)(dataSize>>8);
+    out[6]=(uint8_t)node->ReparseReserved; out[7]=(uint8_t)(node->ReparseReserved>>8);
+    *used=8+size;
+    return WIM_READER_OK;
+}
+
+/* Iterative index construction and heapsort: no CRT qsort, no recursive
+ * walk, and bounded O(n log n) time even for adversarial file IDs. */
+static int NodeLess(const WIM_DIRECTORY_NODE *a,const WIM_DIRECTORY_NODE *b,int group)
+{
+    if(group && a->HardLinkGroupId!=b->HardLinkGroupId)
+        return a->HardLinkGroupId<b->HardLinkGroupId;
+    return a->MetadataOffset<b->MetadataOffset;
+}
+static void SiftNodes(WIM_DIRECTORY_NODE **v,size_t root,size_t count,int group)
+{
+    while(root<count/2) {
+        size_t child=root*2+1;
+        WIM_DIRECTORY_NODE *tmp;
+        if(child+1<count && NodeLess(v[child],v[child+1],group)) ++child;
+        if(!NodeLess(v[root],v[child],group)) break;
+        tmp=v[root]; v[root]=v[child]; v[child]=tmp; root=child;
+    }
+}
+static void SortNodes(WIM_DIRECTORY_NODE **v,size_t count,int group)
+{
+    size_t i;
+    for(i=count/2;i;i--) SiftNodes(v,i-1,count,group);
+    for(i=count;i>1;i--) {
+        WIM_DIRECTORY_NODE *tmp=v[0]; v[0]=v[i-1]; v[i-1]=tmp;
+        SiftNodes(v,0,i-1,group);
+    }
+}
+static int SameLinkedFile(const WIM_DIRECTORY_NODE *a,const WIM_DIRECTORY_NODE *b)
+{
+    size_t i;
+    if(a->IsDirectory || b->IsDirectory || a->Attributes!=b->Attributes ||
+       a->SecurityId!=b->SecurityId || a->MainStreamSize!=b->MainStreamSize ||
+       a->HasMainStream!=b->HasMainStream || memcmp(a->MainSha1,b->MainSha1,20) ||
+       a->NamedStreamCount!=b->NamedStreamCount) return 0;
+    for(i=0;i<a->NamedStreamCount;i++) {
+        const WIM_NAMED_STREAM *x=&a->NamedStreams[i],*y=&b->NamedStreams[i];
+        if(!x->Name || !y->Name || strcmp(x->Name,y->Name) || x->Size!=y->Size ||
+           x->HasLookup!=y->HasLookup || memcmp(x->Sha1,y->Sha1,20)) return 0;
+    }
+    return 1;
+}
+WIM_READER_STATUS WimImageBuildFileIndex(WIM_READER *r,WIM_DIRECTORY_NODE *root,WIM_FILE_INDEX *index)
+{
+    WIM_DIRECTORY_NODE **v=NULL,**next;
+    size_t count=0,capacity=0,i,j,need;
+    WIM_READER_STATUS status=WIM_READER_OUT_OF_MEMORY;
+    if(!r || !root || !index || index->Entries || index->Count)
+        return WIM_READER_INVALID_ARGUMENT;
+    capacity=64; v=(WIM_DIRECTORY_NODE**)A(r,capacity*sizeof(*v));
+    if(!v) return status;
+    v[count++]=root;
+    for(i=0;i<count;i++) {
+        WIM_DIRECTORY_NODE *n=v[i];
+        if(n->ChildCount>SIZE_MAX-count || n->ChildCount>UINT32_MAX-count) goto done;
+        need=count+n->ChildCount;
+        if(need>capacity) {
+            size_t cap=capacity;
+            while(cap<need) {
+                if(cap>SIZE_MAX/2) { cap=need; break; }
+                cap*=2;
+            }
+            if(cap>SIZE_MAX/sizeof(*v)) goto done;
+            next=(WIM_DIRECTORY_NODE**)A(r,cap*sizeof(*v));
+            if(!next) goto done;
+            memcpy(next,v,count*sizeof(*v)); F(r,v); v=next; capacity=cap;
+        }
+        for(j=0;j<n->ChildCount;j++) {
+            if(!n->Children[j] || n->Children[j]->Parent!=n) {
+                status=WIM_READER_CORRUPT_DATA; goto done;
+            }
+            v[count++]=n->Children[j];
+        }
+    }
+    SortNodes(v,count,0);
+    for(i=0;i<count;i++) {
+        if(!v[i]->MetadataOffset || (i && v[i-1]->MetadataOffset==v[i]->MetadataOffset)) {
+            status=WIM_READER_CORRUPT_DATA; goto done;
+        }
+    }
+    SortNodes(v,count,1);
+    /* Validate all groups before publishing any canonical identities. A WIM
+     * may deduplicate content without hard-linking it; the group ID alone
+     * determines aliasing, and inconsistent groups fail the mount. */
+    for(i=0;i<count;i=j) {
+        j=i+1;
+        if(v[i]->HardLinkGroupId) {
+            if(v[i]->IsDirectory) { status=WIM_READER_CORRUPT_DATA; goto done; }
+            while(j<count && v[j]->HardLinkGroupId==v[i]->HardLinkGroupId) {
+                if(!SameLinkedFile(v[i],v[j])) { status=WIM_READER_CORRUPT_DATA; goto done; }
+                ++j;
+            }
+        }
+    }
+    for(i=0;i<count;i=j) {
+        j=i+1;
+        if(v[i]->HardLinkGroupId)
+            while(j<count && v[j]->HardLinkGroupId==v[i]->HardLinkGroupId) ++j;
+        for(need=i;need<j;need++) {
+            v[need]->Identity=v[i]; v[need]->LinkCount=(uint32_t)(j-i);
+        }
+    }
+    SortNodes(v,count,0);
+    index->Entries=v; index->Count=count;
+    return WIM_READER_OK;
+done:
+    F(r,v); return status;
+}
+WIM_DIRECTORY_NODE *WimImageFindFileId(const WIM_FILE_INDEX *index,uint64_t id)
+{
+    size_t lo=0,hi,mid;
+    if(!index || !index->Entries || !id) return NULL;
+    hi=index->Count;
+    while(lo<hi) {
+        mid=lo+(hi-lo)/2;
+        if(index->Entries[mid]->MetadataOffset<id) lo=mid+1;
+        else hi=mid;
+    }
+    if(lo<index->Count && index->Entries[lo]->MetadataOffset==id &&
+       index->Entries[lo]->Identity==index->Entries[lo]) return index->Entries[lo];
+    return NULL;
+}
+void WimImageFreeFileIndex(WIM_READER *r,WIM_FILE_INDEX *index)
+{
+    if(r && index) { F(r,index->Entries); memset(index,0,sizeof(*index)); }
 }
 
 void WimReaderFreeImageCatalogueInternal(WIM_READER *r)

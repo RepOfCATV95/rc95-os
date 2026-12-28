@@ -31,7 +31,6 @@ KGUARDED_MUTEX PopShutdownListMutex;
 BOOLEAN PopShutdownListAvailable;
 
 #if defined(_M_IX86)
-extern BOOLEAN PopAcpiPresent;
 static KMUTEX PopLegacyPowerOffMutex;
 static PDEVICE_OBJECT PopLegacyPowerOffDevice;
 static PNTAPM_POWER_OFF_ROUTINE PopLegacyPowerOffRoutine;
@@ -260,7 +259,7 @@ PoRegisterLegacyPowerOff(
     PAGED_CODE();
     if (!DeviceObject || !Routine)
         return STATUS_INVALID_PARAMETER;
-    if (PopAcpiPresent)
+    if (!PopIsLegacyApmAllowed())
         return STATUS_NOT_SUPPORTED;
 
     KeWaitForSingleObject(&PopLegacyPowerOffMutex, Executive, KernelMode, FALSE, NULL);
@@ -301,7 +300,7 @@ PoRegisterLegacySleep(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (PopAcpiPresent)
+    if (!PopIsLegacyApmAllowed())
         return STATUS_NOT_SUPPORTED;
 
     KeWaitForSingleObject(&PopLegacyPowerOffMutex, Executive, KernelMode, FALSE, NULL);
@@ -349,7 +348,7 @@ PoUpdateLegacySleepCapabilities(
                           NTAPM_CAP_RTC_STANDBY | NTAPM_CAP_RTC_SUSPEND)))
         return STATUS_INVALID_PARAMETER;
 
-    if (PopAcpiPresent)
+    if (!PopIsLegacyApmAllowed())
         return STATUS_NOT_SUPPORTED;
 
     KeAcquireSpinLock(&PopLegacyRequestLock, &Irql);
@@ -371,7 +370,7 @@ PopQueryLegacyPowerCapabilities(VOID)
     KIRQL Irql;
 
     PAGED_CODE();
-    if (PopAcpiPresent)
+    if (!PopIsLegacyApmAllowed())
         return 0;
 
     KeWaitForSingleObject(&PopLegacyPowerOffMutex, Executive, KernelMode, FALSE, NULL);
@@ -399,7 +398,7 @@ PopGetLegacySleepGeneration(
 
     PAGED_CODE();
     *Generation = 0;
-    if (PopAcpiPresent)
+    if (!PopIsLegacyApmAllowed())
         return Status;
 
     KeWaitForSingleObject(&PopLegacyPowerOffMutex, Executive, KernelMode, FALSE, NULL);
@@ -426,7 +425,7 @@ PopInvokeLegacySleep(
     BOOLEAN Supported;
 
     PAGED_CODE();
-    if (PopAcpiPresent)
+    if (!PopIsLegacyApmAllowed())
         return Status;
 
     switch (Operation & ~NTAPM_OP_NO_WAKE)
@@ -484,7 +483,7 @@ PopLegacySleepWorker(
     Present = (PopLegacyRequestProvider != NULL);
     KeReleaseSpinLock(&PopLegacyRequestLock, Irql);
 
-    if (Present && !PopAcpiPresent &&
+    if (Present && PopIsLegacyApmAllowed() &&
         !KeReadStateEvent(&PopShutdownEvent))
     {
         Status = PopPerformLegacySleepRequest(Request->SystemState);
@@ -531,7 +530,7 @@ PoQueueLegacySleep(
     else
         return STATUS_INVALID_PARAMETER;
 
-    if (PopAcpiPresent || KeReadStateEvent(&PopShutdownEvent))
+    if (!PopIsLegacyApmAllowed() || KeReadStateEvent(&PopShutdownEvent))
         return STATUS_NOT_SUPPORTED;
 
     Request = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Request), 'qPoP');
@@ -615,7 +614,7 @@ PopLegacyTimeWorker(
               Request->Generation == PopLegacyProviderGeneration;
     KeReleaseSpinLock(&PopLegacyRequestLock, Irql);
 
-    if (Present && !PopAcpiPresent && !KeReadStateEvent(&PopShutdownEvent))
+    if (Present && PopIsLegacyApmAllowed() && !KeReadStateEvent(&PopShutdownEvent))
         PopResyncSystemTimeAfterResume();
 
     ExFreePoolWithTag(Request, 'tPoP');
@@ -632,7 +631,7 @@ PoQueueLegacyTimeUpdate(
     NTSTATUS Status;
 
     PAGED_CODE();
-    if (PopAcpiPresent || KeReadStateEvent(&PopShutdownEvent))
+    if (!PopIsLegacyApmAllowed() || KeReadStateEvent(&PopShutdownEvent))
         return STATUS_NOT_SUPPORTED;
     if (!DeviceObject)
         return STATUS_INVALID_PARAMETER;
@@ -711,7 +710,7 @@ PopTryLegacyPowerOff(
 {
     NTSTATUS Status;
 
-    if (PopAcpiPresent ||
+    if (!PopIsLegacyApmAllowed() ||
         (SystemAction != PowerActionShutdownOff &&
          SystemAction != PowerActionShutdown) ||
         (SystemAction == PowerActionShutdown && PopShutdownPowerOffPolicy))
@@ -774,6 +773,17 @@ PopShutdownSystem(_In_ POWER_ACTION SystemAction)
 #if defined(_M_IX86)
             /* All graceful shutdown phases and device power IRPs are complete. */
             PopTryLegacyPowerOff(SystemAction);
+            /* ACPI S5 has already been requested. If it returned, try EFI
+             * shutdown while still at PASSIVE_LEVEL, before the manual
+             * shutdown handler disables interrupts and never returns. */
+            if (KiRc95IsNativeUefiBoot() &&
+                (SystemAction == PowerActionShutdownOff ||
+                 !PopShutdownPowerOffPolicy))
+            {
+                NTSTATUS EfiStatus = ExpEfiResetSystem(2u);
+                DPRINT1("EFI shutdown returned: 0x%08lx; using manual shutdown\n",
+                         EfiStatus);
+            }
 #endif
             PopShutdownHandler();
 

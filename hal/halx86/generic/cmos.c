@@ -12,6 +12,9 @@
 
 #define NDEBUG
 #include <debug.h>
+#ifdef RC95_HAL_NATIVE_EFI
+#include <reactos/rc95ldr/efihal_policy.h>
+#endif
 
 /* GLOBALS *******************************************************************/
 
@@ -58,6 +61,9 @@ HalpGetCmosData(
 
     /* Do nothing if we don't have a length */
     if (!Length) return 0;
+#ifdef RC95_HAL_NATIVE_EFI
+    if (HalpNativeEfiBoot && !HalpEfiCmosAvailable) return 0;
+#endif
 
     /* Acquire CMOS Lock */
     HalpAcquireCmosSpinLock();
@@ -113,6 +119,9 @@ HalpSetCmosData(
 
     /* Do nothing if we don't have a length */
     if (!Length) return 0;
+#ifdef RC95_HAL_NATIVE_EFI
+    if (HalpNativeEfiBoot && !HalpEfiCmosAvailable) return 0;
+#endif
 
     /* Acquire CMOS Lock */
     HalpAcquireCmosSpinLock();
@@ -166,6 +175,139 @@ HalpInitializeCmos(VOID)
     ASSERT(HalpBusType == MACHINE_TYPE_ISA);
 }
 
+#ifdef RC95_HAL_NATIVE_EFI
+/* The FADT may permit a conventional RTC even when EFI rates/calendar
+ * services are unsupported. Use a bounded, format-aware fallback only on
+ * native IA-32 UEFI. Existing BIOS and AMD64 behavior is unchanged. */
+#define RC95_RTC_BINARY 0x04u
+#define RC95_RTC_24_HOUR 0x02u
+#define RC95_RTC_SET 0x80u
+
+static BOOLEAN
+HalpEfiWaitCmosReady(VOID)
+{
+    ULONG Poll;
+    for (Poll = 0; Poll < 2000u; ++Poll)
+    {
+        if (!(HalpReadCmos(RTC_REGISTER_A) & RTC_REG_A_UIP)) return TRUE;
+        KeStallExecutionProcessor(1);
+    }
+    return FALSE;
+}
+
+static CSHORT
+HalpEfiDecodeCmos(UCHAR Value, UCHAR Mode)
+{
+    if (Mode & RC95_RTC_BINARY) return Value;
+    if ((Value & 0x0f) > 9 || (Value >> 4) > 9) return -1;
+    return BCD_INT(Value);
+}
+
+static UCHAR
+HalpEfiEncodeCmos(CSHORT Value, UCHAR Mode)
+{
+    return (UCHAR)((Mode & RC95_RTC_BINARY) ? Value : INT_BCD(Value));
+}
+
+static BOOLEAN
+HalpEfiQueryCmos(PTIME_FIELDS Time)
+{
+    TIME_FIELDS Fields;
+    LARGE_INTEGER Absolute;
+    UCHAR Mode, RawHour, RawSecond;
+    CSHORT Year, Century;
+    ULONG Attempt;
+
+    if (!Time || KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    RtlZeroMemory(&Fields, sizeof(Fields));
+    HalpAcquireCmosSpinLock();
+    for (Attempt = 0; Attempt < 3u; ++Attempt)
+    {
+        if (!HalpEfiWaitCmosReady()) break;
+        Mode = HalpReadCmos(RTC_REGISTER_B);
+        RawSecond = HalpReadCmos(0);
+        Fields.Second = HalpEfiDecodeCmos(RawSecond, Mode);
+        Fields.Minute = HalpEfiDecodeCmos(HalpReadCmos(2), Mode);
+        RawHour = HalpReadCmos(4);
+        Fields.Hour = HalpEfiDecodeCmos((Mode & RC95_RTC_24_HOUR) ?
+                                        RawHour : RawHour & 0x7f, Mode);
+        if (!(Mode & RC95_RTC_24_HOUR) &&
+            Fields.Hour >= 1 && Fields.Hour <= 12)
+            Fields.Hour = Fields.Hour % 12 + ((RawHour & 0x80) ? 12 : 0);
+        else if (!(Mode & RC95_RTC_24_HOUR))
+            Fields.Hour = -1;
+        Fields.Day = HalpEfiDecodeCmos(HalpReadCmos(7), Mode);
+        Fields.Month = HalpEfiDecodeCmos(HalpReadCmos(8), Mode);
+        Year = HalpEfiDecodeCmos(HalpReadCmos(9), Mode);
+        Century = HalpEfiCmosCenturyRegister ?
+            HalpEfiDecodeCmos(HalpReadCmos(HalpEfiCmosCenturyRegister), Mode) : -1;
+        if (Year < 0 || Year > 99)
+            Fields.Year = -1;
+        else if (Century >= 19 && Century <= 99)
+            Fields.Year = Century * 100 + Year;
+        else
+            Fields.Year = (Year > 80 ? 1900 : 2000) + Year;
+        /* Detect a rollover or mode change during the multi-register read. */
+        if (!(HalpReadCmos(RTC_REGISTER_A) & RTC_REG_A_UIP) &&
+            HalpReadCmos(0) == RawSecond && HalpReadCmos(RTC_REGISTER_B) == Mode)
+        {
+            HalpReleaseCmosSpinLock();
+            if (!Rc95EfiClockFieldsValid(Fields.Year, Fields.Month, Fields.Day,
+                    Fields.Hour, Fields.Minute, Fields.Second, 0) ||
+                !RtlTimeFieldsToTime(&Fields, &Absolute))
+                return FALSE;
+            RtlTimeToTimeFields(&Absolute, Time);
+            return TRUE;
+        }
+    }
+    HalpReleaseCmosSpinLock();
+    return FALSE;
+}
+
+static BOOLEAN
+HalpEfiSetCmos(PTIME_FIELDS Time)
+{
+    UCHAR Mode, Hour;
+    TIME_FIELDS Fields;
+    LARGE_INTEGER Absolute;
+
+    if (!Time || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Rc95EfiClockFieldsValid(Time->Year, Time->Month, Time->Day,
+            Time->Hour, Time->Minute, Time->Second, 0) ||
+        (!HalpEfiCmosCenturyRegister && (Time->Year < 1981 || Time->Year > 2080)) ||
+        !RtlTimeFieldsToTime(Time, &Absolute))
+        return FALSE;
+    RtlTimeToTimeFields(&Absolute, &Fields);
+    HalpAcquireCmosSpinLock();
+    if (!HalpEfiWaitCmosReady())
+    {
+        HalpReleaseCmosSpinLock();
+        return FALSE;
+    }
+
+    Mode = HalpReadCmos(RTC_REGISTER_B);
+    HalpWriteCmos(RTC_REGISTER_B, Mode | RC95_RTC_SET);
+    if (Mode & RC95_RTC_24_HOUR)
+        Hour = HalpEfiEncodeCmos(Fields.Hour, Mode);
+    else
+        Hour = HalpEfiEncodeCmos(Fields.Hour % 12 ? Fields.Hour % 12 : 12, Mode) |
+               (Fields.Hour >= 12 ? 0x80 : 0);
+    HalpWriteCmos(0, HalpEfiEncodeCmos(Fields.Second, Mode));
+    HalpWriteCmos(2, HalpEfiEncodeCmos(Fields.Minute, Mode));
+    HalpWriteCmos(4, Hour);
+    HalpWriteCmos(6, HalpEfiEncodeCmos(Fields.Weekday + 1, Mode));
+    HalpWriteCmos(7, HalpEfiEncodeCmos(Fields.Day, Mode));
+    HalpWriteCmos(8, HalpEfiEncodeCmos(Fields.Month, Mode));
+    HalpWriteCmos(9, HalpEfiEncodeCmos(Fields.Year % 100, Mode));
+    if (HalpEfiCmosCenturyRegister)
+        HalpWriteCmos(HalpEfiCmosCenturyRegister,
+                      HalpEfiEncodeCmos(Fields.Year / 100, Mode));
+    HalpWriteCmos(RTC_REGISTER_B, Mode);
+    HalpReleaseCmosSpinLock();
+    return TRUE;
+}
+#endif
+
 /* PUBLIC FUNCTIONS **********************************************************/
 
 /*
@@ -180,6 +322,11 @@ HalGetEnvironmentVariable(
 {
     UCHAR Val;
 
+#ifdef RC95_HAL_NATIVE_EFI
+    /* The ARC API supplies no vendor GUID. Do not invent an EFI namespace
+     * or write a legacy CMOS boot flag on a native UEFI system. */
+    if (HalpNativeEfiBoot) return ENOENT;
+#endif
     /* Only variable supported on x86 */
     if (_stricmp(Name, "LastKnownGood")) return ENOENT;
 
@@ -218,6 +365,9 @@ HalSetEnvironmentVariable(IN PCH Name,
 {
     UCHAR Val;
 
+#ifdef RC95_HAL_NATIVE_EFI
+    if (HalpNativeEfiBoot) return ENOENT;
+#endif
     /* Only variable supported on x86 */
     if (_stricmp(Name, "LastKnownGood")) return ENOMEM;
 
@@ -259,6 +409,18 @@ BOOLEAN
 NTAPI
 HalQueryRealTimeClock(OUT PTIME_FIELDS Time)
 {
+#ifdef RC95_HAL_NATIVE_EFI
+    if (HalpNativeEfiBoot)
+    {
+        NTSTATUS Status = Rc95HalEfiQueryTime(Time);
+        if (NT_SUCCESS(Status)) return TRUE;
+        /* Only an unsupported service permits the ACPI-declared CMOS
+         * fallback; never bypass an active runtime call at elevated IRQL. */
+        if (Status != STATUS_NOT_SUPPORTED || !HalpEfiCmosAvailable)
+            return FALSE;
+        return HalpEfiQueryCmos(Time);
+    }
+#endif
     /* Acquire CMOS Lock */
     HalpAcquireCmosSpinLock();
 
@@ -294,6 +456,16 @@ BOOLEAN
 NTAPI
 HalSetRealTimeClock(IN PTIME_FIELDS Time)
 {
+#ifdef RC95_HAL_NATIVE_EFI
+    if (HalpNativeEfiBoot)
+    {
+        NTSTATUS Status = Rc95HalEfiSetTime(Time);
+        if (NT_SUCCESS(Status)) return TRUE;
+        if (Status != STATUS_NOT_SUPPORTED || !HalpEfiCmosAvailable)
+            return FALSE;
+        return HalpEfiSetCmos(Time);
+    }
+#endif
     /* Acquire CMOS Lock */
     HalpAcquireCmosSpinLock();
 

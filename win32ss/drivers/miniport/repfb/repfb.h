@@ -2,11 +2,12 @@
  * PROJECT:     Republic of CATV 95 General Framebuffer miniport
  * LICENSE:     GPL-2.0-or-later
  * FILE:        win32ss/drivers/miniport/repfb/repfb.h
- * PURPOSE:     UEFI GOP handoff framebuffer miniport definitions
+ * PURPOSE:     VBE/GOP handoff framebuffer miniport definitions
  * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
-#pragma once
+#ifndef RC95_REPFB_H
+#define RC95_REPFB_H
 
 #include <ntddk.h>
 /* Use WDK resource and IOCTL definitions, not the user-mode SDK. */
@@ -79,3 +80,5 @@ VOID
 REPFbFillModeInformation(
     PREPFb_DEVICE_EXTENSION DeviceExtension,
     PVIDEO_MODE_INFORMATION ModeInformation);
+
+#endif /* RC95_REPFB_H */

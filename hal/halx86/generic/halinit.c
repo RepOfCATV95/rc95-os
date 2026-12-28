@@ -19,6 +19,11 @@ BOOLEAN HalpOnlyBootProcessor;
 //#endif
 BOOLEAN HalpPciLockSettings;
 BOOLEAN HalBootViaEfi;
+#ifdef RC95_HAL_NATIVE_EFI
+BOOLEAN HalpNativeEfiBoot;
+BOOLEAN HalpEfiCmosAvailable;
+UCHAR HalpEfiCmosCenturyRegister;
+#endif
 
 /* PRIVATE FUNCTIONS *********************************************************/
 
@@ -108,6 +113,13 @@ HalInitSystem(
 #endif
 #endif
 
+#ifdef RC95_HAL_NATIVE_EFI
+        /* The RC95-specific query survives the NT 5.x loader conversion.
+         * It also distinguishes native EFI runtime from older EFI loaders. */
+        HalpNativeEfiBoot = Rc95HalEfiIsNativeBoot();
+        if (HalpNativeEfiBoot) HalBootViaEfi = TRUE;
+#endif
+
         /* Check for PRCB version mismatch */
         if (Prcb->MajorVersion != PRCB_MAJOR_VERSION)
         {
@@ -172,6 +184,11 @@ HalInitSystem(
     }
     else if (BootPhase == 1)
     {
+#ifdef RC95_HAL_NATIVE_EFI
+        /* System PTEs exist after MM phase zero. The uncached MMIO reset
+         * register mapping must survive even a high-IRQL bugcheck reset. */
+        if (HalpNativeEfiBoot) HalpMapEfiResetRegister();
+#endif
         /* Initialize bus handlers */
         HalpInitBusHandlers();
 

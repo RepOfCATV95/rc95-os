@@ -359,6 +359,9 @@ ExpSetTimeZoneInformation(PRTL_TIME_ZONE_INFORMATION TimeZoneInformation)
     LARGE_INTEGER LocalTime, SystemTime, OldTime, NewTimeZoneBias;
     TIME_FIELDS TimeFields;
     BOOLEAN Success;
+#ifdef _M_IX86
+    BOOLEAN PreserveSystemTime = FALSE;
+#endif
     NTSTATUS Status;
     LARGE_INTEGER LocalTimeNow;
 
@@ -401,9 +404,26 @@ ExpSetTimeZoneInformation(PRTL_TIME_ZONE_INFORMATION TimeZoneInformation)
     DPRINT("New time zone standard bias: %d minutes\n",
             TimeZoneInformation->StandardBias);
 
-    /* Get the local time */
-    HalQueryRealTimeClock(&TimeFields);
-    RtlTimeFieldsToTime(&TimeFields, &LocalTime);
+    /* Get the local time. A native EFI RTC may legitimately be unavailable. */
+#ifdef _M_IX86
+    if (KiRc95IsNativeUefiBoot())
+    {
+        if (ExpRealTimeIsUniversal ||
+            !HalQueryRealTimeClock(&TimeFields) ||
+            !RtlTimeFieldsToTime(&TimeFields, &LocalTime))
+        {
+            /* Preserve the current software clock if the RTC is UTC or
+             * unavailable, rather than shifting it on a time-zone change. */
+            PreserveSystemTime = TRUE;
+            LocalTime.QuadPart = SystemTime.QuadPart;
+        }
+    }
+    else
+#endif
+    {
+        HalQueryRealTimeClock(&TimeFields);
+        RtlTimeFieldsToTime(&TimeFields, &LocalTime);
+    }
 
     /* Calculate the bias */
     ExpTimeZoneBias.QuadPart = ((LONGLONG)(TimeZoneInformation->Bias +
@@ -426,11 +446,15 @@ ExpSetTimeZoneInformation(PRTL_TIME_ZONE_INFORMATION TimeZoneInformation)
     DPRINT("New time zone bias: %I64d minutes\n",
             ExpTimeZoneBias.QuadPart / TICKSPERMINUTE);
 
-    /* Calculate the new system time */
-    ExLocalTimeToSystemTime(&LocalTime, &SystemTime);
-
-    /* Set the new system time and notify the system */
-    KeSetSystemTime(&SystemTime, &OldTime, FALSE, NULL);
+    /* Calculate the new system time. If the native EFI clock is UTC or
+     * unavailable, keep the running clock (do not reset it to an old sample). */
+#ifdef _M_IX86
+    if (!PreserveSystemTime)
+#endif
+    {
+        ExLocalTimeToSystemTime(&LocalTime, &SystemTime);
+        KeSetSystemTime(&SystemTime, &OldTime, FALSE, NULL);
+    }
     PoNotifySystemTimeSet();
 
     /* Return success */
@@ -502,9 +526,21 @@ NtSetSystemTime(IN PLARGE_INTEGER SystemTime,
     }
 
     /* Convert the time and set it in HAL */
-    ExSystemTimeToLocalTime(&NewSystemTime, &LocalTime);
+#ifdef _M_IX86
+    if (KiRc95IsNativeUefiBoot() && ExpRealTimeIsUniversal)
+        LocalTime = NewSystemTime;
+    else
+#endif
+        ExSystemTimeToLocalTime(&NewSystemTime, &LocalTime);
     RtlTimeToTimeFields(&LocalTime, &TimeFields);
-    HalSetRealTimeClock(&TimeFields);
+    if (!HalSetRealTimeClock(&TimeFields))
+    {
+        /* The software clock can still be changed without persistent RTC. */
+#ifdef _M_IX86
+        if (KiRc95IsNativeUefiBoot())
+            DPRINT1("EFI: unable to persist the system time in firmware\n");
+#endif
+    }
 
     /* Now set the system time and notify the system */
     KeSetSystemTime(&NewSystemTime, &OldSystemTime, FALSE, NULL);

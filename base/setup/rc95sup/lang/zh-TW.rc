@@ -114,8 +114,8 @@ BEGIN
     LTEXT "請選擇 ReactOS 的安裝路徑(&D)：", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "載入程式", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "請選擇 FreeLoader 載入程式的安裝位置。\n\n預設情況下，載入程式會安裝到啟動磁碟的系統分割區。如電腦使用傳統 BIOS，它也可以安裝到主開機記錄 (MBR) 或磁碟區開機記錄 (VBR) 。", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "請選擇 Republic of CATV 95 OS Loader 載入程式的安裝位置。", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "確定", IDOK, 193, 113, 50, 14
     PUSHBUTTON "取消", IDCANCEL, 248, 113, 50, 14
 END
@@ -223,10 +223,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "不安裝"
-    IDS_BOOTLOADER_REMOVABLE "卸除式儲存媒體"
     IDS_BOOTLOADER_SYSTEM "系統分割區 (預設)"
-    IDS_BOOTLOADER_MBRVBR "MBR 和 VBR (預設)"
+    IDS_BOOTLOADER_MBRVBR "MBR 和 VBR"
     IDS_BOOTLOADER_VBRONLY "僅 VBR"
 END
 
@@ -318,4 +316,30 @@ BEGIN
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "安裝程式現時不支援在您的電腦上安裝載入程式。\
 \n按［確定］照常繼續安裝。"
     IDS_ERROR_BOOTLDR_FAILED "安裝程式無法安裝載入程式 (狀態碼：0x%08lx) 。"
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "正在檢查先前安裝的復原日誌..."
+    IDS_ERROR_RECOVERY_STARTUP "先前的安裝復原失敗 (0x%08lx)。安裝程式無法安全繼續。未變更任何磁碟分割區。"
+    IDS_ERROR_RECOVERY_PARTITIONS "開機復原失敗 (0x%08lx)。已阻止磁碟分割區變更及格式化。請保留復原日誌。"
+    IDS_ERROR_RECOVERY_CLEANUP "部分檔案還原或備份清理作業失敗。磁碟上可能仍有復原備份。"
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "安裝未完成。包括格式化在內的磁碟分割區變更無法復原。安裝程式無法還原先前的分割配置或已清除的資料。"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "無法升級此安裝。必須執行全新安裝。請在執行全新安裝之前備份個人檔案。安裝程式現在將中止。"
+    IDS_LEGACY_WIM_TITLE "已放棄的安裝封存"
+    IDS_LEGACY_WIM_PROMPT "選取的安裝磁碟區包含一個沒有日誌的 rc95wim.dir 資料夾。是否永久刪除該資料夾及其中的 install.wim 檔案（若有）？只有在確定這些檔案屬於已放棄的安裝時，才選擇「是」。"
+    IDS_ERROR_LEGACY_WIM_CLEANUP "安裝程式無法安全移除先前的 WIM 暫存資料夾 (0x%08lx)。"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "初始化 GPT 磁碟"
+    IDS_GPT_CONFIRM "是否初始化磁碟 %lu 並格式化新的 FAT32 EFI 分割區和 NTFS 安裝分割區？這些變更無法復原。"
+    IDS_GPT_PREPARE_FAILED "自動準備 GPT 失敗 (0x%08lx)。"
+    IDS_GPT_SUMMARY "磁碟 %lu - 新 GPT 配置"
 END

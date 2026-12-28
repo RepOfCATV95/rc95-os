@@ -134,6 +134,33 @@ HalpGetAlarmTimeFields(
             AlarmFields->Month >= 1 && AlarmFields->Month <= 12);
 }
 
+#ifdef RC95_HAL_NATIVE_EFI
+/* TRUE means runtime handled the request, or direct CMOS fallback is not
+ * permitted. EFI wake programming includes enablement; do not also toggle
+ * the ACPI RTC event or alarm interrupt on successful EFI calls. */
+static BOOLEAN
+HalpEfiWakeHandled(NTSTATUS Status)
+{
+    if (Status == STATUS_NOT_SUPPORTED && HalpEfiCmosAvailable)
+        return FALSE;
+    if (!NT_SUCCESS(Status))
+        DbgPrint("HAL: EFI wake alarm returned 0x%08lx\n", Status);
+    return TRUE;
+}
+
+static BOOLEAN
+HalpTryEfiWakeAlarm(ULONGLONG AlarmTime, PTIME_FIELDS TimeFields)
+{
+    TIME_FIELDS Fields;
+    if (!HalpNativeEfiBoot) return FALSE;
+    if (!AlarmTime)
+        return HalpEfiWakeHandled(Rc95HalEfiSetWakeAlarm(NULL));
+    if (!HalpGetAlarmTimeFields(AlarmTime, TimeFields, &Fields))
+        return TRUE;
+    return HalpEfiWakeHandled(Rc95HalEfiSetWakeAlarm(&Fields));
+}
+#endif
+
 VOID
 NTAPI
 HalpSetWakeEnable(
@@ -147,6 +174,10 @@ HalpSetWakeEnable(
     if (HalpFixedAcpiDescTable.Header.Signature != FADT_SIGNATURE)
         return;
 
+#ifdef RC95_HAL_NATIVE_EFI
+    if (HalpNativeEfiBoot && HalpEfiWakeHandled(Rc95HalEfiSetWakeEnable(Enable)))
+        return;
+#endif
     EventPortOffset = FIELD_OFFSET(FADT, x_pm1a_evt_blk);
     EventPort = HalpGetPm1EventPort(
         HalpFixedAcpiDescTable.pm1a_evt_blk_io_port,
@@ -193,6 +224,9 @@ HalpSetWakeAlarm(
     if (HalpFixedAcpiDescTable.Header.Signature != FADT_SIGNATURE)
         return;
 
+#ifdef RC95_HAL_NATIVE_EFI
+    if (HalpTryEfiWakeAlarm(AlarmTime, NULL)) return;
+#endif
     /* Zero means "no alarm": remove the one that is set */
     if (AlarmTime == 0)
     {
@@ -216,6 +250,9 @@ HalpSetWakeAlarm(
     if (HalpFixedAcpiDescTable.Header.Signature != FADT_SIGNATURE)
         return;
 
+#ifdef RC95_HAL_NATIVE_EFI
+    if (HalpTryEfiWakeAlarm(AlarmTime, TimeFields)) return;
+#endif
     /* Zero means "no alarm": remove the one that is set */
     if (AlarmTime == 0)
     {

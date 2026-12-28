@@ -97,7 +97,11 @@ MiUnmapPageInHyperSpace(IN PEPROCESS Process,
     //
     // Blow away the mapping
     //
+#ifdef _X86PAE_
+    InterlockedExchangePte(MiAddressToPte(Address), 0);
+#else
     MiAddressToPte(Address)->u.Long = 0;
+#endif
 
     //
     // Release the hyperlock

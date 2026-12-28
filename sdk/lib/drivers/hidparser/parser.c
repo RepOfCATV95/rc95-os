@@ -1339,6 +1339,8 @@ HidParser_BuildContext(
         //
         *CollectionContext = Context;
     }
+    else
+        FreeFunction(Context);
 
     //
     // done

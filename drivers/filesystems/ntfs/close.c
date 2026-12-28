@@ -56,6 +56,15 @@ NtfsCloseFile(PDEVICE_EXTENSION DeviceExt,
         return STATUS_SUCCESS;
     }
 
+    /* Final file-object close may follow the last mapped-section release. */
+    if (Fcb && FileObject->FileName.Buffer && Fcb->OpenHandleCount == 0 &&
+        !(Fcb->Flags & (FCB_IS_VOLUME | FCB_IS_VOLUME_STREAM)))
+    {
+        ExAcquireResourceExclusiveLite(&Fcb->MainResource, TRUE);
+        NtfsTryClearFullyBackedSparse(Fcb);
+        ExReleaseResourceLite(&Fcb->MainResource);
+    }
+
     FileObject->FsContext2 = NULL;
     FileObject->FsContext = NULL;
 

@@ -208,14 +208,15 @@ acpi_bus_get_power (
 	if (result)
 		return_VALUE(result);
 
-	*state = ACPI_STATE_UNKNOWN;
-
 	if (!device->flags.power_manageable) {
-		/* TBD: Non-recursive algorithm for walking up hierarchy */
-		if (device->parent)
-			*state = device->parent->power.state;
-		else
-			*state = ACPI_STATE_D0;
+		/* Inherit from the nearest manageable ancestor, not an
+		 * uninitialized cached state on an intervening scope. */
+		struct acpi_device *parent = device->parent;
+		while (parent && !parent->flags.power_manageable)
+			parent = parent->parent;
+		if (parent)
+			return acpi_bus_get_power(parent->handle, state);
+		*state = ACPI_STATE_D0;
 	}
 	else {
 		/*
@@ -225,9 +226,15 @@ acpi_bus_get_power (
 		if (device->power.flags.explicit_get) {
 			status = acpi_evaluate_integer(device->handle, "_PSC",
 				NULL, &psc);
-			if (ACPI_FAILURE(status))
+			if (ACPI_SUCCESS(status) && psc <= ACPI_STATE_D3)
+				device->power.state = (int) psc;
+			else if (device->power.flags.power_resources) {
+				result = acpi_power_get_inferred_state(device);
+				if (result)
+					return_VALUE(result);
+			}
+			else
 				return_VALUE(AE_NOT_FOUND);
-			device->power.state = (int) psc;
 		}
 		else if (device->power.flags.power_resources) {
 			result = acpi_power_get_inferred_state(device);
@@ -251,6 +258,7 @@ acpi_bus_set_power (
 	int			state)
 {
 	int			result = 0;
+	int			current, parent_state;
 	ACPI_STATUS		status = AE_OK;
 	struct acpi_device	*device = NULL;
 	char			object_name[5] = {'_','P','S','0'+state,'\0'};
@@ -283,7 +291,10 @@ acpi_bus_set_power (
 		 * So if the acpi_power_nocheck is set, it is unnecessary to
 		 * get the power state by calling acpi_bus_get_power.
 		 */
-		acpi_bus_get_power(device->handle, &device->power.state);
+		if (!acpi_bus_get_power(device->handle, &current))
+			device->power.state = current;
+		else
+			device->power.state = ACPI_STATE_UNKNOWN;
 	//}
 
 	if ((state == device->power.state) && !device->flags.force_power_state) {
@@ -294,7 +305,12 @@ acpi_bus_set_power (
 		DPRINT1( "Device does not support D%d\n", state);
 		return AE_NOT_FOUND;
 	}
-	if (device->parent && (state < device->parent->power.state)) {
+	/* Unknown (0xFF) is not a lower-powered D-state. Query the
+	 * ancestor chain instead of comparing against a stale cache. */
+	if (device->parent &&
+	    !acpi_bus_get_power(device->parent->handle, &parent_state) &&
+	    parent_state >= ACPI_STATE_D0 && parent_state <= ACPI_STATE_D3 &&
+	    state < parent_state) {
 		DPRINT1( "Cannot set device to a higher-powered state than parent\n");
 		return AE_NOT_FOUND;
 	}
@@ -341,9 +357,13 @@ end:
 	if (result)
 		DPRINT( "Error transitioning device [%s] to D%d\n",
 			device->pnp.bus_id, state);
-	else
+	else {
+		/* _PSx-only devices do not have acpi_power_transition() to
+		 * update the cached state. Record a successful transition here. */
+		device->power.state = state;
 		DPRINT("Device [%s] transitioned to D%d\n",
 			device->pnp.bus_id, state);
+	}
 
 	return result;
 }
@@ -827,7 +847,7 @@ acpi_bus_match (
 		if (strstr(driver->ids, device->pnp.hardware_id))
 			goto Done;
 
-	if (device->flags.compatible_ids) {
+	if (device->flags.compatible_ids && device->pnp.cid_list) {
 		ACPI_PNP_DEVICE_ID_LIST *cid_list = device->pnp.cid_list;
 		int i;
 
@@ -1088,10 +1108,7 @@ acpi_bus_get_flags (
 	if (ACPI_SUCCESS(status))
 		device->flags.dynamic_status = 1;
 
-	/* Presence of _CID indicates 'compatible_ids' */
-	status = AcpiGetHandle(device->handle, "_CID", &temp);
-	if (ACPI_SUCCESS(status))
-		device->flags.compatible_ids = 1;
+	/* compatible_ids is set only after _CID has been evaluated and copied. */
 
 	/* Presence of _RMV indicates 'removable' */
 	status = AcpiGetHandle(device->handle, "_RMV", &temp);
@@ -1226,7 +1243,9 @@ acpi_bus_add (
 		STRUCT_TO_INT(device->status) = 0x0F;
 		break;
 	}
-	if (!device->status.present) {
+	/* ACPI permits a non-present but functional namespace container.
+	 * Keep its children reachable, without publishing a PDO for it. */
+	if (!device->status.present && !device->status.functional) {
 		result = -2;
 		goto end;
 	}
@@ -1255,7 +1274,7 @@ acpi_bus_add (
 			hid = info->HardwareId.String;
 		if (info->Valid & ACPI_VALID_UID)
 			uid = info->UniqueId.String;
-		if (info->Valid & ACPI_VALID_CID) {
+		if ((info->Valid & ACPI_VALID_CID) && info->CompatibleIdList.Count) {
 			cid_list = &info->CompatibleIdList;
 			device->pnp.cid_list = ExAllocatePoolWithTag(NonPagedPool,cid_list->ListSize, 'DpcA');
 			if (device->pnp.cid_list) {
@@ -1270,14 +1289,20 @@ acpi_bus_add (
 						cid_list->Ids[i].String, cid_list->Ids[i].Length);
 					p += cid_list->Ids[i].Length;
 				}
+				device->flags.compatible_ids = 1;
 			}
 			else
-				DPRINT("Memory allocation error\n");
+				DPRINT1("Unable to copy ACPI compatible IDs for %s\n", device->pnp.bus_id);
 		}
 		if (info->Valid & ACPI_VALID_ADR) {
 			device->pnp.bus_address = info->Address;
 			device->flags.bus_address = 1;
 		}
+		/* Some firmware omits _HID but supplies _CID for a bus-enumerated
+		 * device. Never turn an _ADR-only (natively enumerated) child into
+		 * a second ACPI PDO. */
+		if (!hid && !device->flags.bus_address && device->flags.compatible_ids)
+			hid = device->pnp.cid_list->Ids[0].String;
 		break;
 	case ACPI_BUS_TYPE_POWER:
 		hid = ACPI_POWER_HID;
@@ -1332,10 +1357,12 @@ acpi_bus_add (
 
 	if (hid) {
         device->pnp.hardware_id = ExAllocatePoolWithTag(NonPagedPool, strlen(hid) + 1, 'DpcA');
-        if (device->pnp.hardware_id) {
-            snprintf(device->pnp.hardware_id, strlen(hid) + 1, "%s", hid);
-            device->flags.hardware_id = 1;
+        if (!device->pnp.hardware_id) {
+            result = AE_NO_MEMORY;
+            goto end;
         }
+        snprintf(device->pnp.hardware_id, strlen(hid) + 1, "%s", hid);
+        device->flags.hardware_id = 1;
 	}
 	if (uid) {
 		snprintf(device->pnp.unique_id, sizeof(device->pnp.unique_id), "%s", uid);
@@ -1480,108 +1507,86 @@ acpi_bus_remove (
 }
 
 
+/* The namespace walker tracks actual scope depth. Only a successfully
+ * added device changes the logical ACPI parent; Scope() and other
+ * namespace objects must not pop the parent when the walk ascends. */
+static ACPI_STATUS
+acpi_bus_scan_enter (
+	ACPI_HANDLE handle,
+	UINT32 level,
+	void *context,
+	void **return_value)
+{
+	struct acpi_device **parent = context;
+	struct acpi_device *child = NULL;
+	ACPI_OBJECT_TYPE type;
+	int bus_type;
+	int result;
+
+	UNREFERENCED_PARAMETER(level);
+	UNREFERENCED_PARAMETER(return_value);
+
+	if (ACPI_FAILURE(AcpiGetType(handle, &type)))
+		return AE_CTRL_DEPTH;
+
+	switch (type) {
+	case ACPI_TYPE_DEVICE:
+		bus_type = ACPI_BUS_TYPE_DEVICE;
+		break;
+	case ACPI_TYPE_PROCESSOR:
+		bus_type = ACPI_BUS_TYPE_PROCESSOR;
+		break;
+	case ACPI_TYPE_THERMAL:
+		bus_type = ACPI_BUS_TYPE_THERMAL;
+		break;
+	case ACPI_TYPE_POWER:
+		bus_type = ACPI_BUS_TYPE_POWER;
+		break;
+	default:
+		return AE_OK;
+	}
+
+	result = acpi_bus_add(&child, *parent, handle, bus_type);
+	if (result || !child) {
+		/* An absent/broken device must not prevent enumeration of siblings. */
+		return AE_CTRL_DEPTH;
+	}
+
+	*parent = child;
+	return AE_OK;
+}
+
+static ACPI_STATUS
+acpi_bus_scan_leave (
+	ACPI_HANDLE handle,
+	UINT32 level,
+	void *context,
+	void **return_value)
+{
+	struct acpi_device **parent = context;
+
+	UNREFERENCED_PARAMETER(level);
+	UNREFERENCED_PARAMETER(return_value);
+
+	if ((*parent)->handle == handle && (*parent)->parent)
+		*parent = (*parent)->parent;
+
+	return AE_OK;
+}
+
 int
 acpi_bus_scan (
-	struct acpi_device	*start)
+	struct acpi_device *start)
 {
-	ACPI_STATUS		status = AE_OK;
-	struct acpi_device	*parent = NULL;
-	struct acpi_device	*child = NULL;
-	ACPI_HANDLE		phandle = 0;
-	ACPI_HANDLE		chandle = 0;
-	ACPI_OBJECT_TYPE	type = 0;
-	UINT32			level = 1;
+	struct acpi_device *parent = start;
 
 	if (!start)
 		return_VALUE(AE_BAD_PARAMETER);
 
-	parent = start;
-	phandle = start->handle;
-
-	/*
-	 * Parse through the ACPI namespace, identify all 'devices', and
-	 * create a new 'struct acpi_device' for each.
-	 */
-	while ((level > 0) && parent) {
-
-		status = AcpiGetNextObject(ACPI_TYPE_ANY, phandle,
-			chandle, &chandle);
-
-		/*
-		 * If this scope is exhausted then move our way back up.
-		 */
-		if (ACPI_FAILURE(status)) {
-			level--;
-			chandle = phandle;
-			AcpiGetParent(phandle, &phandle);
-			if (parent->parent)
-				parent = parent->parent;
-			continue;
-		}
-
-		status = AcpiGetType(chandle, &type);
-		if (ACPI_FAILURE(status))
-			continue;
-
-		/*
-		 * If this is a scope object then parse it (depth-first).
-		 */
-		if (type == ACPI_TYPE_LOCAL_SCOPE) {
-			level++;
-			phandle = chandle;
-			chandle = 0;
-			continue;
-		}
-
-		/*
-		 * We're only interested in objects that we consider 'devices'.
-		 */
-		switch (type) {
-		case ACPI_TYPE_DEVICE:
-			type = ACPI_BUS_TYPE_DEVICE;
-			break;
-		case ACPI_TYPE_PROCESSOR:
-			type = ACPI_BUS_TYPE_PROCESSOR;
-			break;
-		case ACPI_TYPE_THERMAL:
-			type = ACPI_BUS_TYPE_THERMAL;
-			break;
-		case ACPI_TYPE_POWER:
-			type = ACPI_BUS_TYPE_POWER;
-			break;
-		default:
-			continue;
-		}
-
-		status = acpi_bus_add(&child, parent, chandle, type);
-		if (ACPI_FAILURE(status))
-			continue;
-
-		/*
-		 * If the device is present, enabled, and functioning then
-		 * parse its scope (depth-first).  Note that we need to
-		 * represent absent devices to facilitate PnP notifications
-		 * -- but only the subtree head (not all of its children,
-		 * which will be enumerated when the parent is inserted).
-		 *
-		 * TBD: Need notifications and other detection mechanisms
-		 *	in place before we can fully implement this.
-		 */
-		if (child->status.present) {
-			status = AcpiGetNextObject(ACPI_TYPE_ANY, chandle,
-				0, NULL);
-			if (ACPI_SUCCESS(status)) {
-				level++;
-				phandle = chandle;
-				chandle = 0;
-				parent = child;
-			}
-		}
-	}
-
-	return_VALUE(0);
+	return_VALUE(AcpiWalkNamespace(ACPI_TYPE_ANY, start->handle,
+		ACPI_UINT32_MAX, acpi_bus_scan_enter, acpi_bus_scan_leave,
+		&parent, NULL));
 }
-
 
 static int
 acpi_bus_scan_fixed (
@@ -1712,8 +1717,8 @@ error2:
 	AcpiRemoveNotifyHandler(ACPI_ROOT_OBJECT,
 		ACPI_SYSTEM_NOTIFY, acpi_bus_notify);
 error1:
-	AcpiTerminate();
-	return_VALUE(AE_NOT_FOUND);
+	/* Bus_StartFdo owns the ACPICA subsystem and terminates it once. */
+	return_VALUE(ACPI_FAILURE(status) ? status : AE_ERROR);
 }
 
 static void
@@ -1764,6 +1769,8 @@ acpi_init (void)
 	ExInitializeFastMutex(&acpi_bus_drivers_lock);
 
 	result = acpi_bus_init();
+	if (result)
+		return result;
 
 	//if (!result) {
 		//pci_mmcfg_late_init();

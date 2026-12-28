@@ -9,6 +9,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "ntoskrnl.h"
+#include <reactos/rc95bcdcurrent.h>
 #define NDEBUG
 #include "debug.h"
 
@@ -393,6 +394,54 @@ CmpInitHiveFromFile(IN PCUNICODE_STRING HiveName,
 
     /* Return success */
     return STATUS_SUCCESS;
+}
+
+/*
+ * Publish the loader-selected BCD identity in the volatile HARDWARE hive.
+ * This is optional boot metadata: an older loader, WIM fallback, malformed
+ * token or registry failure must not prevent normal system startup.
+ */
+static
+CODE_SEG("INIT")
+VOID
+CmpPublishCurrentBcdEntry(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    const CHAR *Options = LoaderBlock->LoadOptions;
+    CHAR Guid[39];
+    WCHAR WideGuid[39];
+    SIZE_T Length = 0, Index;
+    UNICODE_STRING KeyName, ValueName;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE KeyHandle;
+    NTSTATUS Status;
+
+    if (!Options)
+        return;
+    while (Length < RC95_BCD_CURRENT_OPTIONS_LIMIT && Options[Length])
+        ++Length;
+    if (Length == RC95_BCD_CURRENT_OPTIONS_LIMIT ||
+        Rc95BcdCurrentScan(Options, Length, Guid) != 1)
+        return;
+
+    for (Index = 0; Index < RTL_NUMBER_OF(WideGuid); ++Index)
+        WideGuid[Index] = (WCHAR)(UCHAR)Guid[Index];
+
+    RtlInitUnicodeString(&KeyName, L"\\Registry\\Machine\\" RC95_BCD_CURRENT_REGISTRY_PATH);
+    InitializeObjectAttributes(&Attributes, &KeyName,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = NtCreateKey(&KeyHandle, KEY_SET_VALUE, &Attributes, 0, NULL,
+                         REG_OPTION_VOLATILE, NULL);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("CM: Could not publish current BCD key (0x%lx)\n", Status);
+        return;
+    }
+    RtlInitUnicodeString(&ValueName, RC95_BCD_CURRENT_REGISTRY_VALUE);
+    Status = NtSetValueKey(KeyHandle, &ValueName, 0, REG_SZ,
+                           WideGuid, sizeof(WideGuid));
+    NtClose(KeyHandle);
+    if (!NT_SUCCESS(Status))
+        DPRINT1("CM: Could not publish current BCD identifier (0x%lx)\n", Status);
 }
 
 CODE_SEG("INIT")
@@ -1287,13 +1336,12 @@ CmpLoadHiveThread(IN PVOID StartContext)
     WCHAR FileBuffer[64], RegBuffer[64];
     PCWSTR ConfigPath;
     UNICODE_STRING TempName, FileName, RegName;
-    ULONG i, ErrorResponse, WorkerCount, Length;
+    ULONG i, WorkerCount, Length;
     USHORT FileStart;
     ULONG PrimaryDisposition, SecondaryDisposition, ClusterSize;
     PCMHIVE CmHive;
     HANDLE PrimaryHandle = NULL, AlternateHandle = NULL;
     NTSTATUS Status = STATUS_SUCCESS;
-    PVOID ErrorParameters;
     BOOLEAN HasDiverged;
     PAGED_CODE();
 
@@ -1345,20 +1393,16 @@ CmpLoadHiveThread(IN PVOID StartContext)
                                      &CmHive,
                                      &CmpMachineHiveList[i].Allocate,
                                      CM_CHECK_REGISTRY_PURGE_VOLATILES);
-        if (!NT_SUCCESS(Status) ||
+        if (!NT_SUCCESS(Status) || !CmHive ||
             (!CmpShareSystemHives && !CmHive->FileHandles[HFILE_TYPE_LOG]))
         {
-            /*
-             * We failed, or could not get a log file (unless
-             * the hive is shared), raise a hard error.
-             */
-            ErrorParameters = &FileName;
-            NtRaiseHardError(STATUS_CANNOT_LOAD_REGISTRY_FILE,
-                             1,
-                             1,
-                             (PULONG_PTR)&ErrorParameters,
-                             OptionOk,
-                             &ErrorResponse);
+            /* Never continue with a null hive if a hard error returns.
+             * Report the actual failure and hive index, not a transient
+             * kernel stack pointer that cannot be read on the stop screen. */
+            if (NT_SUCCESS(Status)) Status = STATUS_REGISTRY_IO_FAILED;
+            DPRINT1("CM: cannot load hive %wZ (index %lu, status %lx, shared %u)\n",
+                    &FileName, i, Status, CmpShareSystemHives);
+            KeBugCheckEx(BAD_SYSTEM_CONFIG_INFO, 9, 0, i, Status);
         }
 
         /* Set the hive flags and newly allocated hive pointer */
@@ -1384,16 +1428,10 @@ CmpLoadHiveThread(IN PVOID StartContext)
                                       &ClusterSize);
             if (!NT_SUCCESS(Status) || !AlternateHandle)
             {
-                /* Couldn't open the hive or its alternate file, raise a hard error */
-                ErrorParameters = &FileName;
-                NtRaiseHardError(STATUS_CANNOT_LOAD_REGISTRY_FILE,
-                                 1,
-                                 1,
-                                 (PULONG_PTR)&ErrorParameters,
-                                 OptionOk,
-                                 &ErrorResponse);
-
-                /* And bugcheck for posterity's sake */
+                /* Preserve the underlying I/O error in the bugcheck. */
+                if (NT_SUCCESS(Status)) Status = STATUS_REGISTRY_IO_FAILED;
+                DPRINT1("CM: cannot open alternate hive %wZ (index %lu, status %lx)\n",
+                        &FileName, i, Status);
                 KeBugCheckEx(BAD_SYSTEM_CONFIG_INFO, 9, 0, i, Status);
             }
 
@@ -1850,6 +1888,8 @@ CmInitSystem1(VOID)
         /* Bugcheck */
         KeBugCheckEx(CONFIG_INITIALIZATION_FAILED, 1, 15, Status, 0);
     }
+
+    CmpPublishCurrentBcdEntry(KeLoaderBlock);
 
     /* Free the load options */
     ExFreePoolWithTag(CmpLoadOptions.Buffer, TAG_CM);

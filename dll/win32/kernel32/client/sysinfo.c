@@ -476,7 +476,9 @@ SetFirmwareEnvironmentVariableW(
                                              lpGuid,
                                              pValue,
                                              nSize,
-                                             VARIABLE_ATTRIBUTE_NON_VOLATILE);
+                                             nSize ? (VARIABLE_ATTRIBUTE_NON_VOLATILE |
+                                                      VARIABLE_ATTRIBUTE_BOOTSERVICE_ACCESS |
+                                                      VARIABLE_ATTRIBUTE_RUNTIME_ACCESS) : 0);
 }
 
 /**

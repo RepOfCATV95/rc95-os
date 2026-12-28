@@ -5,7 +5,7 @@ add_definitions(
     -Dstrcasecmp=_stricmp
 )
 
-list(APPEND SOURCE
+set(SETUPAPI_WINETEST_SOURCE
     devinst.c
     dialog.c
     diskspace.c
@@ -17,9 +17,10 @@ list(APPEND SOURCE
     stringtable.c
     testlist.c)
 
-add_executable(setupapi_winetest ${SOURCE} setupapi.rc)
+add_executable(setupapi_winetest ${SETUPAPI_WINETEST_SOURCE} setupapi.rc)
 set_module_type(setupapi_winetest win32cui)
-target_link_libraries(setupapi_winetest uuid)
+target_link_libraries(setupapi_winetest uuid chkstk)
+add_dependencies(setupapi_winetest psdk xdk)
 add_importlibs(setupapi_winetest advapi32 setupapi user32 shell32 msvcrt kernel32 ntdll)
 add_rostests_file(TARGET setupapi_winetest)
 

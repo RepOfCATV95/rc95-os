@@ -113,8 +113,8 @@ BEGIN
     LTEXT "Válassza ki a &mappát, ahová telepíteni szeretné a ReactOS-t:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Rendszerbetöltő", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Válassza ki a helyet, ahová a FreeLoader\nrendszerbetöltőt szeretné telepíteni.\n\nAlapértelmezetten a rendszerinditó lemez rendszer partíciójára kerül (és a Master vagy a Volume Boot Record-ba BIOS-alapú számítógépek esetén).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Válassza ki a helyet, ahová a Republic of CATV 95 OS Loader\nrendszerbetöltőt szeretné telepíteni.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Mégse", IDCANCEL, 248, 113, 50, 14
 END
@@ -222,10 +222,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "Ne telepítse"
-    IDS_BOOTLOADER_REMOVABLE "Cserélhető adathordozó"
     IDS_BOOTLOADER_SYSTEM "Rendszerpartíció (alapértelmezett)"
-    IDS_BOOTLOADER_MBRVBR "MBR és VBR (alapértelmezett)"
+    IDS_BOOTLOADER_MBRVBR "MBR és VBR"
     IDS_BOOTLOADER_VBRONLY "Csak VBR"
 END
 
@@ -317,4 +315,30 @@ a telepítő program nem tudja telepíteni a ReactOS-t.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "A telepítő jelenleg nem támogatja a rendszerbetöltő telepítését az Ön által használt számítógépre.\
 \nKattintson az OK gombra a folytatáshoz."
     IDS_ERROR_BOOTLDR_FAILED "A telepítőnek nem sikerült telepítenie a rendszerbetöltőt (Állapot: 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Korábbi telepítések helyreállítási naplóinak ellenőrzése..."
+    IDS_ERROR_RECOVERY_STARTUP "Az előző telepítés helyreállítása sikertelen (0x%08lx). A telepítés nem folytatható biztonságosan. A partíciók nem módosultak."
+    IDS_ERROR_RECOVERY_PARTITIONS "A rendszerindítás helyreállítása sikertelen (0x%08lx). A partíciók módosítása és formázása letiltva. Őrizze meg a helyreállítási naplót."
+    IDS_ERROR_RECOVERY_CLEANUP "Néhány fájl-visszaállítási vagy biztonságimásolat-törlési művelet sikertelen. Biztonsági másolatok maradhattak a lemezen."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "A telepítés nem fejeződött be. A partíciók módosítása, beleértve a formázást, visszafordíthatatlan. A telepítő nem tudja visszaállítani a korábbi partícióelrendezést vagy a törölt adatokat."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Ez a telepítés nem frissíthető. Tiszta telepítés szükséges. A tiszta telepítés előtt készítsen biztonsági másolatot személyes fájljairól. A telepítő most megszakítja a műveletet."
+    IDS_LEGACY_WIM_TITLE "Félbehagyott telepítési archívum"
+    IDS_LEGACY_WIM_PROMPT "A kiválasztott telepítési köteten napló nélküli rc95wim.dir mappa található. Véglegesen törli a mappát és a benne lévő esetleges install.wim fájlt? Csak akkor válassza az Igen lehetőséget, ha tudja, hogy a fájlok félbehagyott telepítéshez tartoznak."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "A telepítő nem tudja biztonságosan eltávolítani az előző ideiglenes WIM-mappát (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "GPT-lemez inicializálása"
+    IDS_GPT_CONFIRM "Inicializálja a(z) %lu. lemezt, és formázza az új FAT32 EFI- és NTFS-partíciókat? A módosítások nem vonhatók vissza."
+    IDS_GPT_PREPARE_FAILED "Az automatikus GPT-előkészítés sikertelen (0x%08lx)."
+    IDS_GPT_SUMMARY "%lu. lemez - új GPT-elrendezés"
 END

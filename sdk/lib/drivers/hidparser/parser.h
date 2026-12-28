@@ -380,6 +380,8 @@ HidParser_BuildCollectionContext(
     IN PVOID Context,
     IN ULONG ContextSize);
 
+PHID_REPORT HidParser_GetReportById(PVOID Context, UCHAR Type, UCHAR Id);
+
 PHID_REPORT
 HidParser_GetReportInCollection(
     IN PVOID Context,

@@ -35,7 +35,7 @@ AddReg=HIDClass.NT.AddReg
 
 [StdMfg]
 %HID.DeviceDesc% = HID_Inst,GENERIC_HID_DEVICE
-%HID.DeviceDesc% = HID_Inst,USB\Class_03&SubClass_01
+%HID.DeviceDesc% = HID_Inst,USB\Class_03&SubClass_01,USB\Class_03&SubClass_01&Prot_01,USB\Class_03&SubClass_01&Prot_02
 %HID.DeviceDesc% = HID_Inst,USB\Class_03
 %HID_DEVICE%=HID_Raw_Inst,, HID_DEVICE
 
@@ -62,7 +62,7 @@ hidparse.sys
 hid.dll
 
 [HID_Inst.NT.Services]
-AddService = hidusb, 0x00000002, HID_Service_Inst
+AddService = hidusb, 0x00000012, HID_Service_Inst
 
 [HID_Service_Inst]
 ServiceType = 1

@@ -106,8 +106,8 @@ BEGIN
     LTEXT "Choose the &directory where you want to install CATV 95:", IDC_STATIC, 7, 9, 291, 10
     EDITTEXT IDC_PATH, 7, 23, 291, 13
     GROUPBOX "Bootloader", IDC_STATIC, 7, 45, 291, 60
-    LTEXT "Select the location where the FreeLoader\nbootloader should be installed.\n\nBy default, it is installed on the system partition of the boot disk (and either in the Master or the Volume Boot Record for BIOS-based computers).", IDC_STATIC, 13, 57, 279, 44
-    COMBOBOX IDC_INSTFREELDR, 150, 58, 142, 45, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    LTEXT "Select the location where the Republic of CATV 95 OS Loader\nbootloader should be installed.", IDC_STATIC, 13, 57, 279, 24
+    COMBOBOX IDC_INSTBOOTLOADER, 13, 83, 279, 58, WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
     DEFPUSHBUTTON "OK", IDOK, 193, 113, 50, 14
     PUSHBUTTON "Άκυρο", IDCANCEL, 248, 113, 50, 14
 END
@@ -215,10 +215,8 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_BOOTLOADER_NOINST "No installation"
-    IDS_BOOTLOADER_REMOVABLE "Removable media"
     IDS_BOOTLOADER_SYSTEM "System partition (Default)"
-    IDS_BOOTLOADER_MBRVBR "MBR and VBR (Default)"
+    IDS_BOOTLOADER_MBRVBR "MBR and VBR"
     IDS_BOOTLOADER_VBRONLY "VBR only"
 END
 
@@ -310,4 +308,30 @@ the Setup program cannot install CATV 95.\
     IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED "Setup does not currently support installing the bootloader on the computer you are using.\
 \nClick on OK to continue anyway."
     IDS_ERROR_BOOTLDR_FAILED "Setup could not install the bootloader (Status 0x%08lx)."
+END
+
+/* Recovery strings */
+STRINGTABLE
+BEGIN
+    IDS_CHECK_RECOVERY "Έλεγχος αρχείων καταγραφής ανάκτησης προηγούμενων εγκαταστάσεων..."
+    IDS_ERROR_RECOVERY_STARTUP "Η ανάκτηση της προηγούμενης εγκατάστασης απέτυχε (0x%08lx). Η εγκατάσταση δεν μπορεί να συνεχιστεί με ασφάλεια. Δεν έγιναν αλλαγές στα διαμερίσματα."
+    IDS_ERROR_RECOVERY_PARTITIONS "Η ανάκτηση εκκίνησης απέτυχε (0x%08lx). Οι αλλαγές και η διαμόρφωση διαμερισμάτων αποκλείστηκαν. Διατηρήστε το αρχείο καταγραφής ανάκτησης."
+    IDS_ERROR_RECOVERY_CLEANUP "Ορισμένες εργασίες επαναφοράς αρχείων ή εκκαθάρισης αντιγράφων ασφαλείας απέτυχαν. Ενδέχεται να παραμένουν αντίγραφα στον δίσκο."
+    IDS_WARN_IRREVERSIBLE_PARTITIONS "Η εγκατάσταση δεν ολοκληρώθηκε. Οι αλλαγές στα διαμερίσματα, συμπεριλαμβανομένης της διαμόρφωσης, είναι μη αναστρέψιμες. Δεν είναι δυνατή η επαναφορά της προηγούμενης διάταξης ή των διαγραμμένων δεδομένων."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ERROR_CLEAN_INSTALL_REQUIRED "Δεν είναι δυνατή η αναβάθμιση αυτής της εγκατάστασης. Απαιτείται καθαρή εγκατάσταση. Δημιουργήστε αντίγραφα ασφαλείας των προσωπικών σας αρχείων πριν από την καθαρή εγκατάσταση. Το πρόγραμμα εγκατάστασης θα τερματιστεί τώρα."
+    IDS_LEGACY_WIM_TITLE "Εγκαταλελειμμένο αρχείο εγκατάστασης"
+    IDS_LEGACY_WIM_PROMPT "Ο επιλεγμένος τόμος εγκατάστασης περιέχει φάκελο rc95wim.dir χωρίς ημερολόγιο. Να διαγραφεί οριστικά ο φάκελος και τυχόν αρχείο install.wim μέσα σε αυτόν; Επιλέξτε Ναι μόνο αν γνωρίζετε ότι τα αρχεία ανήκουν σε εγκατάσταση που εγκαταλείφθηκε."
+    IDS_ERROR_LEGACY_WIM_CLEANUP "Το πρόγραμμα εγκατάστασης δεν μπορεί να αφαιρέσει με ασφάλεια τον προηγούμενο προσωρινό φάκελο WIM (0x%08lx)."
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GPT_CONFIRM_TITLE "Αρχικοποίηση δίσκου GPT"
+    IDS_GPT_CONFIRM "Να αρχικοποιηθεί ο δίσκος %lu και να διαμορφωθούν τα νέα διαμερίσματα EFI FAT32 και NTFS; Οι αλλαγές δεν αναιρούνται."
+    IDS_GPT_PREPARE_FAILED "Η αυτόματη προετοιμασία GPT απέτυχε (0x%08lx)."
+    IDS_GPT_SUMMARY "Δίσκος %lu - νέα διάταξη GPT"
 END

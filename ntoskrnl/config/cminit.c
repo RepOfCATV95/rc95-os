@@ -292,8 +292,16 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
     IO_STATUS_BLOCK IoStatusBlock;
     ULONG AttributeFlags, ShareMode, DesiredAccess, CreateDisposition, IoFlags;
     USHORT CompressionState;
+    BOOLEAN ReadOnlyBoot;
     FILE_STANDARD_INFORMATION FileInformation;
     FILE_FS_SIZE_INFORMATION FsSizeInformation;
+
+    /* A PE boot volume can be physically read-only (CD or WIMFS). */
+    ReadOnlyBoot = CmpMiniNTBoot && CmpShareSystemHives;
+    *Primary = NULL;
+    if (Log) *Log = NULL;
+    *PrimaryDisposition = 0;
+    if (LogDisposition) *LogDisposition = 0;
 
     /* Create event */
     Status = CmpCreateEvent(NotificationEvent, &EventHandle, &Event);
@@ -355,12 +363,12 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
     IoFlags = //FILE_OPEN_FOR_BACKUP_INTENT |
               FILE_NO_COMPRESSION |
               FILE_RANDOM_ACCESS |
-              (NoBuffering ? FILE_NO_INTERMEDIATE_BUFFERING : 0);
+              (NoBuffering && !ReadOnlyBoot ? FILE_NO_INTERMEDIATE_BUFFERING : 0);
 
     /* Set share and access modes */
-    if (CmpMiniNTBoot && CmpShareSystemHives)
+    if (ReadOnlyBoot)
     {
-        /* We're on Live CD or otherwise sharing */
+        /* The shared boot hive is loaded into memory and never written. */
         DesiredAccess = FILE_READ_DATA;
         ShareMode = FILE_SHARE_READ;
     }
@@ -402,7 +410,10 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
         return Status;
     }
 
-    if (MarkAsSystemHive)
+    /* Save CREATE's disposition before any subsequent I/O reuses the IOSB. */
+    *PrimaryDisposition = (ULONG)IoStatusBlock.Information;
+
+    if (MarkAsSystemHive && !ReadOnlyBoot)
     {
         /* We opened it, mark it as a system hive */
         Status = ZwFsControlFile(*Primary,
@@ -441,45 +452,69 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
         }
     }
 
-    /* Disable compression */
-    CompressionState = 0;
-    Status = ZwFsControlFile(*Primary,
-                             EventHandle,
-                             NULL,
-                             NULL,
-                             &IoStatusBlock,
-                             FSCTL_SET_COMPRESSION,
-                             &CompressionState,
-                             sizeof(CompressionState),
-                             NULL,
-                             0);
-    if (Status == STATUS_PENDING)
+    /* Shared PE hives need only a readable, nonempty primary file. No log
+     * or alternate will be used by CmpInitHiveFromFile in this mode. */
+    if (ReadOnlyBoot)
     {
-        /* Wait for completion */
-        KeWaitForSingleObject(Event,
-                              Executive,
-                              KernelMode,
-                              FALSE,
-                              NULL);
-    }
-
-    /* Get the disposition */
-    *PrimaryDisposition = (ULONG)IoStatusBlock.Information;
-    if (IoStatusBlock.Information != FILE_CREATED)
-    {
-        /* Check how large the file is */
         Status = ZwQueryInformationFile(*Primary,
                                         &IoStatusBlock,
                                         &FileInformation,
                                         sizeof(FileInformation),
                                         FileStandardInformation);
-        if (NT_SUCCESS(Status))
+        if (NT_SUCCESS(Status) &&
+            (FileInformation.Directory || !FileInformation.EndOfFile.QuadPart))
+            Status = STATUS_NOT_REGISTRY_FILE;
+        if (!NT_SUCCESS(Status))
         {
-            /* Check if it's 0 bytes */
-            if (!FileInformation.EndOfFile.QuadPart)
+            ZwClose(*Primary);
+            *Primary = NULL;
+            if (NameBuffer) ExFreePoolWithTag(NameBuffer, TAG_CM);
+            ObDereferenceObject(Event);
+            ZwClose(EventHandle);
+            return Status;
+        }
+    }
+    else
+    {
+        /* Disable compression */
+        CompressionState = 0;
+        Status = ZwFsControlFile(*Primary,
+                                 EventHandle,
+                                 NULL,
+                                 NULL,
+                                 &IoStatusBlock,
+                                 FSCTL_SET_COMPRESSION,
+                                 &CompressionState,
+                                 sizeof(CompressionState),
+                                 NULL,
+                                 0);
+        if (Status == STATUS_PENDING)
+        {
+            /* Wait for completion */
+            KeWaitForSingleObject(Event,
+                                  Executive,
+                                  KernelMode,
+                                  FALSE,
+                                  NULL);
+        }
+
+        /* Check the disposition from the original create, not the FSCTL. */
+        if (*PrimaryDisposition != FILE_CREATED)
+        {
+            /* Check how large the file is */
+            Status = ZwQueryInformationFile(*Primary,
+                                            &IoStatusBlock,
+                                            &FileInformation,
+                                            sizeof(FileInformation),
+                                            FileStandardInformation);
+            if (NT_SUCCESS(Status))
             {
-                /* Assume it's a new file */
-                *PrimaryDisposition = FILE_CREATED;
+                /* Check if it's 0 bytes */
+                if (!FileInformation.EndOfFile.QuadPart)
+                {
+                    /* Assume it's a new file */
+                    *PrimaryDisposition = FILE_CREATED;
+                }
             }
         }
     }
@@ -499,6 +534,8 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
             if (NameBuffer) ExFreePoolWithTag(NameBuffer, TAG_CM);
             ObDereferenceObject(Event);
             ZwClose(EventHandle);
+            ZwClose(*Primary);
+            *Primary = NULL;
             return Status;
         }
 
@@ -509,6 +546,8 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
             if (NameBuffer) ExFreePoolWithTag(NameBuffer, TAG_CM);
             ObDereferenceObject(Event);
             ZwClose(EventHandle);
+            ZwClose(*Primary);
+            *Primary = NULL;
             return STATUS_CANNOT_LOAD_REGISTRY_FILE;
         }
 
@@ -517,8 +556,10 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
     }
 
     /* Check if we don't need to create a log file */
-    if (!Extension)
+    if (!Extension || ReadOnlyBoot)
     {
+        /* No log is used for a shared PE hive. */
+        if (NameBuffer) ExFreePoolWithTag(NameBuffer, TAG_CM);
         /* We're done, close handles */
         ObDereferenceObject(Event);
         ZwClose(EventHandle);
@@ -569,6 +610,8 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
                           FILE_SYNCHRONOUS_IO_NONALERT | IoFlags,
                           NULL,
                           0);
+    if (NT_SUCCESS(Status))
+        *LogDisposition = (ULONG)IoStatusBlock.Information;
     if (NT_SUCCESS(Status) && MarkAsSystemHive)
     {
         /* We opened it, mark it as a system hive */
@@ -629,8 +672,6 @@ CmpOpenHiveFiles(IN PCUNICODE_STRING BaseName,
                                   NULL);
         }
 
-        /* Return the disposition */
-        *LogDisposition = (ULONG)IoStatusBlock.Information;
     }
 
     /* We're done, close handles and free buffers */

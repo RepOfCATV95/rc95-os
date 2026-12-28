@@ -34,7 +34,11 @@ extern "C" {
 #define PAGE_SHIFT                        12L
 #define MM_ALLOCATION_GRANULARITY         0x10000
 #define MM_ALLOCATION_GRANULARITY_SHIFT   16L
+#ifdef _X86PAE_
+#define MM_PAGE_FRAME_NUMBER_SIZE         26
+#else
 #define MM_PAGE_FRAME_NUMBER_SIZE         20
+#endif
 
 //
 // User space range limit
@@ -274,7 +278,8 @@ typedef struct _MMPTE_HARDWARE
     ULONGLONG Write:1;
 #endif
     ULONGLONG PageFrameNumber:26;
-    ULONGLONG reserved1:26;
+    ULONGLONG reserved1:25;
+    ULONGLONG NoExecute:1;
 } MMPTE_HARDWARE, *PMMPTE_HARDWARE;
 
 #endif

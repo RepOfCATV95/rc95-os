@@ -1,4 +1,10 @@
 /*
+ * PROJECT:    RC95-OS Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    PnP device-node state transitions and enumeration
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * PROJECT:     ReactOS Kernel
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     PnP manager device manipulation functions
@@ -2115,7 +2121,11 @@ PiEnumerateDevice(
     {
         DPRINT("QDR request failed for %wZ, status %x\n",
             &DeviceNode->InstancePath, DeviceNode->CompletionStatus);
-        // treat as if there are no child objects
+        /* A failed enumeration is not evidence that the existing child
+           devices disappeared. Do not consume stale relations. */
+        DeviceNode->OverUsed1.PendingDeviceRelations = NULL;
+        PiSetDevNodeState(DeviceNode, DeviceNodeStarted);
+        return DeviceNode->CompletionStatus;
     }
 
     PDEVICE_RELATIONS DeviceRelations = DeviceNode->OverUsed1.PendingDeviceRelations;
@@ -2395,8 +2405,12 @@ PiDevNodeStateMachine(
                 break;
             case DeviceNodeStartPostWork:
                 DPRINT("DeviceNodeStartPostWork %wZ\n", &currentNode->InstancePath);
-                // TODO: inspect the status
                 status = PiStartDeviceFinal(currentNode);
+                if (!NT_SUCCESS(status))
+                {
+                    PiSetDevNodeProblem(currentNode, CM_PROB_FAILED_START);
+                    PiSetDevNodeState(currentNode, DeviceNodeAwaitingQueuedRemoval);
+                }
                 doProcessAgain = TRUE;
                 break;
             case DeviceNodeStarted:

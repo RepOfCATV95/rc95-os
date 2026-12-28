@@ -1,4 +1,10 @@
 /*
+ * PROJECT:     RC95-OS SetupAPI
+ * LICENSE:     LGPL-2.1-or-later (https://spdx.org/licenses/LGPL-2.1-or-later)
+ * PURPOSE:     Native SetupAPI file queue operations
+ * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * Setupapi file queue routines
  *
  * Copyright 2002 Alexandre Julliard for CodeWeavers
@@ -188,7 +194,7 @@ UINT CALLBACK QUEUE_callback_WtoA( void *context, UINT notification,
                                    UINT_PTR param1, UINT_PTR param2 )
 {
     struct callback_WtoA_context *callback_ctx = context;
-    char buffer[MAX_PATH];
+    char buffer[MAX_PATH] = {0};
     UINT ret;
     UINT_PTR old_param2 = param2;
 
@@ -206,6 +212,7 @@ UINT CALLBACK QUEUE_callback_WtoA( void *context, UINT notification,
     case SPFILENOTIFY_STARTCOPY:
     case SPFILENOTIFY_ENDCOPY:
     case SPFILENOTIFY_QUEUESCAN_EX:
+    case SPFILENOTIFY_TARGETNEWER:
         {
             FILEPATHS_W *pathsW = (FILEPATHS_W *)param1;
             FILEPATHS_A pathsA;
@@ -219,8 +226,12 @@ UINT CALLBACK QUEUE_callback_WtoA( void *context, UINT notification,
             HeapFree( GetProcessHeap(), 0, (void *)pathsA.Source );
             HeapFree( GetProcessHeap(), 0, (void *)pathsA.Target );
         }
-        if (notification == SPFILENOTIFY_COPYERROR)
-            MultiByteToWideChar( CP_ACP, 0, buffer, -1, (WCHAR *)old_param2, MAX_PATH );
+        if (notification == SPFILENOTIFY_COPYERROR && ret == FILEOP_NEWPATH && old_param2)
+        {
+            buffer[MAX_PATH - 1] = 0;
+            if (!MultiByteToWideChar( CP_ACP, 0, buffer, -1, (WCHAR *)old_param2, MAX_PATH ))
+                ret = FILEOP_ABORT;
+        }
         break;
 
     case SPFILENOTIFY_STARTREGISTRATION:
@@ -459,6 +470,11 @@ BOOL WINAPI SetupCloseFileQueue( HSPFILEQ handle )
 {
     struct file_queue *queue = handle;
 
+    if (!handle || handle == INVALID_HANDLE_VALUE)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     free_file_op_queue( &queue->copy_queue );
     free_file_op_queue( &queue->rename_queue );
     free_file_op_queue( &queue->delete_queue );
@@ -952,6 +968,11 @@ BOOL WINAPI SetupCommitFileQueueA( HWND owner, HSPFILEQ queue, PSP_FILE_CALLBACK
 {
     struct callback_WtoA_context ctx;
 
+    if (!handler)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     ctx.orig_context = context;
     ctx.orig_handler = handler;
     return SetupCommitFileQueueW( owner, queue, QUEUE_callback_WtoA, &ctx );
@@ -968,8 +989,17 @@ static BOOL create_full_pathW(const WCHAR *path)
     BOOL ret = TRUE;
     int len;
     WCHAR *new_path;
+    DWORD error, attributes;
 
+    attributes = GetFileAttributesW(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return TRUE;
     new_path = HeapAlloc(GetProcessHeap(), 0, (strlenW(path) + 1) * sizeof(WCHAR));
+    if (!new_path)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     strcpyW(new_path, path);
 
     while((len = strlenW(new_path)) && new_path[len - 1] == '\\')
@@ -981,7 +1011,15 @@ static BOOL create_full_pathW(const WCHAR *path)
         DWORD last_error = GetLastError();
 
         if(last_error == ERROR_ALREADY_EXISTS)
+        {
+            attributes = GetFileAttributesW(new_path);
+            if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+            {
+                SetLastError(ERROR_DIRECTORY);
+                ret = FALSE;
+            }
             break;
+        }
 
         if(last_error != ERROR_PATH_NOT_FOUND)
         {
@@ -1005,15 +1043,18 @@ static BOOL create_full_pathW(const WCHAR *path)
         new_path[len] = '\\';
     }
 
+    error = GetLastError();
     HeapFree(GetProcessHeap(), 0, new_path);
+    if (!ret) SetLastError(error);
     return ret;
 }
 
 static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
-                           PSP_FILE_CALLBACK_W handler, PVOID context )
+                           PSP_FILE_CALLBACK_W handler, PVOID context, BOOL *copied )
 {
     BOOL rc = FALSE;
     BOOL docopy = TRUE;
+    LPCWSTR copy_source = source;
 #ifdef __REACTOS__
     INT hSource, hTemp;
     OFSTRUCT OfStruct;
@@ -1023,77 +1064,84 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
     DWORD dwLastError;
 #endif
 
+    if (copied) *copied = FALSE;
     TRACE("copy %s to %s style 0x%x\n",debugstr_w(source),debugstr_w(target),style);
 
 #ifdef __REACTOS__
-    /* Get a temp file name */
-    if (!GetTempPathW(ARRAYSIZE(TempPath), TempPath))
+    /* SP_COPY_NODECOMP is used by WIM deployment for genuine loose files.
+     * Do not run LZOpenFile's compressed-name search or unpack the source. */
+    if (!(style & SP_COPY_NODECOMP))
     {
-        ERR("GetTempPathW error\n");
-        return FALSE;
-    }
+        /* Get a temp file name */
+        if (!GetTempPathW(ARRAYSIZE(TempPath), TempPath))
+        {
+            ERR("GetTempPathW error\n");
+            return FALSE;
+        }
 
-    /* Try to open the source file */
-    hSource = LZOpenFileW((LPWSTR)source, &OfStruct, OF_READ);
-    if (hSource < 0)
-    {
-        TRACE("LZOpenFileW(1) error %d %s\n", (int)hSource, debugstr_w(source));
-        return FALSE;
-    }
+        /* Try to open the source file */
+        hSource = LZOpenFileW((LPWSTR)source, &OfStruct, OF_READ);
+        if (hSource < 0)
+        {
+            TRACE("LZOpenFileW(1) error %d %s\n", (int)hSource, debugstr_w(source));
+            return FALSE;
+        }
 
-    if (!GetTempFileNameW(TempPath, L"", 0, TempFile))
-    {
+        if (!GetTempFileNameW(TempPath, L"", 0, TempFile))
+        {
+            dwLastError = GetLastError();
+
+            ERR("GetTempFileNameW(%s) error\n", debugstr_w(TempPath));
+
+            /* Close the source handle */
+            LZClose(hSource);
+
+            /* Restore error condition triggered by GetTempFileNameW */
+            SetLastError(dwLastError);
+
+            return FALSE;
+        }
+
+        /* Extract the compressed file to a temp location */
+        hTemp = LZOpenFileW(TempFile, &OfStruct, OF_CREATE);
+        if (hTemp < 0)
+        {
+            dwLastError = GetLastError();
+
+            ERR("LZOpenFileW(2) error %d %s\n", (int)hTemp, debugstr_w(TempFile));
+
+            /* Close the source handle */
+            LZClose(hSource);
+
+            /* Delete temp file if an error is signaled */
+            DeleteFileW(TempFile);
+
+            /* Restore error condition triggered by LZOpenFileW */
+            SetLastError(dwLastError);
+
+            return FALSE;
+        }
+
+        lRes = LZCopy(hSource, hTemp);
+
         dwLastError = GetLastError();
 
-        ERR("GetTempFileNameW(%s) error\n", debugstr_w(TempPath));
-
-        /* Close the source handle */
         LZClose(hSource);
+        LZClose(hTemp);
 
-        /* Restore error condition triggered by GetTempFileNameW */
-        SetLastError(dwLastError);
+        if (lRes < 0)
+        {
+            ERR("LZCopy error %d (%s, %s)\n", (int)lRes, debugstr_w(source), debugstr_w(TempFile));
 
-        return FALSE;
-    }
+            /* Delete temp file if copy was not successful */
+            DeleteFileW(TempFile);
 
-    /* Extract the compressed file to a temp location */
-    hTemp = LZOpenFileW(TempFile, &OfStruct, OF_CREATE);
-    if (hTemp < 0)
-    {
-        dwLastError = GetLastError();
+            /* Restore error condition triggered by LZCopy */
+            SetLastError(dwLastError);
 
-        ERR("LZOpenFileW(2) error %d %s\n", (int)hTemp, debugstr_w(TempFile));
-
-        /* Close the source handle */
-        LZClose(hSource);
-
-        /* Delete temp file if an error is signaled */
-        DeleteFileW(TempFile);
-
-        /* Restore error condition triggered by LZOpenFileW */
-        SetLastError(dwLastError);
-
-        return FALSE;
-    }
-
-    lRes = LZCopy(hSource, hTemp);
-
-    dwLastError = GetLastError();
-
-    LZClose(hSource);
-    LZClose(hTemp);
-
-    if (lRes < 0)
-    {
-        ERR("LZCopy error %d (%s, %s)\n", (int)lRes, debugstr_w(source), debugstr_w(TempFile));
-
-        /* Delete temp file if copy was not successful */
-        DeleteFileW(TempFile);
-
-        /* Restore error condition triggered by LZCopy */
-        SetLastError(dwLastError);
-
-        return FALSE;
+            return FALSE;
+        }
+        copy_source = TempFile;
     }
 #endif
 
@@ -1120,9 +1168,9 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
          * we just basically unconditionally replace the builtin versions.
          */
         if ((GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) &&
-            (GetFileAttributesW(TempFile) != INVALID_FILE_ATTRIBUTES))
+            (GetFileAttributesW(copy_source) != INVALID_FILE_ATTRIBUTES))
         {
-            VersionSizeSource = GetFileVersionInfoSizeW(TempFile,&zero);
+            VersionSizeSource = GetFileVersionInfoSizeW(copy_source,&zero);
             VersionSizeTarget = GetFileVersionInfoSizeW((LPWSTR)target,&zero);
         }
 
@@ -1142,7 +1190,7 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
             VersionSource = HeapAlloc(GetProcessHeap(),0,VersionSizeSource);
             VersionTarget = HeapAlloc(GetProcessHeap(),0,VersionSizeTarget);
 
-            ret = GetFileVersionInfoW(TempFile,0,VersionSizeSource,VersionSource);
+            ret = GetFileVersionInfoW(copy_source,0,VersionSizeSource,VersionSource);
             if (ret)
               ret = GetFileVersionInfoW((LPWSTR)target, 0, VersionSizeTarget,
                     VersionTarget);
@@ -1209,17 +1257,38 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
             docopy = FALSE;
         }
     }
-    if (style & (SP_COPY_NODECOMP | SP_COPY_LANGUAGEAWARE | SP_COPY_FORCE_IN_USE |
+    if (style & (SP_COPY_LANGUAGEAWARE | SP_COPY_FORCE_IN_USE |
                  SP_COPY_IN_USE_NEEDS_REBOOT | SP_COPY_NOSKIP | SP_COPY_WARNIFSKIP))
     {
         ERR("Unsupported style(s) 0x%x\n",style);
     }
 
+    /* Skipped loose files are not failures and must not delete the source. */
+    if (!docopy && (style & SP_COPY_NODECOMP))
+        return TRUE;
+
     if (docopy)
     {
-        rc = MoveFileExW(TempFile,target,MOVEFILE_REPLACE_EXISTING);
+#ifdef __REACTOS__
+        if (!(style & SP_COPY_NODECOMP))
+            rc = MoveFileExW(TempFile, target, MOVEFILE_REPLACE_EXISTING);
+        else
+#endif
+            rc = CopyFileW(copy_source, target,
+                           !!(style & (SP_COPY_NOOVERWRITE | SP_COPY_FORCE_NOOVERWRITE)));
         TRACE("Did copy... rc was %i\n",rc);
     }
+
+#ifdef __REACTOS__
+    if (!(style & SP_COPY_NODECOMP))
+    {
+        dwLastError = GetLastError();
+        DeleteFileW(TempFile);
+        SetLastError(dwLastError);
+    }
+#endif
+
+    if (copied) *copied = rc;
 
     /* after copy processing */
     if (style & SP_COPY_DELETESOURCE)
@@ -1264,7 +1333,7 @@ BOOL WINAPI SetupInstallFileA( HINF hinf, PINFCONTEXT inf_context, PCSTR source,
     ctx.orig_context = context;
     ctx.orig_handler = handler;
 
-    ret = SetupInstallFileW( hinf, inf_context, sourceW.Buffer, rootW.Buffer, destW.Buffer, style, QUEUE_callback_WtoA, &ctx );
+    ret = SetupInstallFileW( hinf, inf_context, sourceW.Buffer, rootW.Buffer, destW.Buffer, style, handler ? QUEUE_callback_WtoA : NULL, &ctx );
 
 exit:
     RtlFreeUnicodeString( &sourceW );
@@ -1335,7 +1404,7 @@ BOOL WINAPI SetupInstallFileW( HINF hinf, PINFCONTEXT inf_context, PCWSTR source
     while (*source == '\\') source++;
     strcpyW( p, source );
 
-    ret = do_file_copyW( buffer, dest, style, handler, context );
+    ret = do_file_copyW( buffer, dest, style, handler, context, NULL );
 
     HeapFree( GetProcessHeap(), 0, inf_source );
     HeapFree( GetProcessHeap(), 0, buffer );
@@ -1353,13 +1422,28 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
     BOOL result = FALSE;
     FILEPATHS_W paths;
     UINT op_result;
+    DWORD error = ERROR_CANCELLED;
 
+    if (!handle || handle == INVALID_HANDLE_VALUE)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!handler)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     paths.Source = paths.Target = NULL;
 
     if (!queue->copy_queue.count && !queue->delete_queue.count && !queue->rename_queue.count)
         return TRUE;  /* nothing to do */
 
-    if (!handler( context, SPFILENOTIFY_STARTQUEUE, (UINT_PTR)owner, 0 )) return FALSE;
+    if (!handler( context, SPFILENOTIFY_STARTQUEUE, (UINT_PTR)owner, 0 ))
+    {
+        SetLastError(ERROR_CANCELLED);
+        return FALSE;
+    }
 
     /* perform deletes */
 
@@ -1369,7 +1453,11 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                        queue->delete_queue.count ))) goto done;
         for (op = queue->delete_queue.head; op; op = op->next)
         {
-            build_filepathsW( op, &paths );
+            if (!build_filepathsW( op, &paths ))
+            {
+                error = ERROR_NOT_ENOUGH_MEMORY;
+                goto done;
+            }
             op_result = handler( context, SPFILENOTIFY_STARTDELETE, (UINT_PTR)&paths, FILEOP_DELETE);
             if (op_result == FILEOP_ABORT) goto done;
             while (op_result == FILEOP_DOIT)
@@ -1378,7 +1466,7 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                 if (DeleteFileW( paths.Target )) break;  /* success */
                 paths.Win32Error = GetLastError();
                 op_result = handler( context, SPFILENOTIFY_DELETEERROR, (UINT_PTR)&paths, 0 );
-                if (op_result == FILEOP_ABORT) goto done;
+                if (op_result == FILEOP_ABORT) { error = paths.Win32Error; goto done; }
             }
             handler( context, SPFILENOTIFY_ENDDELETE, (UINT_PTR)&paths, 0 );
         }
@@ -1393,7 +1481,11 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                        queue->rename_queue.count ))) goto done;
         for (op = queue->rename_queue.head; op; op = op->next)
         {
-            build_filepathsW( op, &paths );
+            if (!build_filepathsW( op, &paths ))
+            {
+                error = ERROR_NOT_ENOUGH_MEMORY;
+                goto done;
+            }
             op_result = handler( context, SPFILENOTIFY_STARTRENAME, (UINT_PTR)&paths, FILEOP_RENAME);
             if (op_result == FILEOP_ABORT) goto done;
             while (op_result == FILEOP_DOIT)
@@ -1403,7 +1495,7 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                 if (MoveFileW( paths.Source, paths.Target )) break;  /* success */
                 paths.Win32Error = GetLastError();
                 op_result = handler( context, SPFILENOTIFY_RENAMEERROR, (UINT_PTR)&paths, 0 );
-                if (op_result == FILEOP_ABORT) goto done;
+                if (op_result == FILEOP_ABORT) { error = paths.Win32Error; goto done; }
             }
             handler( context, SPFILENOTIFY_ENDRENAME, (UINT_PTR)&paths, 0 );
         }
@@ -1418,9 +1510,14 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                        queue->copy_queue.count ))) goto done;
         for (op = queue->copy_queue.head; op; op = op->next)
         {
-            WCHAR newpath[MAX_PATH];
+            WCHAR newpath[MAX_PATH] = {0};
+            BOOL copied = FALSE;
 
-            build_filepathsW( op, &paths );
+            if (!build_filepathsW( op, &paths ))
+            {
+                error = ERROR_NOT_ENOUGH_MEMORY;
+                goto done;
+            }
             op_result = handler( context, SPFILENOTIFY_STARTCOPY, (UINT_PTR)&paths, FILEOP_COPY );
             if (op_result == FILEOP_ABORT) goto done;
             if (op_result == FILEOP_NEWPATH) op_result = FILEOP_DOIT;
@@ -1436,23 +1533,24 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                         paths.Win32Error = GetLastError();
                         op_result = handler( context, SPFILENOTIFY_COPYERROR,
                                      (UINT_PTR)&paths, (UINT_PTR)newpath );
-                        if (op_result == FILEOP_ABORT) goto done;
+                        if (op_result == FILEOP_ABORT) { error = paths.Win32Error; goto done; }
+                        continue; /* Retry directory creation or honor skip. */
                     }
                 }
                 if (do_file_copyW( op_result == FILEOP_NEWPATH ? newpath : paths.Source,
-                               paths.Target, op->style, handler, context )) break;  /* success */
-                /* try to extract it from the cabinet file */
-                if (op->src_tag)
+                               paths.Target, op->style, handler, context, &copied )) break;
+                /* A raw loose-file copy must never fall back to a cabinet. */
+                if (op->src_tag && !(op->style & SP_COPY_NODECOMP) && op_result != FILEOP_NEWPATH)
                 {
                     if (extract_cabinet_file( op->src_tag, op->src_root,
-                                              op->src_file, paths.Target )) break;
+                                              op->src_file, paths.Target )) { copied = TRUE; break; }
                 }
                 paths.Win32Error = GetLastError();
                 op_result = handler( context, SPFILENOTIFY_COPYERROR,
                                      (UINT_PTR)&paths, (UINT_PTR)newpath );
-                if (op_result == FILEOP_ABORT) goto done;
+                if (op_result == FILEOP_ABORT) { error = paths.Win32Error; goto done; }
             }
-            if (op->dst_sd)
+            if (copied && op->dst_sd)
             {
                 PSID psidOwner = NULL, psidGroup = NULL;
                 PACL pDacl = NULL, pSacl = NULL;
@@ -1463,10 +1561,10 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                     security_info |= OWNER_SECURITY_INFORMATION;
                 if (GetSecurityDescriptorGroup( op->dst_sd, &psidGroup, &dummy ) && psidGroup)
                     security_info |= GROUP_SECURITY_INFORMATION;
-                if (GetSecurityDescriptorDacl( op->dst_sd, &present, &pDacl, &dummy ))
+                if (GetSecurityDescriptorDacl( op->dst_sd, &present, &pDacl, &dummy ) && present)
                     security_info |= DACL_SECURITY_INFORMATION;
-                if (GetSecurityDescriptorSacl( op->dst_sd, &present, &pSacl, &dummy ))
-                    security_info |= DACL_SECURITY_INFORMATION;
+                if (GetSecurityDescriptorSacl( op->dst_sd, &present, &pSacl, &dummy ) && present)
+                    security_info |= SACL_SECURITY_INFORMATION;
                 SetNamedSecurityInfoW( (LPWSTR)paths.Target, SE_FILE_OBJECT, security_info,
                     psidOwner, psidGroup, pDacl, pSacl );
                 /* Yes, ignore the return code... */
@@ -1483,6 +1581,7 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
     handler( context, SPFILENOTIFY_ENDQUEUE, result, 0 );
     HeapFree( GetProcessHeap(), 0, (void *)paths.Source );
     HeapFree( GetProcessHeap(), 0, (void *)paths.Target );
+    if (!result) SetLastError(error);
     return result;
 }
 
@@ -1565,6 +1664,16 @@ BOOL WINAPI SetupGetFileQueueCount( HSPFILEQ handle, UINT op, PUINT result )
 {
     struct file_queue *queue = handle;
 
+    if (!handle || handle == INVALID_HANDLE_VALUE)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!result)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     switch(op)
     {
     case FILEOP_COPY:
@@ -1577,6 +1686,7 @@ BOOL WINAPI SetupGetFileQueueCount( HSPFILEQ handle, UINT op, PUINT result )
         *result = queue->delete_queue.count;
         return TRUE;
     }
+    SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 

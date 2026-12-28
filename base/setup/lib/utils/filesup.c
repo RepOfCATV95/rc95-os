@@ -336,7 +336,7 @@ SetupCopyFile(
          * Open may have failed because the file to overwrite
          * is in readonly mode.
          */
-        if (Status == STATUS_ACCESS_DENIED)
+        if (!FailIfExists && Status == STATUS_ACCESS_DENIED)
         {
             FILE_BASIC_INFORMATION FileBasicInfo;
 

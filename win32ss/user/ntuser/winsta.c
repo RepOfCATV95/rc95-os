@@ -283,10 +283,14 @@ co_IntInitializeDesktopGraphics(VOID)
     {
         ERR("Failed to initialize graphics, switching to base video\n");
         gbBaseVideo = TRUE;
-        EngpUpdateGraphicsDeviceList();
-        lRet = PDEVOBJ_lChangeDisplaySettings(NULL, NULL, NULL, &gpmdev, TRUE);
-        gbBaseVideo = FALSE;
-        EngpUpdateGraphicsDeviceList();
+        if (NT_SUCCESS(EngpUpdateGraphicsDeviceList()))
+        {
+            lRet = PDEVOBJ_lChangeDisplaySettings(NULL, NULL, NULL, &gpmdev, TRUE);
+        }
+        if (lRet != DISP_CHANGE_SUCCESSFUL)
+            gbBaseVideo = FALSE;
+        /* Keep base-video selection active after a successful retry. The
+         * selected VGA device is the live desktop until the next boot. */
     }
     if (lRet != DISP_CHANGE_SUCCESSFUL)
     {

@@ -1824,6 +1824,10 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     /* Set a NULL SEH Filter */
     RtlSetUnhandledExceptionFilter(NULL);
 
+    /* Bootstrap requires the child's PEB and process parameters. */
+    if (!Peb || !Peb->ProcessParameters)
+        return STATUS_INVALID_PARAMETER;
+
     /* Get the image path */
     ImagePath = Peb->ProcessParameters->ImagePathName.Buffer;
 
@@ -1841,6 +1845,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
 
     /* Get the NT Headers */
     NtHeader = RtlImageNtHeader(Peb->ImageBaseAddress);
+    if (!NtHeader) return STATUS_INVALID_IMAGE_FORMAT;
 
     /* Get the execution options */
     Status = LdrpInitializeExecutionOptions(&ImagePathName, Peb, &OptionsKey);
@@ -2413,9 +2418,28 @@ LdrpInitializeProcess(IN PCONTEXT Context,
         /* Check if a start context was provided */
         if (Context)
         {
+#ifdef _M_AMD64
+            ULONG64 PreferredBase = NtHeader->OptionalHeader.ImageBase;
+            ULONG64 ActualBase = (ULONG_PTR)ViewBase;
+            ULONG EntryRva = NtHeader->OptionalHeader.AddressOfEntryPoint;
+
+            if (!EntryRva || EntryRva >= NtHeader->OptionalHeader.SizeOfImage ||
+                PreferredBase > (~(ULONG64)0) - EntryRva ||
+                ActualBase > (~(ULONG64)0) - EntryRva)
+                return STATUS_INVALID_IMAGE_FORMAT;
+
+            /* The initial context may still carry the preferred image
+             * entry point from SectionImageInformation. Rebase only that
+             * known entry, never an arbitrary supplied instruction pointer. */
+            if (Context->Rip == PreferredBase + EntryRva)
+                Context->Rip = ActualBase + EntryRva;
+            else if (Context->Rip != ActualBase + EntryRva)
+                return STATUS_INVALID_IMAGE_FORMAT;
+#else
             DPRINT1("WARNING: Relocated EXE Context");
-            UNIMPLEMENTED; // We should support this
+            UNIMPLEMENTED;
             return STATUS_INVALID_IMAGE_FORMAT;
+#endif
         }
 
         /* Restore the protection */
@@ -2578,16 +2602,18 @@ NTAPI
 LdrpInitFailure(NTSTATUS Status)
 {
     ULONG Response;
+    ULONG_PTR Parameter = (ULONG_PTR)(LONG_PTR)Status;
     PPEB Peb = NtCurrentPeb();
 
     /* Print a debug message */
-    DPRINT1("LDR: Process initialization failure for %wZ; NTSTATUS = %08lx\n",
-            &Peb->ProcessParameters->ImagePathName, Status);
+    /* The parameters may be precisely what failed to initialize. */
+    DPRINT1("LDR: Process initialization failure; PEB=%p NTSTATUS=%08lx\n",
+            Peb, Status);
 
     /* Raise a hard error */
     if (!LdrpFatalHardErrorCount)
     {
-        ZwRaiseHardError(STATUS_APP_INIT_FAILURE, 1, 0, (PULONG_PTR)&Status, OptionOk, &Response);
+        ZwRaiseHardError(STATUS_APP_INIT_FAILURE, 1, 0, &Parameter, OptionOk, &Response);
     }
 }
 

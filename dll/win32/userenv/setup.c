@@ -35,7 +35,7 @@ UserShellFolders[] =
     {L"Favorites", L"Favorites", FALSE, TRUE, TRUE, FALSE},
     {L"Personal", L"Documents", FALSE, TRUE, TRUE, FALSE},
     {L"My Music", L"Music", FALSE, TRUE, TRUE, FALSE},
-    {L"My Pictures", L"Music", FALSE, TRUE, TRUE, FALSE},
+    {L"My Pictures", L"Pictures", FALSE, TRUE, TRUE, FALSE},
     {L"My Video", L"Videos", FALSE, TRUE, TRUE, FALSE},
     {L"NetHood", L"AppData\\Roaming\\Microsoft\\Windows\\Network Shortcuts", TRUE, TRUE, TRUE, FALSE},
     {L"PrintHood", L"AppData\\Roaming\\Microsoft\\Windows\\Printer Shortcuts", TRUE, TRUE, TRUE, FALSE},
@@ -49,8 +49,8 @@ UserShellFolders[] =
     {L"Startup", L"AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup", FALSE, TRUE, TRUE, FALSE},
     {L"Local AppData", L"AppData\\Local", FALSE, TRUE, TRUE, FALSE},
     {L"{A520A1A4-1780-4FF6-BD18-167343C5AF16}", L"AppData\\LocalLow", FALSE, FALSE, FALSE, FALSE},
-    {L"Temp", L"Appdata\\Local\\Temp", FALSE, FALSE, FALSE, FALSE},
-    {L"Cache", L"Appdata\\Local\\Microsoft\\Windows\\INetCache", FALSE, TRUE, TRUE, FALSE},
+    {L"Temp", L"AppData\\Local\\Temp", FALSE, FALSE, FALSE, FALSE},
+    {L"Cache", L"AppData\\Local\\Microsoft\\Windows\\INetCache", FALSE, TRUE, TRUE, FALSE},
     {L"History", L"AppData\\Local\\Microsoft\\Windows\\History", FALSE, TRUE, TRUE, FALSE},
     {L"Cookies", L"AppData\\Local\\Microsoft\\Windows\\INetCookies", FALSE, TRUE, TRUE, FALSE},
     {NULL, NULL, FALSE, FALSE, FALSE, FALSE}
@@ -108,6 +108,24 @@ StandardProfiles[] =
     },
 };
 
+/* WIM-provisioned profile directories may already exist. Accept ordinary
+ * directories, not files or directory reparse points. */
+static BOOL
+IsExistingProfileDirectory(
+    _In_ PCWSTR Path)
+{
+    DWORD Attributes = GetFileAttributesW(Path);
+    if (Attributes == INVALID_FILE_ATTRIBUTES)
+        return FALSE;
+
+    if ((Attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(Attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return TRUE;
+
+    SetLastError(ERROR_DIRECTORY);
+    return FALSE;
+}
+
 static BOOL
 CreateDirectoryRecursive(
     _In_ PCWSTR Path,
@@ -119,13 +137,13 @@ CreateDirectoryRecursive(
     if (!Path || !*Path)
         return FALSE;
 
-    if (CreateDirectoryW(Path, NULL))
+    if (CreateDirectoryW(Path, SecurityAttributes))
         return TRUE;
 
     Error = GetLastError();
 
     if (Error == ERROR_ALREADY_EXISTS)
-        return TRUE;
+        return IsExistingProfileDirectory(Path);
 
     if (Error != ERROR_PATH_NOT_FOUND)
         return FALSE;
@@ -145,7 +163,9 @@ CreateDirectoryRecursive(
     if (CreateDirectoryW(Path, SecurityAttributes))
         return TRUE;
 
-    return GetLastError() == ERROR_ALREADY_EXISTS;
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
+        return IsExistingProfileDirectory(Path);
+    return FALSE;
 }
 
 static
@@ -174,37 +194,15 @@ CreateStandardProfile(
     StringCbCatW(szProfilePath, sizeof(szProfilePath), L"\\");
     StringCbCatW(szProfilePath, sizeof(szProfilePath), szBuffer);
 
-    /* Attempt profile directory creation */
+    /* The WIMs provision the reserved Default and Public directories.
+     * Reuse them in place rather than appending a system postfix and
+     * disconnecting them from ProfileList. */
     // FIXME: Security!
-    if (!CreateDirectoryW(szProfilePath, NULL))
+    if (!CreateDirectoryRecursive(szProfilePath, NULL))
     {
-        if (GetLastError() != ERROR_ALREADY_EXISTS)
-        {
-            DPRINT1("Error: %lu\n", GetLastError());
-            return FALSE;
-        }
-
-        /* Directory existed, let's try to append the postfix */
-        if (!AppendSystemPostfix(szBuffer, ARRAYSIZE(szBuffer)))
-        {
-            DPRINT1("AppendSystemPostfix() failed\n", GetLastError());
-            return FALSE;
-        }
-
-        /* Attempt again creation with appended postfix */
-        StringCbCopyW(szProfilePath, sizeof(szProfilePath), pszProfilesPath);
-        StringCbCatW(szProfilePath, sizeof(szProfilePath), L"\\");
-        StringCbCatW(szProfilePath, sizeof(szProfilePath), szBuffer);
-
-        // FIXME: Security!
-        if (!CreateDirectoryW(szProfilePath, NULL))
-        {
-            if (GetLastError() != ERROR_ALREADY_EXISTS)
-            {
-                DPRINT1("Error: %lu\n", GetLastError());
-                return FALSE;
-            }
-        }
+        DPRINT1("Cannot create standard profile directory %S: %lu\n",
+                szProfilePath, GetLastError());
+        return FALSE;
     }
 
     /* Set 'Default User' / 'All Users' profile */
@@ -236,11 +234,8 @@ CreateStandardProfile(
         // FIXME: Security!
         if (!CreateDirectoryRecursive(szBuffer, NULL))
         {
-            if (GetLastError() != ERROR_ALREADY_EXISTS)
-            {
-                DPRINT1("Failed to create %ws, error: %lu\n", szBuffer, GetLastError());
-                return FALSE;
-            }
+            DPRINT1("Failed to create %ws, error: %lu\n", szBuffer, GetLastError());
+            return FALSE;
         }
 
         if (lpFolderData->bHidden)
@@ -428,14 +423,11 @@ InitializeProfiles(VOID)
 
     /* Create profiles directory */
     // FIXME: Security!
-    if (!CreateDirectoryW(szProfilesPath, NULL))
+    if (!CreateDirectoryRecursive(szProfilesPath, NULL))
     {
-        if (GetLastError() != ERROR_ALREADY_EXISTS)
-        {
-            DPRINT1("Error: %lu\n", GetLastError());
-            RegCloseKey(hKey);
-            return FALSE;
-        }
+        DPRINT1("Cannot create the profiles directory: %lu\n", GetLastError());
+        RegCloseKey(hKey);
+        return FALSE;
     }
 
     /* Store the profiles directory path (unexpanded) in the registry */

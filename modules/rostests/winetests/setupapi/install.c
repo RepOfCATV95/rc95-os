@@ -26,6 +26,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winnls.h"
+#include "wingdi.h"
 #include "winuser.h"
 #include "winreg.h"
 #include "winsvc.h"
@@ -761,6 +762,76 @@ static void test_dirid(void)
     check_dirid(40, expected);
 }
 
+#ifdef __REACTOS__
+struct queue_error_test
+{
+    UINT action;
+    DWORD error;
+    unsigned int errors;
+};
+
+static UINT CALLBACK queue_error_callback(void *context, UINT notification,
+                                          UINT_PTR param1, UINT_PTR param2)
+{
+    struct queue_error_test *test = context;
+
+    if (notification == SPFILENOTIFY_COPYERROR)
+    {
+        const FILEPATHS_A *paths = (const FILEPATHS_A *)param1;
+        test->errors++;
+        test->error = paths->Win32Error;
+        return test->action;
+    }
+    if (notification == SPFILENOTIFY_ENDQUEUE)
+        SetLastError(ERROR_INVALID_DATA); /* Must not hide the original error. */
+    return FILEOP_DOIT;
+}
+
+static void test_queue_error_handling(void)
+{
+    char blocker[MAX_PATH], source[MAX_PATH], temp[MAX_PATH];
+    HSPFILEQ queue;
+    struct queue_error_test test;
+    BOOL ret;
+
+    GetTempPathA(MAX_PATH, temp);
+    if (!GetTempFileNameA(temp, "sqa", 0, blocker)) return;
+    if (!GetTempFileNameA(temp, "sqb", 0, source))
+    {
+        DeleteFileA(blocker);
+        return;
+    }
+    /* A regular file cannot be a destination directory. */
+    queue = SetupOpenFileQueue();
+    ok(queue != INVALID_HANDLE_VALUE, "Could not open queue\n");
+    if (queue != INVALID_HANDLE_VALUE)
+    {
+        ret = SetupQueueCopyA(queue, NULL, NULL, source, NULL, NULL,
+                              blocker, "copy.txt", SP_COPY_NODECOMP);
+        ok(ret, "QueueCopy failed: %lu\n", GetLastError());
+        if (ret)
+        {
+            memset(&test, 0, sizeof(test));
+            test.action = FILEOP_SKIP;
+            ret = SetupCommitFileQueueA(NULL, queue, queue_error_callback, &test);
+            ok(ret, "Skip should succeed: %lu\n", GetLastError());
+            ok(test.errors == 1, "Expected one error, got %u\n", test.errors);
+
+            memset(&test, 0, sizeof(test));
+            test.action = FILEOP_ABORT;
+            ret = SetupCommitFileQueueA(NULL, queue, queue_error_callback, &test);
+            ok(!ret, "Abort should fail\n");
+            ok(test.errors == 1, "Expected one error, got %u\n", test.errors);
+            ok(test.error && GetLastError() == test.error,
+               "Expected error %lu, got %lu\n", test.error, GetLastError());
+        }
+        SetupCloseFileQueue(queue);
+    }
+    DeleteFileA(source);
+    DeleteFileA(blocker);
+}
+#endif
+
 START_TEST(install)
 {
     char temp_path[MAX_PATH], prev_path[MAX_PATH];
@@ -785,6 +856,9 @@ START_TEST(install)
     test_install_svc_from();
     test_driver_install();
     test_dirid();
+#ifdef __REACTOS__
+    test_queue_error_handling();
+#endif
 
     UnhookWindowsHookEx(hhook);
 
