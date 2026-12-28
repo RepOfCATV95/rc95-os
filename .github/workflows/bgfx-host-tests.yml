@@ -1,12 +1,6 @@
 name: BGFX host regression tests
-on:
-  push:
-    branches:
-      - work/rc95ldr-bootloader-rearchitecture
-  pull_request:
-    branches:
-      - work/rc95ldr-bootloader-rearchitecture
-  workflow_dispatch:
+on: [push, pull_request, workflow_dispatch]
+
 jobs:
   bgfx-renderer:
     name: RC95LDR BGFX renderer (${{ matrix.compiler }})
