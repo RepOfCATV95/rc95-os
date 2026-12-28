@@ -424,7 +424,8 @@ Rc95LdrPrepareRc95NativeInput(
         !Input->Metadata.Nls.AnsiData || !Input->Metadata.Nls.AnsiSize ||
         !Input->Metadata.Nls.OemData || !Input->Metadata.Nls.OemSize ||
         !Input->Metadata.Nls.UnicodeData || !Input->Metadata.Nls.UnicodeSize ||
-        !Input->Metadata.DiskCount || !Input->Metadata.Disks ||
+        /* A diskless ISO/WIM boot has no ARC disk signatures to report. */
+        (Input->Metadata.DiskCount && !Input->Metadata.Disks) ||
         Input->Metadata.DiskCount > RC95LDR_ARC_DISK_MAX ||
         !Input->BootDevice || !Input->BootDevice[0] ||
         !Input->HalDevice || !Input->HalDevice[0] ||

@@ -348,6 +348,12 @@ static void TestRejectsUnimplementedPowerPcBeforeAllocating(void)
 
     assert(Rc95LdrPrepareRc95NativeInput(&Input, &Result) ==
         Rc95LdrUnsupported);
+
+    /* No BIOS hard disks: must get past input validation. */
+    Input.Metadata.Disks = NULL;
+    Input.Metadata.DiskCount = 0u;
+    assert(Rc95LdrPrepareRc95NativeInput(&Input, &Result) ==
+        Rc95LdrUnsupported);
     assert(Result.AllocationCount == 0);
 }
 
