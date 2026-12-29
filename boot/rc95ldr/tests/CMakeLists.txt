@@ -444,6 +444,9 @@ add_test(NAME rc95ldr_bios_disk_tests COMMAND rc95ldr_bios_disk_tests)
 # Exercise the host-side BIOS image packager when Python is available.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME rc95ldr_kernel_boot_regression_tests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/kernel_boot_regression_tests.py)
     add_test(NAME rc95ldr_bios_image_packer_tests
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/bios_image_packer_tests.py)

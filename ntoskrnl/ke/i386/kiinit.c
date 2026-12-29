@@ -16,11 +16,19 @@
 
 /* GLOBALS *******************************************************************/
 
-/* Boot and double-fault/NMI/DPC stack */
-UCHAR DECLSPEC_ALIGN(PAGE_SIZE) P0BootStackData[KERNEL_STACK_SIZE] = {0};
-UCHAR DECLSPEC_ALIGN(PAGE_SIZE) KiDoubleFaultStackData[KERNEL_STACK_SIZE] = {0};
-ULONG_PTR P0BootStack = (ULONG_PTR)&P0BootStackData[KERNEL_STACK_SIZE];
-ULONG_PTR KiDoubleFaultStack = (ULONG_PTR)&KiDoubleFaultStackData[KERNEL_STACK_SIZE];
+/* Reserve the guard page in addition to the usable kernel stack, just as
+ * MmCreateKernelStack does. The idle thread records KERNEL_STACK_SIZE as
+ * its usable size, so protecting a page inside that range is incorrect. */
+UCHAR DECLSPEC_ALIGN(PAGE_SIZE) P0BootStackData[PAGE_SIZE + KERNEL_STACK_SIZE] = {0};
+UCHAR DECLSPEC_ALIGN(PAGE_SIZE) KiDoubleFaultStackData[PAGE_SIZE + KERNEL_STACK_SIZE] = {0};
+ULONG_PTR P0BootStack = (ULONG_PTR)&P0BootStackData[sizeof(P0BootStackData)];
+ULONG_PTR KiDoubleFaultStack = (ULONG_PTR)&KiDoubleFaultStackData[sizeof(KiDoubleFaultStackData)];
+static UCHAR DECLSPEC_ALIGN(PAGE_SIZE) KiNmiStackData[PAGE_SIZE + KERNEL_STACK_SIZE] = {0};
+static UCHAR DECLSPEC_ALIGN(16) KiBootDpcStackData[KERNEL_STACK_SIZE] = {0};
+ULONG_PTR KiNmiStack = (ULONG_PTR)&KiNmiStackData[sizeof(KiNmiStackData)];
+
+/* Published only after the processor-wide SSE setup is complete. */
+ULONG KiPrefetchNTAEnabled;
 
 /* Spinlocks used only on X86 */
 KSPIN_LOCK KiFreezeExecutionLock;
@@ -110,8 +118,9 @@ KiInitMachineDependent(VOID)
 
             /* FIXME: Implement and enable XMM Page Zeroing for Mm */
 
-            /* Patch the RtlPrefetchMemoryNonTemporal routine to enable it */
-            *(PCHAR)RtlPrefetchMemoryNonTemporal = 0x90; // NOP
+            /* The native loader maps code read-only from the outset.
+             * Enable the routine through data instead of patching .text. */
+            InterlockedExchange((PLONG)&KiPrefetchNTAEnabled, TRUE);
         }
     }
 
@@ -833,7 +842,7 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                     Gdt,
                     Tss,
                     InitialThread,
-                    (PVOID)KiDoubleFaultStack);
+                    &KiBootDpcStackData[sizeof(KiBootDpcStackData)]);
 
     /* Set us as the current process */
     InitialThread->ApcState.Process = &KiInitialProcess.Pcb;
@@ -913,6 +922,7 @@ AppCpuInit:
         /* Make the lowest page of the boot and double fault stack read-only */
         KiMarkPageAsReadOnly(P0BootStackData);
         KiMarkPageAsReadOnly(KiDoubleFaultStackData);
+        KiMarkPageAsReadOnly(KiNmiStackData);
     }
 
     /* Raise to HIGH_LEVEL */

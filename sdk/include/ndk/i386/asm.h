@@ -24,12 +24,8 @@ Author:
 // PCR Access
 //
 #ifdef __ASM__
-#ifdef CONFIG_SMP
+/* RC95LDR installs FS for both UP and MP systems. */
 #define PCR                                     fs:
-#else
-/* Address at KIP0PCRADDRESS */
-#define PCR                                     ds:[0xFFDFF000]
-#endif
 #endif
 
 //

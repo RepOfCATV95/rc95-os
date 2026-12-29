@@ -12,6 +12,7 @@
 #include <ks386.inc>
 
 EXTERN _KePrefetchNTAGranularity:DWORD
+EXTERN _KiPrefetchNTAEnabled:DWORD
 
 /* FUNCTIONS *****************************************************************/
 .code
@@ -19,12 +20,12 @@ EXTERN _KePrefetchNTAGranularity:DWORD
 PUBLIC @RtlPrefetchMemoryNonTemporal@8
 @RtlPrefetchMemoryNonTemporal@8:
 
-    /*
-     * Kernel will overwrite this to 'nop' during init
-     * if prefetchnta is available. Slight optimization
-     * as compared to checking KeI386XMMIPresent for every call.
-     */
-    ret
+    /* Do not modify executable code during boot. The flag is set only
+     * after SSE setup on all processors has completed. */
+    cmp dword ptr [_KiPrefetchNTAEnabled], 0
+    je PrefetchDone
+    test edx, edx
+    jz PrefetchDone
 
     /* Get granularity */
     mov eax, [_KePrefetchNTAGranularity]
@@ -39,6 +40,7 @@ FetchLine:
 
     /* Keep looping for the next line, or return if done */
     ja FetchLine
+PrefetchDone:
     ret
 
 END

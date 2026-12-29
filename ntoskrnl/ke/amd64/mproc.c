@@ -35,6 +35,7 @@ KiInitializeProcessorBootStructures(
     _In_ PVOID KernelStack,
     _In_ PVOID DpcStack,
     _In_ PVOID DoubleFaultStack,
+    _In_ PVOID McheckStack,
     _In_ PVOID NmiStack);
 
 /* FUNCTIONS *****************************************************************/
@@ -51,6 +52,7 @@ KeStartAllProcessors(VOID)
     PVOID KernelStack = NULL;
     PVOID DpcStack = NULL;
     PVOID DoubleFaultStack = NULL;
+    PVOID McheckStack = NULL;
     PVOID NmiStack = NULL;
     PVOID APInfoAllocation = NULL;
     PAPINFO APInfo = NULL;
@@ -132,6 +134,10 @@ KeStartAllProcessors(VOID)
         if (DoubleFaultStack == NULL)
             break;
 
+        McheckStack = MmCreateKernelStack(FALSE, 0);
+        if (McheckStack == NULL)
+            break;
+
         NmiStack = MmCreateKernelStack(FALSE, 0);
         if (NmiStack == NULL)
             break;
@@ -151,6 +157,7 @@ KeStartAllProcessors(VOID)
                                              KernelStack,
                                              DpcStack,
                                              DoubleFaultStack,
+                                             McheckStack,
                                              NmiStack);
 
         ProcessorState = &APInfo->Pcr.Prcb.ProcessorState;
@@ -235,6 +242,7 @@ KeStartAllProcessors(VOID)
         KernelStack = NULL;
         DpcStack = NULL;
         DoubleFaultStack = NULL;
+        McheckStack = NULL;
         NmiStack = NULL;
 
         StartedProcessors++;
@@ -255,6 +263,9 @@ KeStartAllProcessors(VOID)
 
     if (DoubleFaultStack)
         MmDeleteKernelStack(DoubleFaultStack, FALSE);
+
+    if (McheckStack)
+        MmDeleteKernelStack(McheckStack, FALSE);
 
     if (NmiStack)
         MmDeleteKernelStack(NmiStack, FALSE);

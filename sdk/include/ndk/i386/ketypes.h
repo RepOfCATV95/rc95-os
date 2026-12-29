@@ -74,12 +74,10 @@ Author:
 //
 #define K0IPCR                  ((ULONG_PTR)(KIP0PCRADDRESS))
 #define PCR                     ((KPCR *)K0IPCR)
-#if defined(CONFIG_SMP) || defined(NT_BUILD)
-//#undef  KeGetPcr
-#define KeGetPcr()              ((KPCR *)__readfsdword(FIELD_OFFSET(KPCR, SelfPcr)))
-#else
-#define KeGetPcr()              PCR
-#endif
+/* RC95LDR allocates the BSP PCR dynamically, even in a UP kernel.
+ * FS identifies the current processor's PCR in both UP and MP builds.
+ * K0IPCR remains a legacy address constant, not a live PCR accessor. */
+#define KeGetPcr()              ((KPCR *)(ULONG_PTR)__readfsdword(FIELD_OFFSET(KPCR, SelfPcr)))
 
 //
 // CPU Vendors
