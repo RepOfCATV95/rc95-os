@@ -19,6 +19,8 @@
 static const WCHAR szTrayClockFlyoutClass[] = L"TrayClockFlyout";
 static const INT CLOCK_FLYOUT_WIDTH = 470;
 static const INT CLOCK_FLYOUT_HEIGHT = 300;
+static const INT ADDITIONAL_CLOCKS_HEIGHT = 148;
+static const INT ADDITIONAL_CLOCK_RADIUS = 35;
 
 static const WCHAR szDefaultSettingsLink[] = L"Change date and time settings...";
 
@@ -251,7 +253,7 @@ class CTrayClockFlyout :
     {
         RECT rc = { 0, 0,
                     ScaleForDpi(CLOCK_FLYOUT_WIDTH, m_dpi),
-                    ScaleForDpi(CLOCK_FLYOUT_HEIGHT + (m_AdditionalCount ? 72 : 0), m_dpi) };
+                    ScaleForDpi(CLOCK_FLYOUT_HEIGHT + (m_AdditionalCount ? ADDITIONAL_CLOCKS_HEIGHT : 0), m_dpi) };
         DWORD dwStyle = WS_POPUP | WS_BORDER | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
         DWORD dwExStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
 
@@ -490,19 +492,22 @@ class CTrayClockFlyout :
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (!SystemTimeToTzSpecificLocalTime(&clock.Zone, &utc, &local))
                 continue;
+            DrawAnalogClock(dc, local, (text.left + text.right) / 2,
+                            top + ScaleForDpi(62, m_dpi),
+                            ScaleForDpi(ADDITIONAL_CLOCK_RADIUS, m_dpi));
             if (!GetTimeFormatW(LOCALE_USER_DEFAULT, g_TaskbarSettings.bShowSeconds ? 0 : TIME_NOSECONDS,
                                 &local, NULL, time, _countof(time)))
                 StringCchPrintfW(time, _countof(time), L"%02u:%02u", local.wHour, local.wMinute);
             if (!GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &local, NULL, date, _countof(date)))
                 StringCchPrintfW(date, _countof(date), L"%04u-%02u-%02u", local.wYear, local.wMonth, local.wDay);
             SelectObject(dc, TimeFont());
-            text.top = top + ScaleForDpi(24, m_dpi);
-            text.bottom = top + ScaleForDpi(47, m_dpi);
+            text.top = top + ScaleForDpi(100, m_dpi);
+            text.bottom = top + ScaleForDpi(123, m_dpi);
             DrawTextW(dc, time, -1, &text,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(dc, NormalFont());
-            text.top = top + ScaleForDpi(47, m_dpi);
-            text.bottom = top + ScaleForDpi(69, m_dpi);
+            text.top = top + ScaleForDpi(123, m_dpi);
+            text.bottom = top + ScaleForDpi(145, m_dpi);
             DrawTextW(dc, date, -1, &text,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
@@ -531,9 +536,9 @@ class CTrayClockFlyout :
         FillRect(hDC, &rcClient, GetSysColorBrush(COLOR_3DFACE));
         SetBkMode(hDC, TRANSPARENT);
 
-        GetTimeFormatW(LOCALE_USER_DEFAULT,
-                       g_TaskbarSettings.bShowSeconds ? 0 : TIME_NOSECONDS,
-                       &st, NULL, szTime, _countof(szTime));
+        /* The flyout's main clock always shows seconds. */
+        GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &st, NULL,
+                       szTime, _countof(szTime));
         GetDateFormatW(LOCALE_USER_DEFAULT, 0, &st, L"dddd",
                        szWeekday, _countof(szWeekday));
         GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &st, NULL,
