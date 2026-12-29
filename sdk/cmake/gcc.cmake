@@ -157,9 +157,9 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
     if(SEPARATE_DBG)
         add_compile_options(-gdwarf-2 -ggdb)
     else()
-        add_compile_options(-gdwarf-2 -gstrict-dwarf)
-        if(NOT CMAKE_C_COMPILER_ID STREQUAL Clang)
-            add_compile_options(-femit-struct-debug-detailed=none -feliminate-unused-debug-symbols)
+        add_compile_options(-gdwarf-2)
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            add_compile_options(-gstrict-dwarf -femit-struct-debug-detailed=none -feliminate-unused-debug-symbols)
         endif()
     endif()
 endif()
@@ -188,8 +188,6 @@ add_compile_options(
     -Wno-deprecated
     -Wno-unused-result # FIXME To be removed when CORE-17637 is resolved
     -Wno-format
-    -Wno-maybe-uninitialized
-    -Wno-nonnull-compare
 )
 
 if(ARCH STREQUAL "arm")
@@ -199,6 +197,8 @@ endif()
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     add_compile_options(
         -Wno-unknown-pragmas
+        -Wno-maybe-uninitialized
+        -Wno-nonnull-compare
     )
 elseif(CMAKE_C_COMPILER_ID STREQUAL "Clang")
     add_compile_options("$<$<COMPILE_LANGUAGE:C>:-Wno-microsoft>")
@@ -237,7 +237,11 @@ endif()
 
 # Link-time code generation
 if(LTCG)
-    add_compile_options(-flto -fno-fat-lto-objects)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-flto>")
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-fat-lto-objects>")
+    endif()
+    add_link_options(-flto)
 endif()
 
 if(ARCH STREQUAL "i386")
@@ -245,10 +249,8 @@ if(ARCH STREQUAL "i386")
     if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
         add_compile_options(-mpreferred-stack-boundary=3 -fno-set-stack-executable)
     endif()
-    # FIXME: this doesn't work. CMAKE_BUILD_TYPE is always "Debug"
-    if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-        add_compile_options(-momit-leaf-frame-pointer)
-    endif()
+    # Preserve the frame chain in optimized x86 builds as well. Early
+    # exception handling and kernel stack walking rely on it.
 elseif(ARCH STREQUAL "amd64")
     if (CMAKE_C_COMPILER_ID STREQUAL "GNU")
         add_compile_options(-mpreferred-stack-boundary=4)
@@ -645,7 +647,7 @@ endif()
 
 # Find default G++ libraries
 if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
-    set(GXX_EXECUTABLE ${CMAKE_CXX_COMPILER_TARGET}-g++)
+    set(GXX_EXECUTABLE "${RC95_CLANG_GXX}")
 else()
     set(GXX_EXECUTABLE ${CMAKE_CXX_COMPILER})
 endif()

@@ -77,7 +77,7 @@ jobs:
       run: >-
         ctest --test-dir build/rc95ldr-standalone
         --output-on-failure
-        -R "rc95ldr_(bcd|bcd_device|discovery|loaderblock_hive|serviceorder|textui|pe|uefi_disk|uefi_volume|uefi_discovery|uefi_entry|uefi_services|uefi_memory|winload_entry|bios|bios_amd64bridge|bios_amd64_workspace|bios_amd64_pagetables|bios_amd64_transition_source|bios_disk|bios_firmware_state|bios_module|ramdisk|module_services|fat32|ntfs_geometry|ntfs_runlist|ntfs_record|ntfs_stream|ntfs_volume|ntfs_index|bcd_policy|dependency|handoff|rc95nativeprovider|ntprepare|osprepare|profile|platforminventory|resume|memorymap|volumeprovider|iso9660|module_handoff|veneer_btrfs|btrfs_volume|winload_btrfs_policy|bios_cd(_stage0)?|bios_stage0|bios_image_packer|setup_gpt_bcd_identity(_contract)?|efi_state)_tests"
+        -R "rc95ldr_(bcd|bcd_device|discovery|loaderblock_hive|serviceorder|textui|pe|uefi_disk|uefi_volume|uefi_discovery|uefi_entry|uefi_services|uefi_memory|winload_entry|bios|bios_amd64bridge|bios_amd64_workspace|bios_amd64_pagetables|bios_amd64_transition_source|bios_disk|bios_firmware_state|bios_module|ramdisk|module_services|fat32|ntfs_geometry|ntfs_runlist|ntfs_record|ntfs_stream|ntfs_volume|ntfs_index|bcd_policy|dependency|handoff|rc95nativeprovider|ntprepare|osprepare|profile|platforminventory|resume|memorymap|volumeprovider|iso9660|module_handoff|veneer_btrfs|btrfs_volume|winload_btrfs_policy|bios_cd(_stage0)?|bios_stage0|bios_image_packer|setup_gpt_bcd_identity(_contract)?|efi_state|kernel_boot_regression)_tests"
 
 
   rc95ldr-btrfs-fuzz:

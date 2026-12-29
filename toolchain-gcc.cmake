@@ -53,10 +53,21 @@ get_filename_component(_mingw_bin "${CMAKE_C_COMPILER}" DIRECTORY)
 execute_process(COMMAND "${CMAKE_C_COMPILER}" -dumpmachine
     OUTPUT_VARIABLE _mingw_machine OUTPUT_STRIP_TRAILING_WHITESPACE
     RESULT_VARIABLE _mingw_machine_result)
+execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -dumpmachine
+    OUTPUT_VARIABLE _mingw_cxx_machine OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _mingw_cxx_result)
+if(NOT _mingw_machine_result EQUAL 0 OR NOT _mingw_cxx_result EQUAL 0 OR
+   NOT _mingw_machine STREQUAL _mingw_cxx_machine OR
+   (ARCH STREQUAL "i386" AND NOT _mingw_machine MATCHES "^i[3-6]86-.*mingw") OR
+   (ARCH STREQUAL "amd64" AND NOT _mingw_machine MATCHES "^x86_64-.*mingw"))
+    message(FATAL_ERROR "Incompatible GCC/G++ targets '${_mingw_machine}'/'${_mingw_cxx_machine}' for ARCH=${ARCH}")
+endif()
 macro(require_mingw_binutil varname tool)
-    find_program(${varname} NAMES ${MINGW_TOOLCHAIN_PREFIX}${tool}
-        HINTS "${_mingw_bin}" NO_CMAKE_FIND_ROOT_PATH)
-    if(NOT ${varname} AND CMAKE_HOST_WIN32 AND
+    if(MINGW_TOOLCHAIN_PREFIX)
+        find_program(${varname} NAMES ${MINGW_TOOLCHAIN_PREFIX}${tool}
+            HINTS "${_mingw_bin}" NO_CMAKE_FIND_ROOT_PATH)
+    endif()
+    if(NOT ${varname} AND
        _mingw_machine_result EQUAL 0 AND
        ((ARCH STREQUAL "amd64" AND _mingw_machine MATCHES "^x86_64-.*mingw") OR
         (ARCH STREQUAL "i386" AND _mingw_machine MATCHES "^i[3-6]86-.*mingw")))
@@ -70,6 +81,8 @@ endmacro()
 require_mingw_binutil(CMAKE_RC_COMPILER windres)
 require_mingw_binutil(CMAKE_DLLTOOL dlltool)
 require_mingw_binutil(CMAKE_OBJCOPY objcopy)
+require_mingw_binutil(CMAKE_STRIP strip)
+require_mingw_binutil(CMAKE_LINKER ld)
 
 set(CMAKE_C_CREATE_STATIC_LIBRARY "<CMAKE_AR> crT <TARGET> <LINK_FLAGS> <OBJECTS>")
 set(CMAKE_CXX_CREATE_STATIC_LIBRARY ${CMAKE_C_CREATE_STATIC_LIBRARY})

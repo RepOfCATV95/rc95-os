@@ -36,7 +36,13 @@ FsRtlPTeardownPerFileObjectContexts(IN PFILE_OBJECT FileObject)
         return;
     }
 
-    ASSERT(IoChangeFileObjectFilterContext(FileObject, FOContext, FALSE) == STATUS_SUCCESS);
+    /* Detach even in free builds where ASSERT does not evaluate its
+     * argument. Never free a context still published by the file object. */
+    if (!NT_SUCCESS(IoChangeFileObjectFilterContext(FileObject, FOContext, FALSE)))
+    {
+        ASSERT(FALSE);
+        return;
+    }
     ASSERT(IsListEmpty(&(FOContext->FilterContexts)));
 
     ExFreePoolWithTag(FOContext, 'FOCX');

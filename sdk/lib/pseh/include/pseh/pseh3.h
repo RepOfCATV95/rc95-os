@@ -141,11 +141,13 @@ _SEH3$_RegisterTryLevelWithNonVolatiles(
     const SEH3$_SCOPE_TABLE* ScopeTable,
     void* AllocaFrame);
 
+/* Ask the compiler for the current frame address instead of claiming
+ * that an empty asm changes ESP. GCC diagnoses the latter under -Werror,
+ * and Clang can optimize a constant-sized alloca without keeping EBP. */
+#define _SEH3$_EnforceFramePointer() asm volatile ("#\n" : : "r"(__builtin_frame_address(0)) : "memory")
+
 /* CLANG specific definitions! */
 #ifdef __clang__
-
-/* CLANG thinks it is smart and optimizes the alloca away if it is 0 and with it the use of a frame register */
-#define _SEH3$_EnforceFramePointer() asm volatile ("#\n" : : "m"(*(char*)__builtin_alloca(4)) : "%esp", "memory")
 
 /* CLANG doesn't have asm goto! */
 #define _SEH3$_ASM_GOTO(...)
@@ -178,9 +180,6 @@ _SEH3$_RegisterTryLevelWithNonVolatiles(
 #define _SEH3$_SCARE_GCC()
 
 #else /* !__clang__ */
-
-/* This will make GCC use ebp, even if it was disabled by -fomit-frame-pointer */
-#define _SEH3$_EnforceFramePointer() asm volatile ("#\n" : : "m"(*(char*)__builtin_alloca(0)) : "%esp", "memory")
 
 #define _SEH3$_ASM_GOTO(...) asm goto ("#\n" : : : "memory" : __VA_ARGS__)
 

@@ -978,6 +978,12 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 if(Python3_Interpreter_FOUND)
+    add_test(NAME rc95ldr_kernel_boot_regression_tests
+        COMMAND ${CMAKE_COMMAND} -E env "CC=${CMAKE_C_COMPILER}"
+            ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/../kernel_boot_regression_tests.py)
+endif()
+
+if(Python3_Interpreter_FOUND)
     add_test(NAME rc95ldr_gcc_native_link_tests
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_LIST_DIR}/../gcc_native_link_tests.py)

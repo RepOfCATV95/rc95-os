@@ -136,6 +136,11 @@ pre_cpp_init (void)
 #endif
 }
 
+#if defined(__GNUC__) && defined(__i386__)
+/* Incoming Windows x86 stacks need only be DWORD-aligned. Let the
+ * compiler realign its own frame and restore it in the epilogue. */
+__attribute__((force_align_arg_pointer))
+#endif
 static int __cdecl __tmainCRTStartup (void);
 
 int __cdecl WinMainCRTStartup (void);
@@ -206,17 +211,6 @@ __tmainCRTStartup (void)
   STARTUPINFO StartupInfo;
   WINBOOL inDoubleQuote = FALSE;
   memset (&StartupInfo, 0, sizeof (STARTUPINFO));
-
-#ifndef _WIN64
-  /* We need to make sure that this function is build with frame-pointer
-     and that we align the stack to 16 bytes for the sake of SSE ops in main
-     or in functions inlined into main.  */
-  lpszCommandLine = (_TCHAR *) _alloca (32);
-  memset (lpszCommandLine, 0xcc, 32);
-#ifdef __GNUC__
-  asm  __volatile__  ("andl $-16, %%esp" : : : "%esp");
-#endif
-#endif
 
   if (mingw_app_type)
     GetStartupInfo (&StartupInfo);

@@ -283,18 +283,6 @@ typedef struct _KV8086_STACK_FRAME
 } KV8086_STACK_FRAME, *PKV8086_STACK_FRAME;
 
 //
-// Large Pages Support
-//
-typedef struct _LARGE_IDENTITY_MAP
-{
-    PHARDWARE_PTE TopLevelDirectory;
-    ULONG Cr3;
-    ULONG_PTR StartAddress;
-    ULONG PagesCount;
-    PVOID PagesList[30];
-} LARGE_IDENTITY_MAP, *PLARGE_IDENTITY_MAP;
-
-//
 // Floating Point Internal Context Structure
 //
 typedef struct _FLOATING_SAVE_CONTEXT
@@ -556,27 +544,6 @@ ULONG_PTR
 NTAPI
 Ki386EnableTargetLargePage(
     IN ULONG_PTR Context
-);
-
-BOOLEAN
-NTAPI
-Ki386CreateIdentityMap(
-    IN PLARGE_IDENTITY_MAP IdentityMap,
-    IN PVOID StartPtr,
-    IN ULONG Length
-);
-
-VOID
-NTAPI
-Ki386FreeIdentityMap(
-    IN PLARGE_IDENTITY_MAP IdentityMap
-);
-
-VOID
-NTAPI
-Ki386EnableCurrentLargePage(
-    IN ULONG_PTR StartAddress,
-    IN ULONG Cr3
 );
 
 CODE_SEG("INIT")
@@ -918,43 +885,10 @@ KiCheckForApcDelivery(IN PKTRAP_FRAME TrapFrame)
 //
 // Switches from boot loader to initial kernel stack
 //
-CODE_SEG("INIT")
-FORCEINLINE
 DECLSPEC_NORETURN
 VOID
-KiSwitchToBootStack(IN ULONG_PTR InitialStack)
-{
-    CODE_SEG("INIT") DECLSPEC_NORETURN VOID NTAPI KiSystemStartupBootStack(VOID);
-
-    /* We have to switch to a new stack before continuing kernel initialization */
-#ifdef __GNUC__
-    __asm__
-    (
-        "movl %0, %%esp\n\t"
-        "subl %1, %%esp\n\t"
-        "pushl %2\n\t"
-        "jmp _KiSystemStartupBootStack@0"
-        :
-        : "c"(InitialStack),
-          "i"(NPX_FRAME_LENGTH + KTRAP_FRAME_ALIGN + KTRAP_FRAME_LENGTH),
-          "i"(CR0_EM | CR0_TS | CR0_MP),
-          "p"(KiSystemStartupBootStack)
-        : "%esp"
-    );
-#elif defined(_MSC_VER)
-    __asm
-    {
-        mov esp, InitialStack
-        sub esp, (NPX_FRAME_LENGTH + KTRAP_FRAME_ALIGN + KTRAP_FRAME_LENGTH)
-        push (CR0_EM | CR0_TS | CR0_MP)
-        jmp KiSystemStartupBootStack
-    }
-#else
-#error Unknown Compiler
-#endif
-
-    UNREACHABLE;
-}
+NTAPI
+KiSwitchToBootStack(IN ULONG_PTR InitialStack);
 
 //
 // Emits the iret instruction for C code

@@ -118,6 +118,19 @@ set_source_files_properties(startup/crtdll.c PROPERTIES COMPILE_DEFINITIONS CRTD
 set_source_files_properties(startup/crtexe.c
                             startup/wcrtexe.c PROPERTIES COMPILE_DEFINITIONS _M_CEE_PURE)
 
+# The GNU x86 CRT startup realigns incoming Windows stacks via an
+# attribute rather than changing ESP in inline asm. Its calls into main
+# must have 16-byte alignment even with the OS's normal 8-byte preference.
+if(ARCH STREQUAL "i386" AND NOT MSVC)
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        set_property(SOURCE startup/crtexe.c startup/wcrtexe.c APPEND PROPERTY
+            COMPILE_OPTIONS -mpreferred-stack-boundary=4)
+    elseif(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        set_property(SOURCE startup/crtexe.c startup/wcrtexe.c APPEND PROPERTY
+            COMPILE_OPTIONS -mstack-alignment=16)
+    endif()
+endif()
+
 if(NOT MSVC)
     target_link_libraries(msvcrtex INTERFACE oldnames)
 endif()

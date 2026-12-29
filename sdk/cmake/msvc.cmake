@@ -1,7 +1,7 @@
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     add_compile_options(/Ox /Ob2 /Ot /Oy-)
-    # Avoid spam in clang-cl as it doesn't support /GT
+    # User-mode fiber-safe TLS. Kernel module targets remove this option.
     if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
         add_compile_options(/GT)
     endif()
@@ -309,6 +309,15 @@ function(set_module_type_toolchain MODULE TYPE)
     if((TYPE STREQUAL win32dll) OR (TYPE STREQUAL win32ocx) OR (TYPE STREQUAL cpl))
         target_link_options(${MODULE} PRIVATE /DLL)
     elseif(TYPE IN_LIST KERNEL_MODULE_TYPES)
+        # Kernel modules do not use user-mode fiber TLS. Preserve frame
+        # pointers in optimized x86 code for stack walking and exception paths.
+        if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+            remove_target_compile_option(${MODULE} /GT)
+        endif()
+        if(ARCH STREQUAL "i386")
+            target_compile_options(${MODULE} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:/Oy->")
+        endif()
+
         # Mark INIT section as Executable Read Write Discardable
         target_link_options(${MODULE} PRIVATE /SECTION:INIT,ERWD)
 
@@ -317,6 +326,10 @@ function(set_module_type_toolchain MODULE TYPE)
         elseif(TYPE STREQUAL wdmdriver)
             target_link_options(${MODULE} PRIVATE /DRIVER:WDM)
         elseif (TYPE STREQUAL kernel)
+            # Preserve distinct kernel routine addresses and section lifetime:
+            # COMDAT folding may alias a discardable INIT routine with a
+            # resident routine that happens to have identical instructions.
+            target_link_options(${MODULE} PRIVATE /OPT:NOICF)
             # Mark .rsrc section as non-disposable non-pageable, as bugcheck code needs to access it
             target_link_options(${MODULE} PRIVATE /SECTION:.rsrc,!DP)
         endif()
@@ -511,7 +524,17 @@ endfunction()
 macro(add_asm_files _target)
     get_defines(_directory_defines)
     get_includes(_directory_includes)
-    get_directory_property(_defines COMPILE_DEFINITIONS)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/asm")
+    if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+        set(_asm_preprocessor "${CMAKE_C_COMPILER}")
+    else()
+        # MASM consumes MSVC-preprocessed syntax even with clang-cl.
+        find_program(RC95_MASM_PREPROCESSOR NAMES cl NO_CMAKE_FIND_ROOT_PATH)
+        if(NOT RC95_MASM_PREPROCESSOR)
+            message(FATAL_ERROR "cl is required to preprocess MASM sources")
+        endif()
+        set(_asm_preprocessor "${RC95_MASM_PREPROCESSOR}")
+    endif()
     foreach(_source_file ${ARGN})
         get_filename_component(_extension ${_source_file} EXT)
         if (("${_extension}" STREQUAL ".asm") OR ("${_extension}" STREQUAL ".inc"))
@@ -529,8 +552,9 @@ macro(add_asm_files _target)
             endforeach()
             add_custom_command(
                 OUTPUT ${_preprocessed_asm_file}
-                COMMAND cl /nologo /X /I${REACTOS_SOURCE_DIR}/sdk/include/asm /I${REACTOS_BINARY_DIR}/sdk/include/asm ${_directory_includes} ${_source_file_defines} ${_directory_defines} /D__ASM__ /D_USE_ML /EP /c ${_source_file_full_path} > ${_preprocessed_asm_file}
-                DEPENDS ${_source_file_full_path})
+                COMMAND "${_asm_preprocessor}" /nologo /X /I${REACTOS_SOURCE_DIR}/sdk/include/asm /I${REACTOS_BINARY_DIR}/sdk/include/asm ${_directory_includes} ${_source_file_defines} ${_directory_defines} /D__ASM__ /D_USE_ML /TC /EP /P /Fi${_preprocessed_asm_file} ${_source_file_full_path}
+                DEPENDS ${_source_file_full_path}
+                VERBATIM)
             list(APPEND ${_target} ${_preprocessed_asm_file})
         endif()
     endforeach()

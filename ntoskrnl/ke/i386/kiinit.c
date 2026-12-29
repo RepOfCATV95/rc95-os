@@ -40,6 +40,62 @@ ULONGLONG BootCycles, BootCyclesEnd;
 
 /* FUNCTIONS *****************************************************************/
 
+/* Measure MHz without overflowing the intermediate products or dividing
+ * by a zero performance-counter interval (e.g. after VM resume). */
+CODE_SEG("INIT")
+static BOOLEAN
+KiComputeSampleMHz(LONGLONG TscDelta,
+                   LONGLONG PerfDelta,
+                   LONGLONG PerfFrequency,
+                   PULONG MHz)
+{
+    ULONGLONG Numerator, Denominator, Result, Remainder;
+    const ULONGLONG Limit = ~(ULONGLONG)0;
+
+    if (TscDelta <= 0 || PerfDelta <= 0 || PerfFrequency <= 0)
+        return FALSE;
+    if ((ULONGLONG)TscDelta > Limit / (ULONGLONG)PerfFrequency ||
+        (ULONGLONG)PerfDelta > Limit / 1000000)
+        return FALSE;
+
+    Numerator = (ULONGLONG)TscDelta * (ULONGLONG)PerfFrequency;
+    Denominator = (ULONGLONG)PerfDelta * 1000000;
+    Result = Numerator / Denominator;
+    Remainder = Numerator % Denominator;
+    if (Remainder >= Denominator - Remainder)
+        ++Result;
+    if (!Result || Result > MAXULONG)
+        return FALSE;
+
+    *MHz = (ULONG)Result;
+    return TRUE;
+}
+
+VOID NTAPI Ki386ProbeMxCsrState(PFX_SAVE_AREA SaveArea);
+
+/* FXSAVE requires 16-byte alignment and CR0.TS clear.  Do not probe
+ * through the current thread's saved NPX area: that would overwrite
+ * its saved state when the NPX owner is another thread. */
+CODE_SEG("INIT")
+static ULONG
+KiReadMxCsrMask(VOID)
+{
+    DECLSPEC_ALIGN(16) FX_SAVE_AREA FxSaveArea;
+    ULONG_PTR Cr0;
+    BOOLEAN Enabled;
+
+    FxSaveArea.U.FxArea.MXCsrMask = 0;
+    Enabled = KeDisableInterrupts();
+    Cr0 = __readcr0();
+    __writecr0(Cr0 & ~(CR0_TS | CR0_EM | CR0_MP));
+    Ki386ProbeMxCsrState(&FxSaveArea);
+    __writecr0(Cr0);
+    KeRestoreInterrupts(Enabled);
+
+    return FxSaveArea.U.FxArea.MXCsrMask ?
+           FxSaveArea.U.FxArea.MXCsrMask : 0xFFBF;
+}
+
 CODE_SEG("INIT")
 VOID
 NTAPI
@@ -49,23 +105,14 @@ KiInitMachineDependent(VOID)
     BOOLEAN FbCaching = FALSE;
     NTSTATUS Status;
     ULONG ReturnLength;
-    ULONG i, Affinity, Sample = 0;
-    PFX_SAVE_AREA FxSaveArea;
-    ULONG MXCsrMask = 0xFFBF;
+    ULONG i, Affinity;
     CPU_INFO CpuInfo;
-    KI_SAMPLE_MAP Samples[10];
-    PKI_SAMPLE_MAP CurrentSample = Samples;
-    LARGE_IDENTITY_MAP IdentityMap;
 
     /* Check for large page support */
     if (KeFeatureBits & KF_LARGE_PAGE)
     {
-        /* Do an IPI to enable it on all CPUs */
-        if (Ki386CreateIdentityMap(&IdentityMap, Ki386EnableCurrentLargePage, 2))
-            KeIpiGenericCall(Ki386EnableTargetLargePage, (ULONG_PTR)&IdentityMap);
-
-        /* Free the pages allocated for identity map */
-        Ki386FreeIdentityMap(&IdentityMap);
+        /* Enable PSE on each CPU without replacing the active page tables. */
+        KeIpiGenericCall(Ki386EnableTargetLargePage, 0);
     }
 
     /* Check for global page support */
@@ -144,76 +191,49 @@ KiInitMachineDependent(VOID)
             /* Check if we can use RDTSC */
             if (KeFeatureBits & KF_RDTSC)
             {
-                /* Start sampling loop */
-                for (;;)
+                ULONG Attempt, Valid = 0, Previous = 0, MHz = 0;
+                ULONGLONG Total = 0;
+                KI_SAMPLE_MAP Sample;
+
+                /* Start fresh for this CPU, including on SMP systems. */
+                for (Attempt = 0; Attempt < 10; ++Attempt)
                 {
-                    /* Do a dummy CPUID to start the sample */
+                    LARGE_INTEGER Delay;
+
                     KiCpuId(&CpuInfo, 0);
+                    Sample.PerfStart = KeQueryPerformanceCounter(NULL);
+                    Sample.TSCStart = __rdtsc();
+                    Delay.QuadPart = -50000;
+                    if (!NT_SUCCESS(KeDelayExecutionThread(KernelMode, FALSE, &Delay)))
+                        continue;
 
-                    /* Fill out the starting data */
-                    CurrentSample->PerfStart = KeQueryPerformanceCounter(NULL);
-                    CurrentSample->TSCStart = __rdtsc();
-                    CurrentSample->PerfFreq.QuadPart = -50000;
-
-                    /* Sleep for this sample */
-                    KeDelayExecutionThread(KernelMode,
-                                           FALSE,
-                                           &CurrentSample->PerfFreq);
-
-                    /* Do another dummy CPUID */
                     KiCpuId(&CpuInfo, 0);
+                    Sample.PerfEnd = KeQueryPerformanceCounter(&Sample.PerfFreq);
+                    Sample.TSCEnd = __rdtsc();
+                    if (Sample.PerfStart.QuadPart < 0 ||
+                        Sample.PerfEnd.QuadPart <= Sample.PerfStart.QuadPart ||
+                        Sample.TSCStart < 0 || Sample.TSCEnd <= Sample.TSCStart)
+                        continue;
 
-                    /* Fill out the ending data */
-                    CurrentSample->PerfEnd =
-                        KeQueryPerformanceCounter(&CurrentSample->PerfFreq);
-                    CurrentSample->TSCEnd = __rdtsc();
+                    if (!KiComputeSampleMHz(Sample.TSCEnd - Sample.TSCStart,
+                                            Sample.PerfEnd.QuadPart - Sample.PerfStart.QuadPart,
+                                            Sample.PerfFreq.QuadPart, &MHz))
+                        continue;
 
-                    /* Calculate the differences */
-                    CurrentSample->PerfDelta = CurrentSample->PerfEnd.QuadPart -
-                                               CurrentSample->PerfStart.QuadPart;
-                    CurrentSample->TSCDelta = CurrentSample->TSCEnd -
-                                              CurrentSample->TSCStart;
-
-                    /* Compute CPU Speed */
-                    CurrentSample->MHz = (ULONG)((CurrentSample->TSCDelta *
-                                                  CurrentSample->
-                                                  PerfFreq.QuadPart + 500000) /
-                                                 (CurrentSample->PerfDelta *
-                                                  1000000));
-
-                    /* Check if this isn't the first sample */
-                    if (Sample)
-                    {
-                        /* Check if we got a good precision within 1MHz */
-                        if ((CurrentSample->MHz == CurrentSample[-1].MHz) ||
-                            (CurrentSample->MHz == CurrentSample[-1].MHz + 1) ||
-                            (CurrentSample->MHz == CurrentSample[-1].MHz - 1))
-                        {
-                            /* We did, stop sampling */
-                            break;
-                        }
-                    }
-
-                    /* Move on */
-                    CurrentSample++;
-                    Sample++;
-
-                    if (Sample == RTL_NUMBER_OF(Samples))
-                    {
-                        /* No luck. Average the samples and be done */
-                        ULONG TotalMHz = 0;
-                        while (Sample--)
-                        {
-                            TotalMHz += Samples[Sample].MHz;
-                        }
-                        CurrentSample[-1].MHz = TotalMHz / RTL_NUMBER_OF(Samples);
-                        DPRINT1("Sampling CPU frequency failed. Using average of %lu MHz\n", CurrentSample[-1].MHz);
+                    Total += MHz;
+                    ++Valid;
+                    if (Valid > 1 &&
+                        ((MHz >= Previous && MHz - Previous <= 1) ||
+                         (Previous > MHz && Previous - MHz <= 1)))
                         break;
-                    }
+                    Previous = MHz;
                 }
 
-                /* Save the CPU Speed */
-                KeGetCurrentPrcb()->MHz = CurrentSample[-1].MHz;
+                /* Calibration is advisory: an unstable timer must not
+                 * prevent boot. Leave the frequency unknown if no sample
+                 * was valid. */
+                if (Valid)
+                    KeGetCurrentPrcb()->MHz = (Attempt == 10) ? (ULONG)(Total / Valid) : MHz;
             }
 
             /* Check if we have MTRR */
@@ -232,21 +252,7 @@ KiInitMachineDependent(VOID)
             /* Check if the CPU supports FXSR */
             if (KeFeatureBits & KF_FXSR)
             {
-                /* Get the current thread NPX state */
-                FxSaveArea = KiGetThreadNpxArea(KeGetCurrentThread());
-
-                /* Clear initial MXCsr mask */
-                FxSaveArea->U.FxArea.MXCsrMask = 0;
-
-                /* Save the current NPX State */
-                Ke386SaveFpuState(FxSaveArea);
-
-                /* Check if the current mask doesn't match the reserved bits */
-                if (FxSaveArea->U.FxArea.MXCsrMask != 0)
-                {
-                    /* Then use whatever it's holding */
-                    MXCsrMask = FxSaveArea->U.FxArea.MXCsrMask;
-                }
+                ULONG MXCsrMask = KiReadMxCsrMask();
 
                 /* Check if nobody set the kernel-wide mask */
                 if (!KiMXCsrMask)
@@ -331,7 +337,7 @@ KiInitializePcr(IN ULONG ProcessorNumber,
 
     /* Set the Processor Number and current Processor Mask */
     Pcr->PrcbData.Number = (UCHAR)ProcessorNumber;
-    Pcr->PrcbData.SetMember = 1 << ProcessorNumber;
+    Pcr->PrcbData.SetMember = 1UL << ProcessorNumber;
 
     /* Set the PRCB for this Processor */
     KiProcessorBlock[ProcessorNumber] = Pcr->Prcb;
@@ -545,9 +551,9 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     InitThread->NextProcessor = Number;
     InitThread->Priority = HIGH_PRIORITY;
     InitThread->State = Running;
-    InitThread->Affinity = 1 << Number;
+    InitThread->Affinity = 1UL << Number;
     InitThread->WaitIrql = DISPATCH_LEVEL;
-    InitProcess->ActiveProcessors |= 1 << Number;
+    InitProcess->ActiveProcessors |= 1UL << Number;
 
     /* HACK for MmUpdatePageDir */
     ((PETHREAD)InitThread)->ThreadsProcess = (PEPROCESS)InitProcess;
@@ -642,7 +648,7 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
 
     /* If there's no thread scheduled, put this CPU in the Idle summary */
     KiAcquirePrcbLock(Prcb);
-    if (!Prcb->NextThread) KiIdleSummary |= 1 << Number;
+    if (!Prcb->NextThread) KiIdleSummary |= 1UL << Number;
     KiReleasePrcbLock(Prcb);
 
     /* Raise back to HIGH_LEVEL and clear the PRCB for the loader block */
@@ -680,16 +686,16 @@ KiGetMachineBootPointers(IN PKGDTENTRY *Gdt,
 
     /* Get the KPCR itself */
     *Pcr = (PKIPCR)(ULONG_PTR)(PcrSelector.BaseLow |
-                               PcrSelector.HighWord.Bytes.BaseMid << 16 |
-                               PcrSelector.HighWord.Bytes.BaseHi << 24);
+                               (ULONG)PcrSelector.HighWord.Bytes.BaseMid << 16 |
+                               (ULONG)PcrSelector.HighWord.Bytes.BaseHi << 24);
 
     /* Get TSS Selector, mask it and get its GDT Entry */
     TssSelector = *(PKGDTENTRY)((ULONG_PTR)*Gdt + (Tr & ~RPL_MASK));
 
     /* Get the KTSS itself */
     *Tss = (PKTSS)(ULONG_PTR)(TssSelector.BaseLow |
-                              TssSelector.HighWord.Bytes.BaseMid << 16 |
-                              TssSelector.HighWord.Bytes.BaseHi << 24);
+                              (ULONG)TssSelector.HighWord.Bytes.BaseMid << 16 |
+                              (ULONG)TssSelector.HighWord.Bytes.BaseHi << 24);
 }
 
 CODE_SEG("INIT")
@@ -804,6 +810,8 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Save the loader block and get the current CPU */
     KeLoaderBlock = LoaderBlock;
     Cpu = KeNumberProcessors;
+    if (Cpu >= MAXIMUM_PROCESSORS)
+        KeBugCheckEx(MULTIPROCESSOR_CONFIGURATION_NOT_SUPPORTED, Cpu, MAXIMUM_PROCESSORS, 0, 0);
     if (!Cpu)
     {
         /* If this is the boot CPU, set FS and the CPU Number*/
@@ -892,9 +900,9 @@ AppCpuInit:
 
     /* Setup CPU-related fields */
     __writefsdword(KPCR_NUMBER, Cpu);
-    __writefsdword(KPCR_SET_MEMBER, 1 << Cpu);
-    __writefsdword(KPCR_SET_MEMBER_COPY, 1 << Cpu);
-    __writefsdword(KPCR_PRCB_SET_MEMBER, 1 << Cpu);
+    __writefsdword(KPCR_SET_MEMBER, 1UL << Cpu);
+    __writefsdword(KPCR_SET_MEMBER_COPY, 1UL << Cpu);
+    __writefsdword(KPCR_PRCB_SET_MEMBER, 1UL << Cpu);
 
     KiVerifyCpuFeatures(Pcr->Prcb);
 
