@@ -255,7 +255,7 @@ FinishSetup(
 
 typedef enum _REGISTRY_STATUS
 {
-    Success = 0,
+    RegistrySuccess = 0,
     RegHiveUpdate,
     ImportRegHive,
     DisplaySettingsUpdate,
@@ -263,6 +263,7 @@ typedef enum _REGISTRY_STATUS
     KeybLayouts,
     KeybSettingsUpdate,
     CodePageInfoUpdate,
+    RegHiveFinalize,
 } REGISTRY_STATUS;
 
 typedef VOID

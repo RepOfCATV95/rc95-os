@@ -262,6 +262,37 @@ CmpDelayDerefKCBWorker(IN PVOID Context)
     CmpUnlockRegistry();
 }
 
+/* Complete queued close references before an exclusive hive operation.
+ * Do not change worker/timer ownership: a queued worker must still run
+ * and retire its own active flag, even when the list is now empty. */
+VOID
+NTAPI
+CmpDrainDelayedDereferences(VOID)
+{
+    PCM_DELAY_DEREF_KCB_ITEM Entry;
+
+    PAGED_CODE();
+    CMP_ASSERT_EXCLUSIVE_REGISTRY_LOCK();
+
+    for (;;)
+    {
+        KeAcquireGuardedMutex(&CmpDelayDerefKCBLock);
+        if (IsListEmpty(&CmpDelayDerefKCBListHead))
+        {
+            KeReleaseGuardedMutex(&CmpDelayDerefKCBLock);
+            break;
+        }
+        Entry = CONTAINING_RECORD(RemoveHeadList(&CmpDelayDerefKCBListHead),
+                                  CM_DELAY_DEREF_KCB_ITEM, ListEntry);
+        KeReleaseGuardedMutex(&CmpDelayDerefKCBLock);
+
+        /* The registry is exclusive; cache cleanup may dereference a
+         * parent or enqueue a symbolic-link target. Drain those too. */
+        CmpDereferenceKeyControlBlockWithLock(Entry->Kcb, TRUE);
+        CmpFreeDelayItem(Entry);
+    }
+}
+
 CODE_SEG("INIT")
 VOID
 NTAPI

@@ -182,15 +182,22 @@ Retry: // We go back there once if RetryOnce == TRUE
             return Status;
         }
 
-        FileInformation.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        if (!(FileInformation.FileAttributes & FILE_ATTRIBUTE_READONLY))
+        {
+            NtClose(FileHandle);
+            return STATUS_CANNOT_DELETE;
+        }
+        FileInformation.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
+        if (!FileInformation.FileAttributes)
+            FileInformation.FileAttributes = FILE_ATTRIBUTE_NORMAL;
         Status = NtSetInformationFile(FileHandle,
                                       &IoStatusBlock,
                                       &FileInformation,
                                       sizeof(FILE_BASIC_INFORMATION),
                                       FileBasicInformation);
-        NtClose(FileHandle);
         if (!NT_SUCCESS(Status))
         {
+            NtClose(FileHandle);
             DPRINT1("NtSetInformationFile failed with Status 0x%08lx\n", Status);
             return Status;
         }
@@ -208,8 +215,7 @@ Retry: // We go back there once if RetryOnce == TRUE
     if (!NT_SUCCESS(Status))
         DPRINT1("Deletion of file '%S' failed, Status 0x%08lx\n", FileName, Status);
 
-    // FIXME: Check the precise value of Status!
-    if (!NT_SUCCESS(Status) && ForceDelete && !RetryOnce)
+    if (Status == STATUS_CANNOT_DELETE && ForceDelete && !RetryOnce)
     {
         /* Retry once */
         RetryOnce = TRUE;
@@ -229,231 +235,157 @@ SetupCopyFile(
     NTSTATUS Status;
     UNICODE_STRING FileName;
     OBJECT_ATTRIBUTES ObjectAttributes;
-    HANDLE FileHandleSource;
-    HANDLE FileHandleDest;
+    HANDLE FileHandleSource = NULL, FileHandleDest = NULL;
     IO_STATUS_BLOCK IoStatusBlock;
     FILE_STANDARD_INFORMATION FileStandard;
-    FILE_BASIC_INFORMATION FileBasic;
-    ULONG RegionSize;
-    HANDLE SourceFileSection;
-    PVOID SourceFileMap = NULL;
-    SIZE_T SourceSectionSize = 0;
-    LARGE_INTEGER ByteOffset;
+    FILE_BASIC_INFORMATION FileBasic, ExistingBasic, WritableBasic;
+    LARGE_INTEGER Offset, WriteOffset;
+    PUCHAR Buffer = NULL;
+    ULONG Request, Read, Written, Chunk;
 
     RtlInitUnicodeString(&FileName, SourceFileName);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &FileName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-
-    Status = NtOpenFile(&FileHandleSource,
-                        GENERIC_READ,
-                        &ObjectAttributes,
-                        &IoStatusBlock,
-                        FILE_SHARE_READ,
-                        FILE_SEQUENTIAL_ONLY);
+    InitializeObjectAttributes(&ObjectAttributes, &FileName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&FileHandleSource, FILE_GENERIC_READ, &ObjectAttributes,
+                        &IoStatusBlock, FILE_SHARE_READ,
+                        FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY |
+                        FILE_SYNCHRONOUS_IO_NONALERT);
     if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = NtQueryInformationFile(FileHandleSource, &IoStatusBlock, &FileStandard,
+                                    sizeof(FileStandard), FileStandardInformation);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    Status = NtQueryInformationFile(FileHandleSource, &IoStatusBlock, &FileBasic,
+                                    sizeof(FileBasic), FileBasicInformation);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    if (FileStandard.EndOfFile.QuadPart < 0)
     {
-        DPRINT1("NtOpenFile failed: %x, %wZ\n", Status, &FileName);
-        goto done;
+        Status = STATUS_FILE_CORRUPT_ERROR;
+        goto Done;
     }
 
-    Status = NtQueryInformationFile(FileHandleSource,
-                                    &IoStatusBlock,
-                                    &FileStandard,
-                                    sizeof(FILE_STANDARD_INFORMATION),
-                                    FileStandardInformation);
-    if (!NT_SUCCESS(Status))
+    /* Buffered, bounded transfers work with empty, large and unaligned
+     * files, including 4Kn disks, and never write past the logical EOF. */
+    if (FileStandard.EndOfFile.QuadPart != 0)
     {
-        DPRINT1("NtQueryInformationFile failed: %x\n", Status);
-        goto closesrc;
-    }
-
-    Status = NtQueryInformationFile(FileHandleSource,
-                                    &IoStatusBlock,
-                                    &FileBasic,
-                                    sizeof(FILE_BASIC_INFORMATION),
-                                    FileBasicInformation);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtQueryInformationFile failed: %x\n", Status);
-        goto closesrc;
-    }
-
-    Status = NtCreateSection(&SourceFileSection,
-                             SECTION_MAP_READ,
-                             NULL,
-                             NULL,
-                             PAGE_READONLY,
-                             SEC_COMMIT,
-                             FileHandleSource);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtCreateSection failed: %x, %S\n", Status, SourceFileName);
-        goto closesrc;
-    }
-
-    Status = NtMapViewOfSection(SourceFileSection,
-                                NtCurrentProcess(),
-                                &SourceFileMap,
-                                0,
-                                0,
-                                NULL,
-                                &SourceSectionSize,
-                                ViewUnmap,
-                                0,
-                                PAGE_READONLY);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtMapViewOfSection failed: %x, %S\n", Status, SourceFileName);
-        goto closesrcsec;
+        Buffer = RtlAllocateHeap(RtlGetProcessHeap(), 0, 64 * 1024);
+        if (!Buffer)
+        {
+            Status = STATUS_NO_MEMORY;
+            goto Done;
+        }
     }
 
     RtlInitUnicodeString(&FileName, DestinationFileName);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &FileName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-
-    Status = NtCreateFile(&FileHandleDest,
-                          GENERIC_WRITE | SYNCHRONIZE,
-                          &ObjectAttributes,
-                          &IoStatusBlock,
-                          NULL,
-                          FileBasic.FileAttributes, // FILE_ATTRIBUTE_NORMAL,
-                          0,
+    InitializeObjectAttributes(&ObjectAttributes, &FileName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtCreateFile(&FileHandleDest, FILE_GENERIC_WRITE, &ObjectAttributes,
+                          &IoStatusBlock, NULL, FILE_ATTRIBUTE_NORMAL, 0,
                           FailIfExists ? FILE_CREATE : FILE_OVERWRITE_IF,
-                          FILE_NO_INTERMEDIATE_BUFFERING |
-                          FILE_SEQUENTIAL_ONLY |
-                          FILE_SYNCHRONOUS_IO_NONALERT,
-                          NULL,
-                          0);
-    if (!NT_SUCCESS(Status))
+                          FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY |
+                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!FailIfExists && Status == STATUS_ACCESS_DENIED)
     {
-        /*
-         * Open may have failed because the file to overwrite
-         * is in readonly mode.
-         */
-        if (!FailIfExists && Status == STATUS_ACCESS_DENIED)
+        /* Only clear READONLY, and only on an existing ordinary file.
+         * If the overwrite still fails, restore the original attributes. */
+        Status = NtOpenFile(&FileHandleDest, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+                            SYNCHRONIZE, &ObjectAttributes, &IoStatusBlock, 0,
+                            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+                            FILE_OPEN_REPARSE_POINT);
+        if (!NT_SUCCESS(Status))
+            goto Done;
+        Status = NtQueryInformationFile(FileHandleDest, &IoStatusBlock, &ExistingBasic,
+                                        sizeof(ExistingBasic), FileBasicInformation);
+        if (NT_SUCCESS(Status))
         {
-            FILE_BASIC_INFORMATION FileBasicInfo;
-
-            /* Reattempt to open it with limited access */
-            Status = NtCreateFile(&FileHandleDest,
-                                  FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-                                  &ObjectAttributes,
-                                  &IoStatusBlock,
-                                  NULL,
-                                  FILE_ATTRIBUTE_NORMAL,
-                                  0,
-                                  FILE_OPEN,
-                                  FILE_NO_INTERMEDIATE_BUFFERING |
-                                  FILE_SEQUENTIAL_ONLY |
-                                  FILE_SYNCHRONOUS_IO_NONALERT,
-                                  NULL,
-                                  0);
-            /* Fail for real if we cannot open it that way */
-            if (!NT_SUCCESS(Status))
+            if (!(ExistingBasic.FileAttributes & FILE_ATTRIBUTE_READONLY) ||
+                (ExistingBasic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                Status = STATUS_ACCESS_DENIED;
+            else
             {
-                DPRINT1("NtCreateFile failed: %x, %wZ\n", Status, &FileName);
-                goto unmapsrcsec;
+                RtlZeroMemory(&WritableBasic, sizeof(WritableBasic));
+                WritableBasic.FileAttributes = ExistingBasic.FileAttributes & ~FILE_ATTRIBUTE_READONLY;
+                if (!WritableBasic.FileAttributes)
+                    WritableBasic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+                Status = NtSetInformationFile(FileHandleDest, &IoStatusBlock, &WritableBasic,
+                                              sizeof(WritableBasic), FileBasicInformation);
             }
-
-            /* Zero our basic info, just to set attributes */
-            RtlZeroMemory(&FileBasicInfo, sizeof(FileBasicInfo));
-            /* Reset attributes to normal, no read-only */
-            FileBasicInfo.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-            /*
-             * We basically don't care about whether it succeed:
-             * if it didn't, later open will fail.
-             */
-            NtSetInformationFile(FileHandleDest, &IoStatusBlock, &FileBasicInfo,
-                                 sizeof(FileBasicInfo), FileBasicInformation);
-
-            /* Close file */
-            NtClose(FileHandleDest);
-
-            /* And re-attempt overwrite */
-            Status = NtCreateFile(&FileHandleDest,
-                                  GENERIC_WRITE | SYNCHRONIZE,
-                                  &ObjectAttributes,
-                                  &IoStatusBlock,
-                                  NULL,
-                                  FILE_ATTRIBUTE_NORMAL,
-                                  0,
-                                  FILE_OVERWRITE_IF,
-                                  FILE_NO_INTERMEDIATE_BUFFERING |
-                                  FILE_SEQUENTIAL_ONLY |
-                                  FILE_SYNCHRONOUS_IO_NONALERT,
-                                  NULL,
-                                  0);
         }
-
-        /* We failed */
+        NtClose(FileHandleDest);
+        FileHandleDest = NULL;
+        if (!NT_SUCCESS(Status))
+            goto Done;
+        Status = NtCreateFile(&FileHandleDest, FILE_GENERIC_WRITE, &ObjectAttributes,
+                              &IoStatusBlock, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
+                              FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY |
+                              FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
         if (!NT_SUCCESS(Status))
         {
-            DPRINT1("NtCreateFile failed: %x, %wZ\n", Status, &FileName);
-            goto unmapsrcsec;
+            HANDLE AttributeHandle;
+            if (NT_SUCCESS(NtOpenFile(&AttributeHandle, FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                                     &ObjectAttributes, &IoStatusBlock, 0,
+                                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+                                     FILE_OPEN_REPARSE_POINT)))
+            {
+                NtSetInformationFile(AttributeHandle, &IoStatusBlock, &ExistingBasic,
+                                     sizeof(ExistingBasic), FileBasicInformation);
+                NtClose(AttributeHandle);
+            }
+            goto Done;
         }
     }
-
-    RegionSize = (ULONG)PAGE_ROUND_UP(FileStandard.EndOfFile.u.LowPart);
-    IoStatusBlock.Status = 0;
-    ByteOffset.QuadPart = 0ULL;
-    Status = NtWriteFile(FileHandleDest,
-                         NULL,
-                         NULL,
-                         NULL,
-                         &IoStatusBlock,
-                         SourceFileMap,
-                         RegionSize,
-                         &ByteOffset,
-                         NULL);
     if (!NT_SUCCESS(Status))
+        goto Done;
+
+    Offset.QuadPart = 0;
+    while (Offset.QuadPart < FileStandard.EndOfFile.QuadPart)
     {
-        DPRINT1("NtWriteFile failed: %x:%x, iosb: %p src: %p, size: %x\n",
-                Status, IoStatusBlock.Status, &IoStatusBlock, SourceFileMap, RegionSize);
-        goto closedest;
+        Request = (ULONG)min(FileStandard.EndOfFile.QuadPart - Offset.QuadPart, 64 * 1024);
+        Status = NtReadFile(FileHandleSource, NULL, NULL, NULL, &IoStatusBlock,
+                            Buffer, Request, &Offset, NULL);
+        if (!NT_SUCCESS(Status))
+            goto Done;
+        if (!IoStatusBlock.Information || IoStatusBlock.Information > Request)
+        {
+            Status = STATUS_DEVICE_DATA_ERROR;
+            goto Done;
+        }
+        Read = (ULONG)IoStatusBlock.Information;
+        Written = 0;
+        while (Written < Read)
+        {
+            WriteOffset.QuadPart = Offset.QuadPart + Written;
+            Chunk = Read - Written;
+            Status = NtWriteFile(FileHandleDest, NULL, NULL, NULL, &IoStatusBlock,
+                                 Buffer + Written, Chunk, &WriteOffset, NULL);
+            if (!NT_SUCCESS(Status))
+                goto Done;
+            if (!IoStatusBlock.Information || IoStatusBlock.Information > Chunk)
+            {
+                Status = STATUS_DEVICE_DATA_ERROR;
+                goto Done;
+            }
+            Written += (ULONG)IoStatusBlock.Information;
+        }
+        Offset.QuadPart += Read;
     }
 
-    /* Copy file date/time from source file */
-    Status = NtSetInformationFile(FileHandleDest,
-                                  &IoStatusBlock,
-                                  &FileBasic,
-                                  sizeof(FILE_BASIC_INFORMATION),
-                                  FileBasicInformation);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtSetInformationFile failed: %x\n", Status);
-        goto closedest;
-    }
+    /* The overwrite disposition truncates the destination; no page-rounded
+     * tail or 32-bit size conversion is needed. Preserve source metadata. */
+    Status = NtSetInformationFile(FileHandleDest, &IoStatusBlock, &FileBasic,
+                                  sizeof(FileBasic), FileBasicInformation);
+    if (NT_SUCCESS(Status))
+        Status = NtFlushBuffersFile(FileHandleDest, &IoStatusBlock);
 
-    /* Shorten the file back to its real size after completing the write */
-    Status = NtSetInformationFile(FileHandleDest,
-                                  &IoStatusBlock,
-                                  &FileStandard.EndOfFile,
-                                  sizeof(FILE_END_OF_FILE_INFORMATION),
-                                  FileEndOfFileInformation);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("NtSetInformationFile failed: %x\n", Status);
-    }
-
-closedest:
-    NtClose(FileHandleDest);
-
-unmapsrcsec:
-    NtUnmapViewOfSection(NtCurrentProcess(), SourceFileMap);
-
-closesrcsec:
-    NtClose(SourceFileSection);
-
-closesrc:
+Done:
+    if (FileHandleDest)
+        NtClose(FileHandleDest);
+    if (Buffer)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Buffer);
     NtClose(FileHandleSource);
-
-done:
+    if (!NT_SUCCESS(Status))
+        DPRINT1("SetupCopyFile(%S, %S) failed: 0x%08lx\n", SourceFileName, DestinationFileName, Status);
     return Status;
 }
 
@@ -493,14 +425,10 @@ SetupMoveFile(
                             &ObjectAttributes,
                             &IoStatusBlock,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            FILE_OPEN_FOR_BACKUP_INTENT | ((Flags & MOVEFILE_WRITE_THROUGH) ? FILE_WRITE_THROUGH : 0));
+                            FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT |
+                            ((Flags & MOVEFILE_WRITE_THROUGH) ? FILE_WRITE_THROUGH : 0));
         if (!NT_SUCCESS(Status))
-        {
-            if (Status != STATUS_INVALID_PARAMETER)
-            {
-                _SEH2_LEAVE;
-            }
-        }
+            _SEH2_LEAVE;
 
         /* At that point, we MUST have a source handle */
         ASSERT(SourceHandle);
@@ -563,7 +491,7 @@ SetupMoveFile(
         if (NT_SUCCESS(Status))
         {
             /* Force-delete files even if read-only */
-            SetupDeleteFile(ExistingFileName, TRUE);
+            Status = SetupDeleteFile(ExistingFileName, TRUE);
         }
     }
     _SEH2_FINALLY
@@ -587,8 +515,8 @@ ConcatPathsV(
     SIZE_T cchPathLen;
     PCWSTR PathComponent;
 
-    if (cchPathSize < 1)
-        return STATUS_SUCCESS;
+    if (!PathBuffer || cchPathSize < 1)
+        return STATUS_INVALID_PARAMETER;
 
     while (NumberOfPathComponents--)
     {
@@ -596,9 +524,9 @@ ConcatPathsV(
         if (!PathComponent)
             continue;
 
-        cchPathLen = min(cchPathSize, wcslen(PathBuffer));
-        if (cchPathLen >= cchPathSize)
-            return STATUS_BUFFER_OVERFLOW;
+        Status = RtlStringCchLengthW(PathBuffer, cchPathSize, &cchPathLen);
+        if (!NT_SUCCESS(Status))
+            return Status;
 
         if (PathComponent[0] != OBJ_NAME_PATH_SEPARATOR &&
             cchPathLen > 0 && PathBuffer[cchPathLen-1] != OBJ_NAME_PATH_SEPARATOR)
@@ -630,8 +558,8 @@ CombinePathsV(
     IN ULONG NumberOfPathComponents,
     IN va_list PathComponentsList)
 {
-    if (cchPathSize < 1)
-        return STATUS_SUCCESS;
+    if (!PathBuffer || cchPathSize < 1)
+        return STATUS_INVALID_PARAMETER;
 
     *PathBuffer = UNICODE_NULL;
     return ConcatPathsV(PathBuffer, cchPathSize,
@@ -649,8 +577,8 @@ ConcatPaths(
     NTSTATUS Status;
     va_list PathComponentsList;
 
-    if (cchPathSize < 1)
-        return STATUS_SUCCESS;
+    if (!PathBuffer || cchPathSize < 1)
+        return STATUS_INVALID_PARAMETER;
 
     va_start(PathComponentsList, NumberOfPathComponents);
     Status = ConcatPathsV(PathBuffer, cchPathSize,
@@ -671,8 +599,8 @@ CombinePaths(
     NTSTATUS Status;
     va_list PathComponentsList;
 
-    if (cchPathSize < 1)
-        return STATUS_SUCCESS;
+    if (!PathBuffer || cchPathSize < 1)
+        return STATUS_INVALID_PARAMETER;
 
     *PathBuffer = UNICODE_NULL;
 

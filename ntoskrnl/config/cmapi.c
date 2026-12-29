@@ -82,7 +82,6 @@ CmpDoFlushAll(IN BOOLEAN ForceFlush)
 {
     PLIST_ENTRY NextEntry;
     PCMHIVE Hive;
-    NTSTATUS Status;
     BOOLEAN Result = TRUE;
 
     /* Make sure that the registry isn't read-only now */
@@ -115,10 +114,8 @@ CmpDoFlushAll(IN BOOLEAN ForceFlush)
             if (ForceFlush || !HvHiveWillShrink(&Hive->Hive))
             {
                 /* Do the sync */
-                Status = HvSyncHive(&Hive->Hive);
-
-                /* If something failed - set the flag and continue looping */
-                if (!NT_SUCCESS(Status))
+                /* HvSyncHive returns BOOLEAN, not NTSTATUS. */
+                if (!HvSyncHive(&Hive->Hive))
                     Result = FALSE;
             }
             else
@@ -1955,7 +1952,8 @@ CmFlushKey(IN PCM_KEY_CONTROL_BLOCK Kcb,
     if (CmHive == CmiVolatileHive)
     {
         /* Flush all the hives instead */
-        CmpDoFlushAll(FALSE);
+        if (!CmpDoFlushAll(FALSE))
+            Status = STATUS_REGISTRY_IO_FAILED;
     }
     else
     {
@@ -2204,6 +2202,50 @@ CmpUnlinkHiveFromMaster(IN PCMHIVE CmHive,
     return TRUE;
 }
 
+/* Prune closed descendant KCBs to a fixed point before counting open
+ * keys. A cached child owns a reference to its parent, so counting while
+ * walking hash buckets can report a closed ancestor as an open handle. */
+static VOID
+CmpPruneClosedHiveKeys(IN PCM_KEY_CONTROL_BLOCK RootKcb)
+{
+    PCM_KEY_HASH Entry;
+    PCM_KEY_CONTROL_BLOCK Kcb, Parent;
+    ULONG Index;
+    BOOLEAN Removed;
+
+    CMP_ASSERT_EXCLUSIVE_REGISTRY_LOCK();
+    do
+    {
+        CmpDrainDelayedDereferences();
+        Removed = FALSE;
+        for (Index = 0; Index < CmpHashTableSize; ++Index)
+        {
+            Entry = CmpCacheTable[Index].Entry;
+            while (Entry)
+            {
+                Kcb = CONTAINING_RECORD(Entry, CM_KEY_CONTROL_BLOCK, KeyHash);
+                Parent = Kcb;
+                if (Kcb->RefCount == 0 && Kcb->KeyHive == RootKcb->KeyHive &&
+                    Kcb->TotalLevels > RootKcb->TotalLevels)
+                {
+                    while (Parent && Parent->TotalLevels > RootKcb->TotalLevels)
+                        Parent = Parent->ParentKcb;
+                    if (Parent == RootKcb)
+                    {
+                        CmpRemoveFromDelayedClose(Kcb);
+                        CmpCleanUpKcbCacheWithLock(Kcb, TRUE);
+                        Removed = TRUE;
+                        /* Cleanup may remove other entries in this bucket. */
+                        Entry = CmpCacheTable[Index].Entry;
+                        continue;
+                    }
+                }
+                Entry = Entry->NextHash;
+            }
+        }
+    } while (Removed);
+}
+
 NTSTATUS
 NTAPI
 CmUnloadKey(
@@ -2213,6 +2255,7 @@ CmUnloadKey(
     PHHIVE Hive;
     PCMHIVE CmHive;
     HCELL_INDEX Cell;
+    NTSTATUS Status;
 
     DPRINT("CmUnloadKey(%p, %lx)\n", Kcb, Flags);
 
@@ -2238,37 +2281,37 @@ CmUnloadKey(
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* Mark this hive as being unloaded */
+    /* Close processing must finish before interpreting KCB references.
+     * Real open handles still block a normal unload; never force Setup's
+     * temporary hives out simply because its close was deferred. */
     Hive->HiveFlags |= HIVE_IS_UNLOADING;
+    CmpPruneClosedHiveKeys(Kcb);
 
-    /* Search for any opened keys in this hive, and take an appropriate action */
-    if (Kcb->RefCount > 1)
+    if (Flags != REG_FORCE_UNLOAD &&
+        (CmpEnumerateOpenSubKeys(Kcb, FALSE, FALSE) != 0 || Kcb->RefCount != 1))
     {
-        if (Flags != REG_FORCE_UNLOAD)
-        {
-            if (CmpEnumerateOpenSubKeys(Kcb, TRUE, FALSE) != 0)
-            {
-                /* There are open subkeys but we don't force hive unloading, fail */
-                Hive->HiveFlags &= ~HIVE_IS_UNLOADING;
-                return STATUS_CANNOT_DELETE;
-            }
-        }
-        else
-        {
-            if (CmpEnumerateOpenSubKeys(Kcb, TRUE, TRUE) != 0)
-            {
-                /* There are open subkeys that we cannot force to unload, fail */
-                Hive->HiveFlags &= ~HIVE_IS_UNLOADING;
-                return STATUS_CANNOT_DELETE;
-            }
-        }
+        Hive->HiveFlags &= ~HIVE_IS_UNLOADING;
+        return STATUS_CANNOT_DELETE;
     }
 
-    /* Set the loading flag */
+    /* A flush failure must leave the hive loaded so callers can retry.
+     * Flush before invalidating any live KCBs on a forced unload. */
     CmHive->HiveIsLoading = TRUE;
+    Status = CmFlushKey(Kcb, TRUE);
+    if (!NT_SUCCESS(Status))
+    {
+        Hive->HiveFlags &= ~HIVE_IS_UNLOADING;
+        CmHive->HiveIsLoading = FALSE;
+        return Status;
+    }
 
-    /* Flush the hive */
-    CmFlushKey(Kcb, TRUE);
+    if (Flags == REG_FORCE_UNLOAD && Kcb->RefCount > 1 &&
+        CmpEnumerateOpenSubKeys(Kcb, FALSE, TRUE) != 0)
+    {
+        Hive->HiveFlags &= ~HIVE_IS_UNLOADING;
+        CmHive->HiveIsLoading = FALSE;
+        return STATUS_CANNOT_DELETE;
+    }
 
     /* Unlink the hive from the master hive */
     if (!CmpUnlinkHiveFromMaster(CmHive, Cell))

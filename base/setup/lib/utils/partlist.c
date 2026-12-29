@@ -25,12 +25,22 @@
 // #define DUMP_PARTITION_TABLE
 
 #include <pshpack1.h>
-typedef struct _REG_DISK_MOUNT_INFO
+typedef union _REG_DISK_MOUNT_INFO
 {
-    ULONG Signature;
-    ULONGLONG StartingOffset;
+    struct
+    {
+        ULONG Signature;
+        ULONGLONG StartingOffset;
+    } Mbr;
+    struct
+    {
+        UCHAR Signature[8];
+        GUID PartitionId;
+    } Gpt;
 } REG_DISK_MOUNT_INFO, *PREG_DISK_MOUNT_INFO;
 #include <poppack.h>
+C_ASSERT(RTL_FIELD_SIZE(REG_DISK_MOUNT_INFO, Mbr) == 12);
+C_ASSERT(RTL_FIELD_SIZE(REG_DISK_MOUNT_INFO, Gpt) == 24);
 
 
 /* FUNCTIONS ****************************************************************/
@@ -240,7 +250,14 @@ AssignDriveLetters(
                 continue;
 
             PartEntry->Volume->Info.DriveLetter = UNICODE_NULL;
-            if (PartEntry->IsPartitioned && PartEntry->SectorCount.QuadPart != 0)
+            if (PartEntry->IsPartitioned && PartEntry->SectorCount.QuadPart != 0 &&
+                RtlCompareMemory(&PartEntry->GptPartitionType, &GptBasicDataPartitionGuid,
+                                 sizeof(GUID)) == sizeof(GUID) &&
+                DiskEntry->LayoutBufferEx &&
+                PartEntry->PartitionIndex < DiskEntry->LayoutBufferEx->PartitionCount &&
+                /* GPT attributes are 64-bit: shadow copy, hidden, no drive letter. */
+                !(DiskEntry->LayoutBufferEx->PartitionEntry[PartEntry->PartitionIndex].
+                  Gpt.Attributes & 0xe000000000000000ULL))
             {
                 if (Letter <= L'Z')
                     PartEntry->Volume->Info.DriveLetter = Letter++;
@@ -4833,19 +4850,42 @@ SetMountedDeviceValue(
     WCHAR Buffer[16];
     HANDLE KeyHandle;
     REG_DISK_MOUNT_INFO MountInfo;
+    ULONG MountInfoSize;
 
     /* Ignore no letter */
     if (!Letter)
         return TRUE;
 
-    /* GPT MountedDevices identity uses GUID data, not an MBR signature. */
-    if (!PartEntry || !PartEntry->DiskEntry || PartEntry->IsGptPartition ||
-        PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_GPT ||
-        !PartEntry->DiskEntry->LayoutBuffer)
+    /* Match the actual partmgr IOCTL_MOUNTDEV_QUERY_UNIQUE_ID encoding.
+     * Do not invent an MBR signature for GPT or a missing partition. */
+    if (!PartEntry || !PartEntry->DiskEntry || !PartEntry->IsPartitioned ||
+        !PartEntry->PartitionNumber || Letter < L'A' || Letter > L'Z')
         return FALSE;
 
-    RtlStringCchPrintfW(Buffer, _countof(Buffer),
-                        L"\\DosDevices\\%c:", Letter);
+    RtlZeroMemory(&MountInfo, sizeof(MountInfo));
+    if (PartEntry->IsGptPartition && PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_GPT)
+    {
+        if (RtlCompareMemory(&PartEntry->GptPartitionId, &GptZeroGuid, sizeof(GUID)) == sizeof(GUID))
+            return FALSE;
+        RtlCopyMemory(MountInfo.Gpt.Signature, "DMIO:ID:", sizeof(MountInfo.Gpt.Signature));
+        MountInfo.Gpt.PartitionId = PartEntry->GptPartitionId;
+        MountInfoSize = sizeof(MountInfo.Gpt);
+    }
+    else if (!PartEntry->IsGptPartition &&
+             PartEntry->DiskEntry->DiskStyle == PARTITION_STYLE_MBR &&
+             PartEntry->DiskEntry->LayoutBuffer)
+    {
+        MountInfo.Mbr.Signature = PartEntry->DiskEntry->LayoutBuffer->Signature;
+        MountInfo.Mbr.StartingOffset = GetPartEntryOffsetInBytes(PartEntry);
+        MountInfoSize = sizeof(MountInfo.Mbr);
+    }
+    else
+        return FALSE;
+
+    Status = RtlStringCchPrintfW(Buffer, _countof(Buffer),
+                                 L"\\DosDevices\\%c:", Letter);
+    if (!NT_SUCCESS(Status))
+        return FALSE;
     RtlInitUnicodeString(&ValueName, Buffer);
 
     InitializeObjectAttributes(&ObjectAttributes,
@@ -4854,10 +4894,12 @@ SetMountedDeviceValue(
                                GetRootKeyByPredefKey(HKEY_LOCAL_MACHINE, NULL),
                                NULL);
 
+    if (!ObjectAttributes.RootDirectory)
+        return FALSE;
     Status = NtOpenKey(&KeyHandle,
                        KEY_ALL_ACCESS,
                        &ObjectAttributes);
-    if (!NT_SUCCESS(Status))
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND)
     {
         Status = NtCreateKey(&KeyHandle,
                              KEY_ALL_ACCESS,
@@ -4873,14 +4915,12 @@ SetMountedDeviceValue(
         return FALSE;
     }
 
-    MountInfo.Signature = PartEntry->DiskEntry->LayoutBuffer->Signature;
-    MountInfo.StartingOffset = GetPartEntryOffsetInBytes(PartEntry);
     Status = NtSetValueKey(KeyHandle,
                            &ValueName,
                            0,
                            REG_BINARY,
                            (PVOID)&MountInfo,
-                           sizeof(MountInfo));
+                           MountInfoSize);
     NtClose(KeyHandle);
     if (!NT_SUCCESS(Status))
     {

@@ -1109,7 +1109,12 @@ UpdateRegistryEx(
 
         /* Update the mounted devices list */
         // FIXME: This should technically be done by mountmgr (if AutoMount is enabled)!
-        SetMountedDeviceValues(PartitionList);
+        if (!SetMountedDeviceValues(PartitionList))
+        {
+            ErrorNumber = ERROR_INITIALIZE_REGISTRY;
+            Status = STATUS_UNSUCCESSFUL;
+            goto Cleanup;
+        }
     }
 
 #ifdef __REACTOS__
@@ -1120,6 +1125,8 @@ UpdateRegistryEx(
 Cleanup:
     if (Initialized)
     {
+        if (ErrorNumber == NOT_AN_ERROR && StatusRoutine)
+            StatusRoutine(RegHiveFinalize);
         CleanupStatus = RegCleanupRegistryEx(&pSetupData->DestinationPath,
                                            ErrorNumber == NOT_AN_ERROR);
         if (!NT_SUCCESS(CleanupStatus))

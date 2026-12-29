@@ -169,56 +169,17 @@ CreateRegistryFile(
 
     Extension = Extensions[IsHiveNew ? 0 : 1];
 
-    //
-    // FIXME: The best, actually, would be to rename (move) the existing
-    // System32\config\RegistryKey file to System32\config\RegistryKey.old,
-    // and if it already existed some System32\config\RegistryKey.old, we should
-    // first rename this one into System32\config\RegistryKey_N.old before
-    // performing the original rename.
-    //
-
-    /* Check whether the registry hive file already existed, and if so, rename it */
-    if (DoesFileExist(NULL, PathBuffer))
-    {
-        // UINT i;
-
-        DPRINT1("Registry hive '%S' already exists, rename it\n", PathBuffer);
-
-        // i = 1;
-        /* Try first by just appending the '.old' extension */
-        Status = RtlStringCchPrintfW(PathBuffer2, ARRAYSIZE(PathBuffer2),
-                                     L"%s.%s", PathBuffer, Extension);
-        if (!NT_SUCCESS(Status))
-            return Status;
-#if 0
-        while (DoesFileExist(NULL, PathBuffer2))
-        {
-            /* An old file already exists, increments its index, but not too much */
-            if (i <= 0xFFFF)
-            {
-                /* Append '_N.old' extension */
-                RtlStringCchPrintfW(PathBuffer2, ARRAYSIZE(PathBuffer2),
-                                    L"%s_%lu.%s", PathBuffer, i, Extension);
-                ++i;
-            }
-            else
-            {
-                /*
-                 * Too many old files exist, we will rename the file
-                 * using the name of the oldest one.
-                 */
-                RtlStringCchPrintfW(PathBuffer2, ARRAYSIZE(PathBuffer2),
-                                    L"%s.%s", PathBuffer, Extension);
-                break;
-            }
-        }
-#endif
-
-        /* Now rename the file (force the move) */
-        Status = SetupMoveFile(PathBuffer, PathBuffer2, MOVEFILE_REPLACE_EXISTING);
-        if (!NT_SUCCESS(Status))
-            return Status;
-    }
+    /* A failed open is not proof that the file is absent. Rename the
+     * previous hive (the installation transaction snapshots its backup),
+     * and only allow an actually missing source to proceed. */
+    Status = RtlStringCchPrintfW(PathBuffer2, ARRAYSIZE(PathBuffer2),
+                                 L"%s.%s", PathBuffer, Extension);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = SetupMoveFile(PathBuffer, PathBuffer2, MOVEFILE_REPLACE_EXISTING);
+    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND &&
+        Status != STATUS_OBJECT_PATH_NOT_FOUND && Status != STATUS_NO_SUCH_FILE)
+        return Status;
 
     /* Create the file */
     RtlInitUnicodeString(&FileName, PathBuffer);
@@ -235,7 +196,7 @@ CreateRegistryFile(
                           NULL,
                           FILE_ATTRIBUTE_NORMAL,
                           0,
-                          FILE_OVERWRITE_IF,
+                          FILE_CREATE,
                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
                           NULL,
                           0);
@@ -337,52 +298,40 @@ DeleteSymLinkKey(
     OBJECT_ATTRIBUTES ObjectAttributes;
     UNICODE_STRING KeyName;
     HANDLE LinkKeyHandle;
-    // ULONG Disposition;
-
-    /* Initialize the object attributes */
-    RtlInitUnicodeString(&KeyName, LinkKeyName);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyName,
-            /* Open the symlink key itself if it exists, and not its target */
-                               OBJ_CASE_INSENSITIVE | OBJ_OPENIF | OBJ_OPENLINK,
-                               RootKey,
-                               NULL);
-
-    /*
-     * Note: We could use here NtOpenKey() but it does not allow to pass
-     * opening options. NtOpenKeyEx() could do it but is Windows 7+.
-     * So we use the good old NtCreateKey() that can open the key.
-     */
-#if 0
-    Status = NtCreateKey(&LinkKeyHandle,
-                         DELETE | KEY_SET_VALUE | KEY_CREATE_LINK,
-                         &ObjectAttributes,
-                         0,
-                         NULL,
-                         /*REG_OPTION_VOLATILE |*/ REG_OPTION_OPEN_LINK,
-                         &Disposition);
-#else
-    Status = NtOpenKey(&LinkKeyHandle,
-                       DELETE | KEY_SET_VALUE | KEY_CREATE_LINK,
-                       &ObjectAttributes);
-#endif
-    if (!NT_SUCCESS(Status))
+    ULONG Needed;
+    union
     {
-        DPRINT1("NtOpenKey(%wZ) failed (Status %lx)\n", &KeyName, Status);
-        return Status;
-    }
+        KEY_VALUE_BASIC_INFORMATION Info;
+        UCHAR Buffer[FIELD_OFFSET(KEY_VALUE_BASIC_INFORMATION, Name) +
+                     sizeof(L"SymbolicLinkValue")];
+    } Value;
 
-    /* Delete the link itself in one operation; do not clear its target
-     * first, which would leave a broken link if deletion fails. */
-    /* Finally delete the key itself and close the link key handle */
-    Status = NtDeleteKey(LinkKeyHandle);
+    RtlInitUnicodeString(&KeyName, LinkKeyName);
+    InitializeObjectAttributes(&ObjectAttributes, &KeyName,
+                               OBJ_CASE_INSENSITIVE | OBJ_OPENLINK,
+                               RootKey, NULL);
+
+    /* Open the alias itself; never create it or open its target. */
+    Status = NtOpenKey(&LinkKeyHandle, DELETE | KEY_QUERY_VALUE, &ObjectAttributes);
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND)
+        return STATUS_SUCCESS;
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* A stale/replaced ordinary key must not be deleted as an alias. */
+    Status = NtQueryValueKey(LinkKeyHandle, &SymbolicLinkValueName,
+                             KeyValueBasicInformation, &Value, sizeof(Value), &Needed);
+    if (NT_SUCCESS(Status))
+    {
+        if (Value.Info.Type != REG_LINK)
+            Status = STATUS_OBJECT_TYPE_MISMATCH;
+        else
+            Status = NtDeleteKey(LinkKeyHandle);
+    }
     NtClose(LinkKeyHandle);
 
     if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("DeleteSymLinkKey: couldn't delete symbolic link '%S', Status = 0x%08lx\n",
-                LinkKeyName, Status);
-    }
+        DPRINT1("DeleteSymLinkKey(%S) failed: 0x%08lx\n", LinkKeyName, Status);
 
     return Status;
 }
@@ -408,6 +357,7 @@ ConnectRegistry(
     OBJECT_ATTRIBUTES FileObjectAttributes;
     WCHAR PathBuffer[MAX_PATH];
     NTSTATUS Status;
+    HANDLE Existing;
 
     RtlInitUnicodeString(&KeyName, RegMountPoint);
     InitializeObjectAttributes(&KeyObjectAttributes,
@@ -427,7 +377,19 @@ ConnectRegistry(
                                NULL, // RootDirectory,
                                NULL);
 
-    /* Mount the registry hive in the registry namespace */
+    /* NtLoadKey may return success for a matching already-loaded hive.
+     * Setup must not claim ownership of an existing mount. */
+    KeyObjectAttributes.Attributes |= OBJ_OPENLINK;
+    Status = NtOpenKey(&Existing, KEY_QUERY_VALUE, &KeyObjectAttributes);
+    KeyObjectAttributes.Attributes &= ~OBJ_OPENLINK;
+    if (NT_SUCCESS(Status))
+    {
+        NtClose(Existing);
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND)
+        return Status;
+
     return NtLoadKey(&KeyObjectAttributes, &FileObjectAttributes);
 }
 

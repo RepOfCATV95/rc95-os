@@ -59,6 +59,9 @@
 
 #define REGISTRY_SETUP_MACHINE  L"\\Registry\\Machine\\SYSTEM\\USetup_Machine\\"
 #define REGISTRY_SETUP_USER     L"\\Registry\\Machine\\SYSTEM\\USetup_User\\"
+#define SETUP_SYSTEM_MOUNT     L"\\Registry\\Machine\\USetup_SYSTEM"
+#define SETUP_CONTROLSET_LINK SETUP_SYSTEM_MOUNT L"\\CurrentControlSet"
+#define SETUP_CONTROLSET_TARGET SETUP_SYSTEM_MOUNT L"\\ControlSet001"
 
 typedef struct _ROOT_KEY
 {
@@ -576,7 +579,7 @@ typedef struct _HIVE_LIST_ENTRY
 
 HIVE_LIST_ENTRY RegistryHives[/*NUMBER_OF_STANDARD_REGISTRY_HIVES*/] =
 {
-    { L"SYSTEM"  , L"\\Registry\\Machine\\USetup_SYSTEM"  , HKEY_LOCAL_MACHINE, L"SYSTEM"  , Create /* , SystemSecurity  , sizeof(SystemSecurity)   */ },
+    { L"SYSTEM"  , SETUP_SYSTEM_MOUNT  , HKEY_LOCAL_MACHINE, L"SYSTEM"  , Create /* , SystemSecurity  , sizeof(SystemSecurity)   */ },
     { L"SOFTWARE", L"\\Registry\\Machine\\USetup_SOFTWARE", HKEY_LOCAL_MACHINE, L"SOFTWARE", Create /* , SoftwareSecurity, sizeof(SoftwareSecurity) */ },
     { L"DEFAULT" , L"\\Registry\\User\\USetup_DEFAULT"    , HKEY_USERS        , L".DEFAULT", Create /* , SystemSecurity  , sizeof(SystemSecurity)   */ },
 
@@ -594,6 +597,18 @@ HIVE_LIST_ENTRY SecurityRegistryHives[/*NUMBER_OF_SECURITY_REGISTRY_HIVES*/] =
 };
 C_ASSERT(_countof(SecurityRegistryHives) == NUMBER_OF_SECURITY_REGISTRY_HIVES);
 
+
+/* Only missing or demonstrably invalid hive files are repair candidates.
+ * An access, sharing, I/O or unload failure is not evidence of corruption. */
+static BOOLEAN
+IsHiveRepairCandidate(NTSTATUS Status)
+{
+    return Status == STATUS_REGISTRY_CORRUPT ||
+           Status == STATUS_NOT_REGISTRY_FILE ||
+           Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+           Status == STATUS_OBJECT_PATH_NOT_FOUND ||
+           Status == STATUS_NO_SUCH_FILE;
+}
 
 NTSTATUS
 VerifyRegistryHives(
@@ -631,6 +646,8 @@ VerifyRegistryHives(
         Status = VerifyRegistryHive(NtSystemRoot, RegistryHives[i].HiveName);
         if (!NT_SUCCESS(Status))
         {
+            if (!IsHiveRepairCandidate(Status))
+                goto RestorePrivileges;
             DPRINT1("Registry hive '%S' needs repair!\n", RegistryHives[i].HiveName);
             RegistryHives[i].State = Repair;
             *ShouldRepairRegistry = TRUE;
@@ -647,6 +664,8 @@ VerifyRegistryHives(
         Status = VerifyRegistryHive(NtSystemRoot, SecurityRegistryHives[i].HiveName);
         if (!NT_SUCCESS(Status))
         {
+            if (!IsHiveRepairCandidate(Status))
+                goto RestorePrivileges;
             DPRINT1("Registry hive '%S' needs repair!\n", SecurityRegistryHives[i].HiveName);
             SecurityRegistryHives[i].State = Repair;
             /*
@@ -664,6 +683,7 @@ VerifyRegistryHives(
     /* Reset the status (we succeeded in checking all the hives) */
     Status = STATUS_SUCCESS;
 
+RestorePrivileges:
     /* Remove restore and backup privileges */
     RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, PrivilegeSet[1], FALSE, &PrivilegeSet[1]);
     RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, PrivilegeSet[0], FALSE, &PrivilegeSet[0]);
@@ -764,7 +784,9 @@ RegCleanupRegistryEx(IN PUNICODE_STRING NtSystemRoot, IN BOOLEAN SaveHives)
 
     if (ControlSetLink)
     {
-        Status = DeleteSymLinkKey(Machine, L"SYSTEM\\CurrentControlSet");
+        Status = DeleteSymLinkKey(NULL, SETUP_CONTROLSET_LINK);
+        if (!NT_SUCCESS(Status))
+            DPRINT1("Delete temporary CurrentControlSet link failed: 0x%08lx\n", Status);
         RecordRegistryFailure(&First, Status);
         if (NT_SUCCESS(Status))
             ControlSetLink = FALSE;
@@ -773,37 +795,52 @@ RegCleanupRegistryEx(IN PUNICODE_STRING NtSystemRoot, IN BOOLEAN SaveHives)
     for (i = 0; i < ARRAYSIZE(RegistryHives); ++i)
     {
         HANDLE Root = RootKeys[GetPredefKeyIndex(RegistryHives[i].PredefKeyHandle)].Handle;
+        BOOLEAN SystemHive = i == 0; /* SYSTEM is the first standard hive. */
+
         if (LinkedHives[i])
         {
-            if (SaveHives)
-            {
-                Key = NULL;
-                Status = OpenSetupSubkey(Root, RegistryHives[i].RegSymLink, FALSE, &Key);
-                if (NT_SUCCESS(Status))
-                {
-                    Status = NtFlushKey(Key);
-                    NtClose(Key);
-                }
-                RecordRegistryFailure(&First, Status);
-            }
             Status = DeleteSymLinkKey(Root, RegistryHives[i].RegSymLink);
+            if (!NT_SUCCESS(Status))
+                DPRINT1("Delete registry alias %S failed: 0x%08lx\n",
+                        RegistryHives[i].RegSymLink, Status);
             RecordRegistryFailure(&First, Status);
             if (NT_SUCCESS(Status))
                 LinkedHives[i] = FALSE;
         }
 
-        if (MountedHives[i])
+        /* Flush the actual mount, not a temporary alias that might already
+         * be gone after a partial cleanup. Never unload while our links
+         * still refer to the hive. Keep ownership for a later retry. */
+        if (MountedHives[i] && !LinkedHives[i] && !(SystemHive && ControlSetLink))
         {
+            if (SaveHives)
+            {
+                Key = NULL;
+                Status = OpenSetupSubkey(NULL, RegistryHives[i].HiveRegistryPath, FALSE, &Key);
+                if (NT_SUCCESS(Status))
+                {
+                    Status = NtFlushKey(Key);
+                    NtClose(Key);
+                }
+                if (!NT_SUCCESS(Status))
+                    DPRINT1("Flush target hive %S failed: 0x%08lx\n", RegistryHives[i].HiveName, Status);
+                RecordRegistryFailure(&First, Status);
+            }
+
             Status = DisconnectRegistry(NULL, RegistryHives[i].HiveRegistryPath, 0);
+            if (!NT_SUCCESS(Status))
+                DPRINT1("Unload target hive %S failed: 0x%08lx\n", RegistryHives[i].HiveName, Status);
             RecordRegistryFailure(&First, Status);
             if (NT_SUCCESS(Status))
                 MountedHives[i] = FALSE;
         }
     }
 
-    if (Machine)
+    if (Machine && !LinkedHives[0] && !LinkedHives[1])
     {
         Status = NtDeleteKey(Machine);
+        if (!NT_SUCCESS(Status))
+            DPRINT1("Delete Setup machine root failed: 0x%08lx\n", Status);
         RecordRegistryFailure(&First, Status);
         if (NT_SUCCESS(Status))
         {
@@ -811,9 +848,11 @@ RegCleanupRegistryEx(IN PUNICODE_STRING NtSystemRoot, IN BOOLEAN SaveHives)
             RootKeys[GetPredefKeyIndex(HKEY_LOCAL_MACHINE)].Handle = NULL;
         }
     }
-    if (Users)
+    if (Users && !LinkedHives[2])
     {
         Status = NtDeleteKey(Users);
+        if (!NT_SUCCESS(Status))
+            DPRINT1("Delete Setup user root failed: 0x%08lx\n", Status);
         RecordRegistryFailure(&First, Status);
         if (NT_SUCCESS(Status))
         {
@@ -970,8 +1009,7 @@ RegInitializeRegistry(IN PUNICODE_STRING NtSystemRoot)
     if (!NT_SUCCESS(Status))
         goto Quit;
     NtClose(Key);
-    Status = CreateSymLinkKey(*Machine, L"SYSTEM\\CurrentControlSet",
-                              REGISTRY_SETUP_MACHINE L"SYSTEM\\ControlSet001");
+    Status = CreateSymLinkKey(NULL, SETUP_CONTROLSET_LINK, SETUP_CONTROLSET_TARGET);
     if (NT_SUCCESS(Status))
         ControlSetLink = TRUE;
 
@@ -1208,7 +1246,8 @@ MigrateUpgradeRegistry(PUNICODE_STRING Root, PCWSTR Source, LCID Locale)
     InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, System, NULL);
     Status = NtOpenKey(&Select, KEY_QUERY_VALUE, &Attributes);
     if (!NT_SUCCESS(Status)) goto Done;
-    CombinePaths(Path, ARRAYSIZE(Path), 2, Source, L"registry.inf");
+    Status = CombinePaths(Path, ARRAYSIZE(Path), 2, Source, L"registry.inf");
+    if (!NT_SUCCESS(Status)) goto Done;
     Inf = SpInfOpenInfFile(Path, NULL, INF_STYLE_WIN4, Locale, &ErrorLine);
     if (Inf == INVALID_HANDLE_VALUE) { Status = STATUS_UNSUCCESSFUL; goto Done; }
     for (Index = 0; Index < ARRAYSIZE(SelectValues); ++Index)

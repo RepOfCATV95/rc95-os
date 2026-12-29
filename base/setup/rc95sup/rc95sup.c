@@ -2238,7 +2238,7 @@ RegistryStatus(IN REGISTRY_STATUS RegStatus, ...)
     /* WARNING: Please keep this lookup table in sync with the resources! */
     static const UINT StringIDs[] =
     {
-        IDS_REG_DONE,                   /* Success */
+        IDS_REG_DONE,                   /* RegistrySuccess */
         IDS_REG_REGHIVEUPDATE,          /* RegHiveUpdate */
         IDS_REG_IMPORTFILE,             /* ImportRegHive */
         IDS_REG_DISPLAYSETTINGSUPDATE,  /* DisplaySettingsUpdate */
@@ -2246,6 +2246,7 @@ RegistryStatus(IN REGISTRY_STATUS RegStatus, ...)
         IDS_REG_ADDKBLAYOUTS,           /* KeybLayouts */
         IDS_REG_KEYBOARDSETTINGSUPDATE, /* KeybSettingsUpdate */
         IDS_REG_CODEPAGEINFOUPDATE,     /* CodePageInfoUpdate */
+        IDS_REG_REGHIVEUPDATE,          /* RegHiveFinalize */
     };
 
     if (RegStatus < _countof(StringIDs))
@@ -2260,7 +2261,9 @@ RegistryStatus(IN REGISTRY_STATUS RegStatus, ...)
         SetWindowResPrintfW(UiContext.hWndItem, SetupData.hInstance, IDS_REG_UNKNOWN, RegStatus);
     }
 
-    SendMessageW(UiContext.hWndProgress, PBM_STEPIT, 0, 0);
+    if (RegStatus < _countof(StringIDs))
+        SendMessageW(UiContext.hWndProgress, PBM_SETPOS,
+                     RegStatus == RegistrySuccess ? RegHiveFinalize + 1 : RegStatus, 0);
 }
 
 /**
@@ -2815,7 +2818,7 @@ PrepareAndDoCopyThread(
     /* Set up the progress bar */
     SendMessageW(hWndProgress,
                  PBM_SETRANGE, 0,
-                 MAKELPARAM(0, 8)); // FIXME: hardcoded number of steps, see StringIDs[] array in RegistryStatus()
+                 MAKELPARAM(0, RegHiveFinalize + 1));
     SendMessageW(hWndProgress,
                  PBM_SETSTEP, 1, 0);
     SendMessageW(hWndProgress,
@@ -2864,7 +2867,7 @@ PrepareAndDoCopyThread(
         Success = FALSE;
         goto Quit;
     }
-    SendMessageW(UiContext.hWndProgress, PBM_SETPOS, 100, 0);
+    RegistryStatus(RegistrySuccess);
 
     /*
      * And finally, install the bootloader

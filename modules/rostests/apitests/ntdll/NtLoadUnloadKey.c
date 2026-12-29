@@ -609,6 +609,87 @@ START_TEST(NtLoadUnloadKey)
 /***********************************************************************************************/
 
 
+    /* Setup closes several levels of persistent keys and immediately unloads.
+     * Cached KCB parent references are not open handles. */
+    Status = ConnectRegistry(NULL, RegistryHives[1].RegMountPoint,
+                             NULL, &NtTestPath, RegistryHives[1].HiveName);
+    ok_ntstatus(Status, STATUS_SUCCESS);
+    if (NT_SUCCESS(Status))
+    {
+        HANDLE Root = NULL, Parent = NULL, Child = NULL;
+        UNICODE_STRING ValueName = RTL_CONSTANT_STRING(L"SetupMarker");
+        ULONG Marker = 0x95;
+        ULONG ResultLength;
+        union
+        {
+            KEY_VALUE_PARTIAL_INFORMATION Info;
+            UCHAR Buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG)];
+        } Result;
+
+        RtlInitUnicodeString(&KeyName, RegistryHives[1].RegMountPoint);
+        Status = CreateRegKey(&Root, NULL, &KeyName, REG_OPTION_NON_VOLATILE, NULL);
+        ok_ntstatus(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status))
+        {
+            RtlInitUnicodeString(&KeyName, L"Parent");
+            Status = CreateRegKey(&Parent, Root, &KeyName, REG_OPTION_NON_VOLATILE, NULL);
+            ok_ntstatus(Status, STATUS_SUCCESS);
+        }
+        if (NT_SUCCESS(Status))
+        {
+            RtlInitUnicodeString(&KeyName, L"Child");
+            Status = CreateRegKey(&Child, Parent, &KeyName, REG_OPTION_NON_VOLATILE, NULL);
+            ok_ntstatus(Status, STATUS_SUCCESS);
+        }
+        if (Child)
+        {
+            Status = NtSetValueKey(Child, &ValueName, 0, REG_DWORD, &Marker, sizeof(Marker));
+            ok_ntstatus(Status, STATUS_SUCCESS);
+            Status = DisconnectRegistry(NULL, RegistryHives[1].RegMountPoint, 0);
+            ok_ntstatus(Status, STATUS_CANNOT_DELETE);
+            NtClose(Child);
+        }
+        if (Parent) NtClose(Parent);
+        if (Root) NtClose(Root);
+
+        Status = DisconnectRegistry(NULL, RegistryHives[1].RegMountPoint, 0);
+        ok_ntstatus(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status))
+        {
+            Status = ConnectRegistry(NULL, RegistryHives[1].RegMountPoint,
+                                     NULL, &NtTestPath, RegistryHives[1].HiveName);
+            ok_ntstatus(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+            {
+                StringCchPrintfW(PathBuffer, _countof(PathBuffer), L"%s\\Parent\\Child",
+                                 RegistryHives[1].RegMountPoint);
+                RtlInitUnicodeString(&KeyName, PathBuffer);
+                Child = NULL;
+                Status = CreateRegKey(&Child, NULL, &KeyName, REG_OPTION_NON_VOLATILE, &Disposition);
+                ok_ntstatus(Status, STATUS_SUCCESS);
+                if (NT_SUCCESS(Status))
+                {
+                    ok_hex(Disposition, REG_OPENED_EXISTING_KEY);
+                    Status = NtQueryValueKey(Child, &ValueName, KeyValuePartialInformation,
+                                             &Result, sizeof(Result), &ResultLength);
+                    ok_ntstatus(Status, STATUS_SUCCESS);
+                    if (NT_SUCCESS(Status))
+                    {
+                        ok_hex(Result.Info.Type, REG_DWORD);
+                        ok_hex(Result.Info.DataLength, sizeof(Marker));
+                        ok_hex(*(PULONG)Result.Info.Data, Marker);
+                    }
+                    NtClose(Child);
+                }
+                Status = DisconnectRegistry(NULL, RegistryHives[1].RegMountPoint, 0);
+                ok_ntstatus(Status, STATUS_SUCCESS);
+            }
+        }
+        /* Avoid leaving the test hive mounted if a regression was detected. */
+        if (!NT_SUCCESS(Status))
+            DisconnectRegistry(NULL, RegistryHives[1].RegMountPoint, REG_FORCE_UNLOAD);
+    }
+
 Cleanup:
 
     /* Destroy the hive files */
