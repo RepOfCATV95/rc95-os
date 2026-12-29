@@ -279,7 +279,23 @@ MiReleaseSystemPtes(IN PMMPTE StartingPte,
     //
     // Zero PTEs
     //
+#ifdef _X86PAE_
+    {
+        ULONG i;
+        BOOLEAN WasValid = FALSE;
+
+        /* A torn 64-bit clear can temporarily expose a valid PTE with
+         * an unrelated PFN. Invalidate atomically and complete the
+         * shootdown before making these shared VA slots reusable. */
+        for (i = 0; i < NumberOfPtes; ++i)
+            if (InterlockedExchangePte(StartingPte + i, 0) & PTE_VALID)
+                WasValid = TRUE;
+        if (WasValid)
+            KeFlushEntireTb(TRUE, TRUE);
+    }
+#else
     RtlZeroMemory(StartingPte, NumberOfPtes * sizeof(MMPTE));
+#endif
 
     //
     // Acquire the System PTE lock

@@ -51,10 +51,20 @@ typedef struct _AP_ENTRY_DATA
     ULONG Jump32Segment;
     PVOID SelfPtr;
     ULONG PageTableRoot;
+    ULONG BootstrapCr4;
     PKPROCESSOR_STATE ProcessorState;
     KDESCRIPTOR Gdtr;
     KDESCRIPTOR Idtr;
 } AP_ENTRY_DATA, *PAP_ENTRY_DATA;
+
+/* The real-mode far jump uses a 32-bit offset, a 16-bit selector and
+ * two bytes of padding. Keep the C and assembler layouts in lockstep. */
+C_ASSERT(FIELD_OFFSET(AP_ENTRY_DATA, PageTableRoot) == 12);
+C_ASSERT(FIELD_OFFSET(AP_ENTRY_DATA, BootstrapCr4) == 16);
+C_ASSERT(FIELD_OFFSET(AP_ENTRY_DATA, ProcessorState) == 20);
+C_ASSERT(FIELD_OFFSET(AP_ENTRY_DATA, Gdtr) == 24);
+C_ASSERT(FIELD_OFFSET(AP_ENTRY_DATA, Idtr) == 32);
+C_ASSERT(sizeof(AP_ENTRY_DATA) == 40);
 
 /* FUNCTIONS *****************************************************************/
 
@@ -69,7 +79,8 @@ HalpSetupTemporaryMappings(
     PULONGLONG LowTable = Add2Ptr(HalpLowStub, 3 * PAGE_SIZE);
     const ULONGLONG Base = HalpLowStubPhysicalAddress.QuadPart;
     ULONG Index = (ULONG)(Base >> PAGE_SHIFT);
-    ULONG i;
+    ULONG i, j;
+    const ULONGLONG AddressMask = MiPaeGetPhysicalAddressLimit() - PAGE_SIZE;
 
     /* The contiguous SIPI allocation is below 1 MiB. All four temporary
        physical pages, including the PDPT, therefore satisfy CR3 limits. */
@@ -96,9 +107,18 @@ HalpSetupTemporaryMappings(
        private PD0 replaces only the dormant lower 1 GiB. */
     RtlCopyMemory(Root, (PVOID)MI_PAE_PDPT_VA, 4 * sizeof(ULONGLONG));
     for (i = 0; i < 4; ++i)
-        if (!(Root[i] & 1ULL) || (Root[i] & ~0x0000003ffffff019ULL) ||
-            !(Root[i] & 0x0000003ffffff000ULL))
+    {
+        ULONGLONG Directory = Root[i] & AddressMask;
+        /* PDPTEs allow Present, PWT and PCD, not the normal PDE flags.
+         * Validate the recursive alias against each actual directory. */
+        if (!(Root[i] & 1ULL) || (Root[i] & ~(AddressMask | 0x19ULL)) ||
+            !Directory || Directory == ProcessorState->SpecialRegisters.Cr3 ||
+            (ULONGLONG)MmGetPhysicalAddress((PVOID)(PDE_BASE + i * PAGE_SIZE)).QuadPart != Directory)
             return 0;
+        for (j = 0; j < i; ++j)
+            if ((Root[j] & AddressMask) == Directory)
+                return 0;
+    }
     Root[0] = (Base + 2 * PAGE_SIZE) | 1ULL;
     LowDirectory[0] = (Base + 3 * PAGE_SIZE) | 3ULL;
     for (i = 0; i < HALP_LOW_STUB_SIZE_IN_PAGES; ++i)
@@ -168,27 +188,37 @@ HalStartNextProcessor(
 
 #endif
 
-    // Initalize the temporary page table
-    // TODO: clean it up after an AP boots successfully
-    ULONG initialCr3 = HalpSetupTemporaryMappings(ProcessorState);
+    const ULONG_PTR StubSize = (ULONG_PTR)&HalpAPEntry16End - (ULONG_PTR)&HalpAPEntry16;
+    const ULONG_PTR DataOffset = (ULONG_PTR)&HalpAPEntryData - (ULONG_PTR)&HalpAPEntry16;
+    ULONG initialCr3;
+    PAP_ENTRY_DATA apEntryData;
+
+    if (StubSize > PAGE_SIZE || DataOffset > StubSize ||
+        sizeof(AP_ENTRY_DATA) > StubSize - DataOffset)
+        return FALSE;
+
+    /* The temporary mappings are private to this serialized SIPI. */
+    initialCr3 = HalpSetupTemporaryMappings(ProcessorState);
     if (!initialCr3)
         return FALSE;
 
     // Put the bootstrap code into low memory
-    RtlCopyMemory(HalpLowStub, &HalpAPEntry16, (ULONG_PTR)&HalpAPEntry16End - (ULONG_PTR)&HalpAPEntry16);
+    RtlZeroMemory(HalpLowStub, PAGE_SIZE);
+    RtlCopyMemory(HalpLowStub, &HalpAPEntry16, StubSize);
 
     // Get a pointer to apEntryData
-    PAP_ENTRY_DATA apEntryData = (PVOID)((ULONG_PTR)HalpLowStub + ((ULONG_PTR)&HalpAPEntryData - (ULONG_PTR)&HalpAPEntry16));
-
-    *apEntryData = (AP_ENTRY_DATA){
-        .Jump32Offset = (ULONG)&HalpAPEntry32,
-        .Jump32Segment = (ULONG)ProcessorState->ContextFrame.SegCs,
-        .SelfPtr = (PVOID)apEntryData,
-        .PageTableRoot = initialCr3,
-        .ProcessorState = ProcessorState,
-        .Gdtr = ProcessorState->SpecialRegisters.Gdtr,
-        .Idtr = ProcessorState->SpecialRegisters.Idtr,
-    };
+    apEntryData = Add2Ptr(HalpLowStub, DataOffset);
+    apEntryData->Jump32Offset = (ULONG)&HalpAPEntry32;
+    apEntryData->Jump32Segment = (ULONG)ProcessorState->ContextFrame.SegCs;
+    apEntryData->SelfPtr = apEntryData;
+    apEntryData->PageTableRoot = initialCr3;
+    /* PSE must be in place before walking any shared large-page PDE.
+     * Do not enable unrelated CR4 features until protected mode. */
+    apEntryData->BootstrapCr4 = ProcessorState->SpecialRegisters.Cr4 &
+                               (CR4_PAE | CR4_PSE);
+    apEntryData->ProcessorState = ProcessorState;
+    apEntryData->Gdtr = ProcessorState->SpecialRegisters.Gdtr;
+    apEntryData->Idtr = ProcessorState->SpecialRegisters.Idtr;
 
     /* The AP marks its identity entry started from HalpSetupProcessorsTable. */
     if (HalpProcessorIdentity[HalpStartedProcessorCount].ProcessorStarted)
@@ -206,8 +236,10 @@ HalStartNextProcessor(
          Wait < HALP_AP_STARTUP_TIMEOUT_US / HALP_AP_POLL_INTERVAL_US;
          ++Wait)
     {
+        KeMemoryBarrier();
         if (HalpProcessorIdentity[HalpStartedProcessorCount].ProcessorStarted)
         {
+            KeMemoryBarrier();
             ++HalpStartedProcessorCount;
             return TRUE;
         }
@@ -218,7 +250,11 @@ HalStartNextProcessor(
             HalpStartedProcessorCount,
             HalpProcessorIdentity[HalpStartedProcessorCount].LapicId);
 
-    /* Do not let it come up later on memory the caller is about to free */
+    /* INIT cannot undo kernel state an AP may already have published.
+     * Do not return to the caller which would free its PCR and stack. */
     ApicStopApplicationProcessor(HalpStartedProcessorCount);
+    KeBugCheckEx(HAL_INITIALIZATION_FAILED, HalpStartedProcessorCount,
+                 HalpProcessorIdentity[HalpStartedProcessorCount].LapicId,
+                 initialCr3, 0);
     return FALSE;
 }

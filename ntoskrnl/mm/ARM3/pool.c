@@ -538,6 +538,14 @@ MiAllocatePoolPages(IN POOL_TYPE PoolType,
             // Lock the PFN database and loop pages
             //
             OldIrql = MiAcquirePfnLock();
+#ifdef _X86PAE_
+            if (MmAvailablePages < PageTableCount)
+            {
+                MiReleasePfnLock(OldIrql);
+                KeReleaseGuardedMutex(&MmPagedPoolMutex);
+                return NULL;
+            }
+#endif
             do
             {
                 //
@@ -548,7 +556,15 @@ MiAllocatePoolPages(IN POOL_TYPE PoolType,
                 /* Request a page */
                 MI_SET_USAGE(MI_USAGE_PAGED_POOL);
                 MI_SET_PROCESS2("Kernel");
+#ifdef _X86PAE_
+                /* The master PDE is visible to other CPUs immediately.
+                 * Never publish a page table containing stale PTEs. */
+                PageFrameNumber = MiRemoveZeroPage(MI_GET_NEXT_COLOR());
+                if (!PageFrameNumber)
+                    KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940, (ULONG_PTR)PointerPde, 0, 0);
+#else
                 PageFrameNumber = MiRemoveAnyPage(MI_GET_NEXT_COLOR());
+#endif
                 TempPde.u.Hard.PageFrameNumber = PageFrameNumber;
 #if (_MI_PAGING_LEVELS >= 3)
                 /* On PAE/x64 systems, there's no double-buffering */
@@ -563,12 +579,21 @@ MiAllocatePoolPages(IN POOL_TYPE PoolType,
                 //
                 // Save it into our double-buffered system page directory
                 //
+#ifdef _X86PAE_
+                /* Initialize PFN ownership before the atomic publication.
+                 * Other CPUs can synchronize this PDE without the PFN lock. */
+                MiInitializePfnForOtherProcess(PageFrameNumber,
+                                               (PMMPTE)PointerPde,
+                                               MmSystemPageDirectory[(PointerPde - MiAddressToPde(NULL)) / PDE_PER_PAGE]);
+                MI_WRITE_VALID_PDE(&MmSystemPagePtes[((ULONG_PTR)PointerPde & (SYSTEM_PD_SIZE - 1)) / sizeof(MMPTE)], TempPde);
+#else
                 MmSystemPagePtes[((ULONG_PTR)PointerPde & (SYSTEM_PD_SIZE - 1)) / sizeof(MMPTE)] = TempPde;
 
                 /* Initialize the PFN */
                 MiInitializePfnForOtherProcess(PageFrameNumber,
                                                (PMMPTE)PointerPde,
                                                MmSystemPageDirectory[(PointerPde - MiAddressToPde(NULL)) / PDE_PER_PAGE]);
+#endif
 #endif
 
                 //
@@ -602,7 +627,13 @@ MiAllocatePoolPages(IN POOL_TYPE PoolType,
             //
             // Zero out the newly available memory
             //
+#ifndef _X86PAE_
             RtlZeroMemory(BaseVaStart, PageTableCount * PAGE_SIZE);
+#else
+            /* The PAE tables were zeroed before publication. Clearing
+             * their recursive aliases now could erase another CPU's PTEs. */
+            UNREFERENCED_PARAMETER(BaseVaStart);
+#endif
 
             //
             // Now try consuming the pages again

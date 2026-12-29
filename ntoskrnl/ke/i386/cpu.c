@@ -602,10 +602,12 @@ KeFlushCurrentTb(VOID)
 {
 
     /* Reloading CR3 alone does not invalidate global entries. */
+    BOOLEAN Enabled = KeDisableInterrupts();
     ULONG Cr4 = __readcr4();
     if (Cr4 & CR4_PGE) __writecr4(Cr4 & ~CR4_PGE);
     __writecr3(__readcr3());
     if (Cr4 & CR4_PGE) __writecr4(Cr4);
+    KeRestoreInterrupts(Enabled);
 
 
 }

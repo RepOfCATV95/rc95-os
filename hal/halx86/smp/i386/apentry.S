@@ -20,6 +20,7 @@ PUBLIC _HalpAPEntry16End
 .code16
 _HalpAPEntry16:
     cli
+    cld
 
     /* Calculate the flat base address, the upper half of ebp is not defined by a move from cs */
     xor ebp, ebp
@@ -54,9 +55,6 @@ _HalpAPEntry16:
     cpuid
     test edx, HEX(00100000)
     jz PaeApUnsupported
-    mov eax, cr4
-    or eax, CR4_PAE
-    mov cr4, eax
     mov ecx, HEX(c0000080)
     rdmsr
     or eax, HEX(800)
@@ -69,7 +67,10 @@ PaeApUnsupported:
 PaeApReady:
 #endif
 
-    /* Load temp page table */
+    /* Install the required paging controls before loading the temporary
+       CR3. PAE interprets CR3 as a PDPT, not a page directory. */
+    mov eax, cs:[ZERO_OFFSET(BootstrapCr4)]
+    mov cr4, eax
     mov eax, cs:[ZERO_OFFSET(PageTableRoot)]
     mov cr3, eax
 
@@ -89,6 +90,8 @@ _APEntryJump32Segment:
 SelfPtr:
     .long 0
 PageTableRoot:
+    .long 0
+BootstrapCr4:
     .long 0
 ProcessorState:
     .long 0

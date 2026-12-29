@@ -16,9 +16,11 @@ Both processor configurations use the same paging ABI selected at configure time
 
 In a PAE build, run `cmake --build <build-dir> --target ntkrnlpa ntkrpamp`
 (add `--config Debug` or `--config Release` for multi-config generators).
-The named images are byte-for-byte copies of the corresponding linked PAE
-kernels, placed beside them and also registered for boot, live and regression
-CDs. The canonical filenames remain available to Setup and RC95LDR. The PAE
+The UP and MP executable targets link directly to `ntkrnlpa.exe` and
+`ntkrpamp.exe`, respectively. The build generates byte-identical canonical
+`ntoskrnl.exe` and `ntkrnlmp.exe` copies alongside them. Both names are
+registered in the installation WIM and live media. The canonical names and
+kernel import-library ABI remain available to Setup and RC95LDR. The PAE
 targets are not present in a non-PAE or AMD64 configuration. This avoids
 advertising a kernel that cannot boot with the image's loader and HAL.
 The existing `ntkrlpamp` directory spelling is accepted as a build-target
@@ -73,6 +75,16 @@ the live recursive root arrangement, and the stack/page-table/descriptor
 memory types before initializing the BSP. Native block failures report the validation
 detail as bugcheck parameter 2 (0x229 for IA-32 state and 0x22a for ownership).
 The AP path continues to receive the already-converted NT loader block.
+The MP HAL prepares a temporary four-page SIPI allocation below 1 MiB,
+checks the active PDPT and all four recursive directory aliases, preserves
+the upper kernel mappings, and creates an executable low identity mapping.
+The AP enables NXE and loads the PAE/PSE control state before the first page
+walk, then switches to the BSP's real CR3 before entering the kernel.
+SIPI data is bounds-checked and the AP publishes its PRCB before acknowledging
+startup. If an AP is dispatched but does not acknowledge within the timeout,
+startup fails explicitly rather than freeing a potentially live AP's stack.
+Shared PAE PDEs and released system PTEs are published/cleared atomically;
+the latter receive a synchronous TLB shootdown before the VA can be reused.
 
 ## Non-PAE BIOS configuration
 
@@ -93,7 +105,12 @@ tests exercise native PAE, reserved PDPTE bits, recursive mappings, high
 physical leaf addresses, NX, and non-PAE/AMD64 regression checks. A successful
 host test is not a successful NT kernel boot.
 
-Before enabling it by default, build the complete IA-32 image in both toolchains,
+CI includes independent IA-32 PAE Debug and Release builds under GCC,
+Clang, MSVC and clang-cl, alongside existing non-PAE/AMD64 jobs.
+The host kernel boot contract tests also assemble the AP trampoline in both
+paging modes and check the C/assembler data offsets.
+
+Before enabling it by default, build the complete IA-32 image in all toolchains,
 boot on a PAE/NX virtual CPU with RAM below and above 4 GiB, and exercise
 process creation/exit, memory pressure, paging, DMA, WIM boot, and multiprocessor
 startup. Validate unsupported CPU rejection and a non-PAE build independently.

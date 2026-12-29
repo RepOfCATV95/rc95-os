@@ -52,7 +52,7 @@ KeStartAllProcessors(VOID)
     /* NOTE: NT6+ HAL exports HalEnumerateProcessors() and
      * HalQueryMaximumProcessorCount() that help determining
      * the number of detected processors on the system. */
-    MaximumProcessors = KeMaximumProcessors;
+    MaximumProcessors = min(KeMaximumProcessors, MAXIMUM_PROCESSORS);
 
     /* Limit the number of processors we can start at run-time */
     if (KeNumprocSpecified)
@@ -176,7 +176,9 @@ KeStartAllProcessors(VOID)
 
         ProcessorState->ContextFrame.Esp = (ULONG_PTR)KernelStack;
         ProcessorState->ContextFrame.Eip = (ULONG_PTR)KiSystemStartup;
-        ProcessorState->ContextFrame.EFlags = __readeflags() & ~EFLAGS_INTERRUPT_MASK;
+        /* AP entry is not a continuation of the BSP's thread. Start with
+         * reserved bit 1 set, IF/DF/TF/NT and virtual-8086 state cleared. */
+        ProcessorState->ContextFrame.EFlags = 2;
 
         ProcessorState->ContextFrame.Esp = (ULONG)((ULONG_PTR)ProcessorState->ContextFrame.Esp - sizeof(AP_SETUP_STACK));
         PAP_SETUP_STACK ApStack = (PAP_SETUP_STACK)ProcessorState->ContextFrame.Esp;

@@ -104,6 +104,7 @@ jobs:
       matrix:
         compiler: [gcc, clang]
         arch: [i386, amd64]
+        pae: ['OFF']
         config: [Debug, Release]
         dllver: ['0x502','0x600']
         exclude:
@@ -111,6 +112,27 @@ jobs:
             compiler: clang
           - dllver: 0x600
             config: Release
+        include:
+          - compiler: gcc
+            arch: i386
+            config: Debug
+            dllver: '0x502'
+            pae: 'ON'
+          - compiler: gcc
+            arch: i386
+            config: Release
+            dllver: '0x502'
+            pae: 'ON'
+          - compiler: clang
+            arch: i386
+            config: Debug
+            dllver: '0x502'
+            pae: 'ON'
+          - compiler: clang
+            arch: i386
+            config: Release
+            dllver: '0x502'
+            pae: 'ON'
       fail-fast: false
     runs-on: ubuntu-22.04
     steps:
@@ -157,9 +179,9 @@ jobs:
       uses: actions/cache@v5
       with:
         path: ccache
-        key: ccache-${{matrix.compiler}}-${{matrix.arch}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
+        key: ccache-${{matrix.compiler}}-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
         restore-keys: |
-          ccache-${{matrix.compiler}}-${{matrix.arch}}-${{matrix.config}}-${{matrix.dllver}}-
+          ccache-${{matrix.compiler}}-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{matrix.dllver}}-
     - name: Set ccache settings
       run: |
         echo "CCACHE_BASEDIR=${{github.workspace}}" >> $GITHUB_ENV
@@ -172,10 +194,13 @@ jobs:
       if: ${{ matrix.compiler == 'gcc' }}
       run: echo "CCACHE_COMPILERCHECK=string:${{steps.get_rosbe_spec.outputs.git-sha}}-${{hashfiles('./build_rosbe_ci.sh')}}" >> $GITHUB_ENV
     - name: Configure
-      run: echo 'cmake -S ${{github.workspace}}/src -B ${{github.workspace}}/build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DDLL_EXPORT_VERSION=${{matrix.dllver}} -DENABLE_CCACHE=1 -DENABLE_ROSTESTS=1 ${{env.D_CLANG_VERSION}}' | ${{github.workspace}}/RosBE-CI/RosBE.sh . 0 ${{matrix.arch}}
+      run: echo 'cmake -S ${{github.workspace}}/src -B ${{github.workspace}}/build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DDLL_EXPORT_VERSION=${{matrix.dllver}} -DENABLE_CCACHE=1 -DENABLE_ROSTESTS=1 ${{env.D_CLANG_VERSION}}' | ${{github.workspace}}/RosBE-CI/RosBE.sh . 0 ${{matrix.arch}}
     # GCC and Clang use relative file paths for error messages, use sed to convert these to absolute paths so that GitHub could parse them
     - name: Build
       run: set -o pipefail && echo 'cmake --build ${{github.workspace}}/build -- -k0' | ${{github.workspace}}/RosBE-CI/RosBE.sh . 0 ${{matrix.arch}} 2>&1 | sed 's|^\.\./src/|${{github.workspace}}/src/|'
+    - name: Verify PAE kernel build targets
+      if: ${{ matrix.pae == 'ON' }}
+      run: echo 'cmake --build ${{github.workspace}}/build --target ntkrnlpa ntkrpamp' | ${{github.workspace}}/RosBE-CI/RosBE.sh . 0 ${{matrix.arch}}
     - name: Generate ISOs
       run: echo 'cmake --build ${{github.workspace}}/build --target bootcd' | ${{github.workspace}}/RosBE-CI/RosBE.sh . 0 ${{matrix.arch}}
     - name: Print ccache statistics
@@ -183,7 +208,7 @@ jobs:
     - name: Upload ISOs
       uses: actions/upload-artifact@v7
       with:
-        name: reactos-${{matrix.compiler}}-${{matrix.arch}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
+        name: reactos-${{matrix.compiler}}-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
         path: |
           build/bootcd.iso
 
@@ -193,6 +218,7 @@ jobs:
         os: [windows-latest]
         toolset: ['14','14.2'] # VS 2022, and 2019 (see below)
         arch: [i386, amd64]
+        pae: ['OFF']
         config: [Debug, Release]
         dllver: ['0x502','0x600']
         exclude: # Build NT6 ISOs only with the latest toolset when compiled as a debug build
@@ -200,6 +226,19 @@ jobs:
             toolset: 14.2
           - dllver: 0x600
             config: Release
+        include:
+          - os: windows-latest
+            toolset: '14'
+            arch: i386
+            config: Debug
+            dllver: '0x502'
+            pae: 'ON'
+          - os: windows-latest
+            toolset: '14'
+            arch: i386
+            config: Release
+            dllver: '0x502'
+            pae: 'ON'
       fail-fast: false
     runs-on: ${{matrix.os}}
     steps:
@@ -231,22 +270,25 @@ jobs:
     - name: Configure problem matchers
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Configure
-      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DDLL_EXPORT_VERSION=${{matrix.dllver}} -DENABLE_ROSTESTS=1
+      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DDLL_EXPORT_VERSION=${{matrix.dllver}} -DENABLE_ROSTESTS=1
     - name: Build
       run: cmake --build build -- -k0
+    - name: Verify PAE kernel build targets
+      if: ${{ matrix.pae == 'ON' }}
+      run: cmake --build build --target ntkrnlpa ntkrpamp
     - name: Generate ISOs
       run: cmake --build build --target bootcd
     - name: Upload ISOs
       uses: actions/upload-artifact@v7
       with:
-        name: reactos-msvc${{matrix.toolset}}-${{matrix.arch}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
+        name: reactos-msvc${{matrix.toolset}}-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
         path: |
           build/bootcd.iso
     - name: Upload debug symbols
       if: ${{ matrix.config == 'Debug' }}
       uses: actions/upload-artifact@v7
       with:
-        name: reactos-syms-msvc${{matrix.toolset}}-${{matrix.arch}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
+        name: reactos-syms-msvc${{matrix.toolset}}-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
         path: build/msvc_pdb
 
   build-msvc-arm:
@@ -360,7 +402,15 @@ jobs:
     strategy:
       matrix:
         arch: [i386, amd64]
+        pae: ['OFF']
         config: [Debug, Release]
+        include:
+          - arch: i386
+            config: Debug
+            pae: 'ON'
+          - arch: i386
+            config: Release
+            pae: 'ON'
       fail-fast: false
     runs-on: windows-latest
     steps:
@@ -398,22 +448,25 @@ jobs:
     - name: Configure problem matchers
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Configure
-      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1 -DUSE_CLANG_CL:BOOL=TRUE
+      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1 -DUSE_CLANG_CL:BOOL=TRUE
     - name: Build
       run: cmake --build build -- -k0
+    - name: Verify PAE kernel build targets
+      if: ${{ matrix.pae == 'ON' }}
+      run: cmake --build build --target ntkrnlpa ntkrpamp
     - name: Generate ISOs
       run: cmake --build build --target bootcd
     - name: Upload ISOs
       uses: actions/upload-artifact@v7
       with:
-        name: reactos-clang-cl-${{matrix.arch}}-${{matrix.config}}-${{github.sha}}
+        name: reactos-clang-cl-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{github.sha}}
         path: |
           build/bootcd.iso
     - name: Upload debug symbols
       if: ${{ matrix.config == 'Debug' }}
       uses: actions/upload-artifact@v7
       with:
-        name: reactos-syms-clang-cl-${{matrix.arch}}-${{matrix.config}}-${{github.sha}}
+        name: reactos-syms-clang-cl-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{github.sha}}
         path: build/msvc_pdb
 
   build-msbuild-i386:

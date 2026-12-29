@@ -2,7 +2,11 @@
 include(../ntos.cmake)
 
 include_directories(${REACTOS_SOURCE_DIR}/ntoskrnl)
-spec2def(ntkrnlmp.exe ../ntoskrnl.spec)
+set(NTKRNLMP_DEF ntkrnlmp)
+if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
+    set(NTKRNLMP_DEF ntkrpamp)
+endif()
+spec2def(${NTKRNLMP_DEF}.exe ../ntoskrnl.spec)
 
 if(ARCH STREQUAL "i386")
     # MSVC preprocesses .S/.s files in add_asm_files before the executable
@@ -34,7 +38,7 @@ add_executable(ntkrnlmp
     ${NTKRNLMP_SOURCE}
     ${NTKRNLMP_PCH_SKIP_SOURCE}
     ${REACTOS_SOURCE_DIR}/ntoskrnl/ntoskrnl.rc
-    ${CMAKE_CURRENT_BINARY_DIR}/ntkrnlmp.def)
+    ${CMAKE_CURRENT_BINARY_DIR}/${NTKRNLMP_DEF}.def)
 set_module_type(ntkrnlmp kernel)
 target_compile_definitions(ntkrnlmp PRIVATE CONFIG_SMP)
 
@@ -47,4 +51,4 @@ target_link_libraries(ntkrnlmp ntoskrnl_vista cportlib csq ${PSEH_LIB} arbiter c
 add_importlibs(ntkrnlmp hal kdcom bootvid)
 add_pch(ntkrnlmp ${REACTOS_SOURCE_DIR}/ntoskrnl/include/ntoskrnl.h "${NTKRNLMP_PCH_SKIP_SOURCE}")
 add_dependencies(ntkrnlmp psdk asm)
-add_cd_file(TARGET ntkrnlmp DESTINATION reactos/system32 NO_CAB FOR all)
+rc95_register_kernel_image(ntkrnlmp ntkrpamp)

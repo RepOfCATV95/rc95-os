@@ -14,7 +14,14 @@ set(NTOSKRNL_ASM_SOURCE ${ASM_SOURCE})
 set(NTKRNLMP_SOURCE ${SOURCE})
 set(NTKRNLMP_ASM_SOURCE ${ASM_SOURCE})
 
+# Keep driver import libraries referring to ntoskrnl.exe regardless of
+# which image is linked. Use a matching PE export definition for PAE.
 spec2def(ntoskrnl.exe ntoskrnl.spec ADD_IMPORTLIB)
+set(NTOSKRNL_DEF ntoskrnl)
+if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
+    spec2def(ntkrnlpa.exe ntoskrnl.spec)
+    set(NTOSKRNL_DEF ntkrnlpa)
+endif()
 
 # Link GCC stack protector lib
 if (STACK_PROTECTOR)
@@ -42,7 +49,7 @@ add_executable(ntoskrnl
     ${NTOSKRNL_SOURCE}
     ${PCH_SKIP_SOURCE}
     ntoskrnl.rc
-    ${CMAKE_CURRENT_BINARY_DIR}/ntoskrnl.def)
+    ${CMAKE_CURRENT_BINARY_DIR}/${NTOSKRNL_DEF}.def)
 set_module_type(ntoskrnl kernel)
 
 # The kernel also compiles the shared ARC boot-display discovery helper from
@@ -67,29 +74,37 @@ endif()
 add_importlibs(ntoskrnl hal kdcom bootvid)
 add_pch(ntoskrnl ${REACTOS_SOURCE_DIR}/ntoskrnl/include/ntoskrnl.h "${PCH_SKIP_SOURCE}")
 add_dependencies(ntoskrnl psdk asm)
-add_cd_file(TARGET ntoskrnl DESTINATION reactos/system32 NO_CAB FOR all)
+# The PAE ABI is selected for the whole IA-32 build, including HAL,
+# boot drivers and generated assembler offsets. Link the actual PAE PE
+# under its conventional name, but preserve the canonical kernel name
+# used by driver imports, CATV 95 Setup and older BCD stores.
+function(rc95_register_kernel_image _kernel _pae_image)
+    if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
+        set_target_properties(${_kernel} PROPERTIES OUTPUT_NAME "${_pae_image}")
+        add_custom_command(TARGET ${_kernel} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:${_kernel}>"
+                "$<TARGET_FILE_DIR:${_kernel}>/${_kernel}.exe"
+            VERBATIM)
+    endif()
+    add_cd_file(TARGET ${_kernel} NAME_ON_CD "${_kernel}.exe"
+        DESTINATION reactos/system32 NO_CAB FOR all)
+endfunction()
 
+rc95_register_kernel_image(ntoskrnl ntkrnlpa)
 add_subdirectory(ntkrnlmp)
 
-# The paging ABI is a build-wide IA-32 setting shared by RC95LDR, HAL,
-# generated assembler offsets, boot drivers and both kernel configurations.
-# Publish the conventional PAE image names from the already-linked kernels;
-# do not build a second, potentially incompatible set in the same tree.
 if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
     function(rc95_add_pae_kernel_image _target _kernel)
-        # Keep the image next to the corresponding kernel, including the
-        # configuration-specific directory used by multi-config generators.
+        # Explicit PAE targets also restore a missing canonical copy without
+        # requiring a relink. The primary PE is built by the kernel target.
         add_custom_target(${_target} ALL
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "$<TARGET_FILE:${_kernel}>"
-                "$<TARGET_FILE_DIR:${_kernel}>/${_target}.exe"
-            COMMENT "Creating IA-32 PAE kernel image ${_target}.exe"
+                "$<TARGET_FILE_DIR:${_kernel}>/${_kernel}.exe"
             VERBATIM)
         add_dependencies(${_target} ${_kernel})
 
-        # Setup and RC95LDR still consume ntoskrnl.exe / ntkrnlmp.exe.
-        # Register the additional image using the linked binary directly,
-        # not a generated copy whose path varies with the build generator.
         add_cd_file(TARGET ${_target}
             FILE "$<TARGET_FILE:${_kernel}>"
             NAME_ON_CD "${_target}.exe"

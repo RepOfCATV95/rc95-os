@@ -60,11 +60,14 @@ MiArchCreateProcessAddressSpace(
     Hyper = MiPteToAddress(Mapping + PD_COUNT + 1);
     RtlZeroMemory(Hyper, PAGE_SIZE);
 
-    /* Copy system PDEs, then replace the private recursive and hyper aliases. */
+    /* Copy system PDEs, then replace the private recursive and hyper aliases.
+     * Serialize the snapshot with master PDE allocation and initialization. */
+    OldIrql = MiAcquirePfnLock();
     for (i = MiGetPdeOffset(MmSystemRangeStart); i < PDE_PER_SYSTEM; ++i)
         Pd[i / PDE_PER_PAGE][i % PDE_PER_PAGE] =
             MiPaeReadPte(MmSystemPagePtes ? &MmSystemPagePtes[i] :
                          &((PMMPDE)PDE_BASE)[i]);
+    MiReleasePfnLock(OldIrql);
 
     for (i = 0; i < PD_COUNT; ++i)
     {

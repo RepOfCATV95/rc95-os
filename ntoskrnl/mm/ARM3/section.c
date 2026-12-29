@@ -527,6 +527,11 @@ MiFillSystemPageDirectory(IN PVOID Base,
             }
         }
 
+#ifdef _X86PAE_
+        /* The master may already have been populated by another process.
+         * Install its complete entry in this process before touching PTEs. */
+        MiSynchronizeSystemPde(PointerPde);
+#endif
         /* Release the lock and keep going with the next PDE */
         MiReleasePfnLock(OldIrql);
         SystemMapPde++;
@@ -1990,7 +1995,11 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
 
                 /* Make it valid */
                 ASSERT(SystemMapPde->u.Hard.Valid == 1);
+#ifdef _X86PAE_
+                MiSynchronizeSystemPde(PointerPde);
+#else
                 MI_WRITE_VALID_PDE(PointerPde, *SystemMapPde);
+#endif
 #else
                 DBG_UNREFERENCED_LOCAL_VARIABLE(SystemMapPde);
                 ASSERT(FALSE);

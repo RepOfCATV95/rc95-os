@@ -56,6 +56,7 @@ HalpSetupProcessorsTable(
      */
     CurrentPrcb = KeGetCurrentPrcb();
     HalpProcessorIdentity[NTProcessorNumber].ProcessorPrcb = CurrentPrcb;
+    KeMemoryBarrier();
     HalpProcessorIdentity[NTProcessorNumber].ProcessorStarted = TRUE;
 }
 
