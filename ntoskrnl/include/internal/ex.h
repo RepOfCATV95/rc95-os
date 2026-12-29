@@ -23,6 +23,7 @@ NTSTATUS ExpEfiGetVariable(PWSTR Name, LPGUID Vendor, PVOID Value,
 NTSTATUS ExpEfiSetVariable(PWSTR Name, LPGUID Vendor, PVOID Value,
                            ULONG Length, ULONG Attributes);
 NTSTATUS ExpEfiGetNextVariableName(PULONG Length, PWSTR Name, LPGUID Vendor);
+
 /* EFI_TIME is sixteen bytes per UEFI, not an NT TIME_FIELDS structure. */
 typedef struct _RC95_KERNEL_EFI_TIME
 {
@@ -64,6 +65,7 @@ extern KSPIN_LOCK ExpNonPagedLookasideListLock;
 extern KSPIN_LOCK ExpPagedLookasideListLock;
 extern ULONG ExCriticalWorkerThreads;
 extern ULONG ExDelayedWorkerThreads;
+extern ULONG ExSuiteMask;
 
 extern PVOID ExpDefaultErrorPort;
 extern PEPROCESS ExpDefaultErrorPortProcess;

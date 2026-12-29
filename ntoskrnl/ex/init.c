@@ -497,6 +497,104 @@ ExpInitNls(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     Status = NtClose(Handle);
 }
 
+/**
+ * @brief
+ * Retrieves the current NT product suite from the registry and map it into
+ * VER_SUITE_* flags combination for storage into the global ExSuiteMask.
+ *
+ * @return  The flags combination.
+ *
+ * @see
+ * https://www.geoffchappell.com/studies/windows/km/ntoskrnl/api/ex/exinit/productsuite.htm
+ **/
+CODE_SEG("INIT")
+static ULONG
+NTAPI
+ExpGetSuiteMask(VOID)
+{
+    const struct
+    {
+        PCWSTR Name;
+        ULONG Mask;
+    } SuiteToMaskMap[] =
+    {
+        {L"Small Business",             VER_SUITE_SMALLBUSINESS},
+        {L"Enterprise",                 VER_SUITE_ENTERPRISE},
+        {L"BackOffice",                 VER_SUITE_BACKOFFICE},
+        {L"CommunicationServer",        VER_SUITE_COMMUNICATIONS},
+        {L"Terminal Server",            VER_SUITE_TERMINAL},
+        {L"Small Business(Restricted)", VER_SUITE_SMALLBUSINESS_RESTRICTED},
+        {L"EmbeddedNT",                 VER_SUITE_EMBEDDEDNT},
+        {L"DataCenter",                 VER_SUITE_DATACENTER},
+        /* 0x100: VER_SUITE_SINGLEUSERTS - Set separately below */
+        {L"Personal",                   VER_SUITE_PERSONAL},
+        {L"Blade",                      VER_SUITE_BLADE},
+        {L"Embedded(Restricted)",       VER_SUITE_EMBEDDED_RESTRICTED},
+        {L"Security Appliance",         VER_SUITE_SECURITY_APPLIANCE},
+        {L"Storage Server",             VER_SUITE_STORAGE_SERVER},
+        {L"Compute Server",             VER_SUITE_COMPUTE_SERVER},
+        {L"WH Server",                  VER_SUITE_WH_SERVER},
+#if (NTDDI_VERSION >= NTDDI_WIN8)
+        {L"PhoneNT",                    0x10000}, // No documented VER_SUITE_* flag.
+#endif
+#if (NTDDI_VERSION >= NTDDI_WIN10_RS4)
+        /* 0x20000: VER_SUITE_MULTIUSERTS - Set separately below */
+#endif
+    };
+
+    PCWSTR Name, BufferEnd;
+    ULONG SuiteMask = 0;
+
+    /* Make sure the buffer is a valid multi-string within the given length */
+    if (CmSuiteBufferType != REG_MULTI_SZ)
+        return SuiteMask;
+    if ((CmSuiteBufferLength == MAXULONG) ||
+        ((CmSuiteBufferLength < 2 * sizeof(WCHAR)) ||
+         (CmSuiteBufferLength > sizeof(CmSuiteBuffer) - sizeof(WCHAR))) ||
+        (CmSuiteBuffer[CmSuiteBufferLength / sizeof(WCHAR) - 2] != UNICODE_NULL) ||
+        (CmSuiteBuffer[CmSuiteBufferLength / sizeof(WCHAR) - 1] != UNICODE_NULL))
+    {
+        DPRINT1("Invalid SuiteBuffer\n");
+        return SuiteMask;
+    }
+
+    /* Loop through all the specified product suites, try matching
+     * each in the map and set the corresponding mask */
+    BufferEnd = CmSuiteBuffer + CmSuiteBufferLength;
+    for (Name = CmSuiteBuffer; (Name < BufferEnd) && *Name; Name += wcslen(Name) + 1)
+    {
+        ULONG i;
+        for (i = 0; i < RTL_NUMBER_OF(SuiteToMaskMap); ++i)
+        {
+            if (wcscmp(Name, SuiteToMaskMap[i].Name) == 0)
+                SuiteMask |= SuiteToMaskMap[i].Mask;
+        }
+    }
+
+    /* Update the Terminal Server flags depending on its enabled state */
+    if (CmTsEnabled)
+    {
+        /* Set also the SingleUserTS flag (or MultiUserTS on Win10 RS4+)
+         * if Terminal Server is configured for single or multi-user mode */
+#define SUITE_SINGLEUSERTS  (VER_SUITE_TERMINAL | VER_SUITE_SINGLEUSERTS)
+#if (NTDDI_VERSION >= NTDDI_WIN10_RS4)
+#define SUITE_MULTIUSERTS   (VER_SUITE_TERMINAL | VER_SUITE_MULTIUSERTS)
+#else
+#define SUITE_MULTIUSERTS   (VER_SUITE_TERMINAL)
+#endif
+        SuiteMask |= ((CmTsAppCompat == 0) ? SUITE_SINGLEUSERTS : SUITE_MULTIUSERTS);
+#undef SUITE_MULTIUSERTS
+#undef SUITE_SINGLEUSERTS
+    }
+    else
+    {
+        /* Ensure the flag is removed when Terminal Server is disabled */
+        SuiteMask &= ~VER_SUITE_TERMINAL;
+    }
+
+    return SuiteMask;
+}
+
 CODE_SEG("INIT")
 VOID
 NTAPI
@@ -774,8 +872,9 @@ ExpInitSystemPhase0(VOID)
     ExInitializeResourceLite(&ExpFirmwareTableResource);
     ExInitializeResourceLite(&ExpTimeRefreshLock);
 
-    /* Set the suite mask to maximum and return */
-    ExSuiteMask = 0xFFFFFFFF;
+    /* Set the global suite mask */
+    ExSuiteMask = ExpGetSuiteMask();
+    SharedUserData->SuiteMask = ExSuiteMask;
     return TRUE;
 }
 
@@ -1063,9 +1162,12 @@ ExpInitializeExecutive(IN ULONG Cpu,
     PCHAR RcEnd = NULL;
     CHAR VersionBuffer[65];
 
+#if DBG
 #ifdef _M_AMD64
     if (!Cpu) KiRc95BootTrace("RC95: executive phase zero; validating loader extension");
 #endif
+#endif
+
     /* Validate Loader */
     if (!ExpIsLoaderValid(LoaderBlock))
     {
@@ -1158,8 +1260,10 @@ ExpInitializeExecutive(IN ULONG Cpu,
         }
     }
 
+#if DBG
 #ifdef _M_AMD64
     KiRc95BootTrace("RC95: executive phase zero; initializing NLS tables");
+#endif
 #endif
     /* Setup NLS Base and offsets */
     NlsData = LoaderBlock->NlsData;
@@ -1180,8 +1284,10 @@ ExpInitializeExecutive(IN ULONG Cpu,
                      &ExpNlsTableInfo);
     RtlResetRtlTranslations(&ExpNlsTableInfo);
 
+#if DBG
 #ifdef _M_AMD64
     KiRc95BootTrace("RC95: executive phase zero; initializing HAL and clocks");
+#endif
 #endif
     /* Now initialize the HAL */
     if (!HalInitSystem(ExpInitializationPhase, LoaderBlock))
@@ -1190,8 +1296,10 @@ ExpInitializeExecutive(IN ULONG Cpu,
         KeBugCheck(HAL_INITIALIZATION_FAILED);
     }
 
+#if DBG
 #ifdef _M_AMD64
     KiRc95BootTrace("RC95: HAL phase zero complete; enabling interrupts");
+#endif
 #endif
     /* Make sure interrupts are active now */
     _enable();
@@ -1226,8 +1334,10 @@ ExpInitializeExecutive(IN ULONG Cpu,
     /* Setup bugcheck messages */
     KiInitializeBugCheck();
 
+#if DBG
 #ifdef _M_AMD64
     KiRc95BootTrace("RC95: executive phase zero; reading SYSTEM hive settings");
+#endif
 #endif
     /* Setup initial system settings */
     CmGetSystemControlValues(LoaderBlock->RegistryBase, CmControlVector);
@@ -1245,16 +1355,19 @@ ExpInitializeExecutive(IN ULONG Cpu,
     /* Initialize the executive at phase 0 */
     if (!ExInitSystem()) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
 
+#if DBG
 #ifdef _M_AMD64
     KiRc95BootTrace("RC95: executive phase zero; initializing memory manager");
 #endif
+#endif
     /* Initialize the memory manager at phase 0 */
     if (!MmArmInitSystem(0, LoaderBlock)) KeBugCheck(PHASE0_INITIALIZATION_FAILED);
+#if DBG
 #ifdef _M_AMD64
     KiRc95ResumeBootTrace();
     KiRc95BootTrace("RC95: memory manager phase zero complete; initializing executive services");
 #endif
-
+#endif
     /* Load boot symbols */
     ExpLoadBootSymbols(LoaderBlock);
 
@@ -1278,8 +1391,10 @@ ExpInitializeExecutive(IN ULONG Cpu,
     SharedUserData->Reserved3 = (ULONG_PTR)MmSystemRangeStart;
 #endif
 
+#if DBG
 #ifdef _M_AMD64
     KiRc95BootTrace("RC95: executive phase zero; relocating NLS files");
+#endif
 #endif
     /* Make a copy of the NLS Tables */
     ExpInitNls(LoaderBlock);
@@ -1459,8 +1574,10 @@ ExpInitializeExecutive(IN ULONG Cpu,
     }
 #endif
 
+#if DBG
 #ifdef _M_AMD64
     KiRc95BootTrace("RC95: executive phase zero; starting object and process managers");
+#endif
 #endif
     /* Create the Basic Object Manager Types to allow new Object Types */
     if (!ObInitSystem()) KeBugCheck(OBJECT_INITIALIZATION_FAILED);
@@ -1583,8 +1700,10 @@ Phase1InitializationDiscard(IN PVOID Context)
     }
 
     /* Set to phase 1 */
+#if DBG
 #ifdef _M_AMD64
     KiRc95BootTrace("RC95: executive phase one entered");
+#endif
 #endif
     ExpInitializationPhase = 1;
 
@@ -1610,7 +1729,11 @@ Phase1InitializationDiscard(IN PVOID Context)
 
     /* Setup the boot video driver. Failure is not a boot failure. Keep
      * the text checkpoint mapped until VGA has actually changed modes. */
+#if DBG
+#ifdef _M_AMD64
     EXP_PHASE1_TRACE("RC95: executive phase one; initializing boot video");
+#endif
+#endif
     /* SOS explicitly selects the text boot screen even with NOGUIBOOT. */
     InbvEnableBootDriver(!NoGuiBoot || SosEnabled);
     BootVideoReady = InbvDriverInitialize(LoaderBlock, IDB_MAX_RESOURCES);

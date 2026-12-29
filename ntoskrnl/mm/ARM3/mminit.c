@@ -2379,8 +2379,10 @@ MmArmInitSystem(IN ULONG Phase,
         //
         // Build the physical memory block
         //
+#if DBG
 #ifdef _M_AMD64
         KiRc95BootTrace("RC95: MM phase zero; building physical memory runs");
+#endif
 #endif
         MmPhysicalMemoryBlock = MmInitializeMemoryLimits(LoaderBlock, IncludeType);
         if (!MmPhysicalMemoryBlock) return FALSE;
@@ -2394,8 +2396,10 @@ MmArmInitSystem(IN ULONG Phase,
         // Allocate enough buffer for the PFN bitmap
         // Align it up to a 32-bit boundary
         //
+#if DBG
 #ifdef _M_AMD64
         KiRc95BootTrace("RC95: MM phase zero; initializing PFN bitmap");
+#endif
 #endif
         Bitmap = ExAllocatePoolWithTag(NonPagedPool,
                                        (SIZE_T)(((ULONG64)MmHighestPhysicalPage + 32) / 32) * sizeof(ULONG),
@@ -2449,8 +2453,10 @@ MmArmInitSystem(IN ULONG Phase,
         }
 
         /* Look for large page cache entries that need caching */
+#if DBG
 #ifdef _M_AMD64
         KiRc95BootTrace("RC95: MM phase zero; synchronizing HAL mappings");
+#endif
 #endif
         MiSyncCachedRanges();
 
@@ -2467,8 +2473,10 @@ MmArmInitSystem(IN ULONG Phase,
         MiInitializeDriverLargePageList();
 
         /* Relocate the boot drivers into system PTE space and fixup their PFNs */
+#if DBG
 #ifdef _M_AMD64
         KiRc95BootTrace("RC95: MM phase zero; adopting boot driver mappings");
+#endif
 #endif
         MiReloadBootLoadedDrivers(LoaderBlock);
 
@@ -2534,8 +2542,10 @@ MmArmInitSystem(IN ULONG Phase,
             MmSystemCacheWsMinimum += 500;
         }
 
+#if DBG
 #ifdef _M_AMD64
         KiRc95BootTrace("RC95: MM phase zero; initializing shared user data");
+#endif
 #endif
         /* Now setup the shared user data fields */
         ASSERT(SharedUserData->NumberOfPhysicalPages == 0);
@@ -2620,8 +2630,10 @@ MmArmInitSystem(IN ULONG Phase,
         MmTotalCommitLimitMaximum = MmTotalCommitLimit;
 
         /* Size up paged pool and build the shadow system page directory */
+#if DBG
 #ifdef _M_AMD64
         KiRc95BootTrace("RC95: MM phase zero; building paged pool");
+#endif
 #endif
         MiBuildPagedPool();
 
@@ -2629,12 +2641,16 @@ MmArmInitSystem(IN ULONG Phase,
         MmDebugPte = MiAddressToPte(MiDebugMapping);
 
         /* Initialize the loaded module list */
+#if DBG
 #ifdef _M_AMD64
         KiRc95BootTrace("RC95: MM phase zero; initializing loaded module list");
 #endif
+#endif
         if (!MiInitializeLoadedModuleList(LoaderBlock)) return FALSE;
+#if DBG
 #ifdef _M_AMD64
         KiRc95BootTrace("RC95: MM phase zero complete; returning to executive");
+#endif
 #endif
     }
 
