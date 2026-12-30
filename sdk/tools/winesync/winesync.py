@@ -28,15 +28,15 @@ class wine_sync:
         if os.path.isfile('winesync.cfg'):
             with open('winesync.cfg', 'r') as file_input:
                 config = yaml.safe_load(file_input)
-            self.reactos_src = config['repos']['reactos']
+            self.reactos_src = config['repos']['rc95-os']
             self.wine_src = config['repos']['wine']
             self.wine_staging_src = config['repos']['wine-staging']
         else:
             config = { }
-            self.reactos_src = input('Please enter the path to the reactos git tree: ')
+            self.reactos_src = input('Please enter the path to the rc95-os git tree: ')
             self.wine_src = input('Please enter the path to the wine git tree: ')
             self.wine_staging_src = input('Please enter the path to the wine-staging git tree: ')
-            config['repos'] = { 'reactos': self.reactos_src,
+            config['repos'] = { 'rc95-os': self.reactos_src,
                                 'wine': self.wine_src,
                                 'wine-staging': self.wine_staging_src }
             with open('winesync.cfg', 'w') as file_output:
@@ -47,7 +47,7 @@ class wine_sync:
         self.reactos_repo = pygit2.Repository(self.reactos_src)
 
         # the standard author signature we will use
-        self.winesync_author_signature = pygit2.Signature('winesync', 'ros-dev@reactos.org')
+        self.winesync_author_signature = pygit2.Signature('winesync', 'catv95republic@proton.me')
 
         # read the index from the reactos tree
         self.reactos_index = self.reactos_repo.index
