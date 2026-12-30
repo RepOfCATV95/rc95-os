@@ -141,7 +141,7 @@ static void test_dos_devices(void)
     }
     ret = DefineDosDeviceA( 0, drivestr, buf3 );
 #else
-    ret = DefineDosDeviceA( 0, drivestr, "C:/windows/" );
+    ret = DefineDosDeviceA( 0, drivestr, "C:/WINNT/" );
 #endif
     ok(ret, "failed to define drive %s, error %lu\n", drivestr, GetLastError());
 
@@ -154,7 +154,7 @@ static void test_dos_devices(void)
     }
     ok(!strcmp(buf, buf3), "got path %s\n", debugstr_a(buf));
 #else
-    ok(!strcmp(buf, "\\??\\C:\\windows\\"), "got path %s\n", debugstr_a(buf));
+    ok(!strcmp(buf, "\\??\\C:\\WINNT\\"), "got path %s\n", debugstr_a(buf));
 #endif
 
     sprintf(buf, "%s/system32", drivestr);
@@ -188,7 +188,7 @@ static void test_dos_devices(void)
 #ifdef __REACTOS__
     ret = DefineDosDeviceA( DDD_RAW_TARGET_PATH, drivestr, buf3 );
 #else
-    ret = DefineDosDeviceA( DDD_RAW_TARGET_PATH, drivestr, "\\??\\C:\\windows\\" );
+    ret = DefineDosDeviceA( DDD_RAW_TARGET_PATH, drivestr, "\\??\\C:\\WINNT\\" );
 #endif
     ok(ret, "failed to define drive %s, error %lu\n", drivestr, GetLastError());
 
@@ -197,7 +197,7 @@ static void test_dos_devices(void)
 #ifdef __REACTOS__
     ok(!strcmp(buf, buf3), "got path %s\n", debugstr_a(buf));
 #else
-    ok(!strcmp(buf, "\\??\\C:\\windows\\"), "got path %s\n", debugstr_a(buf));
+    ok(!strcmp(buf, "\\??\\C:\\WINNT\\"), "got path %s\n", debugstr_a(buf));
 #endif
 
     sprintf(buf, "%s/system32", drivestr);
@@ -773,11 +773,11 @@ static void test_GetVolumePathNameA(void)
             ERROR_INVALID_NAME, ERROR_FILENAME_EXCED_RANGE
         },
         { /* a reasonable DOS path that is guaranteed to exist */
-            "C:\\windows\\system32", "C:\\", sizeof(volume_path),
+            "C:\\WINNT\\system32", "C:\\", sizeof(volume_path),
             NO_ERROR, NO_ERROR
         },
         { /* a reasonable DOS path that shouldn't exist */
-            "C:\\windows\\system32\\AnInvalidFolder", "C:\\", sizeof(volume_path),
+            "C:\\WINNT\\system32\\AnInvalidFolder", "C:\\", sizeof(volume_path),
             NO_ERROR, NO_ERROR
         },
         { /* test 10: a reasonable NT-converted DOS path that shouldn't exist */
@@ -829,7 +829,7 @@ static void test_GetVolumePathNameA(void)
             NO_ERROR, ERROR_FILENAME_EXCED_RANGE
         },
         {
-            "C:\\windows\\system32\\AnInvalidFolder", "C:", 3,
+            "C:\\WINNT\\system32\\AnInvalidFolder", "C:", 3,
             NO_ERROR, ERROR_FILENAME_EXCED_RANGE
         },
         {
@@ -898,15 +898,15 @@ static void test_GetVolumePathNameA(void)
     for (char *p = sysroot; *p; p++)
         if (p != sysroot) *p = (char)tolower((unsigned char)*p);;
 
-    /* Patch test 8: "C:\\windows\\system32" */
+    /* Patch test 8: "C:\\WINNT\\system32" */
     sprintf(patched, "%s\\system32", sysroot);
     test_paths[8].file_name = _strdup(patched);
 
-    /* Patch test 9: "C:\\windows\\system32\\AnInvalidFolder" */
+    /* Patch test 9: "C:\\WINNT\\system32\\AnInvalidFolder" */
     sprintf(patched, "%s\\system32\\AnInvalidFolder", sysroot);
     test_paths[9].file_name = _strdup(patched);
 
-    /* Patch test 30: "C:/windows/system32" (forward slashes) */
+    /* Patch test 30: "C:/WINNT/system32" (forward slashes) */
     sprintf(patched, "%s/system32", sysroot);
     for (char *p = patched; *p; p++)
         if (*p == '\\') *p = '/';
@@ -1528,7 +1528,7 @@ static void test_mounted_folder(void)
     strcat(buf, "\\");
     ret = GetVolumeNameForVolumeMountPointA( buf, path, sizeof(path) );
 #else
-    ret = GetVolumeNameForVolumeMountPointA( "C:\\winetest_mnt\\windows\\", path, sizeof(path) );
+    ret = GetVolumeNameForVolumeMountPointA( "C:\\winetest_mnt\\WINNT\\", path, sizeof(path) );
 #endif
     ok(!ret, "expected failure\n");
     ok(GetLastError() == ERROR_NOT_A_REPARSE_POINT, "wrong error %lu\n", GetLastError());
@@ -1536,7 +1536,7 @@ static void test_mounted_folder(void)
 #ifdef __REACTOS__
     ret = GetVolumeInformationA( buf, NULL, 0, NULL, NULL, NULL, NULL, 0 );
 #else
-    ret = GetVolumeInformationA( "C:\\winetest_mnt\\windows\\", NULL, 0, NULL, NULL, NULL, NULL, 0 );
+    ret = GetVolumeInformationA( "C:\\winetest_mnt\\WINNT\\", NULL, 0, NULL, NULL, NULL, NULL, 0 );
 #endif
     ok(!ret, "expected failure\n");
     ok(GetLastError() == ERROR_DIR_NOT_ROOT, "wrong error %lu\n", GetLastError());
@@ -1604,7 +1604,7 @@ static void test_mounted_folder(void)
         sprintf(buf, "C:\\winetest_link\\%s", sysroot + 3);
         ret = GetVolumePathNameA( buf, path, sizeof(path) );
 #else
-        ret = GetVolumePathNameA( "C:\\winetest_link\\windows\\", path, sizeof(path) );
+        ret = GetVolumePathNameA( "C:\\winetest_link\\WINNT\\", path, sizeof(path) );
 #endif
         ok(ret, "got error %lu\n", GetLastError());
         ok(!strcmp(path, "C:\\"), "got %s\n", path);
@@ -1612,7 +1612,7 @@ static void test_mounted_folder(void)
 #ifdef __REACTOS__
         ret = GetVolumeNameForVolumeMountPointA( buf, path, sizeof(path) );
 #else
-        ret = GetVolumeNameForVolumeMountPointA( "C:\\winetest_link\\windows\\", path, sizeof(path) );
+        ret = GetVolumeNameForVolumeMountPointA( "C:\\winetest_link\\WINNT\\", path, sizeof(path) );
 #endif
         ok(!ret, "expected failure\n");
         ok(GetLastError() == ERROR_NOT_A_REPARSE_POINT, "wrong error %lu\n", GetLastError());
@@ -1620,7 +1620,7 @@ static void test_mounted_folder(void)
 #ifdef __REACTOS__
         ret = GetVolumeInformationA( buf, NULL, 0, NULL, NULL, NULL, NULL, 0 );
 #else
-        ret = GetVolumeInformationA( "C:\\winetest_link\\windows\\", NULL, 0, NULL, NULL, NULL, NULL, 0 );
+        ret = GetVolumeInformationA( "C:\\winetest_link\\WINNT\\", NULL, 0, NULL, NULL, NULL, NULL, 0 );
 #endif
         ok(!ret, "expected failure\n");
         ok(GetLastError() == ERROR_DIR_NOT_ROOT, "wrong error %lu\n", GetLastError());
@@ -1641,7 +1641,7 @@ static void test_mounted_folder(void)
         sprintf(buf, "C:\\winetest_link\\winetest_mnt\\winetest_link\\%s\\", sysroot + 3);
         ret = GetVolumePathNameA( buf, path, sizeof(path) );
 #else
-        ret = GetVolumePathNameA( "C:\\winetest_link\\winetest_mnt\\winetest_link\\windows\\", path, sizeof(path) );
+        ret = GetVolumePathNameA( "C:\\winetest_link\\winetest_mnt\\winetest_link\\WINNT\\", path, sizeof(path) );
 #endif
         ok(ret, "got error %lu\n", GetLastError());
         ok(!strcmp(path, "C:\\") || !strcmp(path, "C:\\winetest_link\\winetest_mnt\\") /* 2008 */,
@@ -1650,7 +1650,7 @@ static void test_mounted_folder(void)
 #ifdef __REACTOS__
         file = CreateFileA( buf, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
 #else
-        file = CreateFileA( "C:\\winetest_link\\winetest_mnt\\winetest_link\\windows\\", 0,
+        file = CreateFileA( "C:\\winetest_link\\winetest_mnt\\winetest_link\\WINNT\\", 0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
 #endif
         ok(file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError());

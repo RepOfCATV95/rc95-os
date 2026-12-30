@@ -1424,7 +1424,7 @@ static void test_Environment(void)
     ptr = child_env;
     sprintf(ptr, "=%c:=%s", 'C', "C:\\FOO\\BAR");
     ptr += strlen(ptr) + 1;
-    strcpy(ptr, "PATH=C:\\WINDOWS;C:\\WINDOWS\\SYSTEM;C:\\MY\\OWN\\DIR");
+    strcpy(ptr, "PATH=C:\\WINNT;C:\\WINNT\\SYSTEM;C:\\MY\\OWN\\DIR");
     ptr += strlen(ptr) + 1;
     strcpy(ptr, "FOO=BAR");
     ptr += strlen(ptr) + 1;

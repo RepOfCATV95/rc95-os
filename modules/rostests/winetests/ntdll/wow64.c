@@ -316,9 +316,9 @@ static void test_process_machine( HANDLE process, HANDLE thread,
 
 static void test_query_architectures(void)
 {
-    static char cmd_sysnative[] = "C:\\windows\\sysnative\\cmd.exe /c exit";
-    static char cmd_system32[] = "C:\\windows\\system32\\cmd.exe /c exit";
-    static char cmd_syswow64[] = "C:\\windows\\syswow64\\cmd.exe /c exit";
+    static char cmd_sysnative[] = "C:\\WINNT\\sysnative\\cmd.exe /c exit";
+    static char cmd_system32[] = "C:\\WINNT\\system32\\cmd.exe /c exit";
+    static char cmd_syswow64[] = "C:\\WINNT\\syswow64\\cmd.exe /c exit";
     SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION machines[8];
     PROCESS_INFORMATION pi;
     STARTUPINFOA si = { sizeof(si) };
@@ -763,7 +763,7 @@ static void test_cross_process_notifications( HANDLE process, ULONG_PTR section,
     }
     ok( !entry, "not at end of list\n" );
 
-    file = CreateFileA( "c:\\windows\\syswow64\\version.dll", GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
+    file = CreateFileA( "c:\\WINNT\\syswow64\\version.dll", GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
     ok( file != INVALID_HANDLE_VALUE, "Failed to open version.dll\n" );
     mapping = CreateFileMappingA( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
     ok( mapping != 0, "CreateFileMapping failed\n" );
@@ -930,7 +930,7 @@ static void test_peb_teb(void)
 
     Wow64DisableWow64FsRedirection( &redir );
 
-    if (CreateProcessA( "C:\\windows\\syswow64\\msinfo32.exe", NULL, NULL, NULL,
+    if (CreateProcessA( "C:\\WINNT\\syswow64\\msinfo32.exe", NULL, NULL, NULL,
                         FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi ))
     {
         memset( &info, 0xcc, sizeof(info) );
@@ -1044,7 +1044,7 @@ static void test_peb_teb(void)
 
 #if !defined (__REACTOS__) || (DLL_EXPORT_VERSION >= 0x600)
     if (is_win64 && native_machine == IMAGE_FILE_MACHINE_ARM64 &&
-        create_process_machine( (char *)"C:\\windows\\system32\\regsvr32.exe /?", CREATE_SUSPENDED,
+        create_process_machine( (char *)"C:\\WINNT\\system32\\regsvr32.exe /?", CREATE_SUSPENDED,
                                 IMAGE_FILE_MACHINE_AMD64, &pi ))
     {
         memset( &info, 0xcc, sizeof(info) );
@@ -1082,7 +1082,7 @@ static void test_peb_teb(void)
     }
 #endif
 
-    if (CreateProcessA( "C:\\windows\\system32\\msinfo32.exe", NULL, NULL, NULL,
+    if (CreateProcessA( "C:\\WINNT\\system32\\msinfo32.exe", NULL, NULL, NULL,
                         FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi ))
     {
         memset( &info, 0xcc, sizeof(info) );
@@ -1347,7 +1347,7 @@ static void test_image_mappings(void)
     }
 
     offset.QuadPart = 0;
-    file = CreateFileA( "c:\\windows\\system32\\version.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
+    file = CreateFileA( "c:\\WINNT\\system32\\version.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
     ok( file != INVALID_HANDLE_VALUE, "Failed to open version.dll\n" );
     mapping = CreateFileMappingA( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
     ok( mapping != 0, "CreateFileMapping failed\n" );
@@ -1431,7 +1431,7 @@ static void test_image_mappings(void)
 
     if (is_wow64)
     {
-        file = CreateFileA( "c:\\windows\\sysnative\\version.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0 );
+        file = CreateFileA( "c:\\WINNT\\sysnative\\version.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0 );
         ok( file != INVALID_HANDLE_VALUE, "Failed to open version.dll\n" );
 
         mapping = CreateFileMappingA( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
@@ -1455,7 +1455,7 @@ static void test_image_mappings(void)
     }
     else if (native_machine == IMAGE_FILE_MACHINE_AMD64 || native_machine == IMAGE_FILE_MACHINE_ARM64)
     {
-        file = CreateFileA( "c:\\windows\\syswow64\\version.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
+        file = CreateFileA( "c:\\WINNT\\syswow64\\version.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
         ok( file != INVALID_HANDLE_VALUE, "Failed to open version.dll\n" );
 
         mapping = CreateFileMappingA( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
@@ -1619,7 +1619,7 @@ static void test_notifications( HMODULE module, CROSS_PROCESS_WORK_LIST *list )
     results = (ULONG64 *)((char *)code + 0x1000);
     reset_results( results );
 
-    file = CreateFileA( "c:\\windows\\system32\\version.dll", GENERIC_READ | GENERIC_EXECUTE,
+    file = CreateFileA( "c:\\WINNT\\system32\\version.dll", GENERIC_READ | GENERIC_EXECUTE,
                         FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
     ok( file != INVALID_HANDLE_VALUE, "Failed to open version.dll\n" );
     mapping = CreateFileMappingA( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
@@ -1784,7 +1784,7 @@ static void test_notifications( HMODULE module, CROSS_PROCESS_WORK_LIST *list )
         NtUnmapViewOfSection( GetCurrentProcess(), addr );
 
         /* only NtMapViewOfSection calls coming from the loader trigger a notification */
-        NtCurrentTeb()->Tib.ArbitraryUserPointer = (WCHAR *)L"c:\\windows\\system32\\version.dll";
+        NtCurrentTeb()->Tib.ArbitraryUserPointer = (WCHAR *)L"c:\\WINNT\\system32\\version.dll";
         addr = NULL;
         size = 0;
         results[1] = STATUS_SUCCESS;

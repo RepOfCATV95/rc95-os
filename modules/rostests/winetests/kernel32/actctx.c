@@ -3078,7 +3078,7 @@ todo_wine {
             break; // Only the first test is valid for WS03.
         actctx.hModule = LoadLibraryExA(path_explorer, NULL, flags[i]);
 #else
-        actctx.hModule = LoadLibraryExA("C:\\windows\\explorer.exe", NULL, flags[i]);
+        actctx.hModule = LoadLibraryExA("C:\\WINNT\\explorer.exe", NULL, flags[i]);
 #endif
         ok(actctx.hModule != NULL, "LoadLibraryExA failed, error %lu\n", GetLastError());
         handle = CreateActCtxA(&actctx);
@@ -3846,7 +3846,7 @@ static void test_builtin_sxs(void)
     GetWindowsDirectoryA(expected_path, sizeof(expected_path));
     strcat(expected_path, "\\WinSxS");
 #else
-    static const char *expected_path = "C:\\Windows\\WinSxS";
+    static const char *expected_path = "C:\\WINNT\\WinSxS";
 #endif
 
     GetTempPathA(sizeof(path_tmp), path_tmp);

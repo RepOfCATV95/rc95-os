@@ -5708,7 +5708,7 @@ static void test_GetFileAttributesExW(void)
         {L"\\\\?\\", ERROR_INVALID_NAME},
         {L"\\??\\", ERROR_INVALID_NAME},
         {L"\\DosDevices\\", ERROR_FILE_NOT_FOUND},
-        {L"\\\\?\\C:\\windows\\system32\\..\\system32\\kernel32.dll", ERROR_INVALID_NAME},
+        {L"\\\\?\\C:\\WINNT\\system32\\..\\system32\\kernel32.dll", ERROR_INVALID_NAME},
     };
     WIN32_FILE_ATTRIBUTE_DATA info;
     DWORD error, test_idx;

@@ -1620,7 +1620,7 @@ static void test_NtMapViewOfSection(void)
     /* test zero_bits > 31 with a 64-bit DLL file image mapping */
     if (is_win64)
     {
-        file = CreateFileA("c:\\windows\\system32\\version.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
+        file = CreateFileA("c:\\WINNT\\system32\\version.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
         ok(file != INVALID_HANDLE_VALUE, "Failed to open version.dll\n");
 
         mapping = CreateFileMappingA(file, NULL, PAGE_READONLY|SEC_IMAGE, 0, 0, NULL);
@@ -1899,7 +1899,7 @@ static void test_NtMapViewOfSectionEx(void)
     CloseHandle(file);
     DeleteFileA(testfile);
 
-    file = CreateFileA( "c:\\windows\\system32\\version.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0 );
+    file = CreateFileA( "c:\\WINNT\\system32\\version.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0 );
     ok( file != INVALID_HANDLE_VALUE, "Failed to open version.dll\n" );
     mapping = CreateFileMappingA( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
     ok( mapping != 0, "CreateFileMapping failed\n" );
@@ -2583,7 +2583,7 @@ static void test_query_image_information(void)
 
     /* image mapping */
 
-    file = CreateFileA( "c:\\windows\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
+    file = CreateFileA( "c:\\WINNT\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, 0, 0 );
     mapping = CreateFileMappingA( file, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0, NULL );
     ok( mapping != 0, "CreateFileMapping failed\n" );
@@ -2610,7 +2610,7 @@ static void test_query_image_information(void)
 
     /* partial image mapping */
 
-    file = CreateFileA( "c:\\windows\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
+    file = CreateFileA( "c:\\WINNT\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, 0, 0 );
     mapping = CreateFileMappingA( file, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0x4000, NULL );
     ok( mapping != 0, "CreateFileMapping failed\n" );
@@ -2640,7 +2640,7 @@ static void test_query_image_information(void)
 
     NtUnmapViewOfSection( NtCurrentProcess(), ptr );
 
-    file = CreateFileA( "c:\\windows\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
+    file = CreateFileA( "c:\\WINNT\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, 0, 0 );
     mapping = CreateFileMappingA( file, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0, NULL );
     ok( mapping != 0, "CreateFileMapping failed\n" );
