@@ -1,9 +1,10 @@
 /*
- * PROJECT:         ReactOS Kernel
+ * PROJECT:         CATV 95 Kernel
  * LICENSE:         BSD - See COPYING.ARM in the top level directory
  * FILE:            ntoskrnl/po/povolume.c
  * PURPOSE:         Power Manager DOPE and Volume Management
- * PROGRAMMERS:     ReactOS Portable Systems Group
+ * COPYRIGHT:       Copyright 2008-2011 ReactOS Portable Systems Group
+ *                  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 /* INCLUDES ******************************************************************/

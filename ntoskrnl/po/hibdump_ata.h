@@ -4,7 +4,7 @@
  * FILE:            ntoskrnl/po/hibdump_ata.h
  * PURPOSE:         Shared, side-effect-free ATA IDENTIFY and address helpers for
  *                  the hibernation dump stack and its regression tests.
- * COPYRIGHT:       Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:       Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #ifndef _PO_DUMP_ATA_H_

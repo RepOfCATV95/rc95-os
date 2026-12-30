@@ -3,7 +3,7 @@
  * LICENSE:   GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * FILE:      ntoskrnl/po/hiber.c
  * PURPOSE:   Hibernation support
- * COPYRIGHT: Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT: Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #include <ntoskrnl.h>

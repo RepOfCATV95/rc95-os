@@ -3,7 +3,7 @@
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Boot Theme & Animation root header
  * COPYRIGHT:   Copyright 2020 Dmitry Borisov (di.sean@protonmail.com)
- *              Copyright 1997-2028 Republic of CATV 95 (catv95republic@proton.me)
+ *              Copyright 1997-2029 Republic of CATV 95 (catv95republic@proton.me)
  */
 
 #pragma once

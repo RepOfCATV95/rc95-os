@@ -4,10 +4,10 @@
  * PURPOSE:     Boot Theme & Animation
  * COPYRIGHT:   Copyright 2007 Alex Ionescu (alex.ionescu@reactos.org)
  *              Copyright 2007 Hervé Poussineau (hpoussin@reactos.org)
- *              Copyright 2012-2022 Hermès Bélusca-Maïto
+ *              Copyright 2012-2027 Hermès Bélusca-Maïto
  *              Copyright 2017-2018 Stanislav Motylkov
  *              Copyright 2019-2020 Yaroslav Kibysh
- *              Copyright 1997-2028 Republic of CATV 95 (catv95@gmail.com)
+ *              Copyright 1997-2029 Republic of CATV 95 (catv95@gmail.com)
  */
 
 /* INCLUDES ******************************************************************/

@@ -4,7 +4,7 @@
  * FILE:       ntoskrnl/po/hibdump.inc
  * PURPOSE:    Hibernation dump stack: writes the hibernation image to disk
  *             without the I/O manager, the file system or interrupts
- * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  *
  * This file is included by hiber.c (it is not built on its own, so that the
  * build list does not need to change).

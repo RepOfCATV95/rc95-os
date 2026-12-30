@@ -1,9 +1,10 @@
 /*
- * PROJECT:         ReactOS Kernel
+ * PROJECT:         CATV 95 Kernel
  * LICENSE:         GPL - See COPYING in the top level directory
  * FILE:            ntoskrnl/po/events.c
  * PURPOSE:         Power Manager
- * PROGRAMMERS:     Hervé Poussineau (hpoussin@reactos.org)
+ * COPYRIGHT:       Copyright 2010 Hervé Poussineau <hpoussin@reactos.org>
+ *                  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 /* INCLUDES ******************************************************************/

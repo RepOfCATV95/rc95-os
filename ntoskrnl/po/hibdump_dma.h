@@ -1,8 +1,8 @@
 /*
- * PROJECT:    RC95-OS Kernel
+ * PROJECT:    CATV 95 Kernel
  * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
  * PURPOSE:    Bounded polled AHCI and NVMe hibernation command engines
- * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  *
  * AHCI 1.3.1 command header, H2D register FIS and PRDT; NVM Express
  * base specification submission/completion queues and NVM command set.

@@ -3,9 +3,9 @@
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:     Boot Theme & Animation - Resource File
  * COPYRIGHT:   Copyright 2007-2010 Alex Ionescu (alex.ionescu@reactos.org)
- *              Copyright 2015-2026 Hermès Bélusca-Maïto
+ *              Copyright 2015-2027 Hermès Bélusca-Maïto
  *              Copyright 2019 Yaroslav Kibysh
- *              Copyright 1997-2028 Republic of CATV 95 (catv95republic@proton.me)
+ *              Copyright 1997-2029 Republic of CATV 95 (catv95republic@proton.me)
  */
 
 #include "include/resource.h"

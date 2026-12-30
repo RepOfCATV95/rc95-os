@@ -4,7 +4,7 @@
  * FILE:            ntoskrnl/po/hibdump_btrfs.h
  * PURPOSE:         Side-effect-free validation of the Btrfs GET_DEVICES ABI used
  *                  by the hibernation dump-stack preflight and regression tests.
- * COPYRIGHT:       Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:       Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #ifndef _PO_DUMP_BTRFS_H_

@@ -3,7 +3,7 @@
  * LICENSE:         GPL - See COPYING in the top level directory
  * FILE:            ntoskrnl/po/hibersup.c
  * PURPOSE:         Hibernation support
- * COPYRIGHT:       Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:       Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 /* INCLUDES ******************************************************************/
