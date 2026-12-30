@@ -154,7 +154,6 @@ extern BOOLEAN KiTimeAdjustmentEnabled;
 extern LONG KiTickOffset;
 extern ULONG KiFreezeFlag;
 extern ULONG KiDPCTimeout;
-extern PGDI_BATCHFLUSH_ROUTINE KeGdiFlushUserBatch;
 extern ULONGLONG BootCycles, BootCyclesEnd;
 extern ULONG ProcessCount;
 extern VOID __cdecl KiInterruptTemplate(VOID);
@@ -795,6 +794,7 @@ KiRc95QueryBootFirmware(
 
 BOOLEAN NTAPI KiRc95IsNativeUefiBoot(VOID);
 BOOLEAN NTAPI KiRc95QueryCurrentBootFirmware(PBOOLEAN IsUefi);
+BOOLEAN NTAPI KiRc95QueryBootIdentifier(PGUID Identifier);
 #if defined(_M_IX86) || defined(_M_AMD64)
 BOOLEAN NTAPI KiRc95HasEfiRuntimeMapping(VOID);
 VOID NTAPI KiRc95CaptureEfiRuntime(const VOID *NativeLoaderBlock);

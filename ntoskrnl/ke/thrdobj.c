@@ -247,7 +247,7 @@ KeBoostPriorityThread(IN PKTHREAD Thread,
                 }
 
                 /* Reset the quantum */
-                Thread->Quantum = Thread->QuantumReset;
+                KiSetThreadQuantum(Thread, Thread->QuantumReset);
 
                 /* Set the new Priority */
                 KiSetPriorityThread(Thread, Priority);
@@ -341,13 +341,14 @@ KeFreezeAllThreads(VOID)
         if ((Current != CurrentThread) && (Current->ApcQueueable))
         {
             /* Sanity check */
-            OldCount = Current->SuspendCount;
-            ASSERT(OldCount != MAXIMUM_SUSPEND_COUNT);
+            OldCount = Current->FreezeCount;
+            ASSERT(OldCount < MAXIMUM_SUSPEND_COUNT);
 
-            /* Increase the freeze count */
-            Current->FreezeCount++;
+            /* Increase the freeze count without wrapping the legacy byte. */
+            if (OldCount < MAXIMUM_SUSPEND_COUNT)
+                Current->FreezeCount++;
 
-            /* Make sure it wasn't already suspended */
+            /* Queue the suspend APC only on the first freeze/suspend transition. */
             if (!(OldCount) && !(Current->SuspendCount))
             {
                 /* Did we already insert it? */
@@ -498,13 +499,13 @@ KeStartThread(IN OUT PKTHREAD Thread)
     PKPROCESS Process = Thread->ApcState.Process;
 
     /* Setup static fields from parent */
-    Thread->DisableBoost = Process->DisableBoost;
+    KI_SET_THREAD_FLAG(Thread, DisableBoost, 1, Process->DisableBoost);
 #if defined(_M_IX86)
-    Thread->Iopl = Process->Iopl;
+    KI_THREAD_IOPL(Thread) = Process->Iopl;
 #endif
-    Thread->Quantum = Process->QuantumReset;
+    KiSetThreadQuantum(Thread, Process->QuantumReset);
     Thread->QuantumReset = Process->QuantumReset;
-    Thread->SystemAffinityActive = FALSE;
+    KI_SET_THREAD_MISC_FLAG(Thread, SystemAffinityActive, 4, FALSE);
 
     /* Lock the process */
     KiAcquireProcessLockRaiseToSynch(Process, &LockHandle);
@@ -771,6 +772,9 @@ KeInitThread(IN OUT PKTHREAD Thread,
     /* Initialize the Dispatcher Header */
     Thread->Header.Type = ThreadObject;
     Thread->Header.ThreadControlFlags = 0;
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    Thread->Header.Size = sizeof(KTHREAD) / sizeof(ULONG);
+#endif
     Thread->Header.DebugActive = FALSE;
     Thread->Header.SignalState = 0;
     InitializeListHead(&(Thread->Header.WaitListHead));
@@ -786,17 +790,21 @@ KeInitThread(IN OUT PKTHREAD Thread,
     }
 
     /* Set swap settings */
-    Thread->EnableStackSwap = TRUE;
+    KI_SET_THREAD_FLAG(Thread, EnableStackSwap, 7, TRUE);
     Thread->IdealProcessor = 1;
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+    Thread->Running = FALSE;
+#else
     Thread->SwapBusy = FALSE;
-    Thread->KernelStackResident = TRUE;
+#endif
+    KI_SET_THREAD_MISC_FLAG(Thread, KernelStackResident, 0, TRUE);
     Thread->AdjustReason = AdjustNone;
 
     /* Initialize the lock */
     KeInitializeSpinLock(&Thread->ThreadLock);
 
     /* Setup the Service Descriptor Table for Native Calls */
-    Thread->ServiceTable = KeServiceDescriptorTable;
+    KiSetThreadServiceTable(Thread, FALSE);
 
     /* Setup APC Fields */
     InitializeListHead(&Thread->ApcState.ApcListHead[KernelMode]);
@@ -805,7 +813,7 @@ KeInitThread(IN OUT PKTHREAD Thread,
     Thread->ApcStatePointer[OriginalApcEnvironment] = &Thread->ApcState;
     Thread->ApcStatePointer[AttachedApcEnvironment] = &Thread->SavedApcState;
     Thread->ApcStateIndex = OriginalApcEnvironment;
-    Thread->ApcQueueable = TRUE;
+    KI_SET_THREAD_FLAG(Thread, ApcQueueable, 6, TRUE);
     KeInitializeSpinLock(&Thread->ApcQueueLock);
 
     /* Initialize the Suspend APC */
@@ -820,6 +828,14 @@ KeInitThread(IN OUT PKTHREAD Thread,
 
     /* Initialize the Suspend Semaphore */
     KeInitializeSemaphore(&Thread->SuspendSemaphore, 0, 2);
+
+    /* Initialize the native cycle counter and the dispatcher tick budget. */
+    KiSetThreadQuantum(Thread, 0);
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    KiWriteThreadCycleTime(Thread, 0);
+    Thread->QuantumTarget = 0;
+#endif
+    Thread->FreezeCount = 0;
 
     /* Setup the timer */
     Timer = &Thread->Timer;
@@ -853,7 +869,7 @@ KeInitThread(IN OUT PKTHREAD Thread,
     Thread->InitialStack = KernelStack;
     Thread->StackBase = KernelStack;
     Thread->StackLimit = (ULONG_PTR)KernelStack - KERNEL_STACK_SIZE;
-    Thread->KernelStackResident = TRUE;
+    KI_SET_THREAD_MISC_FLAG(Thread, KernelStackResident, 0, TRUE);
 
     /* Enter SEH to avoid crashes due to user mode */
     Status = STATUS_SUCCESS;
@@ -994,7 +1010,7 @@ KeSetKernelStackSwapEnable(IN BOOLEAN Enable)
     PreviousState = Thread->EnableStackSwap;
 
     /* Set New State */
-    Thread->EnableStackSwap = Enable;
+    KI_SET_THREAD_FLAG(Thread, EnableStackSwap, 7, Enable);
 
     /* Return Old State */
     return PreviousState;
@@ -1032,7 +1048,7 @@ KeRevertToUserAffinityThread(VOID)
     /* Set the user affinity and processor and disable system affinity */
     CurrentThread->Affinity = CurrentThread->UserAffinity;
     CurrentThread->IdealProcessor = CurrentThread->UserIdealProcessor;
-    CurrentThread->SystemAffinityActive = FALSE;
+    KI_SET_THREAD_MISC_FLAG(CurrentThread, SystemAffinityActive, 4, FALSE);
 
     /* Get the current PRCB and check if it doesn't match this affinity */
     Prcb = KeGetCurrentPrcb();
@@ -1117,7 +1133,7 @@ KeSetSystemAffinityThread(IN KAFFINITY Affinity)
 
     /* Restore the affinity and enable system affinity */
     CurrentThread->Affinity = Affinity;
-    CurrentThread->SystemAffinityActive = TRUE;
+    KI_SET_THREAD_MISC_FLAG(CurrentThread, SystemAffinityActive, 4, TRUE);
 
 #ifdef CONFIG_SMP
     /* Calculate the ideal processor from the affinity set */
@@ -1256,7 +1272,7 @@ KeSetBasePriorityThread(IN PKTHREAD Thread,
     if (Priority != Thread->Priority)
     {
         /* Reset the quantum and do the actual priority modification */
-        Thread->Quantum = Thread->QuantumReset;
+        KiSetThreadQuantum(Thread, Thread->QuantumReset);
         KiSetPriorityThread(Thread, Priority);
     }
 
@@ -1321,7 +1337,7 @@ KeSetPriorityThread(IN PKTHREAD Thread,
     if (Priority != Thread->Priority)
     {
         /* Reset the quantum */
-        Thread->Quantum = Thread->QuantumReset;
+        KiSetThreadQuantum(Thread, Thread->QuantumReset);
 
         /* Check if priority is being set too low and normalize if so */
         if ((Thread->BasePriority != 0) && !(Priority)) Priority = 1;
@@ -1457,7 +1473,7 @@ KeQueryTotalCycleTimeThread(
     if (Thread == KeGetCurrentThread())
     {
         /* Disable interrupts to prevent preemption */
-        NT_VERIFY(KeDisableInterrupts());
+        BOOLEAN InterruptsEnabled = KeDisableInterrupts();
 
         /* Get the current cycle counter value */
         CurrentCycleTime = KxQueryProcessorCycleTime();
@@ -1468,13 +1484,13 @@ KeQueryTotalCycleTimeThread(
 
         /* Get the thread's cycle time from the last preemption.
            We don't need synchronization here, since only the thread itself updates its cycle time. */
-        ThreadCycles = ((PETHREAD)Thread)->CycleTime;
+        ThreadCycles = KiReadThreadCycleTime(Thread);
 
         /* Enable interrupts */
-        KeRestoreInterrupts(TRUE);
+        KeRestoreInterrupts(InterruptsEnabled);
 
         /* Calculate the elapsed cycles since the thread was scheduled */
-        ElapsedCycles = CurrentCycleTime - StartCycles;
+        ElapsedCycles = KiElapsedCycles(CurrentCycleTime, StartCycles);
 
         /* Calculate the total cycle time */
         TotalCycleTime = ThreadCycles + ElapsedCycles;

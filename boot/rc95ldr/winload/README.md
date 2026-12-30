@@ -38,7 +38,7 @@ Implementation stages:
 
 ## RC95 kernel loader block
 
-The RC95 kernel handoff uses the shared loader-block v2 ABI and rejects v1.
+The RC95 kernel handoff uses the shared loader-block v4 ABI and rejects earlier revisions.
 WINLOAD allocates a fixed 256 KiB block; the kernel uses that allocation bound
 when validating the wrapper before accepting its embedded NT 5.2 loader block.
 Configuration, NLS, ARC, hive, firmware-map, and module extents must be covered
@@ -126,3 +126,117 @@ These are host regression fixtures, not proof of firmware compatibility or a
 successful processor-state restore. Run the full host suite with the
 repository's `RC95LDR_BUILD_TESTS=ON` CMake configuration and inspect the
 CTest results for the exact build being evaluated.
+
+## RC95 kernel boot compatibility contract
+
+Native RC95 kernels on IA-32 and AMD64 now publish the private PE data export
+`Rc95LdrKernelBootContract`. This is a fixed 32-byte RC95-owned record, not a
+Microsoft loader ABI or a security signature. WINLOAD reads it from the
+validated mapped image without calling into the kernel. It checks the record
+version, native loader-block version, PE machine, paging mode
+(non-PAE/PAE/AMD64), configured product NTDDI, and the internal kernel-header
+NTDDI used by the embedded kernel-block adapter.
+
+The configured Vista (or newer) production RC95 native path requires this
+record. Upgrade the loader and kernel together; an older kernel without the
+record is rejected with diagnostic detail `0x10B`, before native preparation
+or firmware handoff. Legacy NT 5.x builds and standalone/custom adapters
+may accept unmarked images for migration and testing, but a present,
+incompatible or malformed record is never accepted. Contract version 3 requires the internal header NTDDI to match the native
+kernel ABI: the NT 6.1 compatibility product uses Vista SP2 private
+structures (0x06000200), while other targets require the product NTDDI.
+The private NT 5.2 SP2 pin remains removed from NTOSKRNL and HAL. Use a matched
+build; this check is not a guarantee of third-party driver ABI compatibility.
+
+PE host regressions cover PE32 non-PAE/PAE, PE32+ AMD64, mismatched targets
+and loader versions, missing records, forwarded or out-of-section exports,
+and rollback of kernel allocations on failure. Native firmware boot and
+cross-compiler link verification remain separate qualification steps.
+
+### HAL compatibility and allocation ownership
+
+HAL variants now export a distinct private data record,
+`Rc95LdrHalBootContract`, with the same fixed-width fields as the kernel
+contract and a HAL-specific signature. The HAL component is built with the
+same configured product header target as NTOSKRNL (Vista SP2 on this branch)
+because its initialization consumes the embedded loader block and kernel
+structures. This is an RC95-owned compatibility contract, not a claim of
+Microsoft Vista loader ABI support.
+
+For the production native path, the selected HAL must match the product,
+machine, paging mode, loader-block version, and internal header version.
+The same check applies to resident HALs supplied by a platform provider after
+allocation attestation. Missing records remain permitted for legacy or custom
+adapters; freshly mapped malformed or incompatible marked HALs fail even
+on those paths.
+Rebuild the loader, kernel and HAL together.
+
+The common PE loader attests temporary file and image allocations before
+dereferencing them and does not free allocator outputs from failed callbacks.
+The resource-image and RAM disk mapping paths apply the same ownership rule.
+
+### Vista native payload and boot-driver preflight
+
+The Vista product build now selects the NT 6.0 payload in native preparation.
+The version-6 RC95 wrapper carries a Vista-format inner loader block, a
+firmware-information tail, and a bounded loader parameter extension. Its
+layout is checked against the RC95 SDK's Vista-target declarations and the
+existing NT6 block builder. It is not an independently verified Microsoft
+Windows symbol layout and is not used to boot foreign Windows installations.
+
+The extension supplies its size, NT 6.0 version, Winload flag, initialized
+firmware-descriptor and persistent-data list heads, and optional owned firmware
+snapshots. ACPI contains the validated RSDT/XSDT bytes (child addresses remain
+physical firmware addresses); the ACPI HAL accepts the snapshot only if it
+matches the physically discovered root. SMBIOS contains a synthesized,
+checksummed 31-byte legacy EPS and the actual serialized structure stream.
+The EPS points to the retained table by its 32-bit physical address, not a
+kernel virtual address. SMBIOS 3.x maximum table capacity is not mistaken for
+the actual stream length; the stream must end with type 127. Streams larger
+than 65535 bytes remain represented by the existing ARC inventory, without
+an invalid or truncated legacy EPS. Unavailable optional firmware fields are
+zero.
+
+The loader also supplies optional owned performance timestamps from the
+platform monotonic timer, a boot-session UUID when bounded CPU hardware
+entropy acquisition succeeds, and an explicitly enabled BIOS serial headless
+record based on the BDA COM port and validated redirect options. The native
+preparation provider reads the selected installation's AppPatch/drvmain.sdb
+through the boot-volume reader (maximum 16 KiB), validates its RC95 SDB
+format and supplies the database to the kernel shim engine. Invalid or
+unavailable data is omitted. The serial record is limited to conventional
+BIOS COM ports; UEFI/SPCR, MMIO and PCI serial discovery are not implemented.
+Recovery/triage, network, memory-diagnostic, emergency INF, hardware profile,
+HAL interrupt, firmware-descriptor and persistent-data payloads are not
+invented when no supported source/schema is available.
+
+Vista NTOSKRNL and x86-family HAL consume the Vista ARC structures directly;
+the legacy extension bridge is confined to legacy targets. Private executive and scheduler headers now follow the product NTDDI.
+The kernel selects the repository's Vista scheduler layouts, adapts process
+address-space and job locks, exception port access, handle-table bookkeeping
+and processor topology/counters. RC95-only bookkeeping is kept out of
+unrelated Vista fields. These are source-level migrations, not independent
+validation of every private Windows structure. The kernel
+computes the retained page span from the final ownership map. The high-half
+translator rebases extension/list, snapshot and auxiliary-data pointers without rebasing the
+physical SMBIOS table address, serial I/O port or the EFI runtime aperture.
+Successful UEFI runtime activation refreshes the firmware tail from the final
+validated map; unavailable runtime services expose a zero pointer and the
+RC95 unavailable status. A production Vista kernel rejects a legacy payload.
+
+The production native kernel, HAL, boot driver and dependency admission paths
+now require native PE subsystem images for the selected machine and reject
+a subsystem version higher than the product target. The deferred import
+binder checks every support and driver import (including forwarded exports
+and PE32 address widths) before writing the first IAT. Production native
+binding no longer accepts addresses from outside the admitted module graph
+through the optional platform resolver. This is dependency closure and PE
+compatibility validation, not a driver signature check or proof of private
+driver ABI compatibility.
+
+Rebuild NTOSKRNL, HAL and RC95LDR together after the native wire version bump.
+The native loader/hive host regressions exercise both payload versions, Vista
+SDK layout, firmware snapshots, auxiliary records, malformed shim data,
+extension corruption, firmware-tail refresh and AMD64 rebasing.
+Full native IA-32, PAE and AMD64 firmware boot/link qualification is still
+required; no undocumented Windows layout is asserted beyond RC95's own SDK.

@@ -262,7 +262,12 @@ extern POBJECT_TYPE NTSYSAPI PsJobType;
 // Cross Thread Flags
 //
 #define CT_TERMINATED_BIT                       0x1
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+#define CT_THREAD_INSERTED_BIT                  0x2
+#define CT_COPY_TOKEN_ON_OPEN_BIT               0x200
+#else
 #define CT_DEAD_THREAD_BIT                      0x2
+#endif
 #define CT_HIDE_FROM_DEBUGGER_BIT               0x4
 #define CT_ACTIVE_IMPERSONATION_INFO_BIT        0x8
 #define CT_SYSTEM_THREAD_BIT                    0x10
@@ -277,7 +282,11 @@ extern POBJECT_TYPE NTSYSAPI PsJobType;
 #define STP_ACTIVE_EX_WORKER_BIT                0x1
 #define STP_EX_WORKER_CAN_WAIT_USER_BIT         0x2
 #define STP_MEMORY_MAKER_BIT                    0x4
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+#define STP_KEYED_EVENT_IN_USE_BIT              0x10
+#else
 #define STP_KEYED_EVENT_IN_USE_BIT              0x8
+#endif
 
 //
 // Same Thread APC Flags
@@ -1291,6 +1300,175 @@ typedef struct _PSP_RATE_APC
 //
 // Executive Thread (ETHREAD)
 //
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+
+/* Vista SP2 packs level and effective-only into the aligned token pointer. */
+typedef union _PS_CLIENT_SECURITY_CONTEXT
+{
+    ULONG_PTR ImpersonationData;
+    PVOID ImpersonationToken;
+    struct
+    {
+        ULONG_PTR ImpersonationLevel:2;
+        ULONG_PTR EffectiveOnly:1;
+    };
+} PS_CLIENT_SECURITY_CONTEXT, *PPS_CLIENT_SECURITY_CONTEXT;
+
+/*
+ * Vista SP2 x86/AMD64 executive thread prefix. Offsets were checked against
+ * the Microsoft public PDB-derived ntdiff/headers WinVista_SP2 layouts.
+ * RC95's unported LPC and security state must not alias the native ALPC
+ * or packed client-security fields.
+ */
+typedef struct _ETHREAD
+{
+    KTHREAD Tcb;
+    LARGE_INTEGER CreateTime;
+    union
+    {
+        LARGE_INTEGER ExitTime;
+        LIST_ENTRY KeyedWaitChain;
+    };
+    union
+    {
+        NTSTATUS ExitStatus;
+        PVOID OfsChain;
+    };
+    union
+    {
+        LIST_ENTRY PostBlockList;
+        struct
+        {
+            PVOID ForwardLinkShadow;
+            PKSTART_ROUTINE StartAddress;
+        };
+    };
+    union
+    {
+        struct _TERMINATION_PORT *TerminationPort;
+        struct _ETHREAD *ReaperLink;
+        PVOID KeyedWaitValue;
+        PVOID Win32StartParameter;
+    };
+    KSPIN_LOCK ActiveTimerListLock;
+    LIST_ENTRY ActiveTimerListHead;
+    CLIENT_ID Cid;
+    union
+    {
+        KSEMAPHORE KeyedWaitSemaphore;
+        KSEMAPHORE AlpcWaitSemaphore;
+    };
+    PS_CLIENT_SECURITY_CONTEXT ClientSecurity;
+    LIST_ENTRY IrpList;
+    ULONG_PTR TopLevelIrp;
+    PDEVICE_OBJECT DeviceToVerify;
+    PPSP_RATE_APC RateControlApc;
+    PVOID Win32StartAddress;
+    PVOID SparePtr0;
+    LIST_ENTRY ThreadListEntry;
+    EX_RUNDOWN_REF RundownProtect;
+    EX_PUSH_LOCK ThreadLock;
+    ULONG ReadClusterSize;
+    volatile LONG MmLockOrdering;
+    union
+    {
+        ULONG CrossThreadFlags;
+        struct
+        {
+            ULONG Terminated:1;
+            ULONG ThreadInserted:1;
+            ULONG HideFromDebugger:1;
+            ULONG ActiveImpersonationInfo:1;
+            ULONG SystemThread:1;
+            ULONG HardErrorsAreDisabled:1;
+            ULONG BreakOnTermination:1;
+            ULONG SkipCreationMsg:1;
+            ULONG SkipTerminationMsg:1;
+            ULONG CopyTokenOnOpen:1;
+            ULONG ThreadIoPriority:3;
+            ULONG ThreadPagePriority:3;
+            ULONG RundownFail:1;
+            ULONG ReservedCrossThreadFlags:15;
+        };
+    };
+    union
+    {
+        ULONG SameThreadPassiveFlags;
+        struct
+        {
+            ULONG ActiveExWorker:1;
+            ULONG ExWorkerCanWaitUser:1;
+            ULONG MemoryMaker:1;
+            ULONG ClonedThread:1;
+            ULONG KeyedEventInUse:1;
+            ULONG RateApcState:2;
+            ULONG SelfTerminate:1;
+            ULONG ReservedPassiveFlags:24;
+        };
+    };
+    union
+    {
+        ULONG SameThreadApcFlags;
+        struct
+        {
+            ULONG Spare:1;
+            ULONG StartAddressInvalid:1;
+            ULONG EtwPageFaultCalloutActive:1;
+            ULONG OwnsProcessWorkingSetExclusive:1;
+            ULONG OwnsProcessWorkingSetShared:1;
+            ULONG OwnsSystemWorkingSetExclusive:1;
+            ULONG OwnsSystemWorkingSetShared:1;
+            ULONG OwnsSessionWorkingSetExclusive:1;
+            ULONG OwnsSessionWorkingSetShared:1;
+            ULONG OwnsProcessAddressSpaceExclusive:1;
+            ULONG OwnsProcessAddressSpaceShared:1;
+            ULONG SuppressSymbolLoad:1;
+            ULONG Prefetching:1;
+            ULONG OwnsDynamicMemoryShared:1;
+            ULONG OwnsChangeControlAreaExclusive:1;
+            ULONG OwnsChangeControlAreaShared:1;
+            ULONG Spare1:8;
+            ULONG PriorityRegionActive:8;
+        };
+    };
+    UCHAR CacheManagerActive;
+    UCHAR DisablePageFaultClustering;
+    UCHAR ActiveFaultCount;
+    ULONG_PTR AlpcMessageId;
+    union
+    {
+        PVOID AlpcMessage;
+        ULONG AlpcReceiveAttributeSet;
+    };
+    LIST_ENTRY AlpcWaitListEntry;
+    ULONG CacheManagerCount;
+    ULONG VistaTailPadding;
+
+#ifdef __REACTOS__
+    /* RC95 compatibility state starts beyond the native ETHREAD prefix. */
+    struct _EPROCESS *ThreadsProcess;
+    PPS_IMPERSONATION_INFORMATION ImpersonationInfo;
+    ACCESS_MASK GrantedAccess;
+    volatile LONG DeadThread;
+    LIST_ENTRY LpcReplyChain;
+    KSEMAPHORE LpcReplySemaphore;
+    union
+    {
+        PVOID LpcReplyMessage;
+        PVOID LpcWaitingOnPort;
+    };
+    ULONG LpcReceivedMessageId;
+    ULONG LpcReplyMessageId;
+    BOOLEAN LpcReceivedMsgIdValid;
+    BOOLEAN LpcExitThreadCalled;
+    BOOLEAN AddressSpaceOwner;
+    BOOLEAN ApcNeeded;
+    UCHAR ForwardClusterOnly;
+    PUNICODE_STRING ThreadName;
+#endif
+} ETHREAD;
+
+#else /* Other NT versions */
 typedef struct _ETHREAD
 {
     KTHREAD Tcb;
@@ -1458,6 +1636,7 @@ typedef struct _ETHREAD
 #endif
 #endif
 } ETHREAD;
+#endif /* RC95_VISTA_SP2_THREAD_LAYOUT */
 
 //
 // Executive Process (EPROCESS)
@@ -1482,7 +1661,7 @@ typedef struct _EPROCESS
     union
     {
         PVOID ExceptionPortData;
-        ULONG ExceptionPortValue;
+        ULONG_PTR ExceptionPortValue;
         UCHAR ExceptionPortState:3;
     };
 #else
@@ -1657,11 +1836,29 @@ typedef struct _EPROCESS
     UCHAR PriorityClass;
     MM_AVL_TABLE VadRoot;
     ULONG Cookie;
-#if defined(__REACTOS__)
-    // Temp HACK until we switch to NTDDI_VISTA, when this moves to KPROCESS
-    ULONGLONG CycleTime;
-#endif // ]
+#if defined(__REACTOS__) && (NTDDI_VERSION < NTDDI_LONGHORN)
+    volatile ULONGLONG CycleTime;
+#elif defined(__REACTOS__) && (NTDDI_VERSION >= NTDDI_LONGHORN)
+    /* RC95-only state, not aliases of unrelated Vista prefix fields.
+     * Until the hyperspace and pseudo-handle policies are replaced,
+     * preserve their independently synchronized storage. */
+    KSPIN_LOCK HyperSpaceLock;
+    ACCESS_MASK GrantedAccess;
+    PKTHREAD volatile Rc95AddressCreationOwner;
+#endif
 } EPROCESS;
+
+/* RC95 currently stores an aligned, untagged exception-port reference.
+ * Native port-state bits are not implemented by this compatibility path. */
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+#define RC95_PROCESS_EXCEPTION_PORT(Process) ((Process)->ExceptionPortData)
+#define RC95_PROCESS_PAGE_COLOR(Process) ((Process)->Vm.NextPageColor)
+#define RC95_PROCESS_JOB_STATUS(Process) ((Process)->Flags2)
+#else
+#define RC95_PROCESS_EXCEPTION_PORT(Process) ((Process)->ExceptionPort)
+#define RC95_PROCESS_PAGE_COLOR(Process) ((Process)->NextPageColor)
+#define RC95_PROCESS_JOB_STATUS(Process) ((Process)->JobStatus)
+#endif
 
 //
 // Job Token Filter Data

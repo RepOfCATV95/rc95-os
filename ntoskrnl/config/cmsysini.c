@@ -2256,7 +2256,7 @@ CmpSetVersionData(VOID)
     HANDLE MicrosoftKeyHandle = NULL;
     HANDLE WindowsNtKeyHandle = NULL;
     HANDLE CurrentVersionKeyHandle = NULL;
-    WCHAR Buffer[128]; // Buffer large enough to contain a full ULONG in decimal
+    WCHAR Buffer[256]; // Also accommodates the full RC95-OS build label
                        // representation, and the full 'CurrentType' string.
 
     /*

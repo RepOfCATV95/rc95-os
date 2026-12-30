@@ -348,6 +348,19 @@ DriverResolveModuleExport(RC95LDR_RC95_NATIVE_PROVIDER_RESULT *Result,
     Status = DriverValidateAllocation(Result, Module->ImageBase,
         Module->PhysicalBase, Module->ImageSize, Module->PhysicalSize);
     if (Status != Rc95LdrSuccess) return Status;
+    if (Rc95LdrWinloadRequiresBootContract(Result->WinloadPlatform)) {
+        Status = Rc95LdrPeCheckMappedNativeImage(
+            (const void *)(uintptr_t)Module->PhysicalBase, (size_t)Module->ImageSize,
+            Result->BaseInput.Architecture == Rc95LdrNtArchI386 ?
+                RC95LDR_PE_MACHINE_I386 : RC95LDR_PE_MACHINE_AMD64,
+#ifdef REACTOS_TARGET_NTDDI
+            REACTOS_TARGET_NTDDI
+#else
+            0
+#endif
+            );
+        if (Status != Rc95LdrSuccess) return Status;
+    }
     Status = Rc95LdrPeFindMappedExportEx((const void *)(uintptr_t)Module->PhysicalBase,
         (size_t)Module->ImageSize, Module->ImageBase, Name, Ordinal,
         ByOrdinal, Address, &Forwarder);
@@ -402,6 +415,10 @@ DriverResolveImportDepth(void *Opaque, const char *ModuleName,
     if (!Platform || !ResolvedAddress) return Rc95LdrInvalidParameter;
     *ResolvedAddress = 0;
     if (Depth >= 8u) return Rc95LdrCorruptData;
+    if (Rc95LdrWinloadRequiresBootContract(Platform) && !ByOrdinal &&
+        SymbolName && (!strcmp(SymbolName, "Rc95LdrKernelBootContract") ||
+                       !strcmp(SymbolName, "Rc95LdrHalBootContract")))
+        return Rc95LdrUnsupported;
     if (Result->BaseInput.Architecture != Rc95LdrNtArchAmd64 &&
         Result->BaseInput.Architecture != Rc95LdrNtArchI386) {
         if (Platform->StructureSize>=offsetof(RC95LDR_WINLOAD_PLATFORM,ResolveKernelImport)+
@@ -431,6 +448,8 @@ DriverResolveImportDepth(void *Opaque, const char *ModuleName,
         }
     }
     if (!Match) {
+        /* The native Vista boot graph must own every dependency target. */
+        if (Rc95LdrWinloadRequiresBootContract(Platform)) return Rc95LdrNotFound;
         if (Platform->StructureSize>=offsetof(RC95LDR_WINLOAD_PLATFORM,ResolveKernelImport)+
                 sizeof(Platform->ResolveKernelImport) && Platform->ResolveKernelImport)
             return Platform->ResolveKernelImport(Platform->Context,ModuleName,
@@ -501,6 +520,9 @@ Rc95LdrRc95NativeBindKernelImports(
         return Rc95LdrInvalidImage;
     Status = DriverValidateAllocation(Result, Kernel->ImageBase,
         Kernel->PhysicalBase, Kernel->ImageSize, Kernel->PhysicalSize);
+    if (Status != Rc95LdrSuccess) return Status;
+    Status = Rc95LdrPePreflightMappedImports((void *)(uintptr_t)Kernel->PhysicalBase,
+        (size_t)ImageSize, DriverResolveImport, Result);
     if (Status != Rc95LdrSuccess) return Status;
     return Rc95LdrPeResolveMappedImports((void *)(uintptr_t)Kernel->PhysicalBase,
         (size_t)ImageSize, DriverResolveImport, Result);
@@ -839,7 +861,7 @@ RC95LDR_STATUS
 Rc95LdrRc95NativeLoadKernelSupport(
     RC95LDR_RC95_NATIVE_PROVIDER_RESULT *Result,
     RC95LDR_LOADED_MODULE *Modules, uint32_t *Count,
-    uint64_t KernelBase, uint64_t KernelSize)
+    uint64_t KernelBase, uint64_t KernelSize, int LinearBootVideo)
 {
     static const char *const Names[] = {"kdcom.dll", "bootvid.dll"};
     static const char *const Paths[] = {
@@ -872,8 +894,15 @@ Rc95LdrRc95NativeLoadKernelSupport(
         if (J < *Count) continue;
         if (*Count == RC95LDR_MODULE_MAX)
             return Rc95LdrBufferTooSmall;
-        for (J = 0; Paths[I][J]; ++J) Path[J] = (uint8_t)Paths[I][J];
-        Path[J] = 0;
+        {
+            /* The import name remains bootvid.dll. Use the linear backend
+             * for GOP and VBE: programming legacy VGA would invalidate the
+             * firmware aperture exposed to repfb. Text BIOS retains VGA. */
+            const char *Source = I == 1 && LinearBootVideo ?
+                "\\SystemRoot\\system32\\lfbbvid.dll" : Paths[I];
+            for (J = 0; Source[J]; ++J) Path[J] = (uint8_t)Source[J];
+            Path[J] = 0;
+        }
         if (!DriverBuildStableHalPath(Result->InputInstallation, Path,
                 ProviderPath, StablePath, sizeof(StablePath)))
             return Rc95LdrInvalidImage;
@@ -1011,7 +1040,8 @@ static RC95LDR_STATUS ScanBootReference(BOOT_SUPPORT_SCAN *Scan,
     Status=EnsureBootSupport(Scan,Name,&Module);
     if (Status==Rc95LdrNotFound) {
         const RC95LDR_WINLOAD_PLATFORM *Platform=Scan->Result->WinloadPlatform;
-        if (Platform && Platform->StructureSize>=
+        if (Platform && !Rc95LdrWinloadRequiresBootContract(Platform) &&
+            Platform->StructureSize>=
             offsetof(RC95LDR_WINLOAD_PLATFORM,ResolveKernelImport)+
             sizeof(Platform->ResolveKernelImport) && Platform->ResolveKernelImport)
             return Rc95LdrSuccess; /* Final bind must still resolve the symbol. */
@@ -1095,12 +1125,13 @@ RC95LDR_STATUS Rc95LdrRc95NativeBindBootDriverImports(void *Context,
     char *FailurePath,size_t FailurePathCapacity)
 {
     RC95LDR_RC95_NATIVE_PROVIDER_RESULT *Result=Context;
-    uint32_t i;
+    uint32_t i, Pass;
     if(!Result || (Result->BaseInput.Architecture!=Rc95LdrNtArchI386 &&
        Result->BaseInput.Architecture!=Rc95LdrNtArchAmd64) ||
        Result->SupportModuleCount>RC95LDR_ARRAY_COUNT(Result->SupportModules) ||
        Result->BootDriverCount>RC95LDR_MODULE_MAX ||
        !FailurePath || !FailurePathCapacity)return Rc95LdrInvalidParameter;
+    for (Pass = 0; Pass < 2; ++Pass)
     for(i=0;i<Result->SupportModuleCount+Result->BootDriverCount;i++) {
         RC95LDR_LOADED_MODULE *Module;
         RC95LDR_STATUS Status;
@@ -1120,7 +1151,22 @@ RC95LDR_STATUS Rc95LdrRc95NativeBindBootDriverImports(void *Context,
             Module->PhysicalBase,Module->ImageSize,Module->PhysicalSize);
         if(Status!=Rc95LdrSuccess)return Status;
         Result->ImportFailure[0]=0;
-        Status=Rc95LdrPeResolveMappedImports((void *)(uintptr_t)Module->PhysicalBase,
+        if (Rc95LdrWinloadRequiresBootContract(Result->WinloadPlatform)) {
+            Status=Rc95LdrPeCheckMappedNativeImage(
+                (const void *)(uintptr_t)Module->PhysicalBase, (size_t)Module->ImageSize,
+                Result->BaseInput.Architecture == Rc95LdrNtArchI386 ?
+                    RC95LDR_PE_MACHINE_I386 : RC95LDR_PE_MACHINE_AMD64,
+#ifdef REACTOS_TARGET_NTDDI
+                REACTOS_TARGET_NTDDI
+#else
+                0
+#endif
+                );
+            if (Status != Rc95LdrSuccess) return Status;
+        }
+        Status=Pass ? Rc95LdrPeResolveMappedImports((void *)(uintptr_t)Module->PhysicalBase,
+            (size_t)Module->ImageSize,DriverResolveImport,Result) :
+            Rc95LdrPePreflightMappedImports((void *)(uintptr_t)Module->PhysicalBase,
             (size_t)Module->ImageSize,DriverResolveImport,Result);
         if(Status!=Rc95LdrSuccess) {
             if (Result->ImportFailure[0]) {

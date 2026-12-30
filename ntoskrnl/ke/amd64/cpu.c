@@ -119,6 +119,17 @@ KiGetFeatureBits(VOID)
     if (VersionInfo.Ecx.Bits.RDRAND) FeatureBits |= KF_RDRAND;
     if (VersionInfo.Ecx.Bits.AVX) FeatureBits |= KF_AVX;
 
+    /* Package and per-core counts have distinct Vista fields. */
+#if NTDDI_VERSION >= NTDDI_LONGHORN
+    {
+        ULONG Logical = VersionInfo.Edx.Bits.HTT ?
+            VersionInfo.Ebx.Bits.MaximumAddressableIdsForLogicalProcessors : 1;
+        if (!Logical) Logical = 1;
+        Prcb->LogicalProcessorsPerCore = KiGetLogicalProcessorsPerCore(Vendor, Logical);
+        Prcb->CoresPerPhysicalProcessor = (UCHAR)(Logical / Prcb->LogicalProcessorsPerCore);
+        if (Prcb->LogicalProcessorsPerCore > 1) KiSMTProcessorsPresent = TRUE;
+    }
+#else
     /* Check if the CPU has hyper-threading */
     if (VersionInfo.Edx.Bits.HTT)
     {
@@ -136,6 +147,8 @@ KiGetFeatureBits(VOID)
         /* We only have a single CPU */
         Prcb->LogicalProcessorsPerPhysicalProcessor = 1;
     }
+
+#endif
 
     /* Check if CPUID_THERMAL_POWER_MANAGEMENT (0x06) is supported */
     if (signature.MaxLeaf >= CPUID_THERMAL_POWER_MANAGEMENT)
@@ -514,26 +527,6 @@ KiRestoreProcessorState(
 
     /* Restore control registers */
     KiRestoreProcessorControlState(&Prcb->ProcessorState);
-}
-
-VOID
-NTAPI
-KeFlushEntireTb(IN BOOLEAN Invalid,
-                IN BOOLEAN AllProcessors)
-{
-    KIRQL OldIrql;
-
-    // FIXME: halfplemented
-    /* Raise the IRQL for the TB Flush */
-    OldIrql = KeRaiseIrqlToSynchLevel();
-
-    /* Flush the TB for the Current CPU, and update the flush stamp */
-    KeFlushCurrentTb();
-
-    /* Update the flush stamp and return to original IRQL */
-    InterlockedExchangeAdd(&KiTbFlushTimeStamp, 1);
-    KeLowerIrql(OldIrql);
-
 }
 
 NTSTATUS

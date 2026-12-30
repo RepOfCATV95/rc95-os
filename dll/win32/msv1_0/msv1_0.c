@@ -565,6 +565,72 @@ done:
 }
 
 
+static BOOLEAN
+MsvpCaptureChangeString(PUNICODE_STRING String,
+                        PVOID ClientBase,
+                        PVOID LocalBase,
+                        ULONG BufferLength)
+{
+    ULONG_PTR Address = (ULONG_PTR)String->Buffer;
+    ULONG_PTR Base = (ULONG_PTR)ClientBase;
+    ULONG_PTR Offset;
+    if (!NT_SUCCESS(RtlValidateUnicodeString(0, String)) ||
+        Address < Base)
+        return FALSE;
+    Offset = Address - Base;
+    if (Offset < sizeof(MSV1_0_CHANGEPASSWORD_REQUEST) ||
+        (Offset & (sizeof(WCHAR) - 1)) ||
+        Offset > BufferLength ||
+        String->MaximumLength > BufferLength - Offset)
+        return FALSE;
+    String->Buffer = (PWSTR)((PUCHAR)LocalBase + Offset);
+    String->MaximumLength = String->Length;
+    return TRUE;
+}
+
+/* Validate a string inside the captured interactive submission. Absolute
+ * client addresses and self-relative Credential Provider offsets are accepted;
+ * neither can refer outside the copied authentication buffer. */
+static BOOLEAN
+MsvpCaptureInteractiveString(PUNICODE_STRING String, PVOID ClientBase,
+                             PVOID LocalBase, ULONG Size, BOOLEAN Required)
+{
+    ULONG_PTR Address = (ULONG_PTR)String->Buffer;
+    ULONG_PTR Base = (ULONG_PTR)ClientBase;
+    ULONG_PTR Offset;
+    if ((String->Length & 1) || (String->MaximumLength & 1) ||
+        String->Length > String->MaximumLength)
+        return FALSE;
+    if (!String->Length)
+    {
+        if (Required) return FALSE;
+        String->Buffer = NULL;
+        String->MaximumLength = 0;
+        return TRUE;
+    }
+    if (Base && Address >= Base && Address - Base < Size)
+        Offset = Address - Base;
+    else if (Address < Size)
+        Offset = Address;
+    else
+        return FALSE;
+    if (Offset < sizeof(MSV1_0_INTERACTIVE_LOGON) ||
+        (Offset & (sizeof(WCHAR) - 1)) || Offset > Size ||
+        String->MaximumLength > Size - Offset)
+        return FALSE;
+    String->Buffer = (PWSTR)((PUCHAR)LocalBase + Offset);
+    String->MaximumLength = String->Length;
+    return TRUE;
+}
+
+static BOOLEAN
+MsvpStringsOverlap(const UNICODE_STRING *Left, const UNICODE_STRING *Right)
+{
+    ULONG_PTR A = (ULONG_PTR)Left->Buffer, B = (ULONG_PTR)Right->Buffer;
+    return Left->Length && Right->Length &&
+           A < B + Right->Length && B < A + Left->Length;
+}
+
 static
 NTSTATUS
 MsvpChangePassword(IN PLSA_CLIENT_REQUEST ClientRequest,
@@ -577,7 +643,6 @@ MsvpChangePassword(IN PLSA_CLIENT_REQUEST ClientRequest,
 {
     NTSTATUS Status;
     PMSV1_0_CHANGEPASSWORD_REQUEST RequestBuffer;
-    ULONG_PTR PtrOffset;
 
     SAMPR_HANDLE ServerHandle = NULL;
     SAMPR_HANDLE DomainHandle = NULL;
@@ -616,41 +681,20 @@ MsvpChangePassword(IN PLSA_CLIENT_REQUEST ClientRequest,
     RequestBuffer = (PMSV1_0_CHANGEPASSWORD_REQUEST)ProtocolSubmitBuffer;
     ASSERT(RequestBuffer->MessageType == MsV1_0ChangePassword);
 
-    /* Fix-up pointers in the request buffer info */
-    PtrOffset = (ULONG_PTR)ProtocolSubmitBuffer - (ULONG_PTR)ClientBufferBase;
+    *ProtocolReturnBuffer = NULL;
+    *ReturnBufferLength = 0;
+    *ProtocolStatus = STATUS_SUCCESS;
 
-    Status = RtlValidateUnicodeString(0, &RequestBuffer->DomainName);
-    if (!NT_SUCCESS(Status))
+    if (!MsvpCaptureChangeString(&RequestBuffer->DomainName, ClientBufferBase,
+                                 ProtocolSubmitBuffer, SubmitBufferLength) ||
+        !MsvpCaptureChangeString(&RequestBuffer->AccountName, ClientBufferBase,
+                                 ProtocolSubmitBuffer, SubmitBufferLength) ||
+        !MsvpCaptureChangeString(&RequestBuffer->OldPassword, ClientBufferBase,
+                                 ProtocolSubmitBuffer, SubmitBufferLength) ||
+        !MsvpCaptureChangeString(&RequestBuffer->NewPassword, ClientBufferBase,
+                                 ProtocolSubmitBuffer, SubmitBufferLength) ||
+        !RequestBuffer->DomainName.Length || !RequestBuffer->AccountName.Length)
         return STATUS_INVALID_PARAMETER;
-    // TODO: Check for Buffer limits wrt. ClientBufferBase and alignment.
-    RequestBuffer->DomainName.Buffer = FIXUP_POINTER(RequestBuffer->DomainName.Buffer, PtrOffset);
-    RequestBuffer->DomainName.MaximumLength = RequestBuffer->DomainName.Length;
-
-    Status = RtlValidateUnicodeString(0, &RequestBuffer->AccountName);
-    if (!NT_SUCCESS(Status))
-        return STATUS_INVALID_PARAMETER;
-    // TODO: Check for Buffer limits wrt. ClientBufferBase and alignment.
-    RequestBuffer->AccountName.Buffer = FIXUP_POINTER(RequestBuffer->AccountName.Buffer, PtrOffset);
-    RequestBuffer->AccountName.MaximumLength = RequestBuffer->AccountName.Length;
-
-    Status = RtlValidateUnicodeString(0, &RequestBuffer->OldPassword);
-    if (!NT_SUCCESS(Status))
-        return STATUS_INVALID_PARAMETER;
-    // TODO: Check for Buffer limits wrt. ClientBufferBase and alignment.
-    RequestBuffer->OldPassword.Buffer = FIXUP_POINTER(RequestBuffer->OldPassword.Buffer, PtrOffset);
-    RequestBuffer->OldPassword.MaximumLength = RequestBuffer->OldPassword.Length;
-
-    Status = RtlValidateUnicodeString(0, &RequestBuffer->NewPassword);
-    if (!NT_SUCCESS(Status))
-        return STATUS_INVALID_PARAMETER;
-    // TODO: Check for Buffer limits wrt. ClientBufferBase and alignment.
-    RequestBuffer->NewPassword.Buffer = FIXUP_POINTER(RequestBuffer->NewPassword.Buffer, PtrOffset);
-    RequestBuffer->NewPassword.MaximumLength = RequestBuffer->NewPassword.Length;
-
-    TRACE("Domain: %S\n", RequestBuffer->DomainName.Buffer);
-    TRACE("Account: %S\n", RequestBuffer->AccountName.Buffer);
-    TRACE("Old Password: %S\n", RequestBuffer->OldPassword.Buffer);
-    TRACE("New Password: %S\n", RequestBuffer->NewPassword.Buffer);
 
     /* Connect to the SAM server */
     Status = SamIConnect(NULL,
@@ -859,6 +903,16 @@ done:
 
     if (ServerHandle != NULL)
         SamrCloseHandle(&ServerHandle);
+
+    RtlSecureZeroMemory(&OldNtPassword, sizeof(OldNtPassword));
+    RtlSecureZeroMemory(&NewNtPassword, sizeof(NewNtPassword));
+    RtlSecureZeroMemory(&OldLmPassword, sizeof(OldLmPassword));
+    RtlSecureZeroMemory(&NewLmPassword, sizeof(NewLmPassword));
+    RtlSecureZeroMemory(LmPwdBuffer, sizeof(LmPwdBuffer));
+    RtlSecureZeroMemory(&OldLmEncryptedWithNewLm, sizeof(OldLmEncryptedWithNewLm));
+    RtlSecureZeroMemory(&NewLmEncryptedWithOldLm, sizeof(NewLmEncryptedWithOldLm));
+    RtlSecureZeroMemory(&OldNtEncryptedWithNewNt, sizeof(OldNtEncryptedWithNewNt));
+    RtlSecureZeroMemory(&NewNtEncryptedWithOldNt, sizeof(NewNtEncryptedWithOldNt));
 
     return Status;
 }
@@ -1613,12 +1667,11 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
     RtlInitUnicodeString(&ComputerName, ComputerNameData);
 
     /* Parameters validation */
-    if (LogonType == Interactive ||
+    if (LogonType == Interactive || LogonType == Unlock ||
         LogonType == Batch ||
         LogonType == Service)
     {
         PMSV1_0_INTERACTIVE_LOGON LogonInfo;
-        ULONG_PTR PtrOffset;
 
         if (SubmitBufferSize < sizeof(MSV1_0_INTERACTIVE_LOGON))
         {
@@ -1648,57 +1701,25 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
         }
 #endif
 
-        /* Fix-up pointers in the authentication info */
-        PtrOffset = (ULONG_PTR)ProtocolSubmitBuffer - (ULONG_PTR)ClientBufferBase;
-
-        /* LogonDomainName is optional and can be an empty string */
-        if (LogonInfo->LogonDomainName.Length)
+        /* Encoded legacy passwords carry a seed in the length's high byte.
+         * A normal length within MaximumLength is not encoded (including
+         * passwords longer than 127 UTF-16 code units). */
+        LogonPassHash = 0;
+        if (LogonInfo->Password.Length > LogonInfo->Password.MaximumLength)
         {
-            // TODO: Check for Buffer limits wrt. ClientBufferBase and alignment.
-            LogonInfo->LogonDomainName.Buffer = FIXUP_POINTER(LogonInfo->LogonDomainName.Buffer, PtrOffset);
-            LogonInfo->LogonDomainName.MaximumLength = LogonInfo->LogonDomainName.Length;
+            LogonPassHash = (LogonInfo->Password.Length >> 8) & 0xFF;
+            LogonInfo->Password.Length &= 0xFF;
         }
-        else
-        {
-            LogonInfo->LogonDomainName.Buffer = NULL;
-            LogonInfo->LogonDomainName.MaximumLength = 0;
-        }
-        Status = RtlValidateUnicodeString(0, &LogonInfo->LogonDomainName);
-        if (!NT_SUCCESS(Status))
+        if (!MsvpCaptureInteractiveString(&LogonInfo->LogonDomainName, ClientBufferBase,
+                                          ProtocolSubmitBuffer, SubmitBufferSize, FALSE) ||
+            !MsvpCaptureInteractiveString(&LogonInfo->UserName, ClientBufferBase,
+                                          ProtocolSubmitBuffer, SubmitBufferSize, TRUE) ||
+            !MsvpCaptureInteractiveString(&LogonInfo->Password, ClientBufferBase,
+                                          ProtocolSubmitBuffer, SubmitBufferSize, FALSE) ||
+            MsvpStringsOverlap(&LogonInfo->LogonDomainName, &LogonInfo->UserName) ||
+            MsvpStringsOverlap(&LogonInfo->LogonDomainName, &LogonInfo->Password) ||
+            MsvpStringsOverlap(&LogonInfo->UserName, &LogonInfo->Password))
             return STATUS_INVALID_PARAMETER;
-
-        /* UserName is mandatory and cannot be an empty string */
-        // TODO: Check for Buffer limits wrt. ClientBufferBase and alignment.
-        LogonInfo->UserName.Buffer = FIXUP_POINTER(LogonInfo->UserName.Buffer, PtrOffset);
-        LogonInfo->UserName.MaximumLength = LogonInfo->UserName.Length;
-
-        Status = RtlValidateUnicodeString(0, &LogonInfo->UserName);
-        if (!NT_SUCCESS(Status))
-            return STATUS_INVALID_PARAMETER;
-
-        /* MS docs says max length is 0xFF bytes. But thats not the full story:
-         *
-         * A Quote from https://groups.google.com/forum/#!topic/microsoft.public.win32.programmer.kernel/eFGcCo_ZObk:
-         * "... At least on my WinXP SP2. Domain and UserName are passed
-         * in clear text, but the Password is NOT. ..."
-         *
-         * If the higher byte of length != 0 we have to use RtlRunDecodeUnicodeString.
-         */
-        LogonPassHash = (LogonInfo->Password.Length >> 8) & 0xFF;
-        LogonInfo->Password.Length = LogonInfo->Password.Length & 0xFF;
-
-        /* Password is optional and can be an empty string */
-        if (LogonInfo->Password.Length)
-        {
-            // TODO: Check for Buffer limits wrt. ClientBufferBase and alignment.
-            LogonInfo->Password.Buffer = FIXUP_POINTER(LogonInfo->Password.Buffer, PtrOffset);
-            LogonInfo->Password.MaximumLength = LogonInfo->Password.Length;
-        }
-        else
-        {
-            LogonInfo->Password.Buffer = NULL;
-            LogonInfo->Password.MaximumLength = 0;
-        }
 
         /* Decode password */
         if (LogonPassHash > 0)
@@ -1721,7 +1742,6 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
 
         TRACE("Domain: %wZ\n", &LogonInfo->LogonDomainName);
         TRACE("User: %wZ\n", &LogonInfo->UserName);
-        TRACE("Password: %wZ\n", &LogonInfo->Password);
 
         // TODO: If LogonType == Service, do some extra work using LogonInfo->Password.
     }
@@ -1821,7 +1841,7 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
         RtlReleaseResource(&LogonListResource);
     }
 
-    if (LogonType == Interactive || LogonType == Batch || LogonType == Service)
+    if (LogonType == Interactive || LogonType == Unlock || LogonType == Batch || LogonType == Service)
     {
         /* Build and fill the interactive profile buffer */
         Status = BuildInteractiveProfileBuffer(ClientRequest,

@@ -24,6 +24,25 @@ HINSTANCE UserServerDllInstance = NULL;
 HANDLE ghPowerRequestEvent;
 HANDLE ghMediaRequestEvent;
 
+/* Each session has its own synchronization event and power worker.
+ * Avoid processing suspend queries on the latency-sensitive raw-input thread. */
+static DWORD WINAPI
+UserPowerCalloutThread(PVOID Context)
+{
+    HANDLE Event = Context;
+    NTSTATUS Status;
+
+    for (;;)
+    {
+        Status = NtWaitForSingleObject(Event, FALSE, NULL);
+        if (Status != STATUS_SUCCESS)
+            break;
+        if (!NtUserCallNoParam(NOPARAM_ROUTINE_USERPWRCALLOUTWORKER))
+            break;
+    }
+    return 0;
+}
+
 /* Copy of CSR Port handle for win32k */
 HANDLE CsrApiPort = NULL;
 
@@ -294,6 +313,17 @@ CSR_SERVER_DLL_INIT(UserServerDllInitialization)
     {
         DPRINT1("NtUserInitialize failed with Status 0x%08x\n", Status);
         return Status;
+    }
+
+    {
+        HANDLE Thread = CreateThread(NULL, 0, UserPowerCalloutThread,
+                                     ghPowerRequestEvent, 0, NULL);
+        if (!Thread)
+        {
+            DPRINT1("Unable to start session power callout worker: %lu\n", GetLastError());
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        CloseHandle(Thread);
     }
 
     /* All done */

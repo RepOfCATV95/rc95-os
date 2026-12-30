@@ -171,6 +171,12 @@ ApmPdoPnp(
             PDEVICE_CAPABILITIES Caps = Stack->Parameters.DeviceCapabilities.Capabilities;
             ULONG State;
 
+            if (!Caps || Caps->Size < sizeof(*Caps) || Caps->Version != 1)
+            {
+                Status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+
             Caps->UniqueID = TRUE;
             Caps->SilentInstall = TRUE;
             Caps->DeviceState[PowerSystemWorking] = PowerDeviceD0;
@@ -583,7 +589,28 @@ NtApmPower(
     }
 
     if (Stack->MinorFunction == IRP_MN_SET_POWER || Stack->MinorFunction == IRP_MN_QUERY_POWER)
-        Status = STATUS_SUCCESS;
+    {
+        if (((PNTAPM_PDO)Common)->Removed)
+            Status = STATUS_DEVICE_REMOVED;
+        else if (Stack->Parameters.Power.Type == DevicePowerState &&
+                 Stack->Parameters.Power.State.DeviceState >= PowerDeviceD0 &&
+                 Stack->Parameters.Power.State.DeviceState <= PowerDeviceD3)
+        {
+            if (Stack->MinorFunction == IRP_MN_SET_POWER)
+                PoSetPowerState(DeviceObject, DevicePowerState, Stack->Parameters.Power.State);
+            Status = STATUS_SUCCESS;
+        }
+        else if (Stack->Parameters.Power.Type == SystemPowerState &&
+                 Stack->Parameters.Power.State.SystemState >= PowerSystemWorking &&
+                 Stack->Parameters.Power.State.SystemState < PowerSystemMaximum)
+            Status = STATUS_SUCCESS;
+        else
+            Status = STATUS_INVALID_PARAMETER;
+    }
+    else if (Stack->MinorFunction == IRP_MN_WAIT_WAKE)
+        Status = STATUS_NOT_SUPPORTED;
+
+    Irp->IoStatus.Information = 0;
 
     return ApmComplete(Irp, Status);
 }

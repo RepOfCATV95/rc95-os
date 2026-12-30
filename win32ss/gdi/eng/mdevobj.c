@@ -13,44 +13,62 @@ DBG_DEFAULT_CHANNEL(EngMDev);
 
 PMDEVOBJ gpmdev = NULL; /* FIXME: should be stored in gpDispInfo->pmdev */
 
-VOID
-MDEVOBJ_vEnable(
-    _Inout_ PMDEVOBJ pmdev)
+/* Multi-monitor mode changes are all-or-rollback. The caller serializes
+ * display changes; pre-existing disabled/enabled devices are not modified by
+ * rollback. A failed rollback is reported, never hidden as success. */
+static BOOL
+MDEVOBJ_bSetEnabled(PMDEVOBJ pmdev, BOOL Enable)
 {
-    ULONG i;
+    BOOLEAN *Changed;
+    ULONG i, j;
+    BOOL Success = TRUE;
+    if (!pmdev || !pmdev->cDev) return FALSE;
+    Changed = ExAllocatePoolZero(PagedPool, pmdev->cDev * sizeof(*Changed), GDITAG_MDEV);
+    if (!Changed) return FALSE;
 
-    for (i = 0; i < pmdev->cDev; i++)
+    for (i = 0; i < pmdev->cDev; ++i)
     {
-        PDEVOBJ_vEnableDisplay(pmdev->dev[i].ppdev);
+        PPDEVOBJ ppdev = pmdev->dev[i].ppdev;
+        BOOL Enabled = !(ppdev->flFlags & PDEV_DISABLED);
+        if (Enabled == Enable) continue;
+        if (!(Enable ? PDEVOBJ_bEnableDisplay(ppdev) : PDEVOBJ_bDisableDisplay(ppdev)))
+        {
+            Success = FALSE;
+            break;
+        }
+        Changed[i] = TRUE;
     }
+    if (!Success)
+    {
+        for (j = i; j > 0; --j)
+        {
+            PPDEVOBJ ppdev = pmdev->dev[j - 1].ppdev;
+            if (Changed[j - 1] &&
+                !(Enable ? PDEVOBJ_bDisableDisplay(ppdev) : PDEVOBJ_bEnableDisplay(ppdev)))
+                ERR("Display rollback failed for PDEV %p\n", ppdev);
+        }
+    }
+    ExFreePoolWithTag(Changed, GDITAG_MDEV);
+    return Success;
 }
 
 BOOL
-MDEVOBJ_bDisable(
-    _Inout_ PMDEVOBJ pmdev)
+MDEVOBJ_bEnable(PMDEVOBJ pmdev)
 {
-    BOOL bSuccess = TRUE;
-    ULONG i, j;
+    return MDEVOBJ_bSetEnabled(pmdev, TRUE);
+}
 
-    for (i = 0; i < pmdev->cDev; i++)
-    {
-        if (!PDEVOBJ_bDisableDisplay(pmdev->dev[i].ppdev))
-        {
-            bSuccess = FALSE;
-            break;
-        }
-    }
+VOID
+MDEVOBJ_vEnable(PMDEVOBJ pmdev)
+{
+    if (!MDEVOBJ_bEnable(pmdev))
+        ERR("Failed to restore MDEV %p\n", pmdev);
+}
 
-    if (!bSuccess)
-    {
-        /* Failed to disable all PDEVs. Reenable those we have disabled */
-        for (j = 0; j < i; j++)
-        {
-            PDEVOBJ_vEnableDisplay(pmdev->dev[i].ppdev);
-        }
-    }
-
-    return bSuccess;
+BOOL
+MDEVOBJ_bDisable(PMDEVOBJ pmdev)
+{
+    return MDEVOBJ_bSetEnabled(pmdev, FALSE);
 }
 
 PMDEVOBJ

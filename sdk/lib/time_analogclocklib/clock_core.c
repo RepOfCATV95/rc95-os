@@ -28,6 +28,25 @@ static POINT RadialPoint(POINT Center, double Radius, double Turns)
     return Point;
 }
 
+/* Keep tick lengths and hand clearance proportional to the actual dial size,
+ * including the smaller additional clocks and high-DPI flyouts. */
+static int TickOuterRadius(int Radius)
+{
+    return AtLeast(Radius - AtLeast(MulDiv(Radius, 5, 100), 1), 1);
+}
+
+static int TickInnerRadius(int Radius, BOOL Major)
+{
+    int Length = AtLeast(MulDiv(Radius, 1, Major ? 9 : 18), 1);
+    return AtLeast(TickOuterRadius(Radius) - Length, 0);
+}
+
+static int SecondHandRadius(int Radius)
+{
+    int Gap = AtLeast(MulDiv(Radius, 1, 40), Radius >= 20 ? 2 : 1);
+    return AtLeast(TickInnerRadius(Radius, TRUE) - Gap, 1);
+}
+
 BOOL ClockCoreGetHandPoints(const SYSTEMTIME *Time, POINT Center, int Radius,
                             CLOCK_HAND_POINTS *Points)
 {
@@ -43,7 +62,10 @@ BOOL ClockCoreGetHandPoints(const SYSTEMTIME *Time, POINT Center, int Radius,
     Hour = Time->wHour % 12 + Minute / 60.0;
     Points->Hour = RadialPoint(Center, Radius * 0.48, Hour / 12.0);
     Points->Minute = RadialPoint(Center, Radius * 0.72, Minute / 60.0);
-    Points->Second = RadialPoint(Center, Radius * 0.82, Second / 60.0);
+    /* Both callers repaint once per second. Point at the matching tick,
+     * not partway toward the next tick because of the paint timestamp. */
+    Points->Second = RadialPoint(Center, SecondHandRadius(Radius),
+                                 Time->wSecond / 60.0);
     return TRUE;
 }
 
@@ -131,18 +153,26 @@ static void PaintPivot(HDC Dc, POINT Center, int Radius)
     if (Brush && SelectGdiObject(Dc, GetStockObject(NULL_PEN)) &&
         SelectGdiObject(Dc, Brush))
     {
-        /* NULL_PEN leaves out the right and bottom edges. */
+        /* Exclusive right/bottom bounds of an odd-diameter, centered pivot. */
         Ellipse(Dc, Center.x - Size, Center.y - Size,
-                Center.x + Size + 2, Center.y + Size + 2);
+                Center.x + Size + 1, Center.y + Size + 1);
         SelectObject(Dc, GetStockObject(NULL_BRUSH));
     }
     if (Brush) DeleteObject(Brush);
 }
 
-static BOOL PaintDial(HDC Dc, POINT Center, int Radius, UINT Flags, UINT Dpi,
+static BOOL PaintSecondHand(HDC Dc, POINT Center, POINT Tip)
+{
+    /* LineTo excludes its final pixel. Draw toward the pivot so the tip
+     * lands on the calculated point; the diamond and pivot cover the center. */
+    PaintLine(Dc, Tip, Center);
+    return PaintShape(Dc, Center, Tip, SecondTailShape, ARRAYSIZE(SecondTailShape));
+}
+
+static BOOL PaintDial(HDC Dc, POINT Center, int Radius, UINT Flags,
                       HPEN Rim, HPEN Thin, HPEN Thick, HBRUSH Face)
 {
-    int Index, Count, Outer, Inner, Length;
+    int Index, Count, Outer, Inner;
     BOOL Major;
     POINT Start, End;
 
@@ -152,15 +182,11 @@ static BOOL PaintDial(HDC Dc, POINT Center, int Radius, UINT Flags, UINT Dpi,
             Center.x + Radius + 1, Center.y + Radius + 1);
 
     Count = Flags & CLOCK_RENDER_MINUTE_TICKS ? 60 : 12;
-    Outer = AtLeast(Radius - Scaled(Dpi, 3, 3), 1);
+    Outer = TickOuterRadius(Radius);
     for (Index = 0; Index < Count; ++Index)
     {
         Major = !(Index % (Count == 60 ? 5 : 3));
-        if (Count == 60)
-            Length = Scaled(0, 0, Radius / (Major ? 6 : 14));
-        else
-            Length = Scaled(Dpi, Major ? 8 : 4, Radius / (Major ? 6 : 10));
-        Inner = AtLeast(Outer - Length, 0);
+        Inner = TickInnerRadius(Radius, Major);
         Start = RadialPoint(Center, Inner, (double)Index / Count);
         End = RadialPoint(Center, Outer, (double)Index / Count);
         if (!SelectGdiObject(Dc, Major ? Thick : Thin))
@@ -211,7 +237,7 @@ BOOL ClockCoreDraw(HDC Dc, const RECT *Bounds, const SYSTEMTIME *Time,
         ((Flags & CLOCK_RENDER_SECONDS) && (!Second || !SecondBrush)))
         goto Cleanup;
 
-    if (!PaintDial(Dc, Center, Radius, Flags, Dpi, Rim, Thin, Thick,
+    if (!PaintDial(Dc, Center, Radius, Flags, Rim, Thin, Thick,
                    GetSysColorBrush(COLOR_WINDOW)))
         goto Cleanup;
 
@@ -227,9 +253,7 @@ BOOL ClockCoreDraw(HDC Dc, const RECT *Bounds, const SYSTEMTIME *Time,
     {
         if (!SelectGdiObject(Dc, Second) || !SelectGdiObject(Dc, SecondBrush))
             goto Cleanup;
-        PaintLine(Dc, Center, Points.Second);
-        if (!PaintShape(Dc, Center, Points.Second, SecondTailShape,
-                        ARRAYSIZE(SecondTailShape)))
+        if (!PaintSecondHand(Dc, Center, Points.Second))
             goto Cleanup;
     }
     PaintPivot(Dc, Center, Radius);
@@ -291,7 +315,7 @@ void DrawClockFace(HDC Dc, PTDDATAOBJ Clock)
 {
     POINT Center;
     int Radius, Saved;
-    HPEN Rim;
+    HPEN Rim, Thin;
     LOGBRUSH Brush;
     COLORREF Color = GetSysColor(COLOR_WINDOWTEXT);
 
@@ -301,19 +325,25 @@ void DrawClockFace(HDC Dc, PTDDATAOBJ Clock)
         GetObject(Clock->hDarkBorderColor, sizeof(Brush), &Brush) == sizeof(Brush))
         Color = Brush.lbColor;
     Rim = CreatePen(PS_SOLID, AtLeast(Radius / 28, 1), Color);
-    if (!Rim)
+    Thin = CreatePen(PS_SOLID, 1, Color);
+    if (!Rim || !Thin)
+    {
+        if (Rim) DeleteObject(Rim);
+        if (Thin) DeleteObject(Thin);
         return;
+    }
 
     Saved = SaveDC(Dc);
     if (Saved)
     {
         if (IntersectClipRect(Dc, Clock->ccRect.left, Clock->ccRect.top,
                              Clock->ccRect.right, Clock->ccRect.bottom) != ERROR)
-            PaintDial(Dc, Center, Radius, CLOCK_RENDER_MINUTE_TICKS, 0,
-                      Rim, Rim, Rim, Clock->hLightBorderColor ?
+            PaintDial(Dc, Center, Radius, CLOCK_RENDER_MINUTE_TICKS,
+                      Rim, Thin, Rim, Clock->hLightBorderColor ?
                       Clock->hLightBorderColor : GetSysColorBrush(COLOR_WINDOW));
         RestoreDC(Dc, Saved);
     }
+    DeleteObject(Thin);
     DeleteObject(Rim);
 }
 
@@ -361,8 +391,7 @@ void DrawSecondHand(HDC Dc, PTDDATAOBJ Clock, int X, int Y)
         SelectGdiObject(Dc, GetStockObject(DC_BRUSH)))
     {
         SetDCBrushColor(Dc, SECOND_HAND_COLOR_CLOCK);
-        PaintLine(Dc, Center, End);
-        PaintShape(Dc, Center, End, SecondTailShape, ARRAYSIZE(SecondTailShape));
+        PaintSecondHand(Dc, Center, End);
         PaintPivot(Dc, Center, Radius);
     }
     RestoreDC(Dc, Saved);

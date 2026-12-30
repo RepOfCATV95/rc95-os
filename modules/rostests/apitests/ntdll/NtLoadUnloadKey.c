@@ -6,6 +6,7 @@
  */
 
 #include "precomp.h"
+#include <winreg.h>
 
 /* See xdk/cmtypes.h */
 #define REG_CREATED_NEW_KEY     1

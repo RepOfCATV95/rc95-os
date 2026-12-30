@@ -13,7 +13,6 @@
 #define NDEBUG
 #include <debug.h>
 
-extern PGDI_BATCHFLUSH_ROUTINE KeGdiFlushUserBatch;
 
 /* PRIVATE FUNCTIONS *********************************************************/
 
@@ -100,7 +99,7 @@ KiInitializeUserApc(IN PKEXCEPTION_FRAME ExceptionFrame,
         TrapFrame->EFlags = Ke386SanitizeFlags(Context.EFlags, UserMode);
 
         /* Check if thread has IOPL and force it enabled if so */
-        if (KeGetCurrentThread()->Iopl) TrapFrame->EFlags |= EFLAGS_IOPL;
+        if (KI_THREAD_IOPL(KeGetCurrentThread())) TrapFrame->EFlags |= EFLAGS_IOPL;
 
         /* Setup the stack */
         *(PULONG_PTR)(Stack + 0 * sizeof(ULONG_PTR)) = (ULONG_PTR)NormalRoutine;
@@ -200,7 +199,7 @@ KeUserModeCallback(IN ULONG RoutineIndex,
     if (GdiBatchCount)
     {
           *UserEsp -= 256;
-          KeGdiFlushUserBatch();
+          PspFlushWin32kBatch();
     }
 
     /* Restore stack and return */

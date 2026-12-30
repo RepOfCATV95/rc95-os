@@ -1,5 +1,13 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502 -D_WIN32_IE=0x600)
+# These tests exercise Vista controls even in a legacy NT 5.2 build.
+# Keep WINVER, _WIN32_WINNT and the SDK's IE level consistent when
+# raising the declarations available to this test suite.
+if(REACTOS_TARGET_NT LESS 0x600)
+    remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT}
+                       -DWINVER=${REACTOS_TARGET_NT}
+                       -D_WIN32_IE=${REACTOS_TARGET_IE})
+    add_definitions(-D_WIN32_WINNT=0x0600 -DWINVER=0x0600 -D_WIN32_IE=0x0700)
+endif()
 
 add_definitions(-D__ROS_LONG64__)
 add_definitions(-DUSE_WINE_TODOS -DWINETEST_USE_DBGSTR_LONGLONG)

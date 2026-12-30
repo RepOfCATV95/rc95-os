@@ -1962,13 +1962,15 @@ ClasspInitializePolling(
                 // Register for screen state notification. Will use this to
                 // determine user presence.
                 //
+                KeAcquireGuardedMutex(&PowerSettingNotificationMutex);
                 if (ScreenStateNotificationHandle == NULL) {
-                    PoRegisterPowerSettingCallback(fdo,
+                    PoRegisterPowerSettingCallback(NULL,
                                                    &GUID_CONSOLE_DISPLAY_STATE,
                                                    &ClasspPowerSettingCallback,
                                                    NULL,
                                                    &ScreenStateNotificationHandle);
                 }
+                KeReleaseGuardedMutex(&PowerSettingNotificationMutex);
 
                 return STATUS_SUCCESS;
             }

@@ -162,6 +162,7 @@ PUSER_MESSAGE_QUEUE FASTCALL MsqCreateMessageQueue(PTHREADINFO);
 VOID FASTCALL MsqCleanupThreadMsgs(PTHREADINFO);
 VOID FASTCALL MsqDestroyMessageQueue(_In_ PTHREADINFO pti);
 CODE_SEG("INIT") NTSTATUS NTAPI MsqInitializeImpl(VOID);
+VOID MsqCleanupImpl(VOID);
 BOOLEAN FASTCALL co_MsqDispatchOneSentMessage(_In_ PTHREADINFO pti);
 NTSTATUS FASTCALL
 co_MsqWaitForNewMessages(PTHREADINFO pti, PWND WndFilter,
@@ -202,6 +203,9 @@ co_MsqSendMessageAsync(PTHREADINFO ptiReceiver,
                        ULONG_PTR CompletionCallbackContext,
                        BOOL HasPackedLParam,
                        INT HookMessage);
+
+BOOL MsqQueuePowerSetting(PWND Window, ULONG_PTR Cookie, LPCGUID Guid, ULONG Value);
+VOID MsqCancelPowerSetting(PWND Window, ULONG_PTR Cookie);
 
 VOID FASTCALL IntCoalesceMouseMove(PTHREADINFO);
 LRESULT FASTCALL IntDispatchMessage(MSG* Msg);

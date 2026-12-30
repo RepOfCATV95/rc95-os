@@ -346,7 +346,7 @@ ENDM
 
 .macro data32 opcode:vararg
     .byte 0x66
-    opcode
+    \opcode
 .endm
 
 .macro retf

@@ -22,6 +22,16 @@ static const INT CLOCK_FLYOUT_HEIGHT = 300;
 static const INT ADDITIONAL_CLOCKS_HEIGHT = 148;
 static const INT ADDITIONAL_CLOCK_RADIUS = 35;
 
+/* Calendar hit targets: 0..41 are day cells. */
+#define CALHIT_NONE      (-1)
+#define CALHIT_PREVYEAR  100
+#define CALHIT_PREVMONTH 101
+#define CALHIT_TITLE     102
+#define CALHIT_NEXTMONTH 103
+#define CALHIT_NEXTYEAR  104
+static const INT CALENDAR_MIN_YEAR = 1601;
+static const INT CALENDAR_MAX_YEAR = 9999;
+
 static const WCHAR szDefaultSettingsLink[] = L"Change date and time settings...";
 
 static INT ScaleForDpi(INT Value, INT Dpi)
@@ -29,20 +39,52 @@ static INT ScaleForDpi(INT Value, INT Dpi)
     return MulDiv(Value, Dpi, 96);
 }
 
-static BOOL IsLeapYear(WORD Year)
+static INT FirstDayOfWeek()
 {
-    return (Year % 4 == 0) && ((Year % 100 != 0) || (Year % 400 == 0));
+    WCHAR szFirstDay[8] = { 0 };
+    INT setting = 0;
+
+    if (GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK,
+                       szFirstDay, _countof(szFirstDay)))
+    {
+        setting = StrToIntW(szFirstDay);
+    }
+    return (setting + 1) % 7; /* 0 is Sunday */
 }
 
-static WORD DaysInMonth(WORD Year, WORD Month)
+/* Moves a date by a number of days; also fills in wDayOfWeek. */
+static BOOL AddDays(SYSTEMTIME& Date, INT Days)
 {
-    static const WORD Days[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    FILETIME ft;
+    ULARGE_INTEGER value;
+    SYSTEMTIME result;
 
-    if (Month < 1 || Month > 12)
-        return 30;
-    if (Month == 2 && IsLeapYear(Year))
-        return 29;
-    return Days[Month - 1];
+    if (!SystemTimeToFileTime(&Date, &ft))
+        return FALSE;
+    value.LowPart = ft.dwLowDateTime;
+    value.HighPart = ft.dwHighDateTime;
+    value.QuadPart += (LONGLONG)Days * 864000000000LL;
+    ft.dwLowDateTime = value.LowPart;
+    ft.dwHighDateTime = value.HighPart;
+    if (!FileTimeToSystemTime(&ft, &result) ||
+        result.wYear < CALENDAR_MIN_YEAR || result.wYear > CALENDAR_MAX_YEAR)
+    {
+        return FALSE;
+    }
+    Date = result;
+    return TRUE;
+}
+
+/* The date shown in a cell of the 6x7 grid for the given month. */
+static BOOL CalendarCellDate(WORD Year, WORD Month, INT Cell, SYSTEMTIME& Date)
+{
+    ZeroMemory(&Date, sizeof(Date));
+    Date.wYear = Year;
+    Date.wMonth = Month;
+    Date.wDay = 1;
+    if (!AddDays(Date, 0))
+        return FALSE;
+    return AddDays(Date, Cell - (Date.wDayOfWeek - FirstDayOfWeek() + 7) % 7);
 }
 
 
@@ -167,6 +209,13 @@ class CTrayClockFlyout :
     BOOL m_bMouseTracking;
     BOOL m_bHiding;
 
+    WORD m_wViewYear;        /* 0: the calendar follows today's month */
+    WORD m_wViewMonth;
+    SYSTEMTIME m_Selected;   /* wYear == 0: no day selected */
+    INT m_HotHit;
+    INT m_PressedHit;
+    INT m_WheelDelta;
+
     VOID DeleteFonts()
     {
         if (m_hFont)
@@ -277,56 +326,220 @@ class CTrayClockFlyout :
     {
         RECT bounds = {centerX - radius, centerY - radius,
                        centerX + radius + 1, centerY + radius + 1};
-        ClockCoreDraw(hDC, &bounds, &st, CLOCK_RENDER_SECONDS, m_dpi);
+        ClockCoreDraw(hDC, &bounds, &st,
+                      CLOCK_RENDER_MINUTE_TICKS | CLOCK_RENDER_SECONDS, m_dpi);
+    }
+
+    static VOID GetToday(SYSTEMTIME& st)
+    {
+        SYSTEMTIME utc;
+        GetSystemTime(&utc);
+        if (!SystemTimeToTzSpecificLocalTime(NULL, &utc, &st))
+            GetLocalTime(&st);
+    }
+
+    VOID GetViewMonth(WORD& year, WORD& month) const
+    {
+        SYSTEMTIME today;
+        GetToday(today);
+        year = m_wViewYear ? m_wViewYear : today.wYear;
+        month = m_wViewYear ? m_wViewMonth : today.wMonth;
+    }
+
+    VOID ShowMonth(WORD year, WORD month)
+    {
+        SYSTEMTIME today;
+        GetToday(today);
+        const BOOL bCurrent = (year == today.wYear && month == today.wMonth);
+        m_wViewYear = bCurrent ? 0 : year;
+        m_wViewMonth = bCurrent ? 0 : month;
+    }
+
+    VOID StepMonths(INT delta)
+    {
+        WORD year, month;
+        GetViewMonth(year, month);
+        const INT index = year * 12 + (month - 1) + delta;
+        if (index >= CALENDAR_MIN_YEAR * 12 && index <= CALENDAR_MAX_YEAR * 12 + 11)
+            ShowMonth((WORD)(index / 12), (WORD)(index % 12 + 1));
+    }
+
+    VOID ResetCalendar()
+    {
+        m_wViewYear = m_wViewMonth = 0;
+        ZeroMemory(&m_Selected, sizeof(m_Selected));
+        m_HotHit = m_PressedHit = CALHIT_NONE;
+        m_WheelDelta = 0;
+    }
+
+    VOID GetCalendarRect(const RECT& rcClient, RECT& rc) const
+    {
+        rc.left = rcClient.right - ScaleForDpi(274, m_dpi);
+        rc.top = ScaleForDpi(24, m_dpi);
+        rc.right = rcClient.right - ScaleForDpi(20, m_dpi);
+        rc.bottom = ScaleForDpi(216, m_dpi);
+    }
+
+    /* Drawing and hit testing both use these rectangles. */
+    VOID GetCalendarPartRect(const RECT& rcCalendar, INT hit, RECT& rc) const
+    {
+        const INT titleHeight = ScaleForDpi(26, m_dpi);
+        const INT weekdayHeight = ScaleForDpi(22, m_dpi);
+        const INT rowHeight = (rcCalendar.bottom - rcCalendar.top - titleHeight - weekdayHeight) / 6;
+        const INT cellWidth = (rcCalendar.right - rcCalendar.left) / 7;
+        const INT button = ScaleForDpi(26, m_dpi);
+
+        if (hit >= 0 && hit < 42)
+        {
+            rc.left = rcCalendar.left + (hit % 7) * cellWidth;
+            rc.top = rcCalendar.top + titleHeight + weekdayHeight + (hit / 7) * rowHeight;
+            rc.right = rc.left + cellWidth;
+            rc.bottom = rc.top + rowHeight;
+            return;
+        }
+
+        rc = rcCalendar;
+        rc.bottom = rc.top + titleHeight;
+        switch (hit)
+        {
+            case CALHIT_PREVYEAR:
+                rc.right = rc.left + button;
+                break;
+            case CALHIT_PREVMONTH:
+                rc.left += button;
+                rc.right = rc.left + button;
+                break;
+            case CALHIT_TITLE:
+                rc.left += 2 * button;
+                rc.right -= 2 * button;
+                break;
+            case CALHIT_NEXTMONTH:
+                rc.right -= button;
+                rc.left = rc.right - button;
+                break;
+            case CALHIT_NEXTYEAR:
+                rc.left = rc.right - button;
+                break;
+        }
+    }
+
+    INT HitTestCalendar(POINT pt) const
+    {
+        RECT rcClient, rcCalendar, rc;
+        ::GetClientRect(m_hWnd, &rcClient);
+        GetCalendarRect(rcClient, rcCalendar);
+
+        for (INT hit = CALHIT_PREVYEAR; hit <= CALHIT_NEXTYEAR; ++hit)
+        {
+            GetCalendarPartRect(rcCalendar, hit, rc);
+            if (PtInRect(&rc, pt))
+                return hit;
+        }
+
+        WORD year, month;
+        GetViewMonth(year, month);
+        for (INT cell = 0; cell < 42; ++cell)
+        {
+            SYSTEMTIME date;
+            GetCalendarPartRect(rcCalendar, cell, rc);
+            if (PtInRect(&rc, pt))
+                return CalendarCellDate(year, month, cell, date) ? cell : CALHIT_NONE;
+        }
+        return CALHIT_NONE;
+    }
+
+    VOID ActivateCalendarHit(INT hit)
+    {
+        switch (hit)
+        {
+            case CALHIT_PREVYEAR:  StepMonths(-12); break;
+            case CALHIT_PREVMONTH: StepMonths(-1); break;
+            case CALHIT_NEXTMONTH: StepMonths(1); break;
+            case CALHIT_NEXTYEAR:  StepMonths(12); break;
+            case CALHIT_TITLE:     ResetCalendar(); break; /* back to today */
+            default:
+            {
+                WORD year, month;
+                SYSTEMTIME date;
+                GetViewMonth(year, month);
+                if (hit >= 0 && hit < 42 && CalendarCellDate(year, month, hit, date))
+                {
+                    /* A grayed day also switches to its month. */
+                    m_Selected = date;
+                    ShowMonth(date.wYear, date.wMonth);
+                }
+                break;
+            }
+        }
+        Invalidate(FALSE);
+    }
+
+    /* Arrow keys: move the selection and keep it in view. */
+    VOID MoveSelection(INT days)
+    {
+        WORD year, month;
+        GetViewMonth(year, month);
+        SYSTEMTIME date = m_Selected;
+        if (date.wYear != year || date.wMonth != month)
+        {
+            GetToday(date);
+            if (date.wYear != year || date.wMonth != month)
+            {
+                date.wYear = year;
+                date.wMonth = month;
+                date.wDay = 1;
+            }
+        }
+        date.wHour = date.wMinute = date.wSecond = date.wMilliseconds = 0;
+        if (AddDays(date, days))
+        {
+            m_Selected = date;
+            ShowMonth(date.wYear, date.wMonth);
+            Invalidate(FALSE);
+        }
     }
 
     VOID DrawCalendar(HDC hDC, const SYSTEMTIME& st, const RECT& rcCalendar)
     {
-        SYSTEMTIME firstDay = st;
-        WCHAR szFirstDay[8] = { 0 };
         WCHAR szMonthFormat[64] = { 0 };
         WCHAR szMonth[64] = { 0 };
-        INT firstDaySetting = 0;
-
-        firstDay.wDay = 1;
-        FILETIME firstDayFileTime;
-        if (!SystemTimeToFileTime(&firstDay, &firstDayFileTime) ||
-            !FileTimeToSystemTime(&firstDayFileTime, &firstDay))
-        {
-            firstDay.wDayOfWeek = 0;
-        }
-
-        if (GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK,
-                           szFirstDay, _countof(szFirstDay)))
-        {
-            firstDaySetting = StrToIntW(szFirstDay);
-        }
-        const INT firstDayOfWeek = (firstDaySetting + 1) % 7;
+        const INT firstDayOfWeek = FirstDayOfWeek();
+        WORD viewYear, viewMonth;
+        GetViewMonth(viewYear, viewMonth);
+        SYSTEMTIME viewDate = { 0 };
+        viewDate.wYear = viewYear;
+        viewDate.wMonth = viewMonth;
+        viewDate.wDay = 1;
 
         if (!GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SYEARMONTH,
                             szMonthFormat, _countof(szMonthFormat)))
         {
             StringCchCopyW(szMonthFormat, _countof(szMonthFormat), L"MMMM yyyy");
         }
-        if (GetDateFormatW(LOCALE_USER_DEFAULT, 0, &st, szMonthFormat,
+        if (GetDateFormatW(LOCALE_USER_DEFAULT, 0, &viewDate, szMonthFormat,
                            szMonth, _countof(szMonth)) == 0)
         {
-            GetDateFormatW(LOCALE_USER_DEFAULT, 0, &st, L"MMMM yyyy",
+            GetDateFormatW(LOCALE_USER_DEFAULT, 0, &viewDate, L"MMMM yyyy",
                            szMonth, _countof(szMonth));
         }
 
-        const INT titleHeight = ScaleForDpi(26, m_dpi);
         const INT weekdayHeight = ScaleForDpi(22, m_dpi);
-        const INT rowHeight = (rcCalendar.bottom - rcCalendar.top - titleHeight - weekdayHeight) / 6;
         const INT cellWidth = (rcCalendar.right - rcCalendar.left) / 7;
 
-        RECT rcTitle = rcCalendar;
-        rcTitle.bottom = rcTitle.top + titleHeight;
+        RECT rcTitle;
+        GetCalendarPartRect(rcCalendar, CALHIT_TITLE, rcTitle);
 
         HFONT hOldFont = (HFONT)SelectObject(hDC, BoldFont());
+        static const WCHAR *const Arrows[] = { L"\x00AB", L"\x2039", NULL, L"\x203A", L"\x00BB" };
+        for (INT hit = CALHIT_PREVYEAR; hit <= CALHIT_NEXTYEAR; ++hit)
+        {
+            RECT rcPart;
+            GetCalendarPartRect(rcCalendar, hit, rcPart);
+            SetTextColor(hDC, GetSysColor(hit == m_HotHit ? COLOR_HOTLIGHT : COLOR_WINDOWTEXT));
+            DrawTextW(hDC, hit == CALHIT_TITLE ? szMonth : Arrows[hit - CALHIT_PREVYEAR], -1, &rcPart,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
         SetTextColor(hDC, GetSysColor(COLOR_WINDOWTEXT));
-        DrawTextW(hDC, szMonth, -1, &rcTitle,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         for (INT column = 0; column < 7; ++column)
         {
@@ -346,14 +559,6 @@ class CTrayClockFlyout :
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
-        const INT leadingDays = (firstDay.wDayOfWeek - firstDayOfWeek + 7) % 7;
-        const WORD currentDays = DaysInMonth(st.wYear, st.wMonth);
-        const WORD previousMonth = (st.wMonth == 1) ? 12 : st.wMonth - 1;
-        const WORD previousYear = (st.wMonth == 1) ? st.wYear - 1 : st.wYear;
-        const WORD nextMonth = (st.wMonth == 12) ? 1 : st.wMonth + 1;
-        const WORD nextYear = (st.wMonth == 12) ? st.wYear + 1 : st.wYear;
-        const WORD previousDays = DaysInMonth(previousYear, previousMonth);
-
         const COLORREF clrHighlight = GetSysColor(COLOR_HIGHLIGHT);
         HPEN hHighlightPen = CreatePen(PS_SOLID, 1, clrHighlight);
 
@@ -361,40 +566,28 @@ class CTrayClockFlyout :
 
         for (INT cell = 0; cell < 42; ++cell)
         {
-            WORD year, month, day;
-            BOOL bInMonth = TRUE;
+            SYSTEMTIME date;
+            if (!CalendarCellDate(viewYear, viewMonth, cell, date))
+                continue;
 
-            if (cell < leadingDays)
+            const BOOL bInMonth = (date.wMonth == viewMonth);
+            const BOOL bSelected = (date.wYear == m_Selected.wYear &&
+                                    date.wMonth == m_Selected.wMonth &&
+                                    date.wDay == m_Selected.wDay);
+            RECT rcCell;
+            GetCalendarPartRect(rcCalendar, cell, rcCell);
+
+            const BOOL bToday = (date.wYear == st.wYear && date.wMonth == st.wMonth &&
+                                 date.wDay == st.wDay);
+            /* Today is filled, the selection is outlined, hover is framed. */
+            if (!bToday && (bSelected || cell == m_HotHit))
             {
-                year = previousYear;
-                month = previousMonth;
-                day = (WORD)(previousDays - leadingDays + cell + 1);
-                bInMonth = FALSE;
-            }
-            else if (cell < leadingDays + currentDays)
-            {
-                year = st.wYear;
-                month = st.wMonth;
-                day = (WORD)(cell - leadingDays + 1);
-            }
-            else
-            {
-                year = nextYear;
-                month = nextMonth;
-                day = (WORD)(cell - leadingDays - currentDays + 1);
-                bInMonth = FALSE;
+                RECT rcFrame = rcCell;
+                InflateRect(&rcFrame, -ScaleForDpi(3, m_dpi), -ScaleForDpi(2, m_dpi));
+                FrameRect(hDC, &rcFrame,
+                          GetSysColorBrush(bSelected ? COLOR_HIGHLIGHT : COLOR_3DSHADOW));
             }
 
-            const INT row = cell / 7;
-            const INT column = cell % 7;
-            RECT rcCell = {
-                rcCalendar.left + column * cellWidth,
-                rcTitle.bottom + weekdayHeight + row * rowHeight,
-                rcCalendar.left + (column + 1) * cellWidth,
-                rcTitle.bottom + weekdayHeight + (row + 1) * rowHeight
-            };
-
-            const BOOL bToday = (year == st.wYear && month == st.wMonth && day == st.wDay);
             if (bToday)
             {
                 RECT rcHighlight = rcCell;
@@ -414,7 +607,7 @@ class CTrayClockFlyout :
             }
 
             WCHAR szDay[8];
-            wsprintfW(szDay, L"%u", day);
+            StringCchPrintfW(szDay, _countof(szDay), L"%u", date.wDay);
             DrawTextW(hDC, szDay, -1, &rcCell,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
@@ -563,10 +756,7 @@ class CTrayClockFlyout :
         DrawTextW(hDC, szWeekday, -1, &rcText,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        rcCalendar.left = rcClient.right - ScaleForDpi(274, m_dpi);
-        rcCalendar.top = ScaleForDpi(24, m_dpi);
-        rcCalendar.right = rcClient.right - ScaleForDpi(20, m_dpi);
-        rcCalendar.bottom = ScaleForDpi(216, m_dpi);
+        GetCalendarRect(rcClient, rcCalendar);
         DrawCalendar(hDC, st, rcCalendar);
 
         SelectObject(hDC, NormalFont());
@@ -574,6 +764,12 @@ class CTrayClockFlyout :
         rcText = rcCalendar;
         rcText.top = ScaleForDpi(221, m_dpi);
         rcText.bottom = ScaleForDpi(245, m_dpi);
+        /* Show the selected day's full date, if a day was picked. */
+        if (m_Selected.wYear)
+        {
+            GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &m_Selected, NULL,
+                           szDate, _countof(szDate));
+        }
         DrawTextW(hDC, szDate, -1, &rcText,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -657,6 +853,7 @@ class CTrayClockFlyout :
         }
 
         ReloadAdditionalClocks();
+        ResetCalendar();
         if (!PositionFlyout())
             return;
         SetTimer(TCFM_TIMER, 1000, NULL);
@@ -676,6 +873,7 @@ class CTrayClockFlyout :
         if (IsWindowVisible())
             ShowWindow(SW_HIDE);
         m_bLinkHover = FALSE;
+        m_HotHit = m_PressedHit = CALHIT_NONE;
         m_bHiding = FALSE;
     }
 
@@ -714,6 +912,7 @@ public:
         ZeroMemory(&m_rcControlPanelLink, sizeof(m_rcControlPanelLink));
         ZeroMemory(&m_sizeWindow, sizeof(m_sizeWindow));
         ZeroMemory(m_AdditionalClocks, sizeof(m_AdditionalClocks));
+        ResetCalendar();
         StringCchCopyW(m_szSettingsLink, _countof(m_szSettingsLink), szDefaultSettingsLink);
     }
 
@@ -890,7 +1089,39 @@ public:
             OpenDateTimeSettings();
             return 0;
         }
+
+        const BOOL bCtrl = GetKeyState(VK_CONTROL) < 0;
+        switch (wParam)
+        {
+            case VK_LEFT:  MoveSelection(-1); return 0;
+            case VK_RIGHT: MoveSelection(1); return 0;
+            case VK_UP:    MoveSelection(-7); return 0;
+            case VK_DOWN:  MoveSelection(7); return 0;
+            case VK_PRIOR: ActivateCalendarHit(bCtrl ? CALHIT_PREVYEAR : CALHIT_PREVMONTH); return 0;
+            case VK_NEXT:  ActivateCalendarHit(bCtrl ? CALHIT_NEXTYEAR : CALHIT_NEXTMONTH); return 0;
+            case VK_HOME:  ActivateCalendarHit(CALHIT_TITLE); return 0;
+        }
         bHandled = FALSE;
+        return 0;
+    }
+
+    LRESULT OnMouseWheel(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
+    {
+        m_WheelDelta += GET_WHEEL_DELTA_WPARAM(wParam);
+        const INT notches = m_WheelDelta / WHEEL_DELTA;
+        if (notches)
+        {
+            m_WheelDelta -= notches * WHEEL_DELTA;
+            StepMonths(-notches);
+            Invalidate(FALSE);
+        }
+        return 0;
+    }
+
+    LRESULT OnLButtonDown(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
+    {
+        POINT pt = { (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam) };
+        m_PressedHit = HitTestCalendar(pt);
         return 0;
     }
 
@@ -924,6 +1155,13 @@ public:
             InvalidateRect(&m_rcControlPanelLink, FALSE);
         }
 
+        const INT hit = HitTestCalendar(pt);
+        if (hit != m_HotHit)
+        {
+            m_HotHit = hit;
+            Invalidate(FALSE);
+        }
+
         if (!m_bMouseTracking)
         {
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, m_hWnd, 0 };
@@ -941,6 +1179,11 @@ public:
             m_bLinkHover = FALSE;
             InvalidateRect(&m_rcControlPanelLink, FALSE);
         }
+        if (m_HotHit != CALHIT_NONE)
+        {
+            m_HotHit = CALHIT_NONE;
+            Invalidate(FALSE);
+        }
         return 0;
     }
 
@@ -951,7 +1194,7 @@ public:
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(&pt);
-            if (PtInRect(&m_rcControlPanelLink, pt))
+            if (PtInRect(&m_rcControlPanelLink, pt) || HitTestCalendar(pt) != CALHIT_NONE)
             {
                 SetCursor(LoadCursorW(NULL, IDC_HAND));
                 return TRUE;
@@ -966,6 +1209,14 @@ public:
         POINT pt = { (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam) };
         if (PtInRect(&m_rcControlPanelLink, pt))
             OpenDateTimeSettings();
+        else
+        {
+            /* Acts only if pressed and released on the same target. */
+            const INT hit = HitTestCalendar(pt);
+            if (hit != CALHIT_NONE && hit == m_PressedHit)
+                ActivateCalendarHit(hit);
+        }
+        m_PressedHit = CALHIT_NONE;
         return 0;
     }
 
@@ -994,6 +1245,9 @@ public:
         MESSAGE_HANDLER(WM_MOUSEMOVE, OnMouseMove)
         MESSAGE_HANDLER(WM_MOUSELEAVE, OnMouseLeave)
         MESSAGE_HANDLER(WM_SETCURSOR, OnSetCursor)
+        MESSAGE_HANDLER(WM_MOUSEWHEEL, OnMouseWheel)
+        MESSAGE_HANDLER(WM_LBUTTONDOWN, OnLButtonDown)
+        MESSAGE_HANDLER(WM_LBUTTONDBLCLK, OnLButtonDown)
         MESSAGE_HANDLER(WM_LBUTTONUP, OnLButtonUp)
         MESSAGE_HANDLER(TCFM_SHOW, OnShowFlyout)
         MESSAGE_HANDLER(TCFM_HIDE, OnHideFlyout)

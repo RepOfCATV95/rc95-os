@@ -244,9 +244,11 @@ PopHandleSysCapsNotification(
     else
         return STATUS_INVALID_PARAMETER;
 
-    if (Arrival && DeviceType == PolicyDeviceBattery)
+    if (DeviceType == PolicyDeviceBattery)
     {
-        PopCapabilities.SystemBatteriesPresent = TRUE;
+        /* Enumerate the current interfaces in the policy worker, including
+         * removal of the final battery. Do not trust notification order. */
+        PopRequestBatteryRefresh();
         return STATUS_SUCCESS;
     }
 
@@ -339,6 +341,14 @@ PopHandleSysCapsNotification(
         {
             DPRINT("LID present\n");
             PopCapabilities.LidPresent = TRUE;
+        }
+
+        if (Caps == SYS_BUTTON_LID)
+        {
+            /* The ACPI control-method producer reports _LID directly.
+             * Do not consume power-button events from the shared queue. */
+            Status = STATUS_SUCCESS;
+            goto Cleanup;
         }
 
         SysButtonContext = ExAllocatePoolWithTag(NonPagedPool,

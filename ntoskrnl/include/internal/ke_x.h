@@ -11,6 +11,76 @@ extern "C"
 {
 #endif
 
+/*
+ * Vista packs formerly independent Boolean fields into shared flag words.
+ * Scheduler and APC locks are not interchangeable: use atomic bit updates
+ * so independently protected changes cannot overwrite neighboring bits.
+ */
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+FORCEINLINE
+VOID
+KiUpdateThreadFlagWord(_Inout_ volatile LONG *Word, _In_ LONG Mask, _In_ BOOLEAN Value)
+{
+    if (Value)
+        InterlockedOr(Word, Mask);
+    else
+        InterlockedAnd(Word, ~Mask);
+}
+#define KI_SET_THREAD_MISC_FLAG(Thread, Field, Bit, Value) \
+    KiUpdateThreadFlagWord((volatile LONG*)&(Thread)->MiscFlags, 1L << (Bit), (Value))
+#define KI_SET_THREAD_FLAG(Thread, Field, Bit, Value) \
+    KiUpdateThreadFlagWord((volatile LONG*)&(Thread)->ThreadFlags, 1L << (Bit), (Value))
+#else
+#define KI_SET_THREAD_MISC_FLAG(Thread, Field, Bit, Value) ((Thread)->Field = (Value))
+#define KI_SET_THREAD_FLAG(Thread, Field, Bit, Value) ((Thread)->Field = (Value))
+#endif
+
+/* Use the Vista AMD64 PRCB's DPC time count for RC95's watchdog. */
+#if defined(_M_AMD64) && NTDDI_VERSION >= NTDDI_LONGHORN
+#define KI_DPC_DEBUG_TIME(Prcb) ((Prcb)->DpcTimeCount)
+#else
+#define KI_DPC_DEBUG_TIME(Prcb) ((Prcb)->DebugDpcTime)
+#endif
+
+#if (defined(_M_IX86) || defined(_M_AMD64)) && NTDDI_VERSION >= NTDDI_LONGHORN
+/* CPUID SMT level, with deterministic cache/core-count fallback. */
+FORCEINLINE
+UCHAR
+KiGetLogicalProcessorsPerCore(ULONG Vendor, ULONG LogicalCount)
+{
+    int Regs[4];
+    ULONG MaxLeaf, Cores = 0, Smt = 0;
+    if (LogicalCount <= 1) return 1;
+    __cpuid(Regs, 0);
+    MaxLeaf = (ULONG)Regs[0];
+    if (MaxLeaf >= 0x0b)
+    {
+        __cpuidex(Regs, 0x0b, 0);
+        if ((((ULONG)Regs[2] >> 8) & 0xff) == 1)
+            Smt = (ULONG)Regs[1] & 0xffff;
+    }
+    if (!Smt && Vendor == CPU_AMD)
+    {
+        __cpuid(Regs, 0x80000000);
+        if ((ULONG)Regs[0] >= 0x80000008)
+        {
+            __cpuid(Regs, 0x80000008);
+            Cores = ((ULONG)Regs[2] & 0xff) + 1;
+        }
+    }
+    else if (!Smt && Vendor == CPU_INTEL && MaxLeaf >= 4)
+    {
+        __cpuidex(Regs, 4, 0);
+        if ((ULONG)Regs[0] & 0x1f)
+            Cores = ((ULONG)Regs[0] >> 26) + 1;
+    }
+    if (!Smt && Cores && Cores <= LogicalCount && !(LogicalCount % Cores))
+        Smt = LogicalCount / Cores;
+    return (Smt && Smt <= LogicalCount && Smt <= 255 &&
+            !(LogicalCount % Smt)) ? (UCHAR)Smt : 1;
+}
+#endif
+
 #ifndef _M_ARM
 FORCEINLINE
 KPROCESSOR_MODE
@@ -422,10 +492,18 @@ VOID
 KiSetThreadSwapBusy(IN PKTHREAD Thread)
 {
     /* Make sure nobody already set it */
+    #if (NTDDI_VERSION >= NTDDI_WIN7)
+    ASSERT(Thread->Running == FALSE);
+#else
     ASSERT(Thread->SwapBusy == FALSE);
+#endif
 
     /* Set it ourselves */
+    #if (NTDDI_VERSION >= NTDDI_WIN7)
+    Thread->Running = TRUE;
+#else
     Thread->SwapBusy = TRUE;
+#endif
 }
 
 //
@@ -1072,7 +1150,7 @@ KxSetTimerForThreadWait(IN PKTIMER Timer,
     Thread->WaitStatus = STATUS_SUCCESS;                                    \
                                                                             \
     /* Setup wait fields */                                                 \
-    Thread->Alertable = Alertable;                                          \
+    KI_SET_THREAD_MISC_FLAG(Thread, Alertable, 5, Alertable);                                          \
     Thread->WaitReason = DelayExecution;                                    \
     Thread->WaitMode = WaitMode;                                            \
                                                                             \
@@ -1128,7 +1206,7 @@ KxSetTimerForThreadWait(IN PKTIMER Timer,
     }                                                                       \
                                                                             \
     /* Set wait settings */                                                 \
-    Thread->Alertable = Alertable;                                          \
+    KI_SET_THREAD_MISC_FLAG(Thread, Alertable, 5, Alertable);                                          \
     Thread->WaitMode = WaitMode;                                            \
     Thread->WaitReason = WaitReason;                                        \
                                                                             \
@@ -1173,7 +1251,7 @@ KxSetTimerForThreadWait(IN PKTIMER Timer,
     }                                                                       \
                                                                             \
     /* Set wait settings */                                                 \
-    Thread->Alertable = Alertable;                                          \
+    KI_SET_THREAD_MISC_FLAG(Thread, Alertable, 5, Alertable);                                          \
     Thread->WaitMode = WaitMode;                                            \
     Thread->WaitReason = WaitReason;                                        \
                                                                             \
@@ -1219,7 +1297,7 @@ KxSetTimerForThreadWait(IN PKTIMER Timer,
     }                                                                       \
                                                                             \
     /* Set wait settings */                                                 \
-    Thread->Alertable = FALSE;                                              \
+    KI_SET_THREAD_MISC_FLAG(Thread, Alertable, 5, FALSE);                                              \
     Thread->WaitMode = WaitMode;                                            \
     Thread->WaitReason = WrQueue;                                           \
                                                                             \
@@ -1691,54 +1769,166 @@ KiCpuIdEx(
 }
 #endif /* _M_IX86 || _M_AMD64 */
 
-FORCEINLINE
-ULONG64
-KiReadThreadCycleTime(
-    _In_ PKTHREAD Thread)
-{
-    /* Hack until we switched to NTDDI_VISTA, where CycleTime is in KTHREAD */
-    PETHREAD EThread = (PETHREAD)Thread;
-
-#ifdef _WIN64
-    return EThread->CycleTime;
+/*
+ * Keep the current dispatcher tick policy independent of the KTHREAD ABI.
+ * The Vista SP2 PDB identifies SuspendApc.Spare04 as a spare signed byte;
+ * RC95 uses that same in-object storage for its legacy remaining ticks.
+ * QuantumTarget remains a cycle target, not a tick counter.
+ */
+#if (NTDDI_VERSION >= NTDDI_LONGHORN) && (NTDDI_VERSION < NTDDI_WIN7)
+#define KI_THREAD_QUANTUM(Thread) ((Thread)->Spare04)
 #else
-    /* Read in a loop until we get a match */
-    ULARGE_INTEGER CycleTimeAsULI;
-    for (;;)
-    {
-        volatile ULARGE_INTEGER* CycleTimePtr = (volatile ULARGE_INTEGER*)&EThread->CycleTime;
-        CycleTimeAsULI.HighPart = CycleTimePtr->HighPart;
-        CycleTimeAsULI.LowPart = CycleTimePtr->LowPart;
-        if (CycleTimeAsULI.HighPart == EThread->CycleTimeHigh)
-            break;
-        YieldProcessor();
-    }
-    return CycleTimeAsULI.QuadPart;
+#define KI_THREAD_QUANTUM(Thread) ((Thread)->Quantum)
 #endif
-}
 
+FORCEINLINE
+LONG
+KiGetThreadQuantum(_In_ PKTHREAD Thread)
+{
+    return KI_THREAD_QUANTUM(Thread);
+}
 
 FORCEINLINE
 VOID
-KiWriteThreadCycleTime(
-    _Inout_ PKTHREAD Thread,
-    _In_ ULONG64 NewCycleTime)
+KiSetThreadQuantum(_Inout_ PKTHREAD Thread, _In_ LONG Quantum)
 {
-    /* Hack until we switched to NTDDI_VISTA, where CycleTime is in KTHREAD */
-    PETHREAD EThread = (PETHREAD)Thread;
+    ASSERT(Quantum >= 0 && Quantum <= MAX_QUANTUM);
+    KI_THREAD_QUANTUM(Thread) = (SCHAR)Quantum;
+}
 
-#ifdef _WIN64
-    EThread->CycleTime = NewCycleTime;
+FORCEINLINE
+BOOLEAN
+KiChargeThreadQuantum(_Inout_ PKTHREAD Thread, _In_ LONG Charge)
+{
+    LONG Remaining = KiGetThreadQuantum(Thread);
+    ASSERT(Charge >= 0);
+    /* Saturate; repeated clock interrupts must not wrap an expired byte. */
+    Remaining = (Remaining > Charge) ? Remaining - Charge : 0;
+    KiSetThreadQuantum(Thread, Remaining);
+    return Remaining == 0;
+}
+
+#if RC95_VISTA_SP2_THREAD_LAYOUT && defined(_M_AMD64)
+PVOID PspGetThreadGuiServiceTable(_In_ PKTHREAD Thread);
+#endif
+
+FORCEINLINE
+BOOLEAN
+KiIsThreadGui(_In_ PKTHREAD Thread)
+{
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    return Thread->GuiThread != 0;
 #else
-    /* On 32 bit systems we need to use the same trick as for writing a KSYSTEM_TIME */
-    ULARGE_INTEGER NewCycleTimeAsULI;
-    NewCycleTimeAsULI.QuadPart = NewCycleTime;
-    volatile ULARGE_INTEGER* CycleTimePtr = (volatile ULARGE_INTEGER*)&EThread->CycleTime;
-    EThread->CycleTimeHigh = NewCycleTimeAsULI.HighPart;
-    CycleTimePtr->LowPart = NewCycleTimeAsULI.LowPart;
-    CycleTimePtr->HighPart = NewCycleTimeAsULI.HighPart;
+    return Thread->ServiceTable != KeServiceDescriptorTable;
 #endif
 }
+
+FORCEINLINE
+PVOID
+KiGetThreadServiceTable(_In_ PKTHREAD Thread)
+{
+#if RC95_VISTA_SP2_THREAD_LAYOUT && defined(_M_AMD64)
+    return Thread->GuiThread ? PspGetThreadGuiServiceTable(Thread) : KeServiceDescriptorTable;
+#else
+    return (PVOID)*(volatile ULONG_PTR*)&Thread->ServiceTable;
+#endif
+}
+
+FORCEINLINE
+VOID
+KiSetThreadServiceTable(_Inout_ PKTHREAD Thread, _In_ BOOLEAN Gui)
+{
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    KI_SET_THREAD_FLAG(Thread, GuiThread, 8, Gui);
+#endif
+#if !(RC95_VISTA_SP2_THREAD_LAYOUT && defined(_M_AMD64))
+    Thread->ServiceTable = Gui ? KeServiceDescriptorTableShadow : KeServiceDescriptorTable;
+#endif
+}
+
+#if defined(_M_IX86)
+/* RC95 retains x86 VDM IOPL emulation in the Vista spare platform byte. */
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+#define KI_THREAD_IOPL(Thread) ((Thread)->OtherPlatformFill)
+#else
+#define KI_THREAD_IOPL(Thread) ((Thread)->Iopl)
+#endif
+#endif
+
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+#define KI_THREAD_CYCLE_TIME(Thread) ((Thread)->CycleTime)
+#define KI_THREAD_CYCLE_HIGH(Thread) ((Thread)->HighCycleTime)
+#define KI_PROCESS_CYCLE_TIME(Process) ((Process)->CycleTime)
+#else
+#define KI_THREAD_CYCLE_TIME(Thread) (((PETHREAD)(Thread))->CycleTime)
+#define KI_THREAD_CYCLE_HIGH(Thread) (((PETHREAD)(Thread))->CycleTimeHigh)
+#define KI_PROCESS_CYCLE_TIME(Process) (((PEPROCESS)(Process))->CycleTime)
+#endif
+
+FORCEINLINE
+ULONG64
+KiReadThreadCycleTime(_In_ PKTHREAD Thread)
+{
+#ifdef _WIN64
+    return KI_THREAD_CYCLE_TIME(Thread);
+#else
+    /* Read the split counter with its high-part publication field. */
+    ULARGE_INTEGER Value;
+    volatile ULARGE_INTEGER *Counter =
+        (volatile ULARGE_INTEGER*)&KI_THREAD_CYCLE_TIME(Thread);
+
+    for (;;)
+    {
+        Value.HighPart = Counter->HighPart;
+        Value.LowPart = Counter->LowPart;
+        if (Value.HighPart == KI_THREAD_CYCLE_HIGH(Thread))
+            break;
+        YieldProcessor();
+    }
+    return Value.QuadPart;
+#endif
+}
+
+FORCEINLINE
+VOID
+KiWriteThreadCycleTime(_Inout_ PKTHREAD Thread, _In_ ULONG64 NewCycleTime)
+{
+#ifdef _WIN64
+    KI_THREAD_CYCLE_TIME(Thread) = NewCycleTime;
+#else
+    ULARGE_INTEGER Value;
+    volatile ULARGE_INTEGER *Counter =
+        (volatile ULARGE_INTEGER*)&KI_THREAD_CYCLE_TIME(Thread);
+    Value.QuadPart = NewCycleTime;
+    KI_THREAD_CYCLE_HIGH(Thread) = Value.HighPart;
+    Counter->LowPart = Value.LowPart;
+    Counter->HighPart = Value.HighPart;
+#endif
+}
+
+/* A counter that goes backwards (e.g. a VM reset) is not elapsed time. */
+FORCEINLINE
+ULONG64
+KiElapsedCycles(_In_ ULONG64 Current, _In_ ULONG64 Start)
+{
+    return Current >= Start ? Current - Start : 0;
+}
+
+FORCEINLINE
+ULONG64
+KiReadProcessCycleTime(_In_ PKPROCESS Process)
+{
+    return (ULONG64)InterlockedCompareExchange64(
+        (PLONG64)&KI_PROCESS_CYCLE_TIME(Process), 0, 0);
+}
+
+FORCEINLINE
+VOID
+KiChargeProcessCycleTime(_Inout_ PKPROCESS Process, _In_ ULONG64 Cycles)
+{
+    InterlockedAdd64((PLONG64)&KI_PROCESS_CYCLE_TIME(Process), Cycles);
+}
+
 
 #ifdef __cplusplus
 } // extern "C"

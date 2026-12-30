@@ -21,8 +21,11 @@
 #include <intrin.h>
 
 /* DDK headers */
-#undef NTDDI_VERSION
-#define NTDDI_VERSION NTDDI_WS03SP1
+/* Keep the kernel graphics subsystem's DDK declarations consistent with the
+ * configured NT target. Vista SP2 must not compile against WS03 SP1 types. */
+#if !defined(NTDDI_VERSION)
+#include <sdkddkver.h>
+#endif
 #include <ntifs.h>
 #include <ntddkbd.h>
 #include <ntddmou.h>

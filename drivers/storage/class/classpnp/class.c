@@ -2382,7 +2382,7 @@ NTSTATUS ClassPnpStartDevice(IN PDEVICE_OBJECT DeviceObject)
         //
         KeAcquireGuardedMutex(&PowerSettingNotificationMutex);
         if (ScreenStateNotificationHandle == NULL) {
-            PoRegisterPowerSettingCallback(DeviceObject,
+            PoRegisterPowerSettingCallback(NULL,
                                             &GUID_CONSOLE_DISPLAY_STATE,
                                             &ClasspPowerSettingCallback,
                                             NULL,

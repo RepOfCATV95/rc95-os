@@ -38,7 +38,8 @@
 #include <wingdi.h>
 #include <winuser.h>
 #include <winreg.h>
-#include <winwlx.h>
+#include <winwlx.h> /* Existing SAS and notification constants only. */
+#include <reactos/logon/credentialprovider.h>
 #include <ndk/rtlfuncs.h>
 #include <ndk/exfuncs.h>
 #include <ndk/kefuncs.h>
@@ -62,76 +63,6 @@ SetWindowStationUser(
 WINE_DEFAULT_DEBUG_CHANNEL(winlogon);
 
 #include "resource.h"
-
-typedef BOOL (WINAPI * PFWLXNEGOTIATE)  (DWORD, DWORD *);
-typedef BOOL (WINAPI * PFWLXINITIALIZE) (LPWSTR, HANDLE, PVOID, PVOID, PVOID *);
-typedef VOID (WINAPI * PFWLXDISPLAYSASNOTICE) (PVOID);
-typedef int  (WINAPI * PFWLXLOGGEDOUTSAS) (PVOID, DWORD, PLUID, PSID, PDWORD,
-                                           PHANDLE, PWLX_MPR_NOTIFY_INFO,
-                                           PVOID *);
-typedef BOOL (WINAPI * PFWLXACTIVATEUSERSHELL) (PVOID, PWSTR, PWSTR, PVOID);
-typedef int  (WINAPI * PFWLXLOGGEDONSAS) (PVOID, DWORD, PVOID);
-typedef VOID (WINAPI * PFWLXDISPLAYLOCKEDNOTICE) (PVOID);
-typedef int  (WINAPI * PFWLXWKSTALOCKEDSAS) (PVOID, DWORD);
-typedef BOOL (WINAPI * PFWLXISLOCKOK) (PVOID);
-typedef BOOL (WINAPI * PFWLXISLOGOFFOK) (PVOID);
-typedef VOID (WINAPI * PFWLXLOGOFF) (PVOID);
-typedef VOID (WINAPI * PFWLXSHUTDOWN) (PVOID, DWORD);
-
-/* version 1.1 */
-
-typedef BOOL (WINAPI * PFWLXSCREENSAVERNOTIFY) (PVOID, BOOL *);
-typedef BOOL (WINAPI * PFWLXSTARTAPPLICATION) (PVOID, PWSTR, PVOID, PWSTR);
-
-/* version 1.3 */
-
-typedef BOOL (WINAPI * PFWLXNETWORKPROVIDERLOAD) (PVOID, PWLX_MPR_NOTIFY_INFO);
-typedef BOOL (WINAPI * PFWLXDISPLAYSTATUSMESSAGE) (PVOID, HDESK, DWORD, PWSTR, PWSTR);
-typedef BOOL (WINAPI * PFWLXGETSTATUSMESSAGE) (PVOID, DWORD *, PWSTR, DWORD);
-typedef BOOL (WINAPI * PFWLXREMOVESTATUSMESSAGE) (PVOID);
-
-typedef struct _GINAFUNCTIONS
-{
-    /* Functions always available for a valid GINA */
-    PFWLXNEGOTIATE            WlxNegotiate; /* optional */
-    PFWLXINITIALIZE           WlxInitialize;
-
-    /* Functions available if WlxVersion >= WLX_VERSION_1_0 (MS Windows 3.5.0) */
-    PFWLXDISPLAYSASNOTICE     WlxDisplaySASNotice;
-    PFWLXLOGGEDOUTSAS         WlxLoggedOutSAS;
-    PFWLXACTIVATEUSERSHELL    WlxActivateUserShell;
-    PFWLXLOGGEDONSAS          WlxLoggedOnSAS;
-    PFWLXDISPLAYLOCKEDNOTICE  WlxDisplayLockedNotice;
-    PFWLXWKSTALOCKEDSAS       WlxWkstaLockedSAS;
-    PFWLXISLOCKOK             WlxIsLockOk;
-    PFWLXISLOGOFFOK           WlxIsLogoffOk;
-    PFWLXLOGOFF               WlxLogoff;
-    PFWLXSHUTDOWN             WlxShutdown;
-
-    /* Functions available if WlxVersion >= WLX_VERSION_1_1 (MS Windows 3.5.1) */
-    PFWLXSCREENSAVERNOTIFY    WlxScreenSaverNotify; /* optional */
-    PFWLXSTARTAPPLICATION     WlxStartApplication; /* optional */
-
-    /* Functions available if WlxVersion >= WLX_VERSION_1_2 (MS Windows NT 4.0) */
-
-    /* Functions available if WlxVersion >= WLX_VERSION_1_3 (MS Windows 2000) */
-    PFWLXNETWORKPROVIDERLOAD  WlxNetworkProviderLoad; /* not called ATM */
-    PFWLXDISPLAYSTATUSMESSAGE WlxDisplayStatusMessage;
-    PFWLXGETSTATUSMESSAGE     WlxGetStatusMessage; /* doesn't need to be called */
-    PFWLXREMOVESTATUSMESSAGE  WlxRemoveStatusMessage;
-
-    /* Functions available if WlxVersion >= WLX_VERSION_1_4 (MS Windows XP) */
-} GINAFUNCTIONS, *PGINAFUNCTIONS;
-
-typedef struct _GINAINSTANCE
-{
-    HMODULE hDllInstance;
-    GINAFUNCTIONS Functions;
-    PVOID Context;
-    DWORD Version;
-    BOOL UseCtrlAltDelete;
-} GINAINSTANCE, *PGINAINSTANCE;
-
 
 /*
  * The picture Microsoft is trying to paint here
@@ -219,8 +150,16 @@ typedef enum _LOGON_STATE
 
 typedef struct _WLSESSION
 {
-    GINAINSTANCE Gina;
-    DWORD SASAction;
+    HANDLE LogonUiProcess;
+    HANDLE LogonUiPipe;
+    HANDLE StatusUiProcess;
+    DWORD LogonUiScenario;
+    DWORD LogonUiStarted;
+    DWORD PasswordChangeOrigin;
+    WCHAR PasswordChangeUser[RC95_CP_TEXT_MAX];
+    WCHAR PasswordChangeDomain[RC95_CP_TEXT_MAX];
+    BOOL ConsoleDetached;
+    BOOL RequireCAD;
     BOOL SuppressStatus;
     BOOL TaskManHotkey;
     BOOL LockWkStaHotkey;
@@ -237,7 +176,6 @@ typedef struct _WLSESSION
     HANDLE UserToken;
     HANDLE hProfileInfo;
     LOGON_STATE LogonState;
-    DWORD DialogTimeout; /* Timeout for dialog boxes, in seconds */
     LARGE_INTEGER LastLogon;
 
     /* Screen-saver informations */
@@ -253,10 +191,6 @@ typedef struct _WLSESSION
     DWORD LastActivity;
 #endif
 
-    /* Logon informations */
-    DWORD Options;
-    WLX_MPR_NOTIFY_INFO MprNotifyInfo;
-    PWLX_PROFILE_V2_0 Profile;
 } WLSESSION, *PWLSESSION;
 
 typedef enum _NOTIFICATION_TYPE
@@ -422,47 +356,28 @@ DisplayStatusMessage(IN PWLSESSION Session,
 BOOL
 RemoveStatusMessage(IN PWLSESSION Session);
 
-/* wlx.c */
-VOID
-InitDialogListHead(VOID);
+/* desktop.c */
+BOOL CreateWindowStationAndDesktops(PWLSESSION Session);
 
-VOID
-CloseAllDialogWindows(VOID);
-
-BOOL
-GinaInit(IN OUT PWLSESSION Session);
-
-BOOL
-CreateWindowStationAndDesktops(
-    _Inout_ PWLSESSION Session);
-
-
-VOID WINAPI WlxUseCtrlAltDel(HANDLE hWlx);
-VOID WINAPI WlxSetContextPointer(HANDLE hWlx, PVOID pWlxContext);
-VOID WINAPI WlxSasNotify(HANDLE hWlx, DWORD dwSasType);
-BOOL WINAPI WlxSetTimeout(HANDLE hWlx, DWORD Timeout);
-int WINAPI WlxAssignShellProtection(HANDLE hWlx, HANDLE hToken, HANDLE hProcess, HANDLE hThread);
-int WINAPI WlxMessageBox(HANDLE hWlx, HWND hwndOwner, LPWSTR lpszText, LPWSTR lpszTitle, UINT fuStyle);
-int WINAPI WlxDialogBox(HANDLE hWlx, HANDLE hInst, LPWSTR lpszTemplate, HWND hwndOwner, DLGPROC dlgprc);
-int WINAPI WlxDialogBoxParam(HANDLE hWlx, HANDLE hInst, LPWSTR lpszTemplate, HWND hwndOwner, DLGPROC dlgprc, LPARAM dwInitParam);
-int WINAPI WlxDialogBoxIndirect(HANDLE hWlx, HANDLE hInst, LPCDLGTEMPLATE hDialogTemplate, HWND hwndOwner, DLGPROC dlgprc);
-int WINAPI WlxDialogBoxIndirectParam(HANDLE hWlx, HANDLE hInst, LPCDLGTEMPLATE hDialogTemplate, HWND hwndOwner, DLGPROC dlgprc, LPARAM dwInitParam);
-int WINAPI WlxSwitchDesktopToUser(HANDLE hWlx);
-int WINAPI WlxSwitchDesktopToWinlogon(HANDLE hWlx);
-int WINAPI WlxChangePasswordNotify(HANDLE hWlx, PWLX_MPR_NOTIFY_INFO pMprInfo, DWORD dwChangeInfo);
-BOOL WINAPI WlxGetSourceDesktop(HANDLE hWlx, PWLX_DESKTOP* ppDesktop);
-BOOL WINAPI WlxSetReturnDesktop(HANDLE hWlx, PWLX_DESKTOP pDesktop);
-BOOL WINAPI WlxCreateUserDesktop(HANDLE hWlx, HANDLE hToken, DWORD Flags, PWSTR pszDesktopName, PWLX_DESKTOP* ppDesktop);
-int WINAPI WlxChangePasswordNotifyEx(HANDLE hWlx, PWLX_MPR_NOTIFY_INFO pMprInfo, DWORD dwChangeInfo, PWSTR ProviderName, PVOID Reserved);
-BOOL WINAPI WlxCloseUserDesktop(HANDLE hWlx, PWLX_DESKTOP pDesktop, HANDLE hToken);
-BOOL WINAPI WlxSetOption(HANDLE hWlx, DWORD Option, ULONG_PTR Value, ULONG_PTR* OldValue);
-BOOL WINAPI WlxGetOption(HANDLE hWlx, DWORD Option, ULONG_PTR* Value);
-VOID WINAPI WlxWin31Migrate(HANDLE hWlx);
-BOOL WINAPI WlxQueryClientCredentials(PWLX_CLIENT_CREDENTIALS_INFO_V1_0 pCred);
-BOOL WINAPI WlxQueryInetConnectorCredentials(PWLX_CLIENT_CREDENTIALS_INFO_V1_0 pCred);
-DWORD WINAPI WlxQueryConsoleSwitchCredentials(PWLX_CONSOLESWITCH_CREDENTIALS_INFO_V1_0 pCred);
-BOOL WINAPI WlxQueryTsLogonCredentials(PWLX_CLIENT_CREDENTIALS_INFO_V2_0 pCred);
-BOOL WINAPI WlxDisconnect(VOID);
-DWORD WINAPI WlxQueryTerminalServicesData(HANDLE hWlx, PWLX_TERMINAL_SERVICES_DATA pTSData, WCHAR* UserName, WCHAR* Domain);
+/* credential.c */
+BOOL WlInitializeLogonUI(PWLSESSION Session);
+#define WL_UI_DEFAULT 0
+#define WL_UI_RETRY 1
+#define WL_UI_PASSWORD_CHANGED 2
+BOOL WlIsConsoleAttached(VOID);
+BOOL WlStartLogonUI(PWLSESSION Session, DWORD Scenario, DWORD Presentation);
+BOOL WlPollLogonUI(PWLSESSION Session, RC95_CP_PACKET *Packet);
+VOID WlCancelLogonUI(PWLSESSION Session);
+BOOL WlShowStatus(PWLSESSION Session, PCWSTR Text);
+BOOL WlHideStatus(PWLSESSION Session);
+DWORD WlAuthenticate(PWLSESSION Session, RC95_CP_PACKET *Packet, BOOL Unlock);
+BOOL WlPreparePasswordChange(PWLSESSION Session);
+VOID WlClearPasswordChange(PWLSESSION Session);
+DWORD WlChangePassword(PWLSESSION Session, RC95_CP_PACKET *Packet);
+BOOL WlSwitchUser(PWLSESSION Session, const RC95_CP_PACKET *Selection);
+BOOL WlStartUserProcess(PWLSESSION Session, PWSTR Command, PVOID Environment);
+BOOL WlStartUserinit(PWLSESSION Session, PVOID Environment);
+BOOL WlSecureScreenSaver(PWLSESSION Session);
+VOID WlShowNotice(PWLSESSION Session, BOOL Locked);
 
 #endif /* __WINLOGON_MAIN_H__ */

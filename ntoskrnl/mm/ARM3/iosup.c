@@ -128,8 +128,7 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
 #if defined(_X86PAE_)
     {
         ULONGLONG Limit = MiPaeGetPhysicalAddressLimit();
-        if ((ULONGLONG)PhysicalAddress.QuadPart >= Limit ||
-            NumberOfBytes > Limit - (ULONGLONG)PhysicalAddress.QuadPart)
+        if (!MiPaePhysicalRangeFits((ULONGLONG)PhysicalAddress.QuadPart, NumberOfBytes, Limit))
             return NULL;
     }
 #elif !defined(_M_AMD64)
@@ -268,49 +267,26 @@ NTAPI
 MmUnmapIoSpace(IN PVOID BaseAddress,
                IN SIZE_T NumberOfBytes)
 {
-    PFN_NUMBER Pfn;
     PFN_COUNT PageCount;
     PMMPTE PointerPte;
-
-    //
     ULONG Alias;
     KIRQL Irql;
     if (!BaseAddress || !NumberOfBytes) return;
     Alias=MiBeginIoAliasRemoval(BaseAddress,NumberOfBytes);
     if (Alias==MI_IO_ALIAS_LIMIT) return;
 
-    //
-    // Get the page count
-    //
-    PageCount = ADDRESS_AND_SIZE_TO_SPAN_PAGES(BaseAddress, NumberOfBytes);
-
-    //
-    // Get the PTE and PFN
-    //
+    PageCount = (PFN_COUNT)(((ULONGLONG)NumberOfBytes +
+                BYTE_OFFSET(BaseAddress) + PAGE_SIZE - 1) >> PAGE_SHIFT);
     PointerPte = MiAddressToPte(BaseAddress);
-    Pfn = PFN_FROM_PTE(PointerPte);
 
-    //
-    // Is this an I/O mapping?
-    //
-    if (!MiGetPfnEntry(Pfn))
-    {
-        //
-        // Destroy the PTE
-        //
-        RtlZeroMemory(PointerPte, PageCount * sizeof(MMPTE));
-
-        //
-        // Blow the TLB
-        //
-        KeFlushEntireTb(TRUE, TRUE);
-    }
-
-    //
-    // Release the PTEs
-    //
-    MiReleaseSystemPtes(PointerPte, PageCount, 0);
+#if !defined(_X86PAE_) && !defined(_M_AMD64)
+    /* The 32-bit system PTE release path does not perform a shootdown. */
+    RtlZeroMemory(PointerPte, PageCount * sizeof(MMPTE));
     KeFlushEntireTb(TRUE, TRUE);
+#endif
+    /* PAE/AMD64 release atomically clears valid PTEs and completes a
+       cross-processor shootdown before exposing the slots for reuse. */
+    MiReleaseSystemPtes(PointerPte, PageCount, SystemPteSpace);
     KeAcquireSpinLock(&MiIoAliasLock, &Irql);
     RtlZeroMemory(&MiIoAliases[Alias], sizeof(MiIoAliases[Alias]));
     KeReleaseSpinLock(&MiIoAliasLock, Irql);

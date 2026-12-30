@@ -1,6 +1,6 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502)
-add_definitions(-D_WIN32_WINNT=0x603)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
+add_definitions(-D_WIN32_WINNT=0x603 -DWINVER=0x603)
 spec2def(rtworkq.dll rtworkq.spec ADD_IMPORTLIB)
 
 list(APPEND SOURCE

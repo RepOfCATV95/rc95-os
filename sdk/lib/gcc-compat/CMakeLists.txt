@@ -7,9 +7,18 @@ list(APPEND SOURCE
     __mingw_vsprintf.c
     __throw_out_of_range_fmt.cpp
     StringCchCopyNA.c
-    wctype_compat.c
-    io64_compat.c
-    ftelli64_compat.c)
+    wctype_compat.c)
+
+# Older MinGW runtimes already supply these symbols in libmingwex.
+# Only newer GCC libstdc++ releases need the extra compatibility shims.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+        list(APPEND SOURCE ftelli64_compat.c)
+    endif()
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+        list(APPEND SOURCE io64_compat.c)
+    endif()
+endif()
 
 if(DLL_EXPORT_VERSION LESS 0x600)
     list(APPEND SOURCE

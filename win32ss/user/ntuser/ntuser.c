@@ -15,7 +15,7 @@ BOOL FASTCALL RegisterControlAtoms(VOID);
 PTHREADINFO gptiCurrent = NULL;
 PPROCESSINFO gppiInputProvider = NULL;
 BOOL g_AlwaysDisplayVersion = FALSE;
-ERESOURCE UserLock;
+PERESOURCE UserLock;
 ATOM AtomMessage;       // Window Message atom.
 ATOM AtomWndObj;        // Window Object atom.
 ATOM AtomLayer;         // Window Layer atom.
@@ -128,13 +128,9 @@ UserInitialize(VOID)
     Status = UserCreateWinstaDirectory();
     if (!NT_SUCCESS(Status)) return Status;
 
-    /* Initialize the Video */
-    Status = InitVideo();
-    if (!NT_SUCCESS(Status))
-    {
-        /* We failed, bugcheck */
-        KeBugCheckEx(VIDEO_DRIVER_INIT_FAILURE, Status, 0, 0, USER_VERSION);
-    }
+    /* Physical graphics enumeration is performed by the console worker
+     * during activation, after the outgoing session is quiesced. CSRSS
+     * initialization itself never opens physical video devices. */
 
 // {
 //     DrvInitConsole.
@@ -178,19 +174,20 @@ NtUserInitialize(
     TRACE("Enter NtUserInitialize(%lx, %p, %p)\n",
           dwWinVersion, hPowerRequestEvent, hMediaRequestEvent);
 
-    /* Check if we are already initialized */
-    if (gpepCSRSS)
-        return STATUS_UNSUCCESSFUL;
+    /* Serialize registration of the session's CSRSS. Never let an
+     * arbitrary GUI process claim its power/USER subsystem callbacks. */
+    if (!SeSinglePrivilegeCheck(SeExports->SeTcbPrivilege, UserMode))
+        return STATUS_PRIVILEGE_NOT_HELD;
 
-    /* Check Windows USER subsystem version */
     if (dwWinVersion != USER_VERSION)
-    {
-        /* No match, bugcheck */
-        KeBugCheckEx(WIN32K_INIT_OR_RIT_FAILURE, 0, 0, dwWinVersion, USER_VERSION);
-    }
+        return STATUS_REVISION_MISMATCH;
 
-    /* Acquire exclusive lock */
     UserEnterExclusive();
+    if (gpepCSRSS)
+    {
+        UserLeave();
+        return STATUS_ALREADY_REGISTERED;
+    }
 
     /* Save the EPROCESS of CSRSS */
     InitCsrProcess(/*PsGetCurrentProcess()*/);
@@ -199,6 +196,7 @@ NtUserInitialize(
     Status = IntInitWin32PowerManagement(hPowerRequestEvent);
     if (!NT_SUCCESS(Status))
     {
+        ResetCsrProcess();
         UserLeave();
         return Status;
     }
@@ -207,11 +205,12 @@ NtUserInitialize(
 
     /* Initialize various GDI stuff (DirectX, fonts, language ID etc.) */
     if (!InitializeGreCSRSS())
-        return STATUS_UNSUCCESSFUL;
+        Status = STATUS_UNSUCCESSFUL;
+    else
+        Status = UserInitialize();
 
-    /* Initialize USER */
-    Status = UserInitialize();
-
+    /* Partial GDI initialization cannot safely be retried as another
+     * CSRSS. Release the lock even in failure, keep the identity pinned. */
     /* Return */
     UserLeave();
     return Status;
@@ -224,31 +223,36 @@ RETURN
 */
 BOOL FASTCALL UserIsEntered(VOID)
 {
-    return ExIsResourceAcquiredExclusiveLite(&UserLock) ||
-           ExIsResourceAcquiredSharedLite(&UserLock);
+    return ExIsResourceAcquiredExclusiveLite(UserLock) ||
+           ExIsResourceAcquiredSharedLite(UserLock);
 }
 
 BOOL FASTCALL UserIsEnteredExclusive(VOID)
 {
-    return ExIsResourceAcquiredExclusiveLite(&UserLock);
+    return ExIsResourceAcquiredExclusiveLite(UserLock);
 }
 
 VOID FASTCALL CleanupUserImpl(VOID)
 {
-    ExDeleteResourceLite(&UserLock);
+    if (UserLock)
+    {
+        ExDeleteResourceLite(UserLock);
+        ExFreePoolWithTag(UserLock, USERTAG_SYSTEM);
+        UserLock = NULL;
+    }
 }
 
 VOID FASTCALL UserEnterShared(VOID)
 {
     KeEnterCriticalRegion();
-    ExAcquireResourceSharedLite(&UserLock, TRUE);
+    ExAcquireResourceSharedLite(UserLock, TRUE);
 }
 
 VOID FASTCALL UserEnterExclusive(VOID)
 {
     ASSERT_NOGDILOCKS();
     KeEnterCriticalRegion();
-    ExAcquireResourceExclusiveLite(&UserLock, TRUE);
+    ExAcquireResourceExclusiveLite(UserLock, TRUE);
     gptiCurrent = PsGetCurrentThreadWin32Thread();
 }
 
@@ -256,7 +260,7 @@ VOID FASTCALL UserLeave(VOID)
 {
     ASSERT_NOGDILOCKS();
     ASSERT(UserIsEntered());
-    ExReleaseResourceLite(&UserLock);
+    ExReleaseResourceLite(UserLock);
     KeLeaveCriticalRegion();
 }
 

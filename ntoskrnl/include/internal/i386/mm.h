@@ -12,8 +12,7 @@
 #define _MI_PAGING_LEVELS 2
 #define MI_PAE_PDPT_VA 0xC09FF000
 #define MI_PAE_LOW_PFN_LIMIT (1UL << (32 - PAGE_SHIFT))
-/* Current PTE format carries a 26-bit PFN. CPUID may report less. */
-#define MI_PAE_MAX_PHYSICAL_BITS 38
+#include <internal/i386/paevalidate.h>
 
 FORCEINLINE
 ULONGLONG
@@ -27,9 +26,7 @@ MiPaeGetPhysicalAddressLimit(VOID)
         __cpuid(Registers, (INT)0x80000008);
         Bits = (ULONG)Registers[0] & 0xFF;
     }
-    if (Bits < 32) Bits = 32;
-    if (Bits > MI_PAE_MAX_PHYSICAL_BITS) Bits = MI_PAE_MAX_PHYSICAL_BITS;
-    return 1ULL << Bits;
+    return MiPaeLimitFromBits(Bits);
 }
 #define _MI_HAS_NO_EXECUTE 1
 #else

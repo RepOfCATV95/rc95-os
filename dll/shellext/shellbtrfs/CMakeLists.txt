@@ -1,6 +1,9 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502)
-add_definitions(-D_WIN32_WINNT=0x603)
+## ShellBtrfs uses Vista APIs even on the NT5 compatibility build.
+## Keep the SDK version macros coherent instead of advertising Windows 8.1.
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT}
+                   -DNTDDI_VERSION=${REACTOS_TARGET_NTDDI})
+add_definitions(-D_WIN32_WINNT=0x0600 -DWINVER=0x0600 -DNTDDI_VERSION=0x06000200)
 
 include_directories(${REACTOS_SOURCE_DIR}/drivers/filesystems/btrfs)
 
@@ -37,7 +40,7 @@ add_library(shellbtrfs MODULE
     shellbtrfs.rc
     ${CMAKE_CURRENT_BINARY_DIR}/shellbtrfs.def)
 
-target_compile_definitions(shellbtrfs PRIVATE _CRT_NON_CONFORMING_SWPRINTFS)
+target_compile_definitions(shellbtrfs PRIVATE _CRT_NON_CONFORMING_SWPRINTFS RC95_BTRFS_FSCTL_COMPAT)
 
 file(GLOB shellbtrfs_rc_deps *.ico)
 add_rc_deps(shellbtrfs.rc ${shellbtrfs_rc_deps})

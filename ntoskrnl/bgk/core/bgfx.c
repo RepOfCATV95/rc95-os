@@ -226,15 +226,23 @@ DisplayGopBitmap(
     }
 }
 
-CODE_SEG("INIT")
 VOID
 NTAPI
 KillBGFXEngine(VOID)
 {
-    if ( !BGFXGraphicsActive )
+    /* Called by the serialized INBV transition at PASSIVE_LEVEL.
+     * Mark the surface inactive before draining the animation DPC; never wait
+     * for a DPC while holding the boot-video spin lock. */
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    InbvAcquireLock();
+    if (!BGFXGraphicsActive)
+    {
+        InbvReleaseLock();
         return;
+    }
+    BGFXGraphicsActive = FALSE;
+    InbvReleaseLock();
 
     BgfxAnimationStop();
-    BgfxResetFramebuffer();
-    BGFXGraphicsActive = FALSE;
+    BgfxClearAndResetFramebuffer();
 }

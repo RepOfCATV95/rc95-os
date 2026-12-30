@@ -406,6 +406,9 @@ MiScanMemoryDescriptors(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PLIST_ENTRY ListEntry;
     PMEMORY_ALLOCATION_DESCRIPTOR Descriptor;
     PFN_NUMBER PageFrameIndex, FreePages = 0;
+#ifdef _X86PAE_
+    ULONGLONG PfnLimit = MiPaeGetPhysicalAddressLimit() >> PAGE_SHIFT;
+#endif
 
     /* Loop the memory descriptors */
     for (ListEntry = LoaderBlock->MemoryDescriptorListHead.Flink;
@@ -431,6 +434,13 @@ MiScanMemoryDescriptors(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         if (Descriptor->PageCount - 1 > MAXULONG_PTR - Descriptor->BasePage)
             KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A5,
                          Descriptor->BasePage, Descriptor->PageCount, 0);
+
+#ifdef _X86PAE_
+        /* Never let an out-of-width loader PFN become a truncated PAE PTE. */
+        if (!MiPaePhysicalRangeFits(Descriptor->BasePage, Descriptor->PageCount, PfnLimit))
+            KeBugCheckEx(MEMORY_MANAGEMENT, 0x95A5,
+                         Descriptor->BasePage, Descriptor->PageCount, (ULONG_PTR)PfnLimit);
+#endif
 
         /* Check if this isn't bad memory */
         if (Descriptor->MemoryType != LoaderBad)
@@ -2018,7 +2028,8 @@ MiBuildPagedPool(VOID)
     ASSERT(MiLowPagedPoolThreshold < MiHighPagedPoolThreshold);
 
     /* Setup the global session space */
-    MiInitializeSystemSpaceMap(NULL);
+    if (!MiInitializeSystemSpaceMap(NULL))
+        KeBugCheckEx(INSTALL_MORE_MEMORY, 0, 0, 0, 0);
 }
 
 CODE_SEG("INIT")

@@ -81,6 +81,27 @@ REPFbQueryRegistryController(
     return STATUS_SUCCESS;
 }
 
+/* The firmware exposes one boot display. Enumerate its monitor without
+ * issuing any video BIOS or GOP calls after ExitBootServices. */
+static VP_STATUS NTAPI
+REPFbGetVideoChildDescriptor(PVOID HwDeviceExtension,
+    PVIDEO_CHILD_ENUM_INFO Info, PVIDEO_CHILD_TYPE ChildType,
+    PUCHAR Descriptor, PULONG UId, PULONG Unused)
+{
+    PREPFb_DEVICE_EXTENSION Extension = HwDeviceExtension;
+    UNREFERENCED_PARAMETER(Unused);
+    if (!Info || Info->Size < sizeof(*Info) || Info->ChildIndex != 1 ||
+        !Rc95EdidValid(Extension->Edid))
+        return VIDEO_ENUM_NO_MORE_DEVICES;
+    if (!Descriptor || !ChildType || !UId || Info->ChildDescriptorSize < RC95_EDID_BYTES)
+        return VIDEO_ENUM_INVALID_DEVICE;
+    VideoPortZeroMemory(Descriptor, Info->ChildDescriptorSize);
+    VideoPortMoveMemory(Descriptor, Extension->Edid, RC95_EDID_BYTES);
+    *ChildType = Monitor;
+    *UId = 1;
+    return VIDEO_ENUM_MORE_DEVICES;
+}
+
 ULONG
 NTAPI
 DriverEntry(
@@ -95,6 +116,7 @@ DriverEntry(
     InitData.HwFindAdapter = REPFbFindAdapter;
     InitData.HwInitialize = REPFbInitialize;
     InitData.HwStartIO = REPFbStartIO;
+    InitData.HwGetVideoChildDescriptor = REPFbGetVideoChildDescriptor;
     InitData.HwDeviceExtensionSize = sizeof(REPFb_DEVICE_EXTENSION);
 
     return VideoPortInitialize(Context1, Context2, &InitData, NULL);
@@ -210,6 +232,7 @@ REPFbInitialize(PVOID HwDeviceExtension)
         return FALSE;
     }
 
+    KeInitializeMutex(&DeviceExtension->MappingLock, 0);
     DeviceExtension->Initialized = TRUE;
     return TRUE;
 }
@@ -361,6 +384,19 @@ REPFbStartIO(
                 return TRUE;
             }
 
+            if (KeGetCurrentIrql() > APC_LEVEL)
+            {
+                RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
+                return TRUE;
+            }
+            KeWaitForSingleObject(&DeviceExtension->MappingLock, Executive,
+                                  KernelMode, FALSE, NULL);
+            if (DeviceExtension->MappingCount == MAXULONG)
+            {
+                KeReleaseMutex(&DeviceExtension->MappingLock, FALSE);
+                RequestPacket->StatusBlock->Status = ERROR_BUSY;
+                return TRUE;
+            }
             VideoPortZeroMemory(MemoryInformation, sizeof(*MemoryInformation));
             MappingLength = DeviceExtension->FrameBufferOffset +
                             DeviceExtension->FrameBufferLength;
@@ -375,6 +411,7 @@ REPFbStartIO(
 
             if (Status != NO_ERROR)
             {
+                KeReleaseMutex(&DeviceExtension->MappingLock, FALSE);
                 VideoPortZeroMemory(MemoryInformation, sizeof(*MemoryInformation));
                 RequestPacket->StatusBlock->Status = Status;
                 return TRUE;
@@ -384,6 +421,8 @@ REPFbStartIO(
                 InIoSpace != VIDEO_MEMORY_SPACE_MEMORY ||
                 (ULONG_PTR)MemoryInformation->VideoRamBase >
                     (ULONG_PTR)-1 - (MappingLength ? MappingLength - 1 : 0) ||
+                (DeviceExtension->MappedVideoRam &&
+                 DeviceExtension->MappedVideoRam != MemoryInformation->VideoRamBase) ||
                 DeviceExtension->FrameBufferOffset > MappingLength ||
                 DeviceExtension->FrameBufferLength >
                     (MappingLength - DeviceExtension->FrameBufferOffset))
@@ -391,11 +430,14 @@ REPFbStartIO(
                 if (MemoryInformation->VideoRamBase)
                     VideoPortUnmapMemory(HwDeviceExtension,
                                          MemoryInformation->VideoRamBase, NULL);
+                KeReleaseMutex(&DeviceExtension->MappingLock, FALSE);
                 VideoPortZeroMemory(MemoryInformation, sizeof(*MemoryInformation));
                 RequestPacket->StatusBlock->Status = ERROR_INVALID_PARAMETER;
                 return TRUE;
             }
 
+            DeviceExtension->MappedVideoRam = MemoryInformation->VideoRamBase;
+            ++DeviceExtension->MappingCount;
             MemoryInformation->VideoRamLength = DeviceExtension->FrameBufferOffset +
                                                 DeviceExtension->FrameBufferLength;
             MemoryInformation->FrameBufferBase =
@@ -404,6 +446,7 @@ REPFbStartIO(
             MemoryInformation->FrameBufferLength =
                 DeviceExtension->FrameBufferLength;
 
+            KeReleaseMutex(&DeviceExtension->MappingLock, FALSE);
             RequestPacket->StatusBlock->Information =
                 sizeof(VIDEO_MEMORY_INFORMATION);
             RequestPacket->StatusBlock->Status = NO_ERROR;
@@ -420,8 +463,18 @@ REPFbStartIO(
             }
 
             VideoMemory = (PVIDEO_MEMORY)RequestPacket->InputBuffer;
-            if (!VideoMemory->RequestedVirtualAddress)
+            if (KeGetCurrentIrql() > APC_LEVEL)
             {
+                RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
+                return TRUE;
+            }
+            KeWaitForSingleObject(&DeviceExtension->MappingLock, Executive,
+                                  KernelMode, FALSE, NULL);
+            if (!VideoMemory->RequestedVirtualAddress ||
+                !DeviceExtension->MappingCount ||
+                VideoMemory->RequestedVirtualAddress != DeviceExtension->MappedVideoRam)
+            {
+                KeReleaseMutex(&DeviceExtension->MappingLock, FALSE);
                 RequestPacket->StatusBlock->Status = ERROR_INVALID_PARAMETER;
                 return TRUE;
             }
@@ -429,6 +482,9 @@ REPFbStartIO(
                 HwDeviceExtension,
                 VideoMemory->RequestedVirtualAddress,
                 NULL);
+            if (Status == NO_ERROR && --DeviceExtension->MappingCount == 0)
+                DeviceExtension->MappedVideoRam = NULL;
+            KeReleaseMutex(&DeviceExtension->MappingLock, FALSE);
             RequestPacket->StatusBlock->Status = Status;
             return TRUE;
         }

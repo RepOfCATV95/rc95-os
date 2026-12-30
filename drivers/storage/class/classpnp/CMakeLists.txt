@@ -1,7 +1,7 @@
 
 spec2def(classpnp.sys classpnp.spec ADD_IMPORTLIB)
 
-remove_definitions(-D_WIN32_WINNT=0x502)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
 
 list(APPEND SOURCE
     autorun.c
@@ -30,7 +30,7 @@ add_library(classpnp MODULE
 
 target_compile_definitions(classpnp PUBLIC
     DEBUG_USE_KDPRINT
-    _WIN32_WINNT=0x602
+    _WIN32_WINNT=0x602 WINVER=0x602
     NTDDI_VERSION=0x06020000) # NTDDI_WIN8
 
 target_compile_definitions(classpnp PRIVATE

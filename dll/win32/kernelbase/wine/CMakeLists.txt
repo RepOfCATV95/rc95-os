@@ -1,3 +1,7 @@
+# This Wine source subset uses newer API declarations, independently of
+# the export version. Remove the inherited defines before overriding them.
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT}
+                   -DWINVER=${REACTOS_TARGET_NT})
 add_definitions(-D_WIN32_WINNT=0xA01 -DWINVER=0xA01)
 
 add_definitions(

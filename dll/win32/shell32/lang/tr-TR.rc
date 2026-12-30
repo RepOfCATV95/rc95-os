@@ -793,7 +793,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Kurulu yazıcıları ve faks yazıcılarını gösterir ve bunların yenilerini eklemenize yardımcı olur."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Sürüm %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Sürüm %S"
 
     /* context menus */
     IDS_VIEW_LARGE "&Büyük simgeler"

@@ -24,6 +24,7 @@
  */
 
 #include <precomp.h>
+#include <reactos/rc95power.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -45,11 +46,17 @@ static struct acpi_driver acpi_button_driver = {
     {acpi_button_add,acpi_button_remove}
 };
 
+/* Resolve the RC95 producer dynamically so this driver can still load on
+ * kernels without the extension. The SDK GUID is the real lid-state GUID. */
+static const GUID AcpiLidSetting = {0xba3e0f4d, 0xb817, 0x4094,
+                                  {0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0, 0xf3}};
+
 struct acpi_button {
 	ACPI_HANDLE		handle;
 	struct acpi_device	*device;	/* Fixed button kludge */
 	UINT8			type;
 	unsigned long		pushed;
+	PRC95_PO_REPORT_POWER_SETTING report_setting;
 };
 
 struct acpi_device *power_button;
@@ -59,6 +66,22 @@ struct acpi_device *lid_button;
 /* --------------------------------------------------------------------------
                                 Driver Interface
    -------------------------------------------------------------------------- */
+
+static void
+acpi_button_report_lid(struct acpi_button *button)
+{
+    unsigned long long state;
+    ACPI_STATUS status;
+
+    if (!button->report_setting)
+        return;
+
+    status = acpi_evaluate_integer(button->handle, "_LID", NULL, &state);
+    if (ACPI_SUCCESS(status))
+        button->report_setting(&AcpiLidSetting, state ? 1 : 0);
+    else
+        button->report_setting(&AcpiLidSetting, MAXULONG);
+}
 
 void
 acpi_button_notify (
@@ -75,7 +98,10 @@ acpi_button_notify (
 
 	switch (event) {
 	case ACPI_BUTTON_NOTIFY_STATUS:
-		acpi_bus_generate_event(button->device, event, ++button->pushed);
+        if (button->type == ACPI_BUTTON_TYPE_LID && button->report_setting)
+            acpi_button_report_lid(button);
+        else
+            acpi_bus_generate_event(button->device, event, ++button->pushed);
 		break;
 	default:
 		ACPI_DEBUG_PRINT((ACPI_DB_INFO,
@@ -181,6 +207,7 @@ acpi_button_add (
 		if (!power_button)
 			power_button = device;
 		else {
+			acpi_driver_data(device) = NULL;
 			ExFreePoolWithTag(button, 'IPCA');
 			return_VALUE(-15);
 		}
@@ -190,6 +217,7 @@ acpi_button_add (
 		if (!sleep_button)
 			sleep_button = device;
 		else {
+			acpi_driver_data(device) = NULL;
 			ExFreePoolWithTag(button, 'IPCA');
 			return_VALUE(-15);
 		}
@@ -198,6 +226,7 @@ acpi_button_add (
 		if (!lid_button)
 			lid_button = device;
 		else {
+			acpi_driver_data(device) = NULL;
 			ExFreePoolWithTag(button, 'IPCA');
 			return_VALUE(-15);
 		}
@@ -218,10 +247,17 @@ acpi_button_add (
 			button);
 		break;
 	case ACPI_BUTTON_TYPE_LID:
-		status = AcpiInstallFixedEventHandler (
-			ACPI_BUTTON_TYPE_LID,
-			acpi_button_notify_fixed,
-			button);
+        {
+            UNICODE_STRING name;
+            RtlInitUnicodeString(&name, L"Rc95PoReportPowerSetting");
+            button->report_setting =
+                (PRC95_PO_REPORT_POWER_SETTING)MmGetSystemRoutineAddress(&name);
+            /* A lid is a PNP0C0D control-method device, not a fixed event. */
+            status = AcpiInstallNotifyHandler(button->handle, ACPI_DEVICE_NOTIFY,
+                                              acpi_button_notify, button);
+            if (ACPI_SUCCESS(status))
+                acpi_button_report_lid(button);
+        }
 		break;
 	default:
 		status = AcpiInstallNotifyHandler (
@@ -244,6 +280,10 @@ acpi_button_add (
 
 end:
 	if (result) {
+        if (power_button == device) power_button = NULL;
+        if (sleep_button == device) sleep_button = NULL;
+        if (lid_button == device) lid_button = NULL;
+        acpi_driver_data(device) = NULL;
 		ExFreePoolWithTag(button, 'IPCA');
 	}
 
@@ -275,9 +315,9 @@ acpi_button_remove (struct acpi_device *device, int type)
 			ACPI_EVENT_SLEEP_BUTTON, acpi_button_notify_fixed);
 		break;
 	case ACPI_BUTTON_TYPE_LID:
-		status = AcpiRemoveFixedEventHandler(
-			ACPI_BUTTON_TYPE_LID, acpi_button_notify_fixed);
-		break;
+        status = AcpiRemoveNotifyHandler(button->handle, ACPI_DEVICE_NOTIFY,
+                                         acpi_button_notify);
+        break;
 	default:
 		status = AcpiRemoveNotifyHandler(button->handle,
 			ACPI_DEVICE_NOTIFY, acpi_button_notify);
@@ -285,9 +325,18 @@ acpi_button_remove (struct acpi_device *device, int type)
 	}
 
 	if (ACPI_FAILURE(status))
+    {
 		ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
 			"Error removing notify handler\n"));
+        return_VALUE(-1);
+    }
 
+    if (button->type == ACPI_BUTTON_TYPE_LID && button->report_setting)
+        button->report_setting(&AcpiLidSetting, MAXULONG);
+    if (power_button == device) power_button = NULL;
+    if (sleep_button == device) sleep_button = NULL;
+    if (lid_button == device) lid_button = NULL;
+    acpi_driver_data(device) = NULL;
 	ExFreePoolWithTag(button, 'IPCA');
 
 	return_VALUE(0);

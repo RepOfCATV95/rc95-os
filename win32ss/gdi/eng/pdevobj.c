@@ -344,6 +344,9 @@ PDEVOBJ_bEnableDirectDraw(
     PGD_DXDDENABLEDIRECTDRAW pfnDdEnableDirectDraw = (PGD_DXDDENABLEDIRECTDRAW)gpDxFuncs[DXG_INDEX_DxDdEnableDirectDraw].pfn;
     BOOL Success;
 
+    /* Private sessions have no global dxg callback table. Software GDI
+     * remains usable without legacy DirectDraw acceleration. */
+    if (!pfnDdEnableDirectDraw) return TRUE;
     /* Enable DirectDraw */
     TRACE("DxDdEnableDirectDraw(ppdev %p)\n", ppdev);
     Success = pfnDdEnableDirectDraw((HDEV)ppdev, TRUE);
@@ -360,7 +363,7 @@ PDEVOBJ_vResumeDirectDraw(
 
     /* Resume DirectDraw after mode change */
     TRACE("DxDdResumeDirectDraw(ppdev %p)\n", ppdev);
-    pfnDdResumeDirectDraw((HDEV)ppdev, 0);
+    if (pfnDdResumeDirectDraw) pfnDdResumeDirectDraw((HDEV)ppdev, 0);
 }
 
 VOID
@@ -371,7 +374,7 @@ PDEVOBJ_vSuspendDirectDraw(
 
     /* Suspend DirectDraw for mode change */
     TRACE("DxDdSuspendDirectDraw(ppdev %p)\n", ppdev);
-    pfnDdSuspendDirectDraw((HDEV)ppdev, 0);
+    if (pfnDdSuspendDirectDraw) pfnDdSuspendDirectDraw((HDEV)ppdev, 0);
 }
 
 VOID
@@ -383,27 +386,32 @@ PDEVOBJ_vSwitchDirectDraw(
 
     /* Switch DirectDraw instances between the PDEVs */
     TRACE("DxDdDynamicModeChange(ppdev %p, ppdev2 %p)\n", ppdev, ppdev2);
-    pfnDdDynamicModeChange((HDEV)ppdev, (HDEV)ppdev2, 0);
+    if (pfnDdDynamicModeChange) pfnDdDynamicModeChange((HDEV)ppdev, (HDEV)ppdev2, 0);
+}
+
+BOOL
+PDEVOBJ_bEnableDisplay(
+    _Inout_ PPDEVOBJ ppdev)
+{
+    if (!(ppdev->flFlags & PDEV_DISABLED))
+        return TRUE;
+
+    /* Drivers can permanently reject a mode. Never spin forever while
+     * the console coordinator or display mode lock is held. */
+    if (!ppdev->pfn.AssertMode || !ppdev->pfn.AssertMode(ppdev->dhpdev, TRUE))
+        return FALSE;
+
+    ppdev->flFlags &= ~PDEV_DISABLED;
+    PDEVOBJ_vResumeDirectDraw(ppdev);
+    return TRUE;
 }
 
 VOID
 PDEVOBJ_vEnableDisplay(
     _Inout_ PPDEVOBJ ppdev)
 {
-    BOOL assertVal;
-
-    if (!(ppdev->flFlags & PDEV_DISABLED))
-        return;
-
-    /* Try to enable display until success */
-    do
-    {
-        TRACE("DrvAssertMode(dhpdev %p, TRUE)\n", ppdev->dhpdev);
-        assertVal = ppdev->pfn.AssertMode(ppdev->dhpdev, TRUE);
-        TRACE("DrvAssertMode(dhpdev %p, TRUE) => %d\n", ppdev->dhpdev, assertVal);
-    } while (!assertVal);
-
-    ppdev->flFlags &= ~PDEV_DISABLED;
+    if (!PDEVOBJ_bEnableDisplay(ppdev))
+        ERR("Failed to restore display PDEV %p\n", ppdev);
 }
 
 BOOL
@@ -415,6 +423,7 @@ PDEVOBJ_bDisableDisplay(
     if (ppdev->flFlags & PDEV_DISABLED)
         return TRUE;
 
+    if (!ppdev->pfn.AssertMode) return FALSE;
     PDEVOBJ_vSuspendDirectDraw(ppdev);
 
     TRACE("DrvAssertMode(dhpdev %p, FALSE)\n", ppdev->dhpdev);
@@ -423,6 +432,8 @@ PDEVOBJ_bDisableDisplay(
 
     if (assertVal)
         ppdev->flFlags |= PDEV_DISABLED;
+    else
+        PDEVOBJ_vResumeDirectDraw(ppdev);
 
     return assertVal;
 }
@@ -502,8 +513,11 @@ PDEVOBJ_Create(
 
         if (ppdevMatch)
         {
-            PDEVOBJ_vEnableDisplay(ppdevMatch);
-
+            if (!PDEVOBJ_bEnableDisplay(ppdevMatch))
+            {
+                PDEVOBJ_vRelease(ppdevMatch);
+                return NULL;
+            }
             return ppdevMatch;
         }
     }
@@ -724,8 +738,6 @@ PDEVOBJ_bSwitchMode(
     if (!PDEVOBJ_bDisableDisplay(ppdev))
     {
         DPRINT1("PDEVOBJ_bDisableDisplay() failed\n");
-        /* Resume DirectDraw in case of failure */
-        PDEVOBJ_vResumeDirectDraw(ppdev);
         goto leave;
     }
 
@@ -780,7 +792,8 @@ PDEVOBJ_bSwitchMode(
 
 leave2:
     /* Set the new video mode, or restore the original one in case of failure */
-    PDEVOBJ_vEnableDisplay(ppdev);
+    if (!PDEVOBJ_bEnableDisplay(ppdev))
+        retval = FALSE;
 
 leave:
     /* Unlock everything else */

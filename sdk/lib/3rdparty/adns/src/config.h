@@ -37,9 +37,16 @@
 #define inline
 #endif
 
+/* Vista Winsock already supplies pollfd and the POLL* constants.
+ * Include the Windows platform header first regardless of include order,
+ * but leave HAVE_POLL unset: this port still uses select(). */
+#ifdef ADNS_JGAA_WIN32
+#include "adns_win32.h"
+#endif
+
 #ifdef HAVE_POLL
 #include <sys/poll.h>
-#else
+#elif !defined(ADNS_JGAA_WIN32) || (_WIN32_WINNT < 0x0600)
 /* kludge it up */
 struct pollfd { int fd; short events; short revents; };
 #define POLLIN  1

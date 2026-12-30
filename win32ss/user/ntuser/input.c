@@ -8,6 +8,7 @@
  */
 
 #include <win32k.h>
+#include <reactos/session/consoleroutekernel.h>
 DBG_DEFAULT_CHANNEL(UserInput);
 
 /* LastRITEventTickCount update cycle has been adjusted from 60s to 1s since NT6 */
@@ -16,13 +17,6 @@ DBG_DEFAULT_CHANNEL(UserInput);
 #else
 #define LAST_RIT_EVENT_UPDATE_INTERVAL 1000UL
 #endif
-
-static
-VOID NTAPI
-RITReadApc(
-    _In_ PVOID ApcContext,
-    _In_ PIO_STATUS_BLOCK IoStatusBlock,
-    _In_ ULONG Reserved);
 
 /* GLOBALS *******************************************************************/
 
@@ -38,6 +32,45 @@ PERESOURCE gpDeviceInfoListMutex = NULL;
 static DWORD gNumberOfKeyboards = 0;
 static DWORD LastInputTick = 0;
 static PKEVENT gDeviceListChangedEvent;
+
+/* Only the raw input thread opens, cancels and closes physical device
+ * handles. No completion APC may retain an INPUT_DEVICE_INFO after drain. */
+typedef struct _INPUT_CONTROL_SYNC
+{
+    FAST_MUTEX Mutex;
+    KEVENT Request, Complete;
+} INPUT_CONTROL_SYNC, *PINPUT_CONTROL_SYNC;
+static PINPUT_CONTROL_SYNC gInputControl;
+static volatile LONG gInputThreadOnline;
+static BOOLEAN gInputQuiesced, gInputRequested;
+static BOOLEAN gConsoleRequest;
+static RC95_CONSOLE_DEVICE_OPERATION gConsoleOperation;
+static PETHREAD gInputWorkerThread;
+static PDESKTOP gpConsoleSecureDesktop; /* referenced, protected by USER */
+static NTSTATUS gInputControlStatus;
+
+NTSTATUS NTAPI
+IntInputDeviceIoControl(HANDLE Handle, ULONG Code, PVOID Input, ULONG InputLength,
+                        PVOID Output, ULONG OutputLength)
+{
+    HANDLE Event;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK IoStatus;
+    NTSTATUS Status;
+
+    InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = ZwCreateEvent(&Event, EVENT_ALL_ACCESS, &Attributes, NotificationEvent, FALSE);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ZwDeviceIoControlFile(Handle, Event, NULL, NULL, &IoStatus,
+                                   Code, Input, InputLength, Output, OutputLength);
+    if (Status == STATUS_PENDING)
+    {
+        Status = ZwWaitForSingleObject(Event, FALSE, NULL);
+        if (NT_SUCCESS(Status)) Status = IoStatus.Status;
+    }
+    ZwClose(Event);
+    return Status;
+}
 
 /* FUNCTIONS *****************************************************************/
 
@@ -132,6 +165,24 @@ CreateInputDevice(
     DeviceInfo->DeviceName.MaximumLength = DeviceName->Length + sizeof(UNICODE_NULL);
     RtlCopyUnicodeString(&DeviceInfo->DeviceName, DeviceName);
 
+    {
+        OBJECT_ATTRIBUTES Attributes;
+        NTSTATUS Status;
+        InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        Status = ZwCreateEvent(&DeviceInfo->ReadEventHandle, EVENT_ALL_ACCESS, &Attributes,
+                               NotificationEvent, FALSE);
+        if (NT_SUCCESS(Status))
+            Status = ObReferenceObjectByHandle(DeviceInfo->ReadEventHandle, SYNCHRONIZE,
+                                               *ExEventObjectType, KernelMode,
+                                               (PVOID *)&DeviceInfo->ReadEvent, NULL);
+        if (!NT_SUCCESS(Status))
+        {
+            if (DeviceInfo->ReadEventHandle) ZwClose(DeviceInfo->ReadEventHandle);
+            ExFreePoolWithTag(DeviceInfo, USERTAG_PNP);
+            return NULL;
+        }
+    }
+
     AcquireDeviceInfoListMutex();
     DeviceInfo->pNextDeviceInfo = gpInputDeviceInfo;
     gpInputDeviceInfo = DeviceInfo;
@@ -175,15 +226,10 @@ OpenInputDevice(
 
     if (DeviceInfo->DeviceType == RIM_TYPEKEYBOARD)
     {
-        Status = ZwDeviceIoControlFile(DeviceInfo->Handle,
-                                       NULL,
-                                       NULL,
-                                       NULL,
-                                       &DeviceInfo->Iosb,
-                                       IOCTL_KEYBOARD_QUERY_ATTRIBUTES,
-                                       NULL, 0,
-                                       &DeviceInfo->Keyboard.Attributes,
-                                       sizeof(DeviceInfo->Keyboard.Attributes));
+        Status = IntInputDeviceIoControl(DeviceInfo->Handle,
+                                         IOCTL_KEYBOARD_QUERY_ATTRIBUTES,
+                                         NULL, 0, &DeviceInfo->Keyboard.Attributes,
+                                         sizeof(DeviceInfo->Keyboard.Attributes));
         if (!NT_SUCCESS(Status))
         {
             ERR("ZwDeviceIoControlFile('%wZ', IOCTL_KEYBOARD_QUERY_ATTRIBUTES) failed with status 0x%08x\n", &DeviceInfo->DeviceName, Status);
@@ -194,15 +240,10 @@ OpenInputDevice(
     }
     else if (DeviceInfo->DeviceType == RIM_TYPEMOUSE)
     {
-        Status = ZwDeviceIoControlFile(DeviceInfo->Handle,
-                                       NULL,
-                                       NULL,
-                                       NULL,
-                                       &DeviceInfo->Iosb,
-                                       IOCTL_MOUSE_QUERY_ATTRIBUTES,
-                                       NULL, 0,
-                                       &DeviceInfo->Mouse.Attributes,
-                                       sizeof(DeviceInfo->Mouse.Attributes));
+        Status = IntInputDeviceIoControl(DeviceInfo->Handle,
+                                         IOCTL_MOUSE_QUERY_ATTRIBUTES,
+                                         NULL, 0, &DeviceInfo->Mouse.Attributes,
+                                         sizeof(DeviceInfo->Mouse.Attributes));
         if (!NT_SUCCESS(Status))
         {
             ERR("ZwDeviceIoControlFile('%wZ', IOCTL_MOUSE_QUERY_ATTRIBUTES) failed with status 0x%08x\n", &DeviceInfo->DeviceName, Status);
@@ -212,92 +253,103 @@ OpenInputDevice(
     return STATUS_SUCCESS;
 }
 
-static
-VOID
-CloseInputDevice(
-    _In_ PINPUT_DEVICE_INFO DeviceInfo)
+static NTSTATUS
+CloseInputDevice(PINPUT_DEVICE_INFO DeviceInfo)
 {
-    ASSERT(DeviceInfo->Handle);
-    (void)ZwCancelIoFile(DeviceInfo->Handle, &DeviceInfo->Iosb);
-    ObCloseHandle(DeviceInfo->Handle, KernelMode);
+    IO_STATUS_BLOCK CancelStatus;
+    NTSTATUS Status;
+    if (!DeviceInfo->Handle) return STATUS_SUCCESS;
+    if (DeviceInfo->ReadPending)
+    {
+        Status = ZwCancelIoFile(DeviceInfo->Handle, &CancelStatus);
+        if (!NT_SUCCESS(Status)) return Status;
+        Status = ZwWaitForSingleObject(DeviceInfo->ReadEventHandle, FALSE, NULL);
+        if (!NT_SUCCESS(Status)) return Status;
+        DeviceInfo->ReadPending = FALSE;
+    }
+    Status = ObCloseHandle(DeviceInfo->Handle, KernelMode);
+    if (!NT_SUCCESS(Status)) return Status;
+    DeviceInfo->Handle = NULL;
+    KeClearEvent(DeviceInfo->ReadEvent);
+    return STATUS_SUCCESS;
 }
 
-static
-VOID
-StartReadInputDevice(
-    _In_ PINPUT_DEVICE_INFO DeviceInfo)
+static VOID
+StartReadInputDevice(PINPUT_DEVICE_INFO DeviceInfo)
 {
     PVOID Buffer;
-    SIZE_T BufferSize;
-    LARGE_INTEGER ByteOffset;
+    ULONG BufferSize;
+    LARGE_INTEGER Offset;
+    NTSTATUS Status;
 
-    ByteOffset.QuadPart = (LONGLONG)0;
-
+    if (gInputQuiesced || !DeviceInfo->Handle || DeviceInfo->ReadPending)
+        return;
+    Offset.QuadPart = 0;
     if (DeviceInfo->DeviceType == RIM_TYPEKEYBOARD)
     {
-        Buffer = &DeviceInfo->Keyboard.Data,
+        Buffer = &DeviceInfo->Keyboard.Data;
         BufferSize = sizeof(DeviceInfo->Keyboard.Data);
     }
     else if (DeviceInfo->DeviceType == RIM_TYPEMOUSE)
     {
-        Buffer = &DeviceInfo->Mouse.Data,
+        Buffer = &DeviceInfo->Mouse.Data;
         BufferSize = sizeof(DeviceInfo->Mouse.Data);
     }
-    else
-        return;
+    else return;
 
-    DeviceInfo->Status = ZwReadFile(
-        DeviceInfo->Handle,
-        NULL,
-        RITReadApc,
-        DeviceInfo,
-        &DeviceInfo->Iosb,
-        Buffer,
-        BufferSize,
-        &ByteOffset,
-        NULL);
+    KeClearEvent(DeviceInfo->ReadEvent);
+    DeviceInfo->Iosb.Status = STATUS_PENDING;
+    DeviceInfo->Iosb.Information = 0;
+    Status = ZwReadFile(DeviceInfo->Handle, DeviceInfo->ReadEventHandle, NULL, NULL,
+                        &DeviceInfo->Iosb, Buffer, BufferSize, &Offset, NULL);
+    DeviceInfo->Status = Status;
+    if (NT_SUCCESS(Status))
+    {
+        DeviceInfo->ReadPending = TRUE;
+        if (Status != STATUS_PENDING)
+            KeSetEvent(DeviceInfo->ReadEvent, IO_NO_INCREMENT, FALSE);
+    }
+    else
+    {
+        /* No request was queued. Stop using the failed handle; a later
+         * device-list update can reopen it. */
+        CloseInputDevice(DeviceInfo);
+    }
 }
 
-static
-VOID NTAPI
-RITReadApc(
-    _In_ PVOID ApcContext,
-    _In_ PIO_STATUS_BLOCK IoStatusBlock,
-    _In_ ULONG Reserved)
+static VOID
+ProcessInputCompletion(PINPUT_DEVICE_INFO DeviceInfo)
 {
-    PINPUT_DEVICE_INFO DeviceInfo = ApcContext;
-
-    if (DeviceInfo->Handle && NT_SUCCESS(IoStatusBlock->Status))
+    ULONG Expected;
+    KeClearEvent(DeviceInfo->ReadEvent);
+    if (!DeviceInfo->ReadPending || DeviceInfo->Iosb.Status == STATUS_PENDING) return;
+    DeviceInfo->ReadPending = FALSE;
+    Expected = DeviceInfo->DeviceType == RIM_TYPEKEYBOARD ?
+               sizeof(DeviceInfo->Keyboard.Data) : sizeof(DeviceInfo->Mouse.Data);
+    if (!NT_SUCCESS(DeviceInfo->Iosb.Status))
     {
-        if (DeviceInfo->DeviceType == RIM_TYPEKEYBOARD)
-        {
-            TRACE("KeyboardEvent: %s %04x\n",
-                  (DeviceInfo->Keyboard.Data.Flags & KEY_BREAK) ? "up" : "down",
-                  DeviceInfo->Keyboard.Data.MakeCode);
-
-            /* Set LastInputTick */
-            IntLastInputTick(TRUE);
-
-            /* Process data */
-            UserEnterExclusive();
-            UserProcessKeyboardInput(DeviceInfo, &DeviceInfo->Keyboard.Data);
-            UserLeave();
-        }
-        else if (DeviceInfo->DeviceType == RIM_TYPEMOUSE)
-        {
-            TRACE("MouseEvent\n");
-
-            /* Set LastInputTick */
-            IntLastInputTick(TRUE);
-
-            /* Process data */
-            UserEnterExclusive();
-            UserProcessMouseInput(DeviceInfo, &DeviceInfo->Mouse.Data);
-            UserLeave();
-        }
+        AcquireDeviceInfoListMutex();
+        CloseInputDevice(DeviceInfo);
+        ReleaseDeviceInfoListMutex();
+        return;
     }
-
+    if (DeviceInfo->Iosb.Information == Expected)
+    {
+        UserEnterExclusive();
+        if (!gInputQuiesced && SharedUserData->ActiveConsoleId == PsGetCurrentProcessSessionId() &&
+            gpdeskInputDesktop && InputWindowStation)
+        {
+            IntLastInputTick(TRUE);
+            if (DeviceInfo->DeviceType == RIM_TYPEKEYBOARD)
+                UserProcessKeyboardInput(DeviceInfo, &DeviceInfo->Keyboard.Data);
+            else if (DeviceInfo->DeviceType == RIM_TYPEMOUSE)
+                UserProcessMouseInput(DeviceInfo, &DeviceInfo->Mouse.Data);
+        }
+        UserLeave();
+    }
+    AcquireDeviceInfoListMutex();
     StartReadInputDevice(DeviceInfo);
+    ReleaseDeviceInfoListMutex();
 }
 
 static
@@ -317,6 +369,7 @@ ProcessDeviceChanges(
 #endif
     DWORD MaxFunctionKeys = 0;
 
+    if (gInputQuiesced) return;
     AcquireDeviceInfoListMutex();
     for (DeviceInfo = gpInputDeviceInfo; DeviceInfo; DeviceInfo = DeviceInfo->pNextDeviceInfo)
     {
@@ -336,6 +389,8 @@ ProcessDeviceChanges(
                 StartReadInputDevice(DeviceInfo);
             }
         }
+
+        if (!DeviceInfo->Handle) continue;
 
         if (DeviceInfo->DeviceType == RIM_TYPEKEYBOARD)
         {
@@ -427,9 +482,9 @@ ProcessKeyboardUpdates(
 {
     PINPUT_DEVICE_INFO DeviceInfo;
     KEYBOARD_TYPEMATIC_PARAMETERS GlobalTypematic, LocalTypematic;
-    IO_STATUS_BLOCK Iosb;
     DWORD Updates;
 
+    if (gInputQuiesced) return;
     Updates = InterlockedExchange(&gKeyboardFlags, 0);
     if (!Updates)
         return;
@@ -448,11 +503,7 @@ ProcessKeyboardUpdates(
         if (Updates & KBD_UPDATE_LEDS)
         {
             /* Update the lights on the hardware */
-            ZwDeviceIoControlFile(DeviceInfo->Handle,
-                                  NULL,
-                                  NULL,
-                                  NULL,
-                                  &Iosb,
+            IntInputDeviceIoControl(DeviceInfo->Handle,
                                   IOCTL_KEYBOARD_SET_INDICATORS,
                                   &gIndicators, sizeof(gIndicators),
                                   NULL, 0);
@@ -468,17 +519,261 @@ ProcessKeyboardUpdates(
             LocalTypematic.Delay = CLAMP(GlobalTypematic.Delay,
                                          DeviceInfo->Keyboard.Attributes.KeyRepeatMinimum.Delay,
                                          DeviceInfo->Keyboard.Attributes.KeyRepeatMaximum.Delay);
-            ZwDeviceIoControlFile(DeviceInfo->Handle,
-                                  NULL,
-                                  NULL,
-                                  NULL,
-                                  &Iosb,
+            IntInputDeviceIoControl(DeviceInfo->Handle,
                                   IOCTL_KEYBOARD_SET_TYPEMATIC,
                                   &LocalTypematic, sizeof(LocalTypematic),
                                   NULL, 0);
         }
     }
     ReleaseDeviceInfoListMutex();
+}
+
+static NTSTATUS
+SetPhysicalInputOnWorker(BOOLEAN Enable)
+{
+    PINPUT_DEVICE_INFO DeviceInfo;
+    NTSTATUS Status = STATUS_SUCCESS, DeviceStatus;
+    if (!Enable)
+    {
+        gInputQuiesced = TRUE;
+        AcquireDeviceInfoListMutex();
+        for (DeviceInfo = gpInputDeviceInfo; DeviceInfo; DeviceInfo = DeviceInfo->pNextDeviceInfo)
+        {
+            DeviceStatus = CloseInputDevice(DeviceInfo);
+            if (!NT_SUCCESS(DeviceStatus)) Status = DeviceStatus;
+        }
+        ReleaseDeviceInfoListMutex();
+        UserEnterExclusive();
+        /* A key released during handoff must not remain logically pressed. */
+        IntResetPhysicalKeyState();
+        UserLeave();
+    }
+    else
+    {
+        gInputQuiesced = FALSE;
+        ProcessDeviceChanges();
+        /* A physical console is not ready if no keyboard can be opened. */
+        AcquireDeviceInfoListMutex();
+        Status = STATUS_DEVICE_NOT_READY;
+        for (DeviceInfo = gpInputDeviceInfo; DeviceInfo; DeviceInfo = DeviceInfo->pNextDeviceInfo)
+            if (DeviceInfo->Handle && DeviceInfo->ReadPending && DeviceInfo->DeviceType == RIM_TYPEKEYBOARD)
+            {
+                Status = STATUS_SUCCESS;
+                break;
+            }
+        if (!NT_SUCCESS(Status))
+        {
+            gInputQuiesced = TRUE;
+            for (DeviceInfo = gpInputDeviceInfo; DeviceInfo; DeviceInfo = DeviceInfo->pNextDeviceInfo)
+                CloseInputDevice(DeviceInfo);
+        }
+        ReleaseDeviceInfoListMutex();
+    }
+    return Status;
+}
+
+/* Runs exclusively on the session's own GUI raw-input thread. The kernel
+ * coordinator suppresses ActiveConsoleId throughout a transaction. */
+static NTSTATUS
+ProcessConsoleDeviceOperation(RC95_CONSOLE_DEVICE_OPERATION Operation)
+{
+    NTSTATUS Status = STATUS_DEVICE_NOT_READY, InputStatus;
+    PDESKTOP Desktop;
+    ULONG Index;
+    ULONG SessionId = PsGetCurrentProcessSessionId();
+
+    if (!SessionId)
+        return STATUS_NOT_SUPPORTED;
+
+    if (Operation == Rc95DeviceQuiesce || Operation == Rc95DeviceDiscard)
+    {
+        InputStatus = SetPhysicalInputOnWorker(FALSE);
+        UserEnterExclusive();
+        if (gpdeskInputDesktop)
+            IntHideDesktop(gpdeskInputDesktop);
+        /* Even on an input-drain failure, attempt to stop display output.
+         * The coordinator will not publish ownership unless both succeeded. */
+        if (!gpmdev || MDEVOBJ_bDisable(gpmdev))
+            Status = InputStatus;
+        UserLeave();
+        return Status;
+    }
+
+    UserEnterExclusive();
+    Desktop = Operation == Rc95DeviceRestore ? gpdeskInputDesktop :
+                                               gpConsoleSecureDesktop;
+    if (!Desktop || Desktop->dwSessionId != SessionId ||
+        Desktop->rpwinstaParent != InputWindowStation ||
+        !Desktop->pDeskInfo || !Desktop->pDeskInfo->spwnd)
+        goto Unlock;
+
+    if (Operation == Rc95DevicePrepare)
+    {
+        /* Preparation must be non-owning. A detached display must already
+         * be disabled; do not open hardware or modify a visible desktop. */
+        for (Index = 0; gpmdev && Index < gpmdev->cDev; ++Index)
+            if (!gpmdev->dev[Index].ppdev ||
+                !(gpmdev->dev[Index].ppdev->flFlags & PDEV_DISABLED))
+                goto Unlock;
+        if (gInputQuiesced)
+            Status = STATUS_SUCCESS;
+        goto Unlock;
+    }
+
+    if (Operation != Rc95DeviceActivate && Operation != Rc95DeviceRestore)
+    {
+        Status = STATUS_INVALID_PARAMETER;
+        goto Unlock;
+    }
+
+    if (!gpmdev)
+    {
+        /* First physical setup belongs to the activation stage, never to
+         * CSRSS startup or an arbitrary detached GUI application's DC. */
+        PDESKTOP OldDesktop = gpdeskInputDesktop;
+        gpdeskInputDesktop = Desktop;
+        InputWindowStation->ActiveDesktop = Desktop;
+        if (!NT_SUCCESS(InitVideo()) || !co_IntInitializeDesktopGraphics())
+        {
+            if (gpmdev) MDEVOBJ_bDisable(gpmdev);
+            gpdeskInputDesktop = OldDesktop;
+            InputWindowStation->ActiveDesktop = OldDesktop;
+            goto Unlock;
+        }
+    }
+    if (!gpmdev || !gpmdev->cDev || !MDEVOBJ_bEnable(gpmdev))
+        goto Unlock;
+
+    Status = co_IntShowDesktop(Desktop,
+                               UserGetSystemMetrics(SM_CXSCREEN),
+                               UserGetSystemMetrics(SM_CYSCREEN), TRUE);
+    if (NT_SUCCESS(Status))
+    {
+        if (gpdeskInputDesktop && gpdeskInputDesktop != Desktop)
+            IntHideDesktop(gpdeskInputDesktop);
+        gpdeskInputDesktop = Desktop;
+        InputWindowStation->ActiveDesktop = Desktop;
+    }
+    else
+    {
+        IntHideDesktop(Desktop);
+        MDEVOBJ_bDisable(gpmdev);
+    }
+
+Unlock:
+    UserLeave();
+    if (NT_SUCCESS(Status) &&
+        (Operation == Rc95DeviceActivate || Operation == Rc95DeviceRestore))
+    {
+        Status = SetPhysicalInputOnWorker(TRUE);
+        if (!NT_SUCCESS(Status))
+        {
+            /* The coordinator will also invoke its rollback operation.
+             * Ensure a failed activation does not leave visible output. */
+            UserEnterExclusive();
+            if (gpdeskInputDesktop) IntHideDesktop(gpdeskInputDesktop);
+            if (gpmdev) MDEVOBJ_bDisable(gpmdev);
+            UserLeave();
+        }
+    }
+    return Status;
+}
+
+static VOID
+ProcessInputControl(VOID)
+{
+    gInputControlStatus = gConsoleRequest ?
+        ProcessConsoleDeviceOperation(gConsoleOperation) :
+        SetPhysicalInputOnWorker(gInputRequested);
+    KeSetEvent(&gInputControl->Complete, IO_NO_INCREMENT, FALSE);
+}
+
+static NTSTATUS
+QueueInputControl(BOOLEAN ConsoleRequest, BOOLEAN Enable,
+                  RC95_CONSOLE_DEVICE_OPERATION Operation)
+{
+    NTSTATUS Status = STATUS_DEVICE_NOT_READY;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        PsGetCurrentThread() == gInputWorkerThread || UserIsEntered())
+        return STATUS_INVALID_DEVICE_STATE;
+
+    /* The caller can be attached to this session, but its THREADINFO may
+     * belong to another session. Only the RIT performs GUI operations. */
+    KeEnterCriticalRegion();
+    ExAcquireFastMutexUnsafe(&gInputControl->Mutex);
+    KeClearEvent(&gInputControl->Complete);
+    if (InterlockedCompareExchange(&gInputThreadOnline, 0, 0))
+    {
+        gInputRequested = Enable;
+        gConsoleRequest = ConsoleRequest;
+        gConsoleOperation = Operation;
+        KeSetEvent(&gInputControl->Request, IO_NO_INCREMENT, FALSE);
+        if (InterlockedCompareExchange(&gInputThreadOnline, 0, 0))
+        {
+            KeWaitForSingleObject(&gInputControl->Complete, Executive, KernelMode, FALSE, NULL);
+            Status = gInputControlStatus;
+        }
+    }
+    ExReleaseFastMutexUnsafe(&gInputControl->Mutex);
+    KeLeaveCriticalRegion();
+    return Status;
+}
+
+NTSTATUS NTAPI
+IntSetPhysicalInputEnabled(BOOLEAN Enable)
+{
+    return QueueInputControl(FALSE, Enable, Rc95DevicePrepare);
+}
+
+static NTSTATUS NTAPI
+IntConsoleDeviceDispatch(RC95_CONSOLE_DEVICE_OPERATION Operation)
+{
+    return QueueInputControl(TRUE, FALSE, Operation);
+}
+
+/* Called under USER by Winlogon, with a validated secure desktop. A
+ * globally mapped Win32k image will be rejected by the kernel registration. */
+NTSTATUS
+IntRegisterSecureConsoleDesktop(PDESKTOP Desktop)
+{
+    static const UNICODE_STRING SecureName = RTL_CONSTANT_STRING(L"Winlogon");
+    UNICODE_STRING Name;
+    ULONG SessionId = PsGetCurrentProcessSessionId();
+    NTSTATUS Status;
+
+    ASSERT(UserIsEnteredExclusive());
+    if (!SessionId || gpidLogon != PsGetCurrentProcessId() ||
+        !Desktop || Desktop->dwSessionId != SessionId ||
+        Desktop->rpwinstaParent != InputWindowStation ||
+        !Desktop->pDeskInfo || !Desktop->pDeskInfo->spwnd)
+        return STATUS_ACCESS_DENIED;
+    RtlInitUnicodeString(&Name, Desktop->pDeskInfo->szDesktopName);
+    if (!RtlEqualUnicodeString(&Name, &SecureName, TRUE))
+        return STATUS_ACCESS_DENIED;
+    if (gpConsoleSecureDesktop)
+        return gpConsoleSecureDesktop == Desktop ? STATUS_SUCCESS : STATUS_ALREADY_REGISTERED;
+
+    ObReferenceObject(Desktop);
+    gpConsoleSecureDesktop = Desktop;
+    Status = Rc95ConsoleRegisterDeviceEndpoint(SessionId,
+                                               RC95_CONSOLE_ENDPOINT_CHOOSER,
+                                               IntConsoleDeviceDispatch);
+    if (!NT_SUCCESS(Status))
+    {
+        gpConsoleSecureDesktop = NULL;
+        ObDereferenceObject(Desktop);
+    }
+    return Status;
+}
+
+VOID
+IntUnregisterSecureConsoleDesktop(VOID)
+{
+    PDESKTOP Desktop;
+    ASSERT(UserIsEnteredExclusive());
+    Desktop = gpConsoleSecureDesktop;
+    gpConsoleSecureDesktop = NULL;
+    if (Desktop) ObDereferenceObject(Desktop);
 }
 
 /*
@@ -492,7 +787,9 @@ RawInputThreadMain(VOID)
     PINPUT_DEVICE_INFO DeviceInfo;
     NTSTATUS Status;
     //LARGE_INTEGER WaitTimeout;
-    PVOID WaitObjects[4], pSignaledObject = NULL;
+    PVOID WaitObjects[7], pSignaledObject = NULL;
+    ULONGLONG NextPowerScan = 0;
+    ULONG WaitCount;
     KWAIT_BLOCK WaitBlockArray[RTL_NUMBER_OF(WaitObjects)];
     PVOID ShutdownEvent;
     HWINSTA hWinSta;
@@ -501,23 +798,34 @@ RawInputThreadMain(VOID)
     UNICODE_STRING LegacyMouseName = RTL_CONSTANT_STRING(L"\\Device\\PointerClass0");
     UNICODE_STRING LegacyKeyboardName = RTL_CONSTANT_STRING(L"\\Device\\KeyboardClass0");
 
+    if (!PsGetCurrentProcessSessionId()) return;
+
     gDeviceListChangedEvent = ExAllocatePoolWithTag(NonPagedPool, sizeof(*gDeviceListChangedEvent), USERTAG_PNP);
-    ASSERT(gDeviceListChangedEvent);
+    if (!gDeviceListChangedEvent) return;
     KeInitializeEvent(gDeviceListChangedEvent, SynchronizationEvent, FALSE);
 
     gKeyboardUpdatesEvent = ExAllocatePoolWithTag(NonPagedPool, sizeof(*gKeyboardUpdatesEvent), USERTAG_PNP);
-    ASSERT(gKeyboardUpdatesEvent);
+    if (!gKeyboardUpdatesEvent)
+    {
+        ExFreePoolWithTag(gDeviceListChangedEvent, USERTAG_PNP);
+        gDeviceListChangedEvent = NULL;
+        return;
+    }
     KeInitializeEvent(gKeyboardUpdatesEvent, SynchronizationEvent, FALSE);
 
     //WaitTimeout.QuadPart = (LONGLONG)(-10000000);
 
     ptiRawInput = GetW32ThreadInfo();
+    gInputWorkerThread = PsGetCurrentThread();
+    gInputQuiesced = TRUE;
 
     TRACE("Raw Input Thread %p\n", ptiRawInput);
 
     KeSetPriorityThread(&PsGetCurrentThread()->Tcb,
                         LOW_REALTIME_PRIORITY + 3);
 
+    if (!InputWindowStation)
+        goto FailedStartup;
     Status = ObOpenObjectByPointer(InputWindowStation,
                                    0,
                                    NULL,
@@ -525,31 +833,35 @@ RawInputThreadMain(VOID)
                                    ExWindowStationObjectType,
                                    UserMode,
                                    (PHANDLE)&hWinSta);
-    if (NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status))
+        goto FailedStartup;
+    UserEnterExclusive();
+    if (!UserSetProcessWindowStation(hWinSta))
     {
-        UserSetProcessWindowStation(hWinSta);
+        UserLeave();
+        ObCloseHandle(hWinSta, UserMode);
+        goto FailedStartup;
     }
-    else
-    {
-        ASSERT(FALSE);
-        /* Failed to open the interactive winsta! What now? */
-    }
+    UserLeave();
 
     gpDeviceInfoListMutex = ExAllocatePoolWithTag(NonPagedPool, sizeof(*gpDeviceInfoListMutex), USERTAG_SYSTEM);
-    ASSERT(gpDeviceInfoListMutex);
+    if (!gpDeviceInfoListMutex) goto FailedStartup;
     Status = ExInitializeResourceLite(gpDeviceInfoListMutex);
-    ASSERT(NT_SUCCESS(Status));
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(gpDeviceInfoListMutex, USERTAG_SYSTEM);
+        gpDeviceInfoListMutex = NULL;
+        goto FailedStartup;
+    }
 
     Mouse = CreateInputDevice(RIM_TYPEMOUSE, &LegacyMouseName);
-    ASSERT(Mouse);
     Keyboard = CreateInputDevice(RIM_TYPEKEYBOARD, &LegacyKeyboardName);
-    ASSERT(Keyboard);
-
     UserEnterExclusive();
     StartTheTimers();
     UserLeave();
 
     PoRequestShutdownEvent(&ShutdownEvent);
+    InterlockedExchange(&gInputThreadOnline, 1);
     for (;;)
     {
         /* Reset WaitHandles array */
@@ -557,23 +869,33 @@ RawInputThreadMain(VOID)
         WaitObjects[1] = MasterTimer;
         WaitObjects[2] = gDeviceListChangedEvent;
         WaitObjects[3] = gKeyboardUpdatesEvent;
+        WaitObjects[4] = &gInputControl->Request;
+        WaitCount = 5;
+        if (Mouse) WaitObjects[WaitCount++] = Mouse->ReadEvent;
+        if (Keyboard) WaitObjects[WaitCount++] = Keyboard->ReadEvent;
 
-        Status = KeWaitForMultipleObjects(RTL_NUMBER_OF(WaitObjects),
+        Status = KeWaitForMultipleObjects(WaitCount,
                                           WaitObjects,
                                           WaitAny,
                                           UserRequest,
                                           KernelMode,
-                                          TRUE,
+                                          FALSE,
                                           NULL,//&WaitTimeout,
                                           WaitBlockArray);
 
         if ((Status >= STATUS_WAIT_0) &&
-            (Status < (STATUS_WAIT_0 + RTL_NUMBER_OF(WaitObjects))))
+            (Status < (STATUS_WAIT_0 + WaitCount)))
         {
             /* Some device has finished reading */
             pSignaledObject = WaitObjects[Status - STATUS_WAIT_0];
 
-            if (pSignaledObject == gDeviceListChangedEvent)
+            if (pSignaledObject == &gInputControl->Request)
+                ProcessInputControl();
+            else if (Mouse && pSignaledObject == Mouse->ReadEvent)
+                ProcessInputCompletion(Mouse);
+            else if (Keyboard && pSignaledObject == Keyboard->ReadEvent)
+                ProcessInputCompletion(Keyboard);
+            else if (pSignaledObject == gDeviceListChangedEvent)
             {
                 ProcessDeviceChanges();
             }
@@ -584,6 +906,15 @@ RawInputThreadMain(VOID)
             else if (pSignaledObject == MasterTimer)
             {
                 ProcessTimers();
+                /* Retry a failed allocation and observe console ownership
+                 * changes even when no physical setting changes. */
+                if (KeQueryInterruptTime() >= NextPowerScan)
+                {
+                    NextPowerScan = KeQueryInterruptTime() + 10000000ULL;
+                    UserEnterExclusive();
+                    IntDispatchPowerNotifications();
+                    UserLeave();
+                }
             }
             else if (pSignaledObject == ShutdownEvent)
             {
@@ -593,12 +924,24 @@ RawInputThreadMain(VOID)
         }
     }
 
+    InterlockedExchange(&gInputThreadOnline, 0);
+    gInputWorkerThread = NULL;
+    gInputControlStatus = STATUS_DEVICE_NOT_READY;
+    KeSetEvent(&gInputControl->Complete, IO_NO_INCREMENT, FALSE);
+    gInputQuiesced = TRUE;
     AcquireDeviceInfoListMutex();
     while (gpInputDeviceInfo)
     {
         DeviceInfo = gpInputDeviceInfo;
         gpInputDeviceInfo = DeviceInfo->pNextDeviceInfo;
-        CloseInputDevice(DeviceInfo);
+        if (!NT_SUCCESS(CloseInputDevice(DeviceInfo)))
+        {
+            /* Do not free memory still owned by a lower driver. */
+            ERR("Input device drain failed during shutdown\n");
+            continue;
+        }
+        ObDereferenceObject(DeviceInfo->ReadEvent);
+        ZwClose(DeviceInfo->ReadEventHandle);
         ExFreePoolWithTag(DeviceInfo, USERTAG_PNP);
     }
     gpInputDeviceInfo = NULL;
@@ -606,8 +949,15 @@ RawInputThreadMain(VOID)
 
     ExDeleteResourceLite(gpDeviceInfoListMutex);
     ExFreePoolWithTag(gpDeviceInfoListMutex, USERTAG_SYSTEM);
+    gpDeviceInfoListMutex = NULL;
+
+FailedStartup:
+    gInputWorkerThread = NULL;
+    ptiRawInput = NULL;
     ExFreePoolWithTag(gDeviceListChangedEvent, USERTAG_PNP);
+    gDeviceListChangedEvent = NULL;
     ExFreePoolWithTag(gKeyboardUpdatesEvent, USERTAG_PNP);
+    gKeyboardUpdatesEvent = NULL;
 
     ERR("Raw Input Thread Exit!\n");
 }
@@ -630,6 +980,16 @@ InitInputImpl(VOID)
         return STATUS_UNSUCCESSFUL;
     }
     KeInitializeTimer(MasterTimer);
+    gInputControl = ExAllocatePoolWithTag(NonPagedPool, sizeof(*gInputControl), USERTAG_SYSTEM);
+    if (!gInputControl)
+    {
+        ExFreePoolWithTag(MasterTimer, USERTAG_SYSTEM);
+        MasterTimer = NULL;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    ExInitializeFastMutex(&gInputControl->Mutex);
+    KeInitializeEvent(&gInputControl->Request, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&gInputControl->Complete, NotificationEvent, FALSE);
 
     return STATUS_SUCCESS;
 }

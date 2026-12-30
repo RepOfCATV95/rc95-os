@@ -40,6 +40,7 @@ list(APPEND SOURCE
     NcPaintRgn.c
     NextDlgItem.c
     PrivateExtractIcons.c
+    PowerSettingNotification.c
     RealGetWindowClass.c
     RedrawWindow.c
     RegisterClassEx.c

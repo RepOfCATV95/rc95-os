@@ -23,6 +23,10 @@ extern PMDEVOBJ gpmdev; /* FIXME: should be stored in gpDispInfo->pmdev */
 
 /* Function prototypes ********************************************************/
 
+BOOL
+MDEVOBJ_bEnable(
+    _Inout_ PMDEVOBJ pmdev);
+
 VOID
 MDEVOBJ_vEnable(
     _Inout_ PMDEVOBJ pmdev);

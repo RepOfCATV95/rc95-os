@@ -198,6 +198,7 @@ endforeach()
 
 list(APPEND SOURCE
     cguid_i.c
+    credentialprovider.c
 #    bthguid.c
 #    cluscfgguids.c
     cmdtreeiid.c

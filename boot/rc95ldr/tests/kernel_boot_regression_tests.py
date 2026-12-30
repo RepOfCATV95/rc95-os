@@ -105,6 +105,79 @@ class KernelBootRegressionTests(unittest.TestCase):
         self.assertEqual(workflow.count("pae: 'ON'"), 8)
         self.assertEqual(workflow.count("--target ntkrnlpa ntkrpamp"), 3)
 
+    def test_la57_ap_bootstrap_and_kernel_targets(self):
+        asm = source("hal/halx86/smp/amd64/apentry.S")
+        hal = source("hal/halx86/smp/amd64/spinup.c")
+        halp = source("hal/halx86/include/halp.h")
+        mproc = source("ntoskrnl/ke/amd64/mproc.c")
+        root_cmake = source("CMakeLists.txt")
+        ntos_cmake = source("ntoskrnl/CMakeLists.txt")
+        mp_cmake = source("ntoskrnl/ntkrnlmp/CMakeLists.txt")
+
+        self.assertIn("HALP_LOW_STUB_SIZE_IN_PAGES 6", halp)
+        self.assertIn("BootstrapCr4", asm)
+        self.assertIn("HalpAPEntryData + HEX(14)", asm)
+        self.assertLess(asm.index("HalpAPEntryData + HEX(14)"),
+                        asm.index("mov cr4, eax"))
+        self.assertLess(asm.index("mov cr4, eax"), asm.index("mov cr3, eax"))
+        self.assertLess(asm.index("mov cr3, eax"), asm.index("mov cr0, eax"))
+        self.assertLess(asm.index("test eax, HEX(1000)"),
+                        asm.index("mov cr4, rax"))
+
+        self.assertIn("HALP_CR4_LA57", hal)
+        self.assertIn("RequiredPages = UseLa57 ? 6 : 5;", hal)
+        self.assertIn("MmGetPhysicalAddress(Add2Ptr(HalpLowStub, i * PAGE_SIZE))", hal)
+        self.assertIn("EntryData->BootstrapCr4 =", hal)
+        self.assertIn("C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, BootstrapCr4) == 0x14);", hal)
+
+        self.assertIn("defined(_AMD64_LA57_)", mproc)
+        self.assertIn("KeMemoryBarrier();", mproc)
+        self.assertLess(mproc.index("KeLoaderBlock->Process ="),
+                        mproc.index("KeMemoryBarrier();"))
+        self.assertLess(mproc.index("KeMemoryBarrier();"),
+                        mproc.index("KeLoaderBlock->Prcb ="))
+
+        self.assertIn("option(RC95_AMD64_LA57", root_cmake)
+        self.assertIn("add_compile_definitions(_AMD64_LA57_)", root_cmake)
+        self.assertIn("spec2def(ntkrla57.exe ntoskrnl.spec)", ntos_cmake)
+        self.assertIn("rc95_register_kernel_image(ntoskrnl ntkrla57)", ntos_cmake)
+        self.assertIn("add_subdirectory(ntkrla57)", ntos_cmake)
+        self.assertIn("add_subdirectory(ntkrla57mp)", ntos_cmake)
+        self.assertIn("rc95_register_kernel_image(ntkrnlmp ntkrla57mp)", mp_cmake)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc"))
+                         and shutil.which("nm"), "requires an x86_64 assembler and nm")
+    def test_la57_ap_trampoline_assembly(self):
+        cc = os.environ.get("CC", "cc")
+        if "x86_64" not in subprocess.check_output([cc, "-dumpmachine"], text=True):
+            self.skipTest("requires an x86_64 compiler")
+        asm = ROOT / "hal/halx86/smp/amd64/apentry.S"
+        names = sorted(set(re.findall(r"\b(?:Ps|Cx)[A-Z][A-Za-z0-9]+\b",
+                                      asm.read_text())))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            (path / "ksamd64.inc").write_text("".join(
+                f"#define {name} {i * 8}\n" for i, name in enumerate(names)))
+            for la57 in (False, True):
+                obj = path / "ap64.o"
+                flags = ["-D_AMD64_LA57_"] if la57 else []
+                subprocess.run([cc, "-c", "-x", "assembler-with-cpp",
+                                "-D_M_AMD64", "-D_AMD64_", *flags,
+                                "-I", str(path),
+                                "-I", str(ROOT / "sdk/include/asm"),
+                                str(asm), "-o", str(obj)], check=True)
+                symbols = {m.group(2): int(m.group(1), 16) for m in
+                           re.finditer(r"^([0-9a-fA-F]+) [tT] (\w+)$",
+                                       subprocess.check_output(["nm", str(obj)], text=True), re.M)}
+                self.assertIn("HalpAPEntry16", symbols)
+                self.assertIn("HalpAPEntryData", symbols)
+                self.assertIn("HalpAPEntry32", symbols)
+                self.assertIn("HalpAPEntry16End", symbols)
+                self.assertLessEqual(symbols["HalpAPEntry16End"] -
+                                     symbols["HalpAPEntry16"], 4096)
+                self.assertGreater(symbols["HalpAPEntry32"],
+                                   symbols["HalpAPEntryData"])
+
     def test_up_and_mp_pcr_access_is_segment_relative(self):
         header = source("sdk/include/ndk/i386/ketypes.h")
         definitions = re.findall(r"^#define KeGetPcr\(\).*", header, re.M)

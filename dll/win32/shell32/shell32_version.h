@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include <ntverp.h>
+
 #if (NTDDI_VERSION < NTDDI_LONGHORN)
 
 /* Version from Windows Server 2003 SP2 */
@@ -27,7 +29,7 @@
 #define WINE_FILEVERSION_MAJOR         6
 #define WINE_FILEVERSION_MINOR         0
 #define WINE_FILEVERSION_BUILD      3790
-#define WINE_FILEVERSION_PLATFORMID 3959
+#define WINE_FILEVERSION_REVISION 3959
 
 /* FIXME: when libs/wpp gets fixed to support concatenation we can remove
  * this and define it in version.rc */
@@ -35,15 +37,17 @@
 
 #else
 
-/* Version from Windows Vista RTM */
+/* Keep the Shell interface at 6.0 and use the configured NT build/QFE. */
 
 #define WINE_FILEVERSION_MAJOR         6
 #define WINE_FILEVERSION_MINOR         0
-#define WINE_FILEVERSION_BUILD      6000
-#define WINE_FILEVERSION_PLATFORMID 16386
+#define WINE_FILEVERSION_BUILD      VER_PRODUCTBUILD
+#define WINE_FILEVERSION_REVISION   VER_PRODUCTBUILD_QFE
 
 /* FIXME: when libs/wpp gets fixed to support concatenation we can remove
  * this and define it in version.rc */
-#define WINE_FILEVERSION_STR "6.0.6000.16386"
+#define WINE_FILEVERSION_STR_I(build, revision) "6.0." #build "." #revision
+#define WINE_FILEVERSION_STR_II(build, revision) WINE_FILEVERSION_STR_I(build, revision)
+#define WINE_FILEVERSION_STR WINE_FILEVERSION_STR_II(WINE_FILEVERSION_BUILD, WINE_FILEVERSION_REVISION)
 
 #endif // NTDDI_VERSION

@@ -62,7 +62,11 @@ VOID
 #define IDT_DEVICE              0x21
 
 #ifdef _M_AMD64
+#if defined(_AMD64_LA57_)
+#define HALP_LOW_STUB_SIZE_IN_PAGES 6
+#else
 #define HALP_LOW_STUB_SIZE_IN_PAGES 5
+#endif
 #elif defined(_X86PAE_)
 #define HALP_LOW_STUB_SIZE_IN_PAGES 4
 #else

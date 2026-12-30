@@ -49,7 +49,7 @@ typedef struct _RC95LDR_NATIVE_LOADER_INPUT {
     const char *ArcBootDevice, *ArcHalDevice, *NtBootPath, *NtHalPath, *LoadOptions;
     RC95LDR_NT_PTR ConfigurationRoot, LoaderExtension, NlsData, ArcDiskInformation;
 } RC95LDR_NATIVE_LOADER_INPUT;
-#define RC95LDR_RC95_LOADER_INPUT_VERSION 2u
+#define RC95LDR_RC95_LOADER_INPUT_VERSION 5u
 typedef struct _RC95LDR_RC95_LOADER_INPUT {
     uint32_t StructureSize, Version;
     uint32_t OsMajorVersion, OsMinorVersion, OsBuildNumber;
@@ -68,6 +68,15 @@ typedef struct _RC95LDR_RC95_LOADER_INPUT {
     uint64_t ConfigurationRoot, ConfigurationRootBase, NlsData, ArcDiskInformation;
     uint64_t ConfigurationRootSize, NlsDataSize, ArcDiskInformationSize;
     uint32_t NlsAnsiDataSize, NlsOemDataSize, NlsUnicodeDataSize;
+    RC95LDR_NT_TARGET_VERSION PayloadVersion; /* zero or NT5 retains the legacy bridge */
+    const void *AcpiRoot, *SmbiosTable;
+    uint32_t AcpiRootSize, SmbiosTableSize;
+    uint8_t SmbiosMajor, SmbiosMinor;
+    uint8_t BootIdentifier[16];
+    const RC95LDR_NT6_PERFORMANCE *Performance;
+    const RC95LDR_NT6_HEADLESS *Headless;
+    const void *DriverDatabase;
+    uint32_t DriverDatabaseSize;
 } RC95LDR_RC95_LOADER_INPUT;
 RC95LDR_STATUS Rc95LdrBuildNtLegacyLoaderBlock(const RC95LDR_NATIVE_LOADER_INPUT*,void*,size_t,size_t*);
 RC95LDR_STATUS Rc95LdrBuildReactOsLoaderBlock(const RC95LDR_NATIVE_LOADER_INPUT*,void*,size_t,size_t*);

@@ -6,10 +6,8 @@ include_directories(
     ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers
     ${REACTOS_SOURCE_DIR}/sdk/lib/rtl)
 
-add_definitions(
-    -D_NTOSKRNL_
-    -D_NTSYSTEM_
-    -DNTDDI_VERSION=0x05020400)
+# The executive and generated assembler offsets use the same native ABI.
+add_definitions(-D_NTOSKRNL_ -D_NTSYSTEM_)
 
 if(NOT DEFINED NEWCC)
     set(NEWCC FALSE)
@@ -101,6 +99,7 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntoskrnl/ex/sem.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/ex/shutdown.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/ex/sysinfo.c
+    ${REACTOS_SOURCE_DIR}/ntoskrnl/ex/sysinfoex.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/ex/time.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/ex/timer.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/ex/uuid.c
@@ -215,6 +214,7 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntoskrnl/kse/driverscope.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/kse/ignorepooltag.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/kse/versionlie.c
+    ${REACTOS_SOURCE_DIR}/ntoskrnl/alpc/alpc.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/lpc/close.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/lpc/complete.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/lpc/connect.c

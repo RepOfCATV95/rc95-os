@@ -33,7 +33,7 @@ PdoQueryDeviceText(
     PIO_STACK_LOCATION IrpSp)
 {
     PPDO_DEVICE_EXTENSION DeviceExtension;
-    UNICODE_STRING String;
+    UNICODE_STRING String = {0};
     NTSTATUS Status;
 
     DPRINT("Called\n");
@@ -48,7 +48,7 @@ PdoQueryDeviceText(
                                                &String);
 
             DPRINT("DeviceTextDescription\n");
-            Irp->IoStatus.Information = (ULONG_PTR)String.Buffer;
+            Irp->IoStatus.Information = NT_SUCCESS(Status) ? (ULONG_PTR)String.Buffer : 0;
             break;
 
         case DeviceTextLocationInformation:
@@ -57,7 +57,7 @@ PdoQueryDeviceText(
                                                &String);
 
             DPRINT("DeviceTextLocationInformation\n");
-            Irp->IoStatus.Information = (ULONG_PTR)String.Buffer;
+            Irp->IoStatus.Information = NT_SUCCESS(Status) ? (ULONG_PTR)String.Buffer : 0;
             break;
 
         default:
@@ -181,8 +181,9 @@ PdoQueryCapabilities(
     DeviceExtension = (PPDO_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
     DeviceCapabilities = IrpSp->Parameters.DeviceCapabilities.Capabilities;
 
-    if (DeviceCapabilities->Version != 1)
-        return STATUS_UNSUCCESSFUL;
+    if (!DeviceCapabilities || DeviceCapabilities->Size < sizeof(*DeviceCapabilities) ||
+        DeviceCapabilities->Version != 1)
+        return STATUS_INVALID_PARAMETER;
 
     DeviceNumber = DeviceExtension->PciDevice->SlotNumber.u.bits.DeviceNumber;
     FunctionNumber = DeviceExtension->PciDevice->SlotNumber.u.bits.FunctionNumber;
@@ -216,7 +217,7 @@ PdoReadPciBar(PPDO_DEVICE_EXTENSION DeviceExtension,
         return FALSE;
     }
 
-    /* Write all ones to determine which bits are held to zero */
+    /* Even a short configuration write can modify part of the BAR. */
     AllOnes = MAXULONG;
     Size = HalSetBusDataByOffset(PCIConfiguration,
                                  DeviceExtension->PciDevice->BusNumber,
@@ -224,37 +225,30 @@ PdoReadPciBar(PPDO_DEVICE_EXTENSION DeviceExtension,
                                  &AllOnes,
                                  Offset,
                                  sizeof(ULONG));
-    if (Size != sizeof(ULONG))
+    if (Size == sizeof(ULONG))
     {
-        DPRINT1("Wrong size %lu\n", Size);
+        Size = HalGetBusDataByOffset(PCIConfiguration,
+                                    DeviceExtension->PciDevice->BusNumber,
+                                    DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
+                                    NewValue,
+                                    Offset,
+                                    sizeof(ULONG));
+    }
+
+    /* Always restore the original BAR after attempting the probe. */
+    if (HalSetBusDataByOffset(PCIConfiguration,
+                              DeviceExtension->PciDevice->BusNumber,
+                              DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
+                              OriginalValue,
+                              Offset,
+                              sizeof(ULONG)) != sizeof(ULONG))
+    {
+        DPRINT1("Failed to restore PCI BAR at %lx\n", Offset);
         return FALSE;
     }
 
-    /* Get the range length */
-    Size = HalGetBusDataByOffset(PCIConfiguration,
-                                 DeviceExtension->PciDevice->BusNumber,
-                                 DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                 NewValue,
-                                 Offset,
-                                 sizeof(ULONG));
     if (Size != sizeof(ULONG))
-    {
-        DPRINT1("Wrong size %lu\n", Size);
         return FALSE;
-    }
-
-    /* Restore original value */
-    Size = HalSetBusDataByOffset(PCIConfiguration,
-                                 DeviceExtension->PciDevice->BusNumber,
-                                 DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                 OriginalValue,
-                                 Offset,
-                                 sizeof(ULONG));
-    if (Size != sizeof(ULONG))
-    {
-        DPRINT1("Wrong size %lu\n", Size);
-        return FALSE;
-    }
 
     return TRUE;
 }

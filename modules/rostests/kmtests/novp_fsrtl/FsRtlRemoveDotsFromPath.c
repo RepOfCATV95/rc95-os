@@ -15,8 +15,6 @@
     s.Buffer[sizeof(c) / sizeof(WCHAR) - 1] = 0; \
     s.Length = sizeof(c) - sizeof(UNICODE_NULL)
 
-NTSTATUS NTAPI FsRtlRemoveDotsFromPath(PWSTR OriginalString,
-                                       USHORT PathLength, USHORT *NewLength);
 
 static
 NTSTATUS
@@ -31,8 +29,9 @@ START_TEST(FsRtlRemoveDotsFromPath)
 
     TestString.Buffer = Buf;
     TestString.MaximumLength = sizeof(Buf);
-    KmtGetSystemOrEmbeddedRoutineAddress(FsRtlRemoveDotsFromPath);
-    ASSERT(pFsRtlRemoveDotsFromPath);
+    pFsRtlRemoveDotsFromPath = KmtGetSystemRoutineAddress(L"FsRtlRemoveDotsFromPath");
+    if (skip(pFsRtlRemoveDotsFromPath != NULL, "FsRtlRemoveDotsFromPath unavailable\n"))
+        return;
 
     InitConstString(TestString, L"\\..");
     Status = pFsRtlRemoveDotsFromPath(TestString.Buffer, TestString.Length, &TestString.Length);

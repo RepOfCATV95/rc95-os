@@ -7,7 +7,8 @@ add_executable(bgfx_bitmap_tests
     ../bitmap/bgfx_bitmap.c)
 target_include_directories(bgfx_bitmap_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/host
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../sdk/include)
 set_target_properties(bgfx_bitmap_tests PROPERTIES
     C_STANDARD 99
     C_STANDARD_REQUIRED ON)
@@ -18,7 +19,8 @@ add_executable(bgfx_framebuffer_tests
     ../framebuffer/bgfx_framebuffer_validate.c)
 target_include_directories(bgfx_framebuffer_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/host
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../sdk/include)
 set_target_properties(bgfx_framebuffer_tests PROPERTIES
     C_STANDARD 99
     C_STANDARD_REQUIRED ON)
@@ -32,7 +34,8 @@ add_executable(bgfx_rendering_tests
     ../rendering/bgfx_font.c)
 target_include_directories(bgfx_rendering_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/host
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../sdk/include)
 set_target_properties(bgfx_rendering_tests PROPERTIES
     C_STANDARD 99
     C_STANDARD_REQUIRED ON)
@@ -43,7 +46,8 @@ add_executable(bgfx_animation_tests
     ../animation/bgfx_animation.c)
 target_include_directories(bgfx_animation_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/host
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../sdk/include)
 set_target_properties(bgfx_animation_tests PROPERTIES
     C_STANDARD 99
     C_STANDARD_REQUIRED ON)

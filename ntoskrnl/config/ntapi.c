@@ -1330,6 +1330,13 @@ NtInitializeRegistry(IN USHORT Flag)
     /* Validate flag */
     if (Flag > CM_BOOT_FLAG_MAX) return STATUS_INVALID_PARAMETER;
 
+    /* SMSS sends this notification after its BootExecute processes have exited.
+     * FSRTL verifies the initial process identity before accepting it.
+     * This notification is independent of registry initialization success.
+     */
+    if (Flag == CM_BOOT_FLAG_SMSS)
+        FsRtlpCompleteVolumeStartupApplications();
+
     /* Check if boot was accepted */
     if ((Flag >= CM_BOOT_FLAG_ACCEPTED) && (Flag <= CM_BOOT_FLAG_MAX))
     {

@@ -170,7 +170,7 @@ KeReleaseMutant(IN PKMUTANT Mutant,
     else
     {
         /* Set a wait */
-        CurrentThread->WaitNext = TRUE;
+        KI_SET_THREAD_MISC_FLAG(CurrentThread, WaitNext, 3, TRUE);
         CurrentThread->WaitIrql = OldIrql;
     }
 

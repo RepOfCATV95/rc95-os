@@ -36,6 +36,11 @@ RtlPcToFileHeader(
     BOOLEAN InSystem;
     KIRQL OldIrql;
 
+    /* Session-local images are not entries in the global loaded-module list. */
+    *BaseOfImage = MmGetSessionImageBase(PcValue);
+    if (*BaseOfImage)
+        return *BaseOfImage;
+
     /* Get the base for this file */
     if ((ULONG_PTR)PcValue > (ULONG_PTR)MmHighestUserAddress)
     {

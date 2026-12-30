@@ -174,35 +174,29 @@ KiSystemCallHandler(
     KernelParams = (PULONG64)TrapFrame - MAX_SYSCALL_PARAMS;
 
     /* Get the system call number from the trap frame and decode it */
+    if (TrapFrame->Rax > (SERVICE_NUMBER_MASK | (WIN32K_SERVICE_INDEX << TABLE_OFFSET_BITS)))
+        goto InvalidService;
     ServiceNumber = (ULONG)TrapFrame->Rax;
-    TableIndex = (ServiceNumber >> TABLE_OFFSET_BITS) & ((1 << TABLE_NUMBER_BITS) - 1);
+    TableIndex = ServiceNumber >> TABLE_OFFSET_BITS;
     ServiceNumber &= SERVICE_NUMBER_MASK;
 
-    /* Get descriptor table */
-    DescriptorTable = &((PKSERVICE_TABLE_DESCRIPTOR)Thread->ServiceTable)[TableIndex];
-
-    /* Validate the system call number */
-    if (ServiceNumber >= DescriptorTable->Limit)
+    if (TableIndex == WIN32K_SERVICE_INDEX)
     {
-        /* Check if this is a GUI call and this is not a GUI thread yet */
-        if ((TableIndex == WIN32K_SERVICE_INDEX) &&
-            (Thread->ServiceTable == KeServiceDescriptorTable))
-        {
-            /* Convert this thread to a GUI thread.
-               It is invalid to change the stack in the middle of a C function,
-               therefore we return KiConvertToGuiThread to the system call entry
-               point, which then calls the asm function KiConvertToGuiThread,
-               which allocates a new stack, switches to it, calls
-               PsConvertToGuiThread and resumes in the middle of
-               KiSystemCallEntry64 to restart the system call handling.
-               If converting fails, the system call returns a failure code. */
+        if (!KiIsThreadGui(Thread))
             return (PVOID)KiConvertToGuiThread;
-        }
 
-        /* Fail the call */
-        TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
-        return (PVOID)NtSyscallFailure;
+        /* Check ownership before dereferencing any session-local pointer. */
+        if (!PspCanDispatchWin32k(Thread))
+            goto InvalidService;
+        DescriptorTable = &((PKSERVICE_TABLE_DESCRIPTOR)KiGetThreadServiceTable(Thread))[TableIndex];
     }
+    else
+    {
+        DescriptorTable = &KeServiceDescriptorTable[TableIndex];
+    }
+
+    if (ServiceNumber >= DescriptorTable->Limit)
+        goto InvalidService;
 
     /* A service table may have a reserved slot, or may not yet be
      * registered (e.g. win32k during early PE startup). Never call NULL. */
@@ -221,7 +215,7 @@ KiSystemCallHandler(
 
     /* Get stack bytes and calculate argument count */
     Count = DescriptorTable->Number[ServiceNumber] / 8;
-    if (Count > MAX_SYSCALL_PARAMS)
+    if ((DescriptorTable->Number[ServiceNumber] & 7) || Count > MAX_SYSCALL_PARAMS)
     {
         TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
         return (PVOID)NtSyscallFailure;
@@ -231,8 +225,6 @@ KiSystemCallHandler(
     if (TableIndex == WIN32K_SERVICE_INDEX)
     {
         ULONG GdiBatchCount;
-        PGDI_BATCHFLUSH_ROUTINE BatchFlush = KeGdiFlushUserBatch;
-
         /* Read the GDI batch count from the TEB */
         _SEH2_TRY
         {
@@ -245,10 +237,8 @@ KiSystemCallHandler(
         _SEH2_END;
 
         /* Flush batch, if there are entries */
-        if (GdiBatchCount != 0 && BatchFlush != NULL)
-        {
-            BatchFlush();
-        }
+        if (GdiBatchCount != 0)
+            PspFlushWin32kBatch();
     }
 
     _SEH2_TRY
@@ -287,6 +277,10 @@ KiSystemCallHandler(
     _SEH2_END;
 
     return ServiceRoutine;
+
+InvalidService:
+    TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
+    return (PVOID)NtSyscallFailure;
 }
 
 

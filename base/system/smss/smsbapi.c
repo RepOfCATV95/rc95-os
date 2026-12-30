@@ -61,13 +61,15 @@ SmpSbCreateSession(IN PVOID Reserved,
     }
 
     /* Find a subsystem responsible for this session */
-    SmpGetProcessMuSessionId(ProcessInformation->ProcessHandle, &MuSessionId);
-    if (!SmpCheckDuplicateMuSessionId(MuSessionId))
+    Status = SmpGetProcessMuSessionId(ProcessInformation->ProcessHandle, &MuSessionId);
+    if (!NT_SUCCESS(Status) || !SmpCheckDuplicateMuSessionId(MuSessionId))
     {
+        if (NT_SUCCESS(Status)) Status = STATUS_OBJECT_NAME_NOT_FOUND;
+        NtTerminateProcess(ProcessInformation->ProcessHandle, Status);
         NtClose(ProcessInformation->ProcessHandle);
         NtClose(ProcessInformation->ThreadHandle);
-        DPRINT1("SMSS: CreateSession status=%x\n", STATUS_OBJECT_NAME_NOT_FOUND);
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        DPRINT1("SMSS: CreateSession status=%x\n", Status);
+        return Status;
     }
 
     /* Find the subsystem suitable for this initial process */

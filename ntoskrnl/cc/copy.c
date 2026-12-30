@@ -936,3 +936,20 @@ CcZeroData (
 
     return TRUE;
 }
+
+
+#if (NTDDI_VERSION < NTDDI_WIN7)
+#undef CcCopyWriteWontFlush
+#endif
+BOOLEAN NTAPI
+CcCopyWriteWontFlush(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length)
+{
+    /* CcCopyWrite explicitly flushes write-through files. Be conservative
+     * for larger copies and unknown or invalid cache ranges. */
+    return FileObject && FileObject->SectionObjectPointer &&
+           FileObject->SectionObjectPointer->SharedCacheMap &&
+           FileOffset && FileOffset->QuadPart >= 0 &&
+           FileOffset->QuadPart <= MAXLONGLONG - Length &&
+           !FlagOn(FileObject->Flags, FO_WRITE_THROUGH) &&
+           Length <= 0x10000;
+}

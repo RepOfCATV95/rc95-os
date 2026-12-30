@@ -1,3 +1,5 @@
+# This driver uses the currently implemented kernel DDI, not Win7-only imports.
+rc95_use_kernel_headers()
 
 include_directories(BEFORE include)
 spec2def(ndis.sys ndis.spec ADD_IMPORTLIB)

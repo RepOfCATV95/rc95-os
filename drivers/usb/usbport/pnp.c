@@ -1121,6 +1121,7 @@ USBPORT_FdoPnP(IN PDEVICE_OBJECT FdoDevice,
     DEVICE_RELATION_TYPE RelationType;
     PDEVICE_RELATIONS DeviceRelations;
     PDEVICE_OBJECT RootHubPdo;
+    KIRQL CancelIrql;
 
     FdoExtension = FdoDevice->DeviceExtension;
     FdoCommonExtension = &FdoExtension->CommonExtension;
@@ -1219,6 +1220,7 @@ Exit:
         case IRP_MN_REMOVE_DEVICE:
             DPRINT("USBPORT_FdoPnP: IRP_MN_REMOVE_DEVICE\n");
             FdoCommonExtension->PnpStateFlags |= USBPORT_PNP_STATE_FAILED;
+            USBPORT_CancelPdoWaitWake(FdoDevice);
 
             if (FdoCommonExtension->PnpStateFlags & USBPORT_PNP_STATE_STARTED &&
                !(FdoCommonExtension->PnpStateFlags & USBPORT_PNP_STATE_NOT_INIT))
@@ -1233,7 +1235,11 @@ Exit:
 
             IoDetachDevice(FdoCommonExtension->LowerDevice);
 
+            IoAcquireCancelSpinLock(&CancelIrql);
             RootHubPdo = FdoExtension->RootHubPdo;
+            FdoExtension->RootHubPdo = NULL;
+            IoReleaseCancelSpinLock(CancelIrql);
+            KeRemoveQueueDpc(&FdoExtension->HcWakeDpc);
 
             IoDeleteDevice(FdoDevice);
 
@@ -1257,6 +1263,7 @@ Exit:
 
                 FdoCommonExtension->PnpStateFlags &= ~USBPORT_PNP_STATE_STARTED;
                 FdoCommonExtension->PnpStateFlags |= USBPORT_PNP_STATE_NOT_INIT;
+                USBPORT_CancelPdoWaitWake(FdoDevice);
             }
 
             Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -1384,6 +1391,8 @@ Exit:
 
         case IRP_MN_SURPRISE_REMOVAL:
             DPRINT1("IRP_MN_SURPRISE_REMOVAL\n");
+            FdoCommonExtension->PnpStateFlags &= ~USBPORT_PNP_STATE_STARTED;
+            USBPORT_CancelPdoWaitWake(FdoDevice);
             if (!(FdoCommonExtension->PnpStateFlags & USBPORT_PNP_STATE_FAILED))
             {
                 USBPORT_InvalidateControllerHandler(FdoDevice,
@@ -1570,6 +1579,8 @@ USBPORT_PdoPnP(IN PDEVICE_OBJECT PdoDevice,
 
         case IRP_MN_REMOVE_DEVICE:
             DPRINT1("USBPORT_PdoPnP: IRP_MN_REMOVE_DEVICE UNIMPLEMENTED. FIXME. \n");
+            PdoCommonExtension->PnpStateFlags &= ~USBPORT_PNP_STATE_STARTED;
+            USBPORT_CancelPdoWaitWake(FdoDevice);
             //USBPORT_StopRootHub();
             Status = STATUS_SUCCESS;
             break;
@@ -1581,6 +1592,8 @@ USBPORT_PdoPnP(IN PDEVICE_OBJECT PdoDevice,
 
         case IRP_MN_STOP_DEVICE:
             DPRINT1("USBPORT_PdoPnP: IRP_MN_STOP_DEVICE UNIMPLEMENTED. FIXME. \n");
+            PdoCommonExtension->PnpStateFlags &= ~USBPORT_PNP_STATE_STARTED;
+            USBPORT_CancelPdoWaitWake(FdoDevice);
             //USBPORT_StopRootHub();
             Status = STATUS_SUCCESS;
             break;
@@ -1793,6 +1806,8 @@ USBPORT_PdoPnP(IN PDEVICE_OBJECT PdoDevice,
 
         case IRP_MN_SURPRISE_REMOVAL:
             DPRINT("USBPORT_PdoPnP: IRP_MN_SURPRISE_REMOVAL\n");
+            PdoCommonExtension->PnpStateFlags &= ~USBPORT_PNP_STATE_STARTED;
+            USBPORT_CancelPdoWaitWake(FdoDevice);
             Status = STATUS_SUCCESS;
             break;
 

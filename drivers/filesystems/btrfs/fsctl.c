@@ -4908,9 +4908,7 @@ static NTSTATUS fsctl_oplock(device_extension* Vcb, PIRP* Pirp) {
     bool oplock_request = false;
 #endif
     ULONG oplock_count = 0;
-#ifdef __REACTOS__
     bool shared_request;
-#endif
 
     if (!fcb) {
         ERR("fcb was NULL\n");
@@ -4948,7 +4946,7 @@ static NTSTATUS fsctl_oplock(device_extension* Vcb, PIRP* Pirp) {
 #endif
 
 #if (NTDDI_VERSION >= NTDDI_WIN7)
-    bool shared_request = (fsctl == FSCTL_REQUEST_OPLOCK_LEVEL_2) || (fsctl == FSCTL_REQUEST_OPLOCK && !(buf->RequestedOplockLevel & OPLOCK_LEVEL_CACHE_WRITE));
+    shared_request = (fsctl == FSCTL_REQUEST_OPLOCK_LEVEL_2) || (fsctl == FSCTL_REQUEST_OPLOCK && !(buf->RequestedOplockLevel & OPLOCK_LEVEL_CACHE_WRITE));
 #else
     shared_request = (fsctl == FSCTL_REQUEST_OPLOCK_LEVEL_2);
 #endif

@@ -59,11 +59,11 @@ done:
     {
         if (LsaHandle != NULL)
         {
-            Status = LsaDeregisterLogonProcess(LsaHandle);
-            if (!NT_SUCCESS(Status))
-            {
-                TRACE("LsaDeregisterLogonProcess failed (Status 0x%08lx)\n", Status);
-            }
+            NTSTATUS CloseStatus = LsaDeregisterLogonProcess(LsaHandle);
+            LsaHandle = NULL;
+            AuthenticationPackage = 0;
+            if (!NT_SUCCESS(CloseStatus))
+                TRACE("LsaDeregisterLogonProcess failed (Status 0x%08lx)\n", CloseStatus);
         }
     }
 
@@ -1368,6 +1368,9 @@ LogonUserExW(
     if (!NT_SUCCESS(Status))
     {
         ERR("LsaLogonUser failed (Status 0x%08lx)\n", Status);
+        if (Status == STATUS_ACCOUNT_RESTRICTION &&
+            (SubStatus == STATUS_PASSWORD_EXPIRED || SubStatus == STATUS_PASSWORD_MUST_CHANGE))
+            Status = SubStatus;
         goto done;
     }
 
@@ -1415,7 +1418,10 @@ done:
         RtlFreeSid(LogonSid);
 
     if (AuthInfo != NULL)
+    {
+        RtlSecureZeroMemory(AuthInfo, AuthInfoLength);
         RtlFreeHeap(RtlGetProcessHeap(), 0, AuthInfo);
+    }
 
     if (!NT_SUCCESS(Status))
     {

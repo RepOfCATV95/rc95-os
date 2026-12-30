@@ -453,7 +453,13 @@ OFFSET(EpWow64Process, EPROCESS, Wow64Process),
 SIZE(ExecutiveProcessObjectLength, EPROCESS),
 
 HEADER("ETHREAD offsets"),
-OFFSET(EtCid, ETHREAD, Cid), // 0x364
+OFFSET(EtCid, ETHREAD, Cid),
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+OFFSET(EtCreateTime, ETHREAD, CreateTime),
+OFFSET(EtClientSecurity, ETHREAD, ClientSecurity),
+OFFSET(EtCrossThreadFlags, ETHREAD, CrossThreadFlags),
+OFFSET(EtAlpcMessageId, ETHREAD, AlpcMessageId),
+#endif
 //OFFSET(EtPicoContext, ETHREAD, PicoContext),
 SIZE(ExecutiveThreadObjectLength, ETHREAD), // 0x418
 
@@ -741,6 +747,9 @@ OFFSET(ThStackBase, KTHREAD, StackBase),
 OFFSET(ThThreadLock, KTHREAD, ThreadLock),
 #if (NTDDI_VERSION >= NTDDI_LONGHORN)
 OFFSET(ThCycleTime, KTHREAD, CycleTime),
+#if (NTDDI_VERSION < NTDDI_WIN8)
+OFFSET(ThQuantumTarget, KTHREAD, QuantumTarget),
+#endif
 #if defined(_M_IX86)
 OFFSET(ThHighCycleTime, KTHREAD, HighCycleTime),
 #endif
@@ -755,10 +764,14 @@ OFFSET(ThKernelStack, KTHREAD, KernelStack),
 OFFSET(ThRunning, KTHREAD, Running),
 #endif /* (NTDDI_VERSION >= NTDDI_WIN7) */
 OFFSET(ThAlerted, KTHREAD, Alerted),
-#if (NTDDI_VERSION >= NTDDI_WIN7)
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
 OFFSET(ThMiscFlags, KTHREAD, MiscFlags),
-#endif /* (NTDDI_VERSION >= NTDDI_WIN7) */
+#endif
 OFFSET(ThThreadFlags, KTHREAD, ThreadFlags),
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+OFFSET(ThFreezeCount, KTHREAD, FreezeCount),
+OFFSET(ThRc95Quantum, KTHREAD, Spare04),
+#endif
 #if (NTDDI_VERSION >= NTDDI_LONGHORN)
 OFFSET(ThSystemCallNumber, KTHREAD, SystemCallNumber),
 #endif /* (NTDDI_VERSION >= NTDDI_LONGHORN) */
@@ -766,7 +779,11 @@ OFFSET(ThSystemCallNumber, KTHREAD, SystemCallNumber),
 OFFSET(ThTrapFrame, KTHREAD, TrapFrame),
 OFFSET(ThApcState, KTHREAD, ApcState),
 OFFSET(ThPriority, KTHREAD, Priority), // obsolete
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+OFFSET(ThSwapBusy, KTHREAD, Running),
+#else
 OFFSET(ThSwapBusy, KTHREAD, SwapBusy),
+#endif
 OFFSET(ThContextSwitches, KTHREAD, ContextSwitches),
 OFFSET(ThState, KTHREAD, State),
 OFFSET(ThProcess, KTHREAD, Process), // thProcess in native headers
@@ -885,7 +902,11 @@ OFFSET(UsSystemCallReturn, KUSER_SHARED_DATA, SystemCallReturn), // not in win10
 OFFSET(UsSystemCallPad, KUSER_SHARED_DATA, SystemCallPad),
 OFFSET(UsTickCount, KUSER_SHARED_DATA, TickCount),
 OFFSET(UsTickCountQuad, KUSER_SHARED_DATA, TickCountQuad),
-OFFSET(UsWow64SharedInformation, KUSER_SHARED_DATA, Wow64SharedInformation), // not in win10
+#if (NTDDI_VERSION < NTDDI_VISTASP2)
+OFFSET(UsWow64SharedInformation, KUSER_SHARED_DATA, Wow64SharedInformation),
+#elif (NTDDI_VERSION < NTDDI_WIN8)
+OFFSET(UsDeprecatedWow64SharedInformation, KUSER_SHARED_DATA, DEPRECATED_Wow64SharedInformation),
+#endif
 //OFFSET(UsXState, KUSER_SHARED_DATA, XState), // win 10
 
 HEADER("KWAIT_BLOCK offsets"),

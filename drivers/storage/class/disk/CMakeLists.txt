@@ -1,5 +1,5 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
 
 list(APPEND SOURCE
     data.c
@@ -13,7 +13,7 @@ add_library(disk MODULE ${SOURCE} disk.rc)
 
 target_compile_definitions(disk PUBLIC
     DEBUG_USE_KDPRINT
-    _WIN32_WINNT=0x602
+    _WIN32_WINNT=0x602 WINVER=0x602
     NTDDI_VERSION=0x06020000) # NTDDI_WIN8
 
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang")

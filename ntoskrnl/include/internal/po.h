@@ -485,6 +485,10 @@ PopPerformLegacySleepRequest(
 //
 VOID
 NTAPI
+PopRequestBatteryRefresh(VOID);
+
+VOID
+NTAPI
 PoNotifySystemTimeSet(
     VOID
 );

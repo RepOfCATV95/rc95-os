@@ -1,0 +1,5 @@
+add_executable(logonui_apitest provider_packet.c provider_com.c provider_vista.c console_route.c session_handoff.c session_image.c session_rundown.c win32k_dispatch.c session_transport.c testlist.c)
+set_module_type(logonui_apitest win32cui)
+target_link_libraries(logonui_apitest uuid)
+add_importlibs(logonui_apitest msvcrt kernel32 ntdll wtsapi32 ole32)
+add_rostests_file(TARGET logonui_apitest)

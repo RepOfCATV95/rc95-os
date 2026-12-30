@@ -418,6 +418,10 @@ SmStartCsr(
     SmApiMsg.ApiNumber = SmpStartCsrApi;
     Status = SmSendMsgToSm(SmApiPort, &SmApiMsg);
 
+    /* Never expose output fields from a failed request. */
+    if (!NT_SUCCESS(Status))
+        return Status;
+
     /* Give back information to caller */
     *pMuSessionId = StartCsr->MuSessionId;
     *pWindowsSubSysProcessId = StartCsr->WindowsSubSysProcessId;

@@ -75,23 +75,6 @@ InitializeServerAdminUI()
 }
 
 #if !WIN7_DEBUG_MODE
-static BOOL
-SetShellReadyEvent(IN LPCWSTR lpEventName)
-{
-    HANDLE hEvent;
-
-    hEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, lpEventName);
-    if (hEvent != NULL)
-    {
-        SetEvent(hEvent);
-
-        CloseHandle(hEvent);
-        return TRUE;
-    }
-
-    return FALSE;
-}
-
 static VOID
 HideMinimizedWindows(IN BOOL bHide)
 {
@@ -221,10 +204,6 @@ StartWithDesktop(IN HINSTANCE hInstance)
     HANDLE hShellDesktop = NULL;
     if (Tray != NULL)
         hShellDesktop = DesktopCreateWindow(Tray);
-
-    /* WinXP: Notify msgina to hide the welcome screen */
-    if (!SetShellReadyEvent(L"msgina: ShellReadyEvent"))
-        SetShellReadyEvent(L"Global\\msgina: ShellReadyEvent");
 
     if (DoStartStartupItems(Tray))
     {

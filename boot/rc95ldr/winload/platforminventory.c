@@ -294,10 +294,11 @@ static void CopySmbiosString(char *out,size_t capacity,
 static RC95LDR_STATUS ParseSmbiosTable(const RC95LDR_PLATFORM_INVENTORY_INPUT *i,
     RC95LDR_PLATFORM_INVENTORY_RESULT *r,uint64_t entry,uint64_t table,
     uint32_t length,uint32_t expectedCount,uint8_t major,uint8_t minor,
-    uint8_t docrev,uint8_t entryrev)
+    uint8_t docrev,uint8_t entryrev,int is3)
 {
     const uint8_t *p=(const uint8_t*)i->MapPhysical(i->FirmwareContext,table,length);
     uint32_t off=0,count=0;
+    int ended=0;
     if(!p||!length||length>16u*1024u*1024u)return Rc95LdrInvalidImage;
     memset(&r->Smbios,0,sizeof(r->Smbios));
     r->Smbios.MajorVersion=major;r->Smbios.MinorVersion=minor;
@@ -332,10 +333,11 @@ static RC95LDR_STATUS ParseSmbiosTable(const RC95LDR_PLATFORM_INVENTORY_INPUT *i
         }
         count++;
         off=end+2;
-        if(type==127)break;
+        if(type==127){ended=1;break;}
     }
-    if(expectedCount && count!=expectedCount)return Rc95LdrInvalidImage;
+    if((is3 && !ended) || (expectedCount && count!=expectedCount))return Rc95LdrInvalidImage;
     r->Smbios.StructureCount=count;
+    r->Smbios.UsedTableLength=off;
     return Rc95LdrSuccess;
 }
 static RC95LDR_STATUS FindSmbios(const RC95LDR_PLATFORM_INVENTORY_INPUT *i,
@@ -346,6 +348,7 @@ static RC95LDR_STATUS FindSmbios(const RC95LDR_PLATFORM_INVENTORY_INPUT *i,
     uint32_t tableLength,count;
     uint64_t tableAddress;
     uint8_t major,minor,docrev=0,entryrev=0;
+    int is3=0;
     if(!address && i->ScanLegacyFirmwareTables) {
         uint32_t off;
         for(off=0xe0000;off<0x100000;off+=16) {
@@ -361,7 +364,7 @@ static RC95LDR_STATUS FindSmbios(const RC95LDR_PLATFORM_INVENTORY_INPUT *i,
         if(len<24||len>32)return Rc95LdrInvalidImage;
         p=(const uint8_t*)i->MapPhysical(i->FirmwareContext,address,len);
         if(!p||!Checksum(p,len))return Rc95LdrInvalidImage;
-        major=p[7];minor=p[8];docrev=p[9];entryrev=p[10];
+        is3=1;major=p[7];minor=p[8];docrev=p[9];entryrev=p[10];
         tableLength=Read32(p+12);tableAddress=Read64(p+16);count=0;
     } else if(!memcmp(p,"_SM_",4)) {
         uint8_t len=p[5];
@@ -374,7 +377,7 @@ static RC95LDR_STATUS FindSmbios(const RC95LDR_PLATFORM_INVENTORY_INPUT *i,
     } else return Rc95LdrInvalidImage;
     if(!tableAddress||!tableLength||tableAddress>UINT64_MAX-tableLength)return Rc95LdrInvalidImage;
     return ParseSmbiosTable(i,r,address,tableAddress,tableLength,count,
-        major,minor,docrev,entryrev);
+        major,minor,docrev,entryrev,is3);
 }
 static RC95LDR_STATUS ReadPci(RC95LDR_READ_PCI_CONFIG read,void *ctx,
     uint16_t seg,uint8_t bus,uint8_t dev,uint8_t fn,uint16_t off,uint32_t *v)
@@ -595,6 +598,7 @@ RC95LDR_STATUS Rc95LdrBuildPlatformInventory(const RC95LDR_PLATFORM_INVENTORY_IN
         else return Rc95LdrInvalidImage;
         if((h->Length-sizeof(*h))%entrySize)return Rc95LdrInvalidImage;
         r->AcpiRootPhysicalAddress=root;
+        r->AcpiRootSize=h->Length;
         count=(h->Length-(uint32_t)sizeof(*h))/entrySize;
         if(count>RC95LDR_ACPI_TABLE_MAX)return Rc95LdrBufferTooSmall;
         for(j=0;j<count;j++){
@@ -812,7 +816,7 @@ RC95LDR_STATUS Rc95LdrAppendAmd64AcpiBiosNode(
 RC95LDR_STATUS Rc95LdrAppendBootDisplay(RC95LDR_PLATFORM_INVENTORY_RESULT *r,
     const RC95LDR_BGFX_FRAMEBUFFER *f,int Amd64)
 {
-    uint8_t data[92]={0};
+    uint8_t data[92 + RC95_EDID_SUFFIX_BYTES]={0};
     uint32_t stride=Amd64?20u:16u, off=8u+2u*stride;
     uint32_t count=2, length, v, parent, bytesPerPixel;
     uint64_t base, pitch, bytes;
@@ -835,7 +839,14 @@ RC95LDR_STATUS Rc95LdrAppendBootDisplay(RC95LDR_PLATFORM_INVENTORY_RESULT *r,
     memcpy(data+12,&base,8);
     memcpy(data+20,&length,4);
     data[8+stride]=5; /* CmResourceTypeDeviceSpecific */
-    v=44;memcpy(data+12+stride,&v,4);
+    v=44;
+    if (Rc95EdidValid(f->Edid)) {
+        memcpy(data+off+44, "RCED", 4);
+        data[off+48]=1;
+        memcpy(data+off+44+RC95_EDID_SUFFIX_HEADER,f->Edid,RC95_EDID_BYTES);
+        v+=RC95_EDID_SUFFIX_BYTES;
+    }
+    memcpy(data+12+stride,&v,4);
     data[off]=1;data[off+2]=2;
     memcpy(data+off+12,&f->Width,4);
     memcpy(data+off+16,&f->Height,4);
@@ -856,7 +867,7 @@ RC95LDR_STATUS Rc95LdrAppendBootDisplay(RC95LDR_PLATFORM_INVENTORY_RESULT *r,
     parent=r->ComponentCount;
     s=AddComponent(r,3,12,"RC95 Firmware Bus",NULL,0,0);
     if(s!=Rc95LdrSuccess)return s;
-    s=AddComponent(r,4,19,"RC95 Firmware Framebuffer",data,off+44,(int)parent);
+    s=AddComponent(r,4,19,"RC95 Firmware Framebuffer",data,off+44+(Rc95EdidValid(f->Edid)?RC95_EDID_SUFFIX_BYTES:0),(int)parent);
     if(s!=Rc95LdrSuccess){r->ComponentCount=parent;return s;}
     r->Components[parent+1].Flags=0x50u; /* Output | ConsoleOut */
     r->Components[parent+1].Version=1;

@@ -39,15 +39,19 @@ DpcHandler(
     ok_eq_uint(Dpc->Type, DpcObject);
     ok_eq_uint(Dpc->Importance, DpcImportance);
     ok_eq_uint(Dpc->Number, DpcTargetProcessor);
-    ok(Dpc->DpcListEntry.Blink != NULL, "\n");
-    ok(Dpc->DpcListEntry.Blink != &Dpc->DpcListEntry, "\n");
-    if (!skip(Dpc->DpcListEntry.Blink != NULL, "DpcListEntry.Blink == NULL\n"))
-        ok_eq_pointer(Dpc->DpcListEntry.Flink, Dpc->DpcListEntry.Blink->Flink);
+    if (GetNTVersion() < _WIN32_WINNT_VISTA)
+    {
+        ok(Dpc->DpcListEntry.Blink != NULL, "\n");
+        ok(Dpc->DpcListEntry.Blink != &Dpc->DpcListEntry, "\n");
+        if (!skip(Dpc->DpcListEntry.Blink != NULL, "DpcListEntry.Blink == NULL\n"))
+            ok_eq_pointer(Dpc->DpcListEntry.Flink, Dpc->DpcListEntry.Blink->Flink);
 
-    ok(Dpc->DpcListEntry.Flink != NULL, "\n");
-    ok(Dpc->DpcListEntry.Flink != &Dpc->DpcListEntry, "\n");
-    if (!skip(Dpc->DpcListEntry.Flink != NULL, "DpcListEntry.Flink == NULL\n"))
-        ok_eq_pointer(Dpc->DpcListEntry.Blink, Dpc->DpcListEntry.Flink->Blink);
+        ok(Dpc->DpcListEntry.Flink != NULL, "\n");
+        ok(Dpc->DpcListEntry.Flink != &Dpc->DpcListEntry, "\n");
+        if (!skip(Dpc->DpcListEntry.Flink != NULL, "DpcListEntry.Flink == NULL\n"))
+            ok_eq_pointer(Dpc->DpcListEntry.Blink, Dpc->DpcListEntry.Flink->Blink);
+
+    }
 
     ok_eq_pointer(Dpc->DeferredRoutine, DpcHandler);
     ok_eq_pointer(Dpc->DeferredContext, DeferredContext);
@@ -55,6 +59,7 @@ DpcHandler(
     ok_eq_pointer(Dpc->SystemArgument2, SystemArgument2);
     ok_eq_pointer(Dpc->DpcData, NULL);
 
+#if (NTDDI_VERSION < NTDDI_LONGHORN)
     if (GetNTVersion() == _WIN32_WINNT_WS03)
     {
         ok_eq_uint(Prcb->DpcRoutineActive, 1);
@@ -62,6 +67,9 @@ DpcHandler(
         ok_eq_pointer(Prcb->DpcData[DPC_NORMAL].DpcListHead.Flink, Dpc->DpcListEntry.Flink);
         ok_eq_pointer(Prcb->DpcData[DPC_NORMAL].DpcListHead.Blink, Dpc->DpcListEntry.Blink);
     }
+#else
+    UNREFERENCED_PARAMETER(Prcb);
+#endif
 }
 
 START_TEST(KeDpc)
@@ -201,7 +209,12 @@ START_TEST(KeDpc)
         KeSetSystemAffinityThread(1);
         ok(CurrentThread->SystemAffinityActive,
            "System affinity should be active before flushing DPCs\n");
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+        ok_eq_ulongptr(CurrentThread->Affinity.Mask, 1);
+        ok_eq_uint(CurrentThread->Affinity.Group, 0);
+#else
         ok_eq_ulongptr(CurrentThread->Affinity, 1);
+#endif
 
         /*
          * On multiprocessor systems, queue a DPC on processor 1 so flushing
@@ -227,7 +240,12 @@ START_TEST(KeDpc)
 
         ok(CurrentThread->SystemAffinityActive,
            "KeFlushQueuedDpcs must preserve system affinity\n");
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+        ok_eq_ulongptr(CurrentThread->Affinity.Mask, 1);
+        ok_eq_uint(CurrentThread->Affinity.Group, 0);
+#else
         ok_eq_ulongptr(CurrentThread->Affinity, 1);
+#endif
         ok_dpccount();
 
         DpcTargetProcessor = 0;

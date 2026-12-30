@@ -1,6 +1,6 @@
 
 # Version is set individually for rtl / rtl_vista
-remove_definitions(-D_WIN32_WINNT=0x502)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
 
 add_definitions(
     -D_NTOSKRNL_
@@ -138,7 +138,7 @@ endif()
 
 add_asm_files(rtl_asm ${ASM_SOURCE})
 add_library(rtl ${SOURCE} ${rtl_asm})
-target_compile_definitions(rtl PRIVATE _WIN32_WINNT=0x502)
+target_compile_definitions(rtl PRIVATE _WIN32_WINNT=0x502 WINVER=0x502)
 target_link_libraries(rtl PRIVATE pseh)
 add_pch(rtl rtl.h SOURCE)
 add_dependencies(rtl psdk asm)
@@ -160,7 +160,7 @@ list(APPEND SOURCE_VISTA
     wow64.c)
 
 add_library(rtl_vista ${SOURCE_VISTA})
-target_compile_definitions(rtl_vista PRIVATE _WIN32_WINNT=0x600)
+target_compile_definitions(rtl_vista PRIVATE _WIN32_WINNT=0x600 WINVER=0x600)
 add_pch(rtl_vista rtl_vista.h SOURCE_VISTA)
 add_dependencies(rtl_vista psdk)
 target_link_libraries(rtl_vista PRIVATE pseh)

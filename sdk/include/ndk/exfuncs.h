@@ -233,6 +233,14 @@ NtDisplayString(
     _In_ PUNICODE_STRING DisplayString
 );
 
+/* RC95 extension, not a Microsoft NT 6.0 export. */
+NTSYSCALLAPI
+NTSTATUS
+NTAPI
+NtDisplayMessage(
+    _In_ PUNICODE_STRING DisplayString
+);
+
 NTSYSCALLAPI
 NTSTATUS
 NTAPI
@@ -439,6 +447,17 @@ NtQuerySystemInformation(
     _In_ ULONG SystemInformationLength,
     _Out_opt_ PULONG ReturnLength
 );
+
+/* RC95 extension: visible even with the NT5 internal header ABI. */
+NTSYSCALLAPI NTSTATUS NTAPI
+NtQuerySystemInformationEx(
+    SYSTEM_INFORMATION_CLASS SystemInformationClass,
+    PVOID InputBuffer,
+    ULONG InputBufferLength,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength);
+
 
 NTSYSCALLAPI
 NTSTATUS

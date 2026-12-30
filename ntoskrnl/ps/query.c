@@ -1575,7 +1575,7 @@ NtSetInformationProcess(
             if (!NT_SUCCESS(Status)) break;
 
             /* Change the pointer */
-            if (InterlockedCompareExchangePointer(&Process->ExceptionPort,
+            if (InterlockedCompareExchangePointer(&RC95_PROCESS_EXCEPTION_PORT(Process),
                                                   ExceptionPort,
                                                   NULL))
             {

@@ -790,7 +790,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Instalatutako inprimagailu eta fax-inprimagailuak erakusten ditu, eta gehiago instalatzen lagundu."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "%S (%S) bersioa"
+    IDS_ABOUT_VERSION_STRING "%S bersioa"
 
     /* context menus */
     IDS_VIEW_LARGE "I&kono handiak"

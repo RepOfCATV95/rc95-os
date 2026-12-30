@@ -791,7 +791,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Zobrazí instalované tiskárny a faxy a pomůže přidat další."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Verze %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Verze %S"
 
     /* context menus */
     IDS_VIEW_LARGE "&Vedle sebe"

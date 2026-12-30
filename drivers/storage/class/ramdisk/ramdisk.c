@@ -2515,9 +2515,10 @@ RamdiskAddDevice(IN PDRIVER_OBJECT DriverObject,
         if (KeLoaderBlock)
         {
             /* Are we being booted from setup? Not yet supported */
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN7)
             if (KeLoaderBlock->SetupLdrBlock)
                 DPRINT1("FIXME: RamdiskAddDevice is UNSUPPORTED when being started from SETUPLDR!\n");
-            // ASSERT(!KeLoaderBlock->SetupLdrBlock);
+#endif
         }
 
         /* All done */
@@ -2605,9 +2606,10 @@ DriverEntry(IN PDRIVER_OBJECT DriverObject,
     }
 
     /* Installing from Ramdisk isn't supported yet */
-    if (KeLoaderBlock->SetupLdrBlock)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN7)
+    if (KeLoaderBlock && KeLoaderBlock->SetupLdrBlock)
         DPRINT1("FIXME: Installing from RamDisk is UNSUPPORTED!\n");
-    // ASSERT(!KeLoaderBlock->SetupLdrBlock);
+#endif
 
     /* Are we reporting the device */
     if (ReportDetectedDevice)

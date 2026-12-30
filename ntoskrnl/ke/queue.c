@@ -257,7 +257,7 @@ KeRemoveQueue(IN PKQUEUE Queue,
     if (Thread->WaitNext)
     {
         /* It is, so next time don't do expect this */
-        Thread->WaitNext = FALSE;
+        KI_SET_THREAD_MISC_FLAG(Thread, WaitNext, 3, FALSE);
         KxQueueThreadWait();
     }
     else

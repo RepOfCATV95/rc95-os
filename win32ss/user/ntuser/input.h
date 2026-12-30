@@ -74,6 +74,9 @@ typedef struct _INPUT_DEVICE_INFO
     UNICODE_STRING DeviceName;
     HANDLE Handle;
     IO_STATUS_BLOCK Iosb;
+    HANDLE ReadEventHandle;
+    PKEVENT ReadEvent;
+    BOOLEAN ReadPending;
     NTSTATUS Status;
     ULONG DeviceType;
     union
@@ -95,7 +98,15 @@ typedef struct _INPUT_DEVICE_INFO
 /* General */
 CODE_SEG("INIT") NTSTATUS NTAPI InitInputImpl(VOID);
 CODE_SEG("INIT") NTSTATUS NTAPI InitRawInputImpl(VOID);
+VOID CleanupRawInputImpl(VOID);
 VOID NTAPI RawInputThreadMain(VOID);
+/* Called at PASSIVE_LEVEL without USER or device-list locks. */
+NTSTATUS NTAPI IntSetPhysicalInputEnabled(BOOLEAN Enable);
+NTSTATUS IntRegisterSecureConsoleDesktop(PDESKTOP Desktop);
+VOID IntUnregisterSecureConsoleDesktop(VOID);
+NTSTATUS NTAPI IntInputDeviceIoControl(HANDLE Handle, ULONG Code,
+                                      PVOID Input, ULONG InputLength,
+                                      PVOID Output, ULONG OutputLength);
 BOOL FASTCALL IntBlockInput(PTHREADINFO W32Thread, BOOL BlockIt);
 NTSTATUS FASTCALL UserAttachThreadInput(PTHREADINFO,PTHREADINFO,BOOL);
 BOOL FASTCALL IsRemoveAttachThread(PTHREADINFO);
@@ -105,6 +116,7 @@ VOID FASTCALL DoTheScreenSaver(VOID);
 /* Keyboard */
 CODE_SEG("INIT") NTSTATUS NTAPI InitKeyboardImpl(VOID);
 VOID NTAPI UserInitKeyboard(HANDLE hKeyboardDevice);
+VOID NTAPI IntResetPhysicalKeyState(VOID);
 PKL W32kGetDefaultKeyLayout(VOID);
 VOID NTAPI UserProcessKeyboardInput(PINPUT_DEVICE_INFO pDeviceInfo, PKEYBOARD_INPUT_DATA pKeyInput);
 BOOL NTAPI UserSendKeyboardInput(KEYBDINPUT *pKbdInput, BOOL bInjected);

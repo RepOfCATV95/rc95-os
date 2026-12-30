@@ -11,6 +11,10 @@
 /* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/session/sessioncontrol.h>
+
+VOID ExpQueryRc95Sessions(RC95_SESSION_SNAPSHOT *Snapshot);
+NTSTATUS ExpControlRc95Session(const RC95_SESSION_CONTROL *Request, KPROCESSOR_MODE Mode);
 #include <wmidata.h>
 #include <wmistr.h>
 #define NDEBUG
@@ -1026,8 +1030,10 @@ QSI_DEF(SystemPerformanceInformation)
         if (Prcb)
         {
             Spi->ContextSwitches += KeGetContextSwitches(Prcb);
+#if NTDDI_VERSION < NTDDI_LONGHORN
             Spi->FirstLevelTbFills += Prcb->KeFirstLevelTbFills;
             Spi->SecondLevelTbFills += Prcb->KeSecondLevelTbFills;
+#endif
             Spi->SystemCalls += Prcb->KeSystemCalls;
         }
     }
@@ -2035,9 +2041,9 @@ QSI_DEF(SystemExceptionInformation)
         {
             AlignmentFixupCount += Prcb->KeAlignmentFixupCount;
             ExceptionDispatchCount += Prcb->KeExceptionDispatchCount;
-#ifndef _M_ARM
+#if !defined(_M_ARM) && (NTDDI_VERSION < NTDDI_LONGHORN)
             FloatingEmulationCount += Prcb->KeFloatingEmulationCount;
-#endif // _M_ARM
+#endif
         }
     }
 
@@ -2205,6 +2211,11 @@ SSI_DEF(SystemExtendServiceTableInformation)
                                       (PVOID)&Win32kName,
                                       sizeof(Win32kName));
     }
+
+    /* The global shadow service table and Win32 callouts are still
+     * session-zero resources. Never initialize them for another session. */
+    if (!MmIsCurrentSessionZero())
+        return STATUS_NOT_SUPPORTED;
 
     /* Load the image */
     Status = MmLoadSystemImage((PUNICODE_STRING)Buffer,
@@ -3222,6 +3233,7 @@ QSI_DEF(SystemBootEnvironmentInformation)
         return STATUS_NOT_SUPPORTED;
     RtlZeroMemory(&Info, sizeof(Info));
     Info.FirmwareType = Uefi ? 2 : 1;
+    (VOID)KiRc95QueryBootIdentifier(&Info.BootIdentifier);
     RtlCopyMemory(Buffer, &Info, sizeof(Info));
     return STATUS_SUCCESS;
 }
@@ -3361,6 +3373,23 @@ NtQuerySystemInformation(
 
     _SEH2_TRY
     {
+        if ((ULONG)SystemInformationClass == RC95_SYSTEM_SESSION_SNAPSHOT)
+        {
+            RC95_SESSION_SNAPSHOT Snapshot;
+            if (PreviousMode != KernelMode)
+            {
+                if (ReturnLength) ProbeForWriteUlong(ReturnLength);
+                if (SystemInformationLength >= sizeof(Snapshot))
+                    ProbeForWrite(SystemInformation, sizeof(Snapshot), sizeof(ULONG));
+            }
+            if (ReturnLength) *ReturnLength = sizeof(Snapshot);
+            if (SystemInformationLength < sizeof(Snapshot))
+                _SEH2_YIELD(return STATUS_INFO_LENGTH_MISMATCH);
+            ExpQueryRc95Sessions(&Snapshot);
+            RtlCopyMemory(SystemInformation, &Snapshot, sizeof(Snapshot));
+            _SEH2_YIELD(return STATUS_SUCCESS);
+        }
+
 #if (NTDDI_VERSION >= NTDDI_VISTA)
         /*
          * Check whether the request is valid.
@@ -3435,6 +3464,36 @@ NtSetSystemInformation(
 
     _SEH2_TRY
     {
+        if ((ULONG)SystemInformationClass == RC95_SYSTEM_SESSION_PREPARE_WIN32K)
+        {
+            RC95_SESSION_IMAGE_PREPARE Request;
+            if (SystemInformationLength != sizeof(Request))
+                _SEH2_YIELD(return STATUS_INFO_LENGTH_MISMATCH);
+            if (!SeSinglePrivilegeCheck(SeLoadDriverPrivilege, PreviousMode))
+                _SEH2_YIELD(return STATUS_PRIVILEGE_NOT_HELD);
+            if (PreviousMode != KernelMode)
+                ProbeForRead(SystemInformation, sizeof(Request), sizeof(ULONG));
+            RtlCopyMemory(&Request, SystemInformation, sizeof(Request));
+            if (Request.Size != sizeof(Request) ||
+                Request.Version != RC95_SESSION_VERSION ||
+                (Request.Flags & ~RC95_SESSION_IMAGE_INITIALIZE))
+                _SEH2_YIELD(return STATUS_INVALID_PARAMETER);
+            if (Request.Flags == RC95_SESSION_IMAGE_INITIALIZE)
+                _SEH2_YIELD(return MmInitializeSessionWin32kImage(Request.SessionId));
+            _SEH2_YIELD(return MmPrepareSessionWin32kImage(Request.SessionId));
+        }
+
+        if ((ULONG)SystemInformationClass == RC95_SYSTEM_SESSION_CONTROL)
+        {
+            RC95_SESSION_CONTROL Request;
+            if (SystemInformationLength != sizeof(Request))
+                _SEH2_YIELD(return STATUS_INFO_LENGTH_MISMATCH);
+            if (PreviousMode != KernelMode)
+                ProbeForRead(SystemInformation, sizeof(Request), sizeof(ULONG));
+            RtlCopyMemory(&Request, SystemInformation, sizeof(Request));
+            _SEH2_YIELD(return ExpControlRc95Session(&Request, PreviousMode));
+        }
+
         /*
          * If called from user mode, check possible unsafe arguments.
          */

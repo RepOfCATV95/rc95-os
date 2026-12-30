@@ -376,7 +376,9 @@ PciPdoTurnOff(
     }
 
     /* Start sees D3, powers the function back up and reprograms it */
-    PciSetPowerManagedDevicePowerState(DeviceExtension, PowerDeviceD3, FALSE);
+    if (!NT_SUCCESS(PciSetPowerManagedDevicePowerState(DeviceExtension, PowerDeviceD3, FALSE)))
+        return;
+
     DeviceExtension->PowerState.CurrentDeviceState = PowerDeviceD3;
 
     PowerState.DeviceState = PowerDeviceD3;
@@ -490,6 +492,15 @@ PciPdoEnterDevicePowerState(
                     DeviceExtension,
                     DeviceState,
                     Status);
+
+            /* Restore the previously reported state and its configuration. */
+            if (NT_SUCCESS(PciSetPowerManagedDevicePowerState(
+                    DeviceExtension, DeviceExtension->PowerState.CurrentDeviceState, FALSE)))
+                PciSetResources(DeviceExtension, FALSE, FALSE);
+
+            PowerState.DeviceState = DeviceExtension->PowerState.CurrentDeviceState;
+            PoSetPowerState(DeviceExtension->PhysicalDeviceObject, DevicePowerState, PowerState);
+            return Status;
         }
     }
 

@@ -58,7 +58,7 @@ RunSetupThreadProc(
     IN LPVOID lpParameter)
 {
     PROCESS_INFORMATION ProcessInformation;
-    STARTUPINFOW StartupInfo;
+    STARTUPINFOW StartupInfo = {0};
     WCHAR Shell[MAX_PATH];
     WCHAR CommandLine[MAX_PATH];
     BOOL Result;
@@ -80,7 +80,8 @@ RunSetupThreadProc(
         return FALSE;
 
     /* Read key */
-    dwSize = sizeof(Shell);
+    /* Reserve one WCHAR for a terminator even for malformed REG_SZ data. */
+    dwSize = sizeof(Shell) - sizeof(WCHAR);
     dwError = RegQueryValueExW(hKey,
                                L"CmdLine",
                                NULL,
@@ -88,15 +89,22 @@ RunSetupThreadProc(
                                (LPBYTE)Shell,
                                &dwSize);
     RegCloseKey(hKey);
-    if (dwError != ERROR_SUCCESS)
+    if (dwError != ERROR_SUCCESS || !dwSize ||
+        dwSize > sizeof(Shell) - sizeof(WCHAR) || dwSize % sizeof(WCHAR))
         return FALSE;
 
     /* Finish string */
     Shell[dwSize / sizeof(WCHAR)] = UNICODE_NULL;
+    if (!Shell[0])
+        return FALSE;
 
     /* Expand string (if applicable) */
     if (dwType == REG_EXPAND_SZ)
-        ExpandEnvironmentStringsW(Shell, CommandLine, ARRAYSIZE(CommandLine));
+    {
+        DWORD Length = ExpandEnvironmentStringsW(Shell, CommandLine, ARRAYSIZE(CommandLine));
+        if (!Length || Length > ARRAYSIZE(CommandLine))
+            return FALSE;
+    }
     else if (dwType == REG_SZ)
         wcscpy(CommandLine, Shell);
     else
@@ -104,7 +112,8 @@ RunSetupThreadProc(
 
     TRACE("Should run '%s' now\n", debugstr_w(CommandLine));
 
-    SwitchDesktop(WLSession->ApplicationDesktop);
+    if (!SwitchDesktop(WLSession->ApplicationDesktop))
+        return FALSE;
 
     /* Start process */
     StartupInfo.cb = sizeof(StartupInfo);

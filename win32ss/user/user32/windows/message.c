@@ -74,7 +74,7 @@ static const unsigned int message_pointer_flags[] =
     /* 0x1e0 - 0x1ff */
     0,
     /* 0x200 - 0x21f */
-    SET(WM_NEXTMENU) | SET(WM_SIZING) | SET(WM_MOVING) | SET(WM_DEVICECHANGE),
+    SET(WM_NEXTMENU) | SET(WM_SIZING) | SET(WM_MOVING) | SET(WM_DEVICECHANGE) | SET(WM_POWERBROADCAST),
     /* 0x220 - 0x23f */
     SET(WM_MDICREATE) | SET(WM_MDIGETACTIVE) | SET(WM_DROPOBJECT) |
     SET(WM_QUERYDROPOBJECT) | SET(WM_DRAGLOOP) | SET(WM_DRAGSELECT) | SET(WM_DRAGMOVE),
@@ -99,6 +99,7 @@ static inline int is_pointer_message( UINT message, WPARAM wparam )
 {
     if (message >= 8*sizeof(message_pointer_flags)) return FALSE;
     if (message == WM_DEVICECHANGE && !(wparam & 0x8000)) return FALSE;
+    if (message == WM_POWERBROADCAST && wparam != PBT_POWERSETTINGCHANGE) return FALSE;
     return (message_pointer_flags[message / 32] & SET(message)) != 0;
 }
 

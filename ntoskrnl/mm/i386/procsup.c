@@ -64,9 +64,23 @@ MiArchCreateProcessAddressSpace(
      * Serialize the snapshot with master PDE allocation and initialization. */
     OldIrql = MiAcquirePfnLock();
     for (i = MiGetPdeOffset(MmSystemRangeStart); i < PDE_PER_SYSTEM; ++i)
-        Pd[i / PDE_PER_PAGE][i % PDE_PER_PAGE] =
-            MiPaeReadPte(MmSystemPagePtes ? &MmSystemPagePtes[i] :
-                         &((PMMPDE)PDE_BASE)[i]);
+    {
+        if (MmSessionBase && MiSessionSpaceEnd &&
+            i >= MiGetPdeOffset(MmSessionBase) &&
+            i <= MiGetPdeOffset((PUCHAR)MiSessionSpaceEnd - 1))
+        {
+            /* Only inherit the current session, never the master PDEs. */
+            if (PsGetCurrentProcess()->ProcessInSession)
+                Pd[i / PDE_PER_PAGE][i % PDE_PER_PAGE] =
+                    MiPaeReadPte(&MmSessionSpace->PageTables[i - MiGetPdeOffset(MmSessionBase)]);
+        }
+        else
+        {
+            Pd[i / PDE_PER_PAGE][i % PDE_PER_PAGE] =
+                MiPaeReadPte(MmSystemPagePtes ? &MmSystemPagePtes[i] :
+                             &((PMMPDE)PDE_BASE)[i]);
+        }
+    }
     MiReleasePfnLock(OldIrql);
 
     for (i = 0; i < PD_COUNT; ++i)
@@ -141,6 +155,21 @@ MiArchCreateProcessAddressSpace(
     RtlCopyMemory(&PteTable[PdeOffset],
                   MiAddressToPde(MmSystemRangeStart),
                   PAGE_SIZE - PdeOffset * sizeof(MMPTE));
+
+    /* Session PDEs are not system-global. Explicitly copy the selected
+     * session's page tables (or leave the region empty for native processes). */
+    if (MmSessionBase && MiSessionSpaceEnd)
+    {
+        ULONG First = MiGetPdeOffset(MmSessionBase);
+        ULONG Count = MiGetPdeOffset((PUCHAR)MiSessionSpaceEnd - 1) - First + 1;
+        OldIrql = MiAcquirePfnLock();
+        if (PsGetCurrentProcess()->ProcessInSession)
+            RtlCopyMemory(&PteTable[First], MmSessionSpace->PageTables,
+                          Count * sizeof(MMPDE));
+        else
+            RtlZeroMemory(&PteTable[First], Count * sizeof(MMPDE));
+        MiReleasePfnLock(OldIrql);
+    }
 
     /* Now write the PTE/PDE entry for hyperspace itself */
     TempPte = ValidKernelPteLocal;

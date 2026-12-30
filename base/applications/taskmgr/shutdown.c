@@ -11,6 +11,7 @@
 #include <ndk/exfuncs.h>
 #include <ndk/pofuncs.h>
 #include <ndk/rtlfuncs.h>
+#include <wtsapi32.h>
 
 // Uncomment when NtInitiatePowerAction() is implemented
 // #define NT_INITIATE_POWERACTION_IMPLEMENTED
@@ -161,6 +162,8 @@ ShutDown_LogOffUser(VOID)
 VOID
 ShutDown_SwitchUser(VOID)
 {
+    if (!WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, FALSE))
+        ShowWin32Error(GetLastError());
 }
 
 VOID
@@ -173,6 +176,8 @@ ShutDown_LockComputer(VOID)
 VOID
 ShutDown_Disconnect(VOID)
 {
+    if (!WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, FALSE))
+        ShowWin32Error(GetLastError());
 }
 
 VOID

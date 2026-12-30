@@ -523,8 +523,13 @@ IntJobConnectProcess(_In_ PPROCESSINFO ppi)
     pJobInfo = IntFindJobInfo(pEJob);
     if (pJobInfo == NULL)
     {
-        /* The restrictions have not reached us yet, or are being torn down */
-        return STATUS_SUCCESS;
+        /* A job may have acquired restrictions before this session's
+         * Win32k was registered. Create its enforcement state at connection
+         * rather than letting the first GUI process bypass the restrictions. */
+        pJobInfo = IntCreateJobInfo(pEJob);
+        if (!pJobInfo)
+            return STATUS_NO_MEMORY;
+        pJobInfo->UIRestrictions = PsGetJobUIRestrictionsClass(pEJob);
     }
 
     return IntAddProcessToJobInfo(pJobInfo, ppi);

@@ -25,7 +25,8 @@
 #include <shobjidl.h>
 #include <rpcproxy.h>
 #include <ndk/cmfuncs.h>
-#include <reactos/rosbrand.h>
+#include <ndk/exfuncs.h>
+#include <ndk/setypes.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -41,16 +42,6 @@ SetupStartService(LPCWSTR lpServiceName, BOOL bWait);
 HINF hSysSetupInf = INVALID_HANDLE_VALUE;
 ADMIN_INFO AdminInfo;
 
-typedef struct _DLG_DATA
-{
-    HBITMAP hLogoBitmap;
-    HBITMAP hBarBitmap;
-    HWND hWndBarCtrl;
-    DWORD BarCounter;
-    DWORD BarWidth;
-    DWORD BarHeight;
-} DLG_DATA, *PDLG_DATA;
-
 /* FUNCTIONS ****************************************************************/
 
 static VOID
@@ -60,12 +51,12 @@ FatalError(char *pszFmt,...)
     va_list ap;
 
     va_start(ap, pszFmt);
-    vsprintf(szBuffer, pszFmt, ap);
+    StringCchVPrintfA(szBuffer, ARRAYSIZE(szBuffer), pszFmt, ap);
     va_end(ap);
 
     LogItem(NULL, L"Failed");
 
-    strcat(szBuffer, "\nRebooting now!");
+    StringCchCatA(szBuffer, ARRAYSIZE(szBuffer), "\nRebooting now!");
     MessageBoxA(NULL,
                 szBuffer,
                 "ReactOS Setup",
@@ -703,230 +694,69 @@ cleanup:
     return bRet;
 }
 
+/*
+ * Native setup status and an ordinary LogonUI status host when Win32 owns
+ * the display. There is no GINA-branded dialog, bitmap timer or UI thread.
+ */
 static VOID
-AdjustStatusMessageWindow(HWND hwndDlg, PDLG_DATA pDlgData)
+ShowInstallStatus(BOOL ConsoleBoot, PHANDLE Process)
 {
-    INT xOld, yOld, cxOld, cyOld;
-    INT xNew, yNew, cxNew, cyNew;
-    INT cxLabel, cyLabel, dyLabel;
-    RECT rc, rcBar, rcLabel, rcWnd;
-    BITMAP bmLogo, bmBar;
-    DWORD style, exstyle;
-    HWND hwndLogo = GetDlgItem(hwndDlg, IDC_ROSLOGO);
-    HWND hwndBar = GetDlgItem(hwndDlg, IDC_BAR);
-    HWND hwndLabel = GetDlgItem(hwndDlg, IDC_STATUSLABEL);
+    WCHAR Text[256], Directory[MAX_PATH], Path[MAX_PATH], Command[2 * MAX_PATH + 300];
+    UNICODE_STRING Message;
+    BOOLEAN Old;
+    NTSTATUS Status;
+    STARTUPINFOW Startup = {0};
+    PROCESS_INFORMATION Info = {0};
+    UINT i, Length;
 
-    /* This adjustment is for CJK only */
-    switch (PRIMARYLANGID(GetUserDefaultLangID()))
+    *Process = NULL;
+    if (!LoadStringW(hDllInstance, IDS_STATUS_INSTALL_DEV, Text, ARRAYSIZE(Text)))
+        StringCchCopyW(Text, ARRAYSIZE(Text), L"Installing devices...");
+    RtlInitUnicodeString(&Message, Text);
+
+    Status = RtlAdjustPrivilege(SE_TCB_PRIVILEGE, TRUE, FALSE, &Old);
+    if (NT_SUCCESS(Status))
     {
-        case LANG_CHINESE:
-        case LANG_JAPANESE:
-        case LANG_KOREAN:
-            break;
-
-        default:
-            return;
+        Status = NtDisplayMessage(&Message);
+        RtlAdjustPrivilege(SE_TCB_PRIVILEGE, Old, FALSE, &Old);
     }
+    if (!NT_SUCCESS(Status))
+        DPRINT1("Setup native status unavailable (0x%08lx)\n", Status);
 
-    if (!GetObjectW(pDlgData->hLogoBitmap, sizeof(BITMAP), &bmLogo) ||
-        !GetObjectW(pDlgData->hBarBitmap, sizeof(BITMAP), &bmBar))
-    {
+    if (ConsoleBoot)
         return;
+
+    /* A native boot message cannot remain visible once Win32 owns the
+     * display. Use the new standalone status host on the setup desktop. */
+    for (i = 0; Text[i]; ++i)
+        if (Text[i] == L'"' || Text[i] == L'\\')
+            Text[i] = L' ';
+    Length = GetSystemDirectoryW(Directory, ARRAYSIZE(Directory));
+    if (!Length || Length >= ARRAYSIZE(Directory) ||
+        FAILED(StringCchPrintfW(Path, ARRAYSIZE(Path), L"%s\\logonui.exe", Directory)) ||
+        FAILED(StringCchPrintfW(Command, ARRAYSIZE(Command),
+                                L"\"%s\" /status \"%s\"", Path, Text)))
+        return;
+    Startup.cb = sizeof(Startup);
+    if (CreateProcessW(Path, Command, NULL, NULL, FALSE, 0, NULL, Directory, &Startup, &Info))
+    {
+        CloseHandle(Info.hThread);
+        *Process = Info.hProcess;
     }
-
-    GetWindowRect(hwndBar, &rcBar);
-    MapWindowPoints(NULL, hwndDlg, (LPPOINT)&rcBar, 2);
-    dyLabel = bmLogo.bmHeight - rcBar.top;
-
-    GetWindowRect(hwndLabel, &rcLabel);
-    MapWindowPoints(NULL, hwndDlg, (LPPOINT)&rcLabel, 2);
-    cxLabel = rcLabel.right - rcLabel.left;
-    cyLabel = rcLabel.bottom - rcLabel.top;
-
-    MoveWindow(hwndLogo, 0, 0, bmLogo.bmWidth, bmLogo.bmHeight, TRUE);
-    MoveWindow(hwndBar, 0, bmLogo.bmHeight, bmLogo.bmWidth, bmBar.bmHeight, TRUE);
-    MoveWindow(hwndLabel, rcLabel.left, rcLabel.top + dyLabel, cxLabel, cyLabel, TRUE);
-
-    GetWindowRect(hwndDlg, &rcWnd);
-    xOld = rcWnd.left;
-    yOld = rcWnd.top;
-    cxOld = rcWnd.right - rcWnd.left;
-    cyOld = rcWnd.bottom - rcWnd.top;
-
-    GetClientRect(hwndDlg, &rc);
-    SetRect(&rc, 0, 0, bmLogo.bmWidth, rc.bottom - rc.top); /* new client size */
-
-    style = (DWORD)GetWindowLongPtrW(hwndDlg, GWL_STYLE);
-    exstyle = (DWORD)GetWindowLongPtrW(hwndDlg, GWL_EXSTYLE);
-    AdjustWindowRectEx(&rc, style, FALSE, exstyle);
-
-    cxNew = rc.right - rc.left;
-    cyNew = (rc.bottom - rc.top) + dyLabel;
-    xNew = xOld - (cxNew - cxOld) / 2;
-    yNew = yOld - (cyNew - cyOld) / 2;
-    MoveWindow(hwndDlg, xNew, yNew, cxNew, cyNew, TRUE);
 }
 
-static INT_PTR CALLBACK
-StatusMessageWindowProc(
-    IN HWND hwndDlg,
-    IN UINT uMsg,
-    IN WPARAM wParam,
-    IN LPARAM lParam)
+static VOID
+HideInstallStatus(HANDLE Process)
 {
-    PDLG_DATA pDlgData;
-    UNREFERENCED_PARAMETER(wParam);
-
-    pDlgData = (PDLG_DATA)GetWindowLongPtrW(hwndDlg, DWLP_USER);
-
-    /* pDlgData is required for each case except WM_INITDIALOG */
-    if (uMsg != WM_INITDIALOG && pDlgData == NULL) return FALSE;
-
-    switch (uMsg)
+    if (Process)
     {
-        case WM_INITDIALOG:
+        if (WaitForSingleObject(Process, 0) == WAIT_TIMEOUT)
         {
-            WCHAR szMsg[256];
-
-            /* Allocate pDlgData */
-            pDlgData = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*pDlgData));
-            if (pDlgData)
-            {
-                /* Set pDlgData to DWLP_USER, so we can get it for new messages */
-                SetWindowLongPtrW(hwndDlg, DWLP_USER, (LONG_PTR)pDlgData);
-
-                /* Load bitmaps */
-                HMODULE hBrand = LoadLibraryExW(L"rosbrand.dll", NULL, LOAD_LIBRARY_AS_DATAFILE);
-                if (hBrand)
-                {
-                    pDlgData->hLogoBitmap = LoadImageW(hBrand,
-                                                       MAKEINTRESOURCEW(IDB_BRAND_BANNER),
-                                                       IMAGE_BITMAP, 0, 0, LR_DEFAULTCOLOR);
-                    pDlgData->hBarBitmap = LoadImageW(hBrand,
-                                                      MAKEINTRESOURCEW(IDB_BRAND_BANNERLINE),
-                                                      IMAGE_BITMAP, 0, 0, LR_DEFAULTCOLOR);
-                }
-
-                if (pDlgData->hLogoBitmap && pDlgData->hBarBitmap)
-                {
-                    BITMAP bm;
-                    GetObject(pDlgData->hBarBitmap, sizeof(bm), &bm);
-                    pDlgData->BarWidth = bm.bmWidth;
-                    pDlgData->BarHeight = bm.bmHeight;
-
-                    if (SetTimer(hwndDlg, IDT_BAR, 20, NULL) == 0)
-                        DPRINT1("SetTimer(IDT_BAR) failed: %lu\n", GetLastError());
-
-                    /* Get the animation bar control */
-                    pDlgData->hWndBarCtrl = GetDlgItem(hwndDlg, IDC_BAR);
-                }
-            }
-
-            /* Get and set status text */
-            if (!LoadStringW(hDllInstance, IDS_STATUS_INSTALL_DEV, szMsg, ARRAYSIZE(szMsg)))
-                return FALSE;
-            SetDlgItemTextW(hwndDlg, IDC_STATUSLABEL, szMsg);
-
-            AdjustStatusMessageWindow(hwndDlg, pDlgData);
-            return TRUE;
+            TerminateProcess(Process, 0);
+            WaitForSingleObject(Process, 5000);
         }
-
-        case WM_TIMER:
-        {
-            if (pDlgData->hBarBitmap)
-            {
-                /*
-                 * Default rotation bar image width is 413 (same as logo)
-                 * We can divide 413 by 7 without remainder
-                 */
-                pDlgData->BarCounter = (pDlgData->BarCounter + 7) % pDlgData->BarWidth;
-                InvalidateRect(pDlgData->hWndBarCtrl, NULL, FALSE);
-                UpdateWindow(pDlgData->hWndBarCtrl);
-            }
-            return TRUE;
-        }
-
-        case WM_DRAWITEM:
-        {
-            LPDRAWITEMSTRUCT lpDis = (LPDRAWITEMSTRUCT)lParam;
-
-            if ((lpDis->CtlID == IDC_BAR) && pDlgData->hBarBitmap)
-            {
-                HDC hdcMem;
-                HGDIOBJ hOld;
-                DWORD off = pDlgData->BarCounter;
-                DWORD iw = pDlgData->BarWidth;
-                DWORD ih = pDlgData->BarHeight;
-
-                hdcMem = CreateCompatibleDC(lpDis->hDC);
-                hOld = SelectObject(hdcMem, pDlgData->hBarBitmap);
-                BitBlt(lpDis->hDC, off, 0, iw - off, ih, hdcMem, 0, 0, SRCCOPY);
-                BitBlt(lpDis->hDC, 0, 0, off, ih, hdcMem, iw - off, 0, SRCCOPY);
-                SelectObject(hdcMem, hOld);
-                DeleteDC(hdcMem);
-                return TRUE;
-            }
-
-            if ((lpDis->CtlID == IDC_ROSLOGO) && pDlgData->hLogoBitmap)
-            {
-                HDC hdcMem = CreateCompatibleDC(lpDis->hDC);
-                HGDIOBJ hOld = SelectObject(hdcMem, pDlgData->hLogoBitmap);
-                BITMAP bm;
-
-                GetObject(pDlgData->hLogoBitmap, sizeof(bm), &bm);
-                BitBlt(lpDis->hDC, 0, 0, bm.bmWidth, bm.bmHeight, hdcMem, 0, 0, SRCCOPY);
-                SelectObject(hdcMem, hOld);
-                DeleteDC(hdcMem);
-                return TRUE;
-            }
-
-            return FALSE;
-        }
-
-        case WM_DESTROY:
-        {
-            if (pDlgData->hBarBitmap)
-            {
-                KillTimer(hwndDlg, IDT_BAR);
-            }
-
-            DeleteObject(pDlgData->hLogoBitmap);
-            DeleteObject(pDlgData->hBarBitmap);
-            HeapFree(GetProcessHeap(), 0, pDlgData);
-            return TRUE;
-        }
+        CloseHandle(Process);
     }
-    return FALSE;
-}
-
-static DWORD WINAPI
-ShowStatusMessageThread(
-    IN LPVOID lpParameter)
-{
-    HWND hWnd;
-    MSG Msg;
-    UNREFERENCED_PARAMETER(lpParameter);
-
-    hWnd = CreateDialogParam(hDllInstance,
-                             MAKEINTRESOURCE(IDD_STATUSWINDOW_DLG),
-                             GetDesktopWindow(),
-                             StatusMessageWindowProc,
-                             (LPARAM)NULL);
-    if (!hWnd)
-        return 0;
-
-    ShowWindow(hWnd, SW_SHOW);
-
-    /* Message loop for the Status window */
-    while (GetMessage(&Msg, NULL, 0, 0))
-    {
-        TranslateMessage(&Msg);
-        DispatchMessage(&Msg);
-    }
-
-    EndDialog(hWnd, 0);
-
-    return 0;
 }
 
 static LONG
@@ -947,8 +777,8 @@ ReadRegSzKey(
     rc = RegQueryValueExW(hKey, pszKey, NULL, &dwType, NULL, &cbData);
     if (rc != ERROR_SUCCESS)
         return rc;
-    if (dwType != REG_SZ)
-        return ERROR_FILE_NOT_FOUND;
+    if (dwType != REG_SZ || cbData % sizeof(WCHAR) || cbData > MAXDWORD - sizeof(WCHAR))
+        return ERROR_INVALID_DATA;
     pwszValue = HeapAlloc(GetProcessHeap(), 0, cbData + sizeof(WCHAR));
     if (!pwszValue)
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -1051,8 +881,7 @@ PreprocessUnattend(
 static BOOL
 CommonInstall(VOID)
 {
-    HANDLE hThread = NULL;
-    DWORD dwThreadId = 0;
+    HANDLE StatusProcess = NULL;
     BOOL bResult = FALSE;
 
     hSysSetupInf = SetupOpenInfFileW(L"syssetup.inf",
@@ -1077,15 +906,7 @@ CommonInstall(VOID)
         goto Exit;
     }
 
-    if (!IsConsoleBoot())
-    {
-        hThread = CreateThread(NULL,
-                               0,
-                               ShowStatusMessageThread,
-                               NULL,
-                               0,
-                               &dwThreadId);
-    }
+    ShowInstallStatus(IsConsoleBoot(), &StatusProcess);
 
     if (!EnableUserModePnpManager())
     {
@@ -1107,12 +928,7 @@ Exit:
         SetupCloseInfFile(hSysSetupInf);
     }
 
-    if (hThread != NULL)
-    {
-        PostThreadMessage(dwThreadId, WM_QUIT, 0, 0);
-        WaitForSingleObject(hThread, INFINITE);
-        CloseHandle(hThread);
-    }
+    HideInstallStatus(StatusProcess);
 
     return bResult;
 }
@@ -1199,33 +1015,39 @@ error:
 }
 
 
-static BOOL
-SetSetupType(DWORD dwSetupType)
+static LONG
+FinishSetupHandoff(VOID)
 {
-    DWORD dwError;
-    HKEY hKey;
+    LONG Error;
+    HKEY Key;
+    DWORD Disabled = 0;
 
-    dwError = RegOpenKeyExW(
-        HKEY_LOCAL_MACHINE,
-        L"SYSTEM\\Setup",
-        0,
-        KEY_SET_VALUE,
-        &hKey);
-    if (dwError != ERROR_SUCCESS)
-        return FALSE;
+    Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0,
+                          KEY_SET_VALUE, &Key);
+    if (Error != ERROR_SUCCESS)
+        return Error;
 
-    dwError = RegSetValueExW(
-        hKey,
-        L"SetupType",
-        0,
-        REG_DWORD,
-        (LPBYTE)&dwSetupType,
-        sizeof(DWORD));
-    RegCloseKey(hKey);
-    if (dwError != ERROR_SUCCESS)
-        return FALSE;
+    Error = RegSetValueExW(Key, L"SystemSetupInProgress", 0, REG_DWORD,
+                           (const BYTE *)&Disabled, sizeof(Disabled));
+    if (Error == ERROR_SUCCESS)
+        Error = RegSetValueExW(Key, L"SetupType", 0, REG_DWORD,
+                               (const BYTE *)&Disabled, sizeof(Disabled));
+    if (Error == ERROR_SUCCESS)
+        Error = RegFlushKey(Key);
 
-    return TRUE;
+    /* Disarm Winlogon first. If power is lost before deleting the upgrade
+     * marker, the next boot must not run fresh-install initialization. */
+    if (Error == ERROR_SUCCESS)
+    {
+        Error = RegDeleteValueW(Key, L"UpgradeInProgress");
+        if (Error == ERROR_FILE_NOT_FOUND)
+            Error = ERROR_SUCCESS;
+        if (Error == ERROR_SUCCESS)
+            Error = RegFlushKey(Key);
+    }
+
+    RegCloseKey(Key);
+    return Error;
 }
 
 static DWORD CALLBACK
@@ -1696,92 +1518,118 @@ InstallReactOS(VOID)
     BOOL ret;
     DWORD dwHotkeyThreadId = 0;
     WCHAR szBuffer[MAX_PATH];
+    BOOL Upgrade;
+    LONG HandoffError;
 
     InitializeSetupActionLog(FALSE);
     LogItem(NULL, L"Installing ReactOS");
 
+    HandoffError = QueryUpgradeSecondStage(&Upgrade);
+    if (HandoffError != ERROR_SUCCESS)
+    {
+        DPRINT1("Cannot determine setup mode: %ld\n", HandoffError);
+        goto Quit;
+    }
+
     CreateTempDir(L"TEMP");
     CreateTempDir(L"TMP");
 
-    if (!InitializeProgramFilesDir())
+    /* These routines create or overwrite fresh-install profile and locale
+     * defaults. An offline upgrade already has its original profiles. */
+    if (!Upgrade)
     {
-        FatalError("InitializeProgramFilesDir() failed");
-        goto Quit;
-    }
-
-    if (!InitializeProfiles())
-    {
-        FatalError("InitializeProfiles() failed");
-        goto Quit;
-    }
-
-    InitializeDefaultUserLocale();
-
-    if (GetWindowsDirectoryW(szBuffer, ARRAYSIZE(szBuffer)))
-    {
-        HKEY hKey;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                          L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-                          0,
-                          KEY_WRITE,
-                          &hKey) == ERROR_SUCCESS)
+        if (!InitializeProgramFilesDir())
         {
-            RegSetValueExW(hKey,
-                           L"PathName",
-                           0,
-                           REG_SZ,
-                           (LPBYTE)szBuffer,
-                           (wcslen(szBuffer) + 1) * sizeof(WCHAR));
-
-            RegSetValueExW(hKey,
-                           L"SystemRoot",
-                           0,
-                           REG_SZ,
-                           (LPBYTE)szBuffer,
-                           (wcslen(szBuffer) + 1) * sizeof(WCHAR));
-
-            RegCloseKey(hKey);
+            FatalError("InitializeProgramFilesDir() failed");
+            goto Quit;
         }
 
-        PathAddBackslash(szBuffer);
-        wcscat(szBuffer, L"system");
-        CreateDirectory(szBuffer, NULL);
-    }
+        if (!InitializeProfiles())
+        {
+            FatalError("InitializeProfiles() failed");
+            goto Quit;
+        }
 
-    if (SaveDefaultUserHive() != ERROR_SUCCESS)
-    {
-        FatalError("SaveDefaultUserHive() failed");
-        goto Quit;
-    }
+        InitializeDefaultUserLocale();
 
-    if (!CopySystemProfile(0))
-    {
-        FatalError("CopySystemProfile() failed");
-        goto Quit;
+        if (GetWindowsDirectoryW(szBuffer, ARRAYSIZE(szBuffer)))
+        {
+            HKEY hKey;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                              L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                              0,
+                              KEY_WRITE,
+                              &hKey) == ERROR_SUCCESS)
+            {
+                RegSetValueExW(hKey,
+                               L"PathName",
+                               0,
+                               REG_SZ,
+                               (LPBYTE)szBuffer,
+                               (wcslen(szBuffer) + 1) * sizeof(WCHAR));
+
+                RegSetValueExW(hKey,
+                               L"SystemRoot",
+                               0,
+                               REG_SZ,
+                               (LPBYTE)szBuffer,
+                               (wcslen(szBuffer) + 1) * sizeof(WCHAR));
+
+                RegCloseKey(hKey);
+            }
+
+            PathAddBackslash(szBuffer);
+            wcscat(szBuffer, L"system");
+            CreateDirectory(szBuffer, NULL);
+        }
+
+        if (SaveDefaultUserHive() != ERROR_SUCCESS)
+        {
+            FatalError("SaveDefaultUserHive() failed");
+            goto Quit;
+        }
+
+        if (!CopySystemProfile(0))
+        {
+            FatalError("CopySystemProfile() failed");
+            goto Quit;
+        }
     }
 
     /* Start the hotkey thread */
     CloseHandle(CreateThread(NULL, 0, HotkeyThread, NULL, 0, &dwHotkeyThreadId));
 
-    PreprocessUnattend(TRUE);
+    if (!Upgrade)
+        PreprocessUnattend(TRUE);
     if (!CommonInstall())
         goto Quit;
 
-    /* Install the TCP/IP protocol driver */
-    ret = InstallNetworkComponent(L"MS_TCPIP");
-    if (!ret && GetLastError() != ERROR_FILE_NOT_FOUND)
+    /* Keep installed network bindings and administrator choices on upgrade. */
+    if (!Upgrade)
     {
-        DPRINT("InstallNetworkComponent() failed with error 0x%lx\n", GetLastError());
-    }
-    else
-    {
-        /* Start the TCP/IP protocol driver */
-        SetupStartService(L"Tcpip", FALSE);
-        SetupStartService(L"Dhcp", FALSE);
-        SetupStartService(L"Dnscache", FALSE);
+        /* Install the TCP/IP protocol driver */
+        ret = InstallNetworkComponent(L"MS_TCPIP");
+        if (!ret && GetLastError() != ERROR_FILE_NOT_FOUND)
+        {
+            DPRINT("InstallNetworkComponent() failed with error 0x%lx\n", GetLastError());
+        }
+        else
+        {
+            /* Start the TCP/IP protocol driver */
+            SetupStartService(L"Tcpip", FALSE);
+            SetupStartService(L"Dhcp", FALSE);
+            SetupStartService(L"Dnscache", FALSE);
+        }
     }
 
-    InstallWizard();
+    if (!InstallWizard())
+    {
+        DPRINT1("Setup wizard did not complete; keeping SetupType armed\n");
+        SetupCloseInfFile(hSysSetupInf);
+        if (dwHotkeyThreadId)
+            PostThreadMessage(dwHotkeyThreadId, WM_QUIT, 0, 0);
+        goto Quit;
+    }
 
     SetAutoAdminLogon();
 
@@ -1796,7 +1644,9 @@ InstallReactOS(VOID)
             LogItem(NULL, L"Failed to restore BCD boot manager timeout");
         }
     }
-    SetSetupType(0);
+    HandoffError = FinishSetupHandoff();
+    if (HandoffError != ERROR_SUCCESS)
+        DPRINT1("Cannot finalize setup handoff: %ld\n", HandoffError);
 
     /* Stop the hotkey thread */
     if (dwHotkeyThreadId)

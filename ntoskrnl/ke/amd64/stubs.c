@@ -76,9 +76,11 @@ KiSwitchKernelStack(PVOID StackBase, PVOID StackLimit)
     CurrentThread->InitialStack = Add2Ptr(CurrentThread->InitialStack,
                                           StackOffset);
 
-    /* Switch StateSaveArea */
+#if !RC95_VISTA_SP2_THREAD_LAYOUT
+    /* Legacy layouts retain an explicit state-save pointer. */
     CurrentThread->StateSaveArea = Add2Ptr(CurrentThread->StateSaveArea,
                                            StackOffset);
+#endif
 
     /* Set the new stack limits */
     CurrentThread->StackBase = StackBase;
@@ -178,7 +180,7 @@ KiSwapProcess(IN PKPROCESS NewProcess,
 #endif
 
     /* Update CR3 */
-    __writecr3(NewProcess->DirectoryTableBase[0]);
+    __writecr3(RC95_PROCESS_DIRECTORY_BASE(NewProcess));
 
     /* Update IOPM offset */
     Pcr->TssBase->IoMapBase = NewProcess->IopmOffset;

@@ -105,7 +105,7 @@ KiSwapProcess(IN PKPROCESS NewProcess,
     //
     // Update the page directory base
     //
-    TtbRegister.AsUlong = NewProcess->DirectoryTableBase[0];
+    TtbRegister.AsUlong = RC95_PROCESS_DIRECTORY_BASE(NewProcess);
     ASSERT(TtbRegister.Reserved == 0);
     KeArmTranslationTableRegisterSet(TtbRegister);
 
@@ -157,8 +157,8 @@ KiSwapContextInternal(IN PKTHREAD OldThread,
         //
         // Check if address space switch is needed
         //
-        if (OldProcess->DirectoryTableBase[0] !=
-            NewProcess->DirectoryTableBase[0])
+        if (RC95_PROCESS_DIRECTORY_BASE(OldProcess) !=
+            RC95_PROCESS_DIRECTORY_BASE(NewProcess))
         {
             //
             // FIXME-USER: Support address space switch

@@ -1349,9 +1349,9 @@ typedef struct _KTHREAD
 {
     DISPATCHER_HEADER Header;
 #if (NTDDI_VERSION >= NTDDI_LONGHORN) // [
-    ULONGLONG CycleTime;
+    volatile ULONGLONG CycleTime;
 #ifndef _WIN64 // [
-    ULONG HighCycleTime;
+    volatile ULONG HighCycleTime;
 #endif // ]
     ULONGLONG QuantumTarget;
 #else // ][
@@ -1443,7 +1443,12 @@ typedef struct _KTHREAD
             ULONG SystemAffinityActive:1;
             ULONG Alertable:1;
             ULONG GdiFlushActive:1;
+#if (NTDDI_VERSION >= NTDDI_VISTASP2)
+            ULONG UserStackWalkActive:1;
+            ULONG Reserved:24;
+#else
             ULONG Reserved:25;
+#endif
         };
         LONG MiscFlags;
     };
@@ -1644,7 +1649,7 @@ typedef struct _KTHREAD
     CHAR Saturation;
 #if (NTDDI_VERSION >= NTDDI_LONGHORN) // [
     ULONG SystemCallNumber;
-#if (NTDDI_VERSION >= NTDDI_WIN7) // [
+#if (NTDDI_VERSION >= NTDDI_VISTASP2) // [
     ULONG FreezeCount;
 #else // ][
     ULONG Spare02;
@@ -1670,6 +1675,8 @@ typedef struct _KTHREAD
             UCHAR SavedApcStateFill[FIELD_OFFSET(KAPC_STATE, UserApcPending) + 1];
 #if (NTDDI_VERSION >= NTDDI_WIN7) // [
             UCHAR WaitReason;
+#elif (NTDDI_VERSION >= NTDDI_VISTASP2)
+            UCHAR Spare02;
 #else // ][
             CCHAR FreezeCount;
 #endif // ]
@@ -1790,7 +1797,8 @@ typedef struct _KTHREAD
 #elif (NTDDI_VERSION >= NTDDI_LONGHORN) // ][
     PVOID MdlForLockedTeb;
 #endif // ]
-#if defined(__REACTOS__) && defined(_M_AMD64) // HACK!
+#if defined(__REACTOS__) && defined(_M_AMD64) && \
+    ((NTDDI_VERSION < NTDDI_VISTASP2) || (NTDDI_VERSION >= NTDDI_WIN7))
     XSAVE_FORMAT* StateSaveArea;
 #endif
 } KTHREAD;
@@ -2237,6 +2245,13 @@ typedef struct _KTHREAD
 #endif
 
 
+/* Vista SP2 public-symbol layout (6002 reference; 6003 validation pending). */
+#if (NTDDI_VERSION >= NTDDI_VISTASP2) && (NTDDI_VERSION < NTDDI_WIN7)
+#define RC95_VISTA_SP2_THREAD_LAYOUT 1
+#else
+#define RC95_VISTA_SP2_THREAD_LAYOUT 0
+#endif
+
 #define ASSERT_THREAD(object) \
     ASSERT((((object)->Header.Type & KOBJECT_TYPE_MASK) == ThreadObject))
 
@@ -2294,12 +2309,29 @@ typedef struct _KPROCESS
         KEXECUTE_OPTIONS Flags;
         UCHAR ExecuteOptions;
     };
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    ULONG_PTR StackCount;
+#else
     ULONG StackCount;
+#endif
     LIST_ENTRY ProcessListEntry;
 #if (NTDDI_VERSION >= NTDDI_LONGHORN) // [
-    ULONGLONG CycleTime;
+    volatile ULONGLONG CycleTime;
 #endif // ]
 } KPROCESS;
+
+/*
+ * RC95 keeps its own hyperspace paging-frame bookkeeping. The second
+ * pointer-sized paging slot is named Unused0 in the Vista layout; retain
+ * that slot for the RC95 memory manager without changing public offsets.
+ */
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+#define RC95_PROCESS_DIRECTORY_BASE(Process) ((Process)->DirectoryTableBase)
+#define RC95_PROCESS_HYPERSPACE_BASE(Process) ((Process)->Unused0)
+#else
+#define RC95_PROCESS_DIRECTORY_BASE(Process) ((Process)->DirectoryTableBase[0])
+#define RC95_PROCESS_HYPERSPACE_BASE(Process) ((Process)->DirectoryTableBase[1])
+#endif
 
 #define ASSERT_PROCESS(object) \
     ASSERT((((object)->Header.Type & KOBJECT_TYPE_MASK) == ProcessObject))

@@ -260,7 +260,7 @@ MiInitializeSystemSpaceMap(IN PMMSESSION InputSession OPTIONAL)
     Session->SystemSpaceBitMap = ExAllocatePoolWithTag(NonPagedPool,
                                                        BitmapSize,
                                                        TAG_MM);
-    ASSERT(Session->SystemSpaceBitMap);
+    if (!Session->SystemSpaceBitMap) return FALSE;
     RtlInitializeBitMap(Session->SystemSpaceBitMap,
                         (PULONG)(Session->SystemSpaceBitMap + 1),
                         (ULONG)(Size / MI_SYSTEM_VIEW_BUCKET_SIZE));
@@ -283,7 +283,12 @@ MiInitializeSystemSpaceMap(IN PMMSESSION InputSession OPTIONAL)
                                                           PagedPool,
                                                           AllocSize,
                                                           TAG_MM);
-    ASSERT(Session->SystemSpaceViewTable != NULL);
+    if (!Session->SystemSpaceViewTable)
+    {
+        ExFreePoolWithTag(Session->SystemSpaceBitMap, TAG_MM);
+        Session->SystemSpaceBitMap = NULL;
+        return FALSE;
+    }
     RtlZeroMemory(Session->SystemSpaceViewTable, AllocSize);
 
     /* Success */
@@ -932,130 +937,149 @@ Quickie:
     return Status;
 }
 
-static
+/* Commit the session-local page tables, never the global system PDEs.
+ * The caller serializes allocations through the session view mutex. */
 NTSTATUS
 MiSessionCommitPageTables(IN PVOID StartVa,
                           IN PVOID EndVa)
 {
-    KIRQL OldIrql;
-    ULONG Color, Index;
     PMMPDE StartPde, EndPde;
+#if defined(_M_IX86)
+    KIRQL OldIrql;
+    ULONG Index, Color;
     MMPDE TempPde = ValidKernelPdeLocal;
-    PMMPFN Pfn1;
-    PFN_NUMBER PageCount = 0, ActualPages = 0, PageFrameNumber;
+    PFN_NUMBER Frame, Needed = 0;
+    PMMPDE Pde;
+#endif
 
-    /* Windows sanity checks */
-    ASSERT(StartVa >= (PVOID)MmSessionBase);
-    ASSERT(EndVa < (PVOID)MiSessionSpaceEnd);
-    ASSERT(PAGE_ALIGN(EndVa) == EndVa);
+    if (!PsGetCurrentProcess()->ProcessInSession ||
+        StartVa < (PVOID)MmSessionBase || EndVa > (PVOID)MiSessionSpaceEnd ||
+        StartVa >= EndVa || PAGE_ALIGN(StartVa) != StartVa ||
+        PAGE_ALIGN(EndVa) != EndVa)
+        return STATUS_INVALID_PARAMETER;
 
-    /* Get the start and end PDE, then loop each one */
     StartPde = MiAddressToPde(StartVa);
     EndPde = MiAddressToPde((PVOID)((ULONG_PTR)EndVa - 1));
-#ifdef _X86PAE_
-        Index = MiAddressToPde(StartVa) - MiAddressToPde(MmSessionBase);
-#else
-        Index = ((ULONG_PTR)StartVa - (ULONG_PTR)MmSessionBase) >> 22;
-#endif
-    while (StartPde <= EndPde)
+#if defined(_M_IX86)
+    Index = StartPde - MiAddressToPde(MmSessionBase);
+    for (Pde = StartPde; Pde <= EndPde; ++Pde, ++Index)
     {
-#ifndef _M_AMD64
-        /* If we don't already have a page table for it, increment count */
-        if (MmSessionSpace->PageTables[Index].u.Long == 0) PageCount++;
-#endif
-        /* Move to the next one */
-        StartPde++;
-        Index++;
+        MMPDE Existing = MmSessionSpace->PageTables[Index];
+        if (Pde->u.Hard.Valid &&
+            (!Existing.u.Hard.Valid ||
+             Pde->u.Hard.PageFrameNumber != Existing.u.Hard.PageFrameNumber))
+            return STATUS_CONFLICTING_ADDRESSES;
+        if (!Existing.u.Long) ++Needed;
     }
 
-    /* If there's no page tables to create, bail out */
-    if (PageCount == 0) return STATUS_SUCCESS;
-
-    /* Reset the start PDE and index */
-    StartPde = MiAddressToPde(StartVa);
-#ifdef _X86PAE_
-        Index = MiAddressToPde(StartVa) - MiAddressToPde(MmSessionBase);
-#else
-        Index = ((ULONG_PTR)StartVa - (ULONG_PTR)MmSessionBase) >> 22;
-#endif
-
-    /* Loop each PDE while holding the working set lock */
-//  MiLockWorkingSet(PsGetCurrentThread(),
-//                   &MmSessionSpace->GlobalVirtualAddress->Vm);
-#ifdef _M_AMD64
-_WARN("MiSessionCommitPageTables halfplemented for amd64")
-    DBG_UNREFERENCED_LOCAL_VARIABLE(OldIrql);
-    DBG_UNREFERENCED_LOCAL_VARIABLE(Color);
-    DBG_UNREFERENCED_LOCAL_VARIABLE(TempPde);
-    DBG_UNREFERENCED_LOCAL_VARIABLE(Pfn1);
-    DBG_UNREFERENCED_LOCAL_VARIABLE(PageFrameNumber);
-    ASSERT(FALSE);
-#else
-    while (StartPde <= EndPde)
+    OldIrql = MiAcquirePfnLock();
+    if (Needed && (MmAvailablePages < Needed + 32 ||
+                   MmZeroedPageListHead.Total + MmFreePageListHead.Total < Needed))
     {
-        /* Check if we already have a page table */
-        if (MmSessionSpace->PageTables[Index].u.Long == 0)
+        MiReleasePfnLock(OldIrql);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Index = StartPde - MiAddressToPde(MmSessionBase);
+    for (Pde = StartPde; Pde <= EndPde; ++Pde, ++Index)
+    {
+        if (MmSessionSpace->PageTables[Index].u.Long)
         {
-            /* We don't, so the PDE shouldn't be ready yet */
-            ASSERT(StartPde->u.Hard.Valid == 0);
-
-            /* ReactOS check to avoid MiEnsureAvailablePageOrWait */
-            ASSERT(MmAvailablePages >= 32);
-
-            /* Acquire the PFN lock and grab a zero page */
-            OldIrql = MiAcquirePfnLock();
-            MI_SET_USAGE(MI_USAGE_PAGE_TABLE);
-            MI_SET_PROCESS2(PsGetCurrentProcess()->ImageFileName);
-            Color = (++MmSessionSpace->Color) & MmSecondaryColorMask;
-            PageFrameNumber = MiRemoveZeroPage(Color);
-            TempPde.u.Hard.PageFrameNumber = PageFrameNumber;
-            MI_WRITE_VALID_PDE(StartPde, TempPde);
-
-            /* Write the page table in session space structure */
-            ASSERT(MmSessionSpace->PageTables[Index].u.Long == 0);
-            MmSessionSpace->PageTables[Index] = TempPde;
-
-            /* Initialize the PFN */
-            MiInitializePfnForOtherProcess(PageFrameNumber,
-                                           StartPde,
-                                           MmSessionSpace->SessionPageDirectoryIndex);
-
-            /* And now release the lock */
-            MiReleasePfnLock(OldIrql);
-
-            /* Get the PFN entry and make sure there's no event for it */
-            Pfn1 = MI_PFN_ELEMENT(PageFrameNumber);
-            ASSERT(Pfn1->u1.Event == NULL);
-
-            /* Increment the number of pages */
-            ActualPages++;
+            /* A process joining the session may not have installed this
+             * PDE yet. Never replace another session's valid PDE. */
+            if (!Pde->u.Hard.Valid)
+                MI_WRITE_VALID_PDE(Pde, MmSessionSpace->PageTables[Index]);
+            ASSERT(Pde->u.Hard.PageFrameNumber ==
+                   MmSessionSpace->PageTables[Index].u.Hard.PageFrameNumber);
+            continue;
         }
 
-        /* Move to the next PDE */
-        StartPde++;
-        Index++;
+        ASSERT(!Pde->u.Hard.Valid);
+        MI_SET_USAGE(MI_USAGE_PAGE_TABLE);
+        MI_SET_PROCESS2(PsGetCurrentProcess()->ImageFileName);
+        Color = (++MmSessionSpace->Color) & MmSecondaryColorMask;
+        Frame = MiRemoveZeroPage(Color);
+        TempPde.u.Hard.PageFrameNumber = Frame;
+        MI_WRITE_VALID_PDE(Pde, TempPde);
+        MmSessionSpace->PageTables[Index] = TempPde;
+        MiInitializePfnForOtherProcess(Frame,
+                                      Pde,
+                                      MmSessionSpace->SessionPageDirectoryIndex);
     }
-#endif
-
-    /* Make sure we didn't do more pages than expected */
-    ASSERT(ActualPages <= PageCount);
-
-    /* Release the working set lock */
-//  MiUnlockWorkingSet(PsGetCurrentThread(),
-//                     &MmSessionSpace->GlobalVirtualAddress->Vm);
-
-
-    /* If we did at least one page... */
-    if (ActualPages)
-    {
-        /* Update the performance counters! */
-        InterlockedExchangeAddSizeT(&MmSessionSpace->NonPageablePages, ActualPages);
-        InterlockedExchangeAddSizeT(&MmSessionSpace->CommittedPages, ActualPages);
-    }
-
-    /* Return status */
+    MiReleasePfnLock(OldIrql);
+    InterlockedExchangeAddSizeT(&MmSessionSpace->NonPageablePages, Needed);
+    InterlockedExchangeAddSizeT(&MmSessionSpace->CommittedPages, Needed);
     return STATUS_SUCCESS;
+#else
+#if defined(_M_AMD64)
+    {
+        PMMPTE Pxe = MiAddressToPxe(MmSessionBase), Ppe;
+        PMMPDE Pde;
+        PFN_NUMBER Frame, Needed = 0;
+        MMPDE TempPde = ValidKernelPdeLocal;
+        KIRQL OldIrql;
+
+        if (!Pxe->u.Hard.Valid ||
+            Pxe->u.Hard.PageFrameNumber != MmSessionSpace->PageDirectory.u.Hard.PageFrameNumber)
+            return STATUS_CONFLICTING_ADDRESSES;
+        Ppe = MiAddressToPpe(MmSessionBase);
+        if (!Ppe->u.Hard.Valid || Ppe->u.Hard.LargePage ||
+            Ppe->u.Hard.PageFrameNumber != MmSessionSpace->SessionPageDirectoryIndex)
+            return STATUS_CONFLICTING_ADDRESSES;
+
+        OldIrql = MiAcquirePfnLock();
+        for (Pde = StartPde; Pde <= EndPde; ++Pde)
+        {
+            if (!Pde->u.Long)
+                ++Needed;
+            else if (!Pde->u.Hard.Valid || Pde->u.Hard.Global || Pde->u.Hard.LargePage)
+            {
+                MiReleasePfnLock(OldIrql);
+                return STATUS_CONFLICTING_ADDRESSES;
+            }
+        }
+        if (Needed && (MmAvailablePages < Needed + 32 ||
+                       MmZeroedPageListHead.Total + MmFreePageListHead.Total < Needed))
+        {
+            MiReleasePfnLock(OldIrql);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        for (Pde = StartPde; Pde <= EndPde; ++Pde)
+        {
+            if (Pde->u.Long) continue;
+            MI_SET_USAGE(MI_USAGE_PAGE_TABLE);
+            Frame = MiRemoveZeroPage(MI_GET_NEXT_COLOR());
+            TempPde.u.Hard.PageFrameNumber = Frame;
+            MI_WRITE_VALID_PDE(Pde, TempPde);
+            MiInitializePfnForOtherProcess(Frame, Pde,
+                                          MmSessionSpace->SessionPageDirectoryIndex);
+        }
+        MiReleasePfnLock(OldIrql);
+        InterlockedExchangeAddSizeT(&MmSessionSpace->NonPageablePages, Needed);
+        InterlockedExchangeAddSizeT(&MmSessionSpace->CommittedPages, Needed);
+        return STATUS_SUCCESS;
+    }
+#else
+    /* Do not claim success if an architecture has not allocated its
+     * session hierarchy. Preserve the existing session-zero mappings. */
+    for (; StartPde <= EndPde; ++StartPde)
+    {
+        if (!StartPde->u.Hard.Valid)
+            return STATUS_NOT_SUPPORTED;
+#if defined(_M_AMD64)
+        if (StartPde->u.Hard.Global)
+            return STATUS_NOT_SUPPORTED;
+#endif
+    }
+    return STATUS_SUCCESS;
+#endif
+#endif
 }
+
+static ULONG
+MiRemoveFromSystemSpace(IN PMMSESSION Session,
+                        IN PVOID Base,
+                        OUT PCONTROL_AREA *ControlArea);
 
 NTSTATUS
 MiMapViewInSystemSpace(
@@ -1150,10 +1174,24 @@ MiMapViewInSystemSpace(
     else
     {
         /* Create the PDEs needed for this mapping */
+        KeAcquireGuardedMutex(Session->SystemSpaceViewLockPointer);
         Status = MiSessionCommitPageTables(Base,
                                            (PVOID)((ULONG_PTR)Base +
                                            Buckets * MI_SYSTEM_VIEW_BUCKET_SIZE));
-        ASSERT(NT_SUCCESS(Status));
+        if (!NT_SUCCESS(Status))
+        {
+            PCONTROL_AREA RemovedArea;
+            MiRemoveFromSystemSpace(Session, Base, &RemovedArea);
+            ASSERT(RemovedArea == ControlArea);
+            RtlClearBits(Session->SystemSpaceBitMap,
+                         (ULONG)(((ULONG_PTR)Base -
+                                  (ULONG_PTR)Session->SystemSpaceViewStart) >> 16),
+                         Buckets);
+            KeReleaseGuardedMutex(Session->SystemSpaceViewLockPointer);
+            MiDereferenceControlArea(ControlArea);
+            return Status;
+        }
+        KeReleaseGuardedMutex(Session->SystemSpaceViewLockPointer);
     }
 
     /* Create the actual prototype PTEs for this mapping */
@@ -1954,6 +1992,45 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
                    IN PCONTROL_AREA ControlArea,
                    IN PMMSUPPORT Ws)
 {
+#ifdef _M_AMD64
+    PMMPTE PointerPte = MiAddressToPte(BaseAddress);
+    KIRQL OldIrql;
+    ASSERT(Ws == NULL);
+
+    while (NumberOfPtes)
+    {
+        MMPTE Removed[32];
+        ULONG Index, Count = min(NumberOfPtes, (ULONG)RTL_NUMBER_OF(Removed));
+        BOOLEAN Valid = FALSE;
+        OldIrql = MiAcquirePfnLock();
+        for (Index = 0; Index < Count; ++Index)
+        {
+            Removed[Index].u.Long = InterlockedExchangePte(PointerPte + Index, 0);
+            if (Removed[Index].u.Hard.Valid)
+                Valid = TRUE;
+            else
+                ASSERT(!Removed[Index].u.Long || Removed[Index].u.Soft.Prototype);
+        }
+        if (Valid)
+            KeFlushEntireTb(TRUE, TRUE);
+        for (Index = 0; Index < Count; ++Index)
+        {
+            if (Removed[Index].u.Hard.Valid)
+            {
+                PFN_NUMBER Frame = PFN_FROM_PTE(&Removed[Index]);
+                PFN_NUMBER Table = PFN_FROM_PTE(MiPteToPde(PointerPte + Index));
+                PMMPFN Pfn = MiGetPfnEntry(Frame);
+                if (MI_IS_PAGE_DIRTY(&Removed[Index]))
+                    Pfn->u3.e1.Modified = 1;
+                MiDecrementShareCount(MiGetPfnEntry(Table), Table);
+                MiDecrementShareCount(Pfn, Frame);
+            }
+        }
+        MiReleasePfnLock(OldIrql);
+        PointerPte += Count;
+        NumberOfPtes -= Count;
+    }
+#else
     PMMPTE PointerPte, ProtoPte;//, FirstPte;
     PMMPDE PointerPde, SystemMapPde;
     PMMPFN Pfn1, Pfn2;
@@ -2042,6 +2119,8 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
     /* Flush the TLB */
     KeFlushCurrentTb();
 
+#endif
+
     /* Acquire the PFN lock */
     OldIrql = MiAcquirePfnLock();
 
@@ -2125,6 +2204,31 @@ MiUnmapViewInSystemSpace(IN PMMSESSION Session,
     /* Return success */
     return STATUS_SUCCESS;
 }
+
+#ifdef _M_AMD64
+/* Called only after final session membership and attach rundown. The
+ * hash entries include both the address and bucket count. Unmap through
+ * the ordinary path so each control-area reference is balanced. */
+VOID
+MiDestroySessionViewMap(PMMSESSION Session)
+{
+    ULONG Index;
+    PAGED_CODE();
+
+    for (Index = 0; Index < Session->SystemSpaceHashSize; ++Index)
+    {
+        ULONG_PTR Entry = Session->SystemSpaceViewTable[Index].Entry;
+        if (Entry)
+            MiUnmapViewInSystemSpace(Session, (PVOID)(Entry & ~(ULONG_PTR)0xffff));
+    }
+    ASSERT(Session->SystemSpaceHashEntries == 0);
+    ExFreePoolWithTag(Session->SystemSpaceViewTable, TAG_MM);
+    ExFreePoolWithTag(Session->SystemSpaceBitMap, TAG_MM);
+    Session->SystemSpaceViewTable = NULL;
+    Session->SystemSpaceBitMap = NULL;
+    Session->SystemSpaceHashSize = 0;
+}
+#endif
 
 /* PUBLIC FUNCTIONS ***********************************************************/
 
@@ -2735,12 +2839,7 @@ MmMapViewInSessionSpace(IN PVOID Section,
     PAGED_CODE();
     LARGE_INTEGER SectionOffset;
 
-    // HACK
-    if (MiIsRosSectionObject(Section))
-    {
-        return MmMapViewInSystemSpace(Section, MappedBase, ViewSize);
-    }
-
+    *MappedBase = NULL;
     /* Process must be in a session */
     if (PsGetCurrentProcess()->ProcessInSession == FALSE)
     {
@@ -2748,8 +2847,27 @@ MmMapViewInSessionSpace(IN PVOID Section,
         return STATUS_NOT_MAPPED_VIEW;
     }
 
-    /* Use the system space API, but with the session view instead */
+#ifdef _M_AMD64
+    if (PsGetCurrentProcess()->Vm.Flags.SessionLeader)
+    {
+        if (MmIsCurrentSessionZero())
+            return MmMapViewInSystemSpace(Section, MappedBase, ViewSize);
+        if (MiSessionImageInitializer != PsGetCurrentThread())
+            return STATUS_NOT_SUPPORTED;
+    }
+    if (MmSessionSpace->u.Flags.DeletePending)
+        return STATUS_PROCESS_IS_TERMINATING;
+#endif
+
+    /* Legacy file/image sections cannot silently become global views in
+     * a secondary session. Session zero retains its existing compatibility. */
     ASSERT(MmIsAddressValid(MmSessionSpace) == TRUE);
+    if (MiIsRosSectionObject(Section))
+    {
+        if (MmSessionSpace->SessionId != 0) return STATUS_NOT_SUPPORTED;
+        return MmMapViewInSystemSpace(Section, MappedBase, ViewSize);
+    }
+
     SectionOffset.QuadPart = 0;
     return MiMapViewInSystemSpace(Section,
                                   &MmSessionSpace->Session,
@@ -2767,12 +2885,6 @@ MmUnmapViewInSessionSpace(IN PVOID MappedBase)
 {
     PAGED_CODE();
 
-    // HACK
-    if (!MI_IS_SESSION_ADDRESS(MappedBase))
-    {
-        return MmUnmapViewInSystemSpace(MappedBase);
-    }
-
     /* Process must be in a session */
     if (PsGetCurrentProcess()->ProcessInSession == FALSE)
     {
@@ -2780,8 +2892,29 @@ MmUnmapViewInSessionSpace(IN PVOID MappedBase)
         return STATUS_NOT_MAPPED_VIEW;
     }
 
+#ifdef _M_AMD64
+    if (PsGetCurrentProcess()->Vm.Flags.SessionLeader)
+    {
+        if (MmIsCurrentSessionZero())
+        {
+            if (MI_IS_SESSION_ADDRESS(MappedBase)) return STATUS_NOT_MAPPED_VIEW;
+            return MmUnmapViewInSystemSpace(MappedBase);
+        }
+        if (MiSessionImageInitializer != PsGetCurrentThread())
+            return STATUS_NOT_MAPPED_VIEW;
+    }
+#endif
+
     /* Use the system space API, but with the session view instead */
     ASSERT(MmIsAddressValid(MmSessionSpace) == TRUE);
+    if (!MI_IS_SESSION_ADDRESS(MappedBase))
+    {
+        if (MmSessionSpace->SessionId != 0) return STATUS_NOT_MAPPED_VIEW;
+        return MmUnmapViewInSystemSpace(MappedBase);
+    }
+    if (MappedBase < MiSessionViewStart ||
+        (ULONG_PTR)MappedBase - (ULONG_PTR)MiSessionViewStart >= MmSessionViewSize)
+        return STATUS_NOT_MAPPED_VIEW;
     return MiUnmapViewInSystemSpace(&MmSessionSpace->Session,
                                     MappedBase);
 }

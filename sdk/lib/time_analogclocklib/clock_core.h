@@ -62,7 +62,9 @@ typedef struct _CLOCK_HAND_POINTS
     POINT Second;
 } CLOCK_HAND_POINTS;
 
-/* Compute endpoints from a caller-supplied local or converted time. */
+/* Compute endpoints from a caller-supplied local or converted time.
+ * The second hand indicates the whole second; hour and minute hands
+ * include the fractional second. */
 BOOL ClockCoreGetHandPoints(const SYSTEMTIME *Time, POINT Center, int Radius,
                             CLOCK_HAND_POINTS *Points);
 

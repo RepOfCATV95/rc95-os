@@ -39,6 +39,9 @@ typedef struct _BT_PROGRESS_INDICATOR
 } BT_PROGRESS_INDICATOR, *PBT_PROGRESS_INDICATOR;
 
 static KSPIN_LOCK BootDriverLock;
+static KMUTEX InbvTransitionMutex;
+static BOOLEAN InbvTransitionInitialized;
+static BOOLEAN InbvStatusScreenReady;
 static KIRQL InbvOldIrql;
 static INBV_DISPLAY_STATE InbvDisplayState = INBV_DISPLAY_STATE_DISABLED;
 BOOLEAN InbvBootDriverInstalled = FALSE;
@@ -194,6 +197,8 @@ InbvDriverInitialize(
 
     /* Initialize the lock and check the current display state */
     KeInitializeSpinLock(&BootDriverLock);
+    KeInitializeMutex(&InbvTransitionMutex, 0);
+    InbvTransitionInitialized = TRUE;
     if (InbvDisplayState == INBV_DISPLAY_STATE_OWNED)
     {
         /* Reset the video mode in case we do not have a custom boot logo */
@@ -406,11 +411,18 @@ InbvDrawText(
 {
     NTSTATUS Status;
 
-    if (!BGFXGraphicsActive)
+    if (!InbvTransitionInitialized) return FALSE;
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    KeWaitForSingleObject(&InbvTransitionMutex, Executive, KernelMode, FALSE, NULL);
+    if (!BGFXGraphicsActive || InbvGetDisplayState() != INBV_DISPLAY_STATE_OWNED)
+    {
+        KeReleaseMutex(&InbvTransitionMutex, FALSE);
         return FALSE;
+    }
 
-    /* Go into Bgfx side */
+    /* Do not hold a spin lock across a potentially long string render. */
     Status = BgfxDrawText(10, 10, DisplayString, 0xFFFFFF, 0x000000, 3);
+    KeReleaseMutex(&InbvTransitionMutex, FALSE);
     if ( !NT_SUCCESS(Status) )
     {
         /* Do not print any string if failed */
@@ -454,15 +466,64 @@ InbvIsBootDriverInstalled(VOID)
     return InbvBootDriverInstalled;
 }
 
+/* Serialize passive-level renderer transitions against the Win32k/VideoPort
+ * handoff. BgfxAnimationStop waits for DPCs, so do not hold BootDriverLock. */
+VOID NTAPI
+InbvFinishBootGraphics(VOID)
+{
+    if (!InbvTransitionInitialized) return;
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    KeWaitForSingleObject(&InbvTransitionMutex, Executive, KernelMode, FALSE, NULL);
+    if (InbvDisplayState == INBV_DISPLAY_STATE_OWNED && BGFXGraphicsActive)
+    {
+        KillBGFXEngine();
+        ShowProgressBar = FALSE;
+        InbvInstallDisplayStringFilter(NULL);
+    }
+    KeReleaseMutex(&InbvTransitionMutex, FALSE);
+}
+
+static BOOLEAN
+InbvPrepareStatusScreen(VOID)
+{
+    BOOLEAN Ready = FALSE;
+    if (!InbvTransitionInitialized) return FALSE;
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    KeWaitForSingleObject(&InbvTransitionMutex, Executive, KernelMode, FALSE, NULL);
+    if (InbvDisplayState == INBV_DISPLAY_STATE_OWNED && InbvBootDriverInstalled)
+    {
+        if (BGFXGraphicsActive) KillBGFXEngine();
+        ShowProgressBar = FALSE;
+        if (!InbvStatusScreenReady)
+        {
+            InbvInstallDisplayStringFilter(NULL);
+            InbvResetDisplay();
+            /* The existing AUTOCHK text presentation draws its border and
+             * installs the scrolling text region without re-entering BGFX. */
+            DisplayBootBitmap(TRUE);
+            InbvStatusScreenReady = TRUE;
+        }
+        InbvEnableDisplayString(TRUE);
+        Ready = TRUE;
+    }
+    KeReleaseMutex(&InbvTransitionMutex, FALSE);
+    return Ready;
+}
+
 VOID
 NTAPI
 InbvNotifyDisplayOwnershipLost(
     _In_ INBV_RESET_DISPLAY_PARAMETERS Callback)
 {
+    BOOLEAN Locked = InbvTransitionInitialized && KeGetCurrentIrql() == PASSIVE_LEVEL;
+    if (Locked)
+        KeWaitForSingleObject(&InbvTransitionMutex, Executive, KernelMode, FALSE, NULL);
 
     if (BGFXGraphicsActive)
     {
-        /* Kill the BGFX framework */
+        /* Only phase one can own BGFX; normal VideoPort callers run passive. */
+        ASSERT(Locked);
+        if (!Locked) return; /* Cannot drain the DPC at elevated IRQL. */
         KillBGFXEngine();
     }
 
@@ -476,6 +537,7 @@ InbvNotifyDisplayOwnershipLost(
         /* Set the reset callback and display state */
         InbvResetDisplayParameters = Callback;
         InbvDisplayState = INBV_DISPLAY_STATE_LOST;
+        InbvStatusScreenReady = FALSE;
         InbvDisplayFilter = NULL;
 
         /* Release the lock */
@@ -486,8 +548,10 @@ InbvNotifyDisplayOwnershipLost(
         /* Set the reset callback and display state */
         InbvResetDisplayParameters = Callback;
         InbvDisplayState = INBV_DISPLAY_STATE_LOST;
+        InbvStatusScreenReady = FALSE;
         InbvDisplayFilter = NULL;
     }
+    if (Locked) KeReleaseMutex(&InbvTransitionMutex, FALSE);
 }
 
 BOOLEAN
@@ -778,9 +842,8 @@ InbvUpdateProgressBar(
     }
 }
 
-NTSTATUS
-NTAPI
-NtDisplayString(IN PUNICODE_STRING DisplayString)
+static NTSTATUS
+InbvDisplayUnicodeString(IN PUNICODE_STRING DisplayString, BOOLEAN StatusScreen)
 {
     NTSTATUS Status;
     UNICODE_STRING CapturedString;
@@ -834,19 +897,28 @@ NtDisplayString(IN PUNICODE_STRING DisplayString)
         goto Quit;
     }
 
-    /* Display the string */
-    InbvDisplayString(OemString.Buffer);
+    /* Status messages explicitly request INBV, never BGFX. Validate the
+     * entire user string before changing display ownership or pixels. */
+    if (StatusScreen && !InbvPrepareStatusScreen())
+        Status = STATUS_DEVICE_NOT_READY;
+    else if (!InbvDisplayString(OemString.Buffer) && StatusScreen)
+        Status = STATUS_DEVICE_NOT_READY;
+    else
+        Status = STATUS_SUCCESS;
 
-    /* Free the string buffer */
     ExFreePoolWithTag(OemString.Buffer, TAG_OSTR);
-
-    Status = STATUS_SUCCESS;
 
 Quit:
     /* Free the captured string */
     ReleaseCapturedUnicodeString(&CapturedString, PreviousMode);
 
     return Status;
+}
+
+NTSTATUS NTAPI
+NtDisplayString(IN PUNICODE_STRING DisplayString)
+{
+    return InbvDisplayUnicodeString(DisplayString, FALSE);
 }
 
 NTSTATUS
@@ -914,7 +986,8 @@ NtDrawText(
     }
 
     /* Display the string */
-    InbvDrawText(OemString.Buffer);
+    if (!InbvDrawText(OemString.Buffer))
+        Status = STATUS_DEVICE_NOT_READY;
 
     /* Free the string buffer */
     ExFreePoolWithTag(OemString.Buffer, TAG_OSTR);
@@ -924,4 +997,24 @@ Quit:
     ReleaseCapturedUnicodeString(&CapturedString, PreviousMode);
 
     return Status;
+}
+
+/*
+ * RC95 native status message service. Never acquire a display that was
+ * handed to the graphical subsystem. Callers may choose a GUI fallback.
+ */
+NTSTATUS
+NTAPI
+NtDisplayMessage(
+    _In_ PUNICODE_STRING DisplayString)
+{
+    PAGED_CODE();
+
+    if (!SeSinglePrivilegeCheck(SeTcbPrivilege, ExGetPreviousMode()))
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    if (InbvGetDisplayState() != INBV_DISPLAY_STATE_OWNED)
+        return STATUS_DEVICE_NOT_READY;
+
+    return InbvDisplayUnicodeString(DisplayString, TRUE);
 }

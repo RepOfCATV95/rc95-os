@@ -27,6 +27,8 @@
 /* INCLUDES *****************************************************************/
 
 #include <rx.h>
+#include "../rxfcbcompat.h"
+#include "../rxiomigrate.h"
 #include <pseh/pseh2.h>
 #include <limits.h>
 #include <dfs.h>
@@ -37,10 +39,7 @@
 
 #define RX_TOPLEVELCTX_FLAG_FROM_POOL 1
 
-typedef
-NTSTATUS
-(NTAPI *PRX_FSD_DISPATCH) (
-    PRX_CONTEXT Context);
+typedef PRX_DISPATCH PRX_FSD_DISPATCH;
 
 typedef struct _RX_FSD_DISPATCH_VECTOR
 {
@@ -537,70 +536,114 @@ NPAGED_LOOKASIDE_LIST RxContextLookasideList;
 RDBSS_DATA RxData;
 FCB RxDeviceFCB;
 BOOLEAN RxLoudLowIoOpsEnabled = FALSE;
+/* Private common routines still consume the IRP owned by their RX_CONTEXT.
+ * Use real NTAPI adapters for Vista's two-argument PRX_DISPATCH contract.
+ */
+#if (_WIN32_WINNT >= 0x0600)
+#define RC95_DEFINE_DISPATCH_ADAPTER(Name) \
+    static NTSTATUS NTAPI Rc95Dispatch_##Name(PRX_CONTEXT Context, PIRP Irp) \
+    { \
+        if (Irp == NULL || Context->CurrentIrp != Irp) \
+            return STATUS_INVALID_PARAMETER; \
+        return Name(Context); \
+    }
+#define RC95_DISPATCH(Name) Rc95Dispatch_##Name
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonDispatchProblem)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonDevFCBClose)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonDevFCBQueryVolInfo)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonDevFCBFsCtl)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonDevFCBIoCtl)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonDevFCBCleanup)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonUnimplemented)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonCreate)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonClose)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonRead)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonWrite)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonQueryInformation)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonSetInformation)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonQueryEa)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonSetEa)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonFlushBuffers)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonQueryVolumeInformation)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonSetVolumeInformation)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonDirectoryControl)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonFileSystemControl)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonDeviceControl)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonLockControl)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonCleanup)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonQuerySecurity)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonSetSecurity)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonQueryQuotaInformation)
+RC95_DEFINE_DISPATCH_ADAPTER(RxCommonSetQuotaInformation)
+#undef RC95_DEFINE_DISPATCH_ADAPTER
+#else
+#define RC95_DISPATCH(Name) Name
+#endif
+
 RX_FSD_DISPATCH_VECTOR RxDeviceFCBVector[IRP_MJ_MAXIMUM_FUNCTION + 1] =
 {
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDevFCBClose },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDevFCBQueryVolInfo },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDevFCBFsCtl },
-    { RxCommonDevFCBIoCtl },
-    { RxCommonDevFCBIoCtl },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDevFCBCleanup },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonDispatchProblem },
-    { RxCommonUnimplemented },
-    { RxCommonUnimplemented },
-    { RxCommonUnimplemented },
-    { RxCommonUnimplemented },
-    { RxCommonUnimplemented },
-    { RxCommonUnimplemented },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDevFCBClose) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDevFCBQueryVolInfo) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDevFCBFsCtl) },
+    { RC95_DISPATCH(RxCommonDevFCBIoCtl) },
+    { RC95_DISPATCH(RxCommonDevFCBIoCtl) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDevFCBCleanup) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonDispatchProblem) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
 };
 RDBSS_EXPORTS RxExports;
 FAST_IO_DISPATCH RxFastIoDispatch;
 PRDBSS_DEVICE_OBJECT RxFileSystemDeviceObject;
 RX_FSD_DISPATCH_VECTOR RxFsdDispatchVector[IRP_MJ_MAXIMUM_FUNCTION + 1] =
 {
-    { RxCommonCreate },
-    { RxCommonUnimplemented },
-    { RxCommonClose },
-    { RxCommonRead },
-    { RxCommonWrite },
-    { RxCommonQueryInformation },
-    { RxCommonSetInformation },
-    { RxCommonQueryEa },
-    { RxCommonSetEa },
-    { RxCommonFlushBuffers },
-    { RxCommonQueryVolumeInformation },
-    { RxCommonSetVolumeInformation },
-    { RxCommonDirectoryControl },
-    { RxCommonFileSystemControl },
-    { RxCommonDeviceControl },
-    { RxCommonDeviceControl },
-    { RxCommonUnimplemented },
-    { RxCommonLockControl },
-    { RxCommonCleanup },
-    { RxCommonUnimplemented },
-    { RxCommonQuerySecurity },
-    { RxCommonSetSecurity },
-    { RxCommonUnimplemented },
-    { RxCommonUnimplemented },
-    { RxCommonUnimplemented },
-    { RxCommonQueryQuotaInformation },
-    { RxCommonSetQuotaInformation },
-    { RxCommonUnimplemented },
+    { RC95_DISPATCH(RxCommonCreate) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonClose) },
+    { RC95_DISPATCH(RxCommonRead) },
+    { RC95_DISPATCH(RxCommonWrite) },
+    { RC95_DISPATCH(RxCommonQueryInformation) },
+    { RC95_DISPATCH(RxCommonSetInformation) },
+    { RC95_DISPATCH(RxCommonQueryEa) },
+    { RC95_DISPATCH(RxCommonSetEa) },
+    { RC95_DISPATCH(RxCommonFlushBuffers) },
+    { RC95_DISPATCH(RxCommonQueryVolumeInformation) },
+    { RC95_DISPATCH(RxCommonSetVolumeInformation) },
+    { RC95_DISPATCH(RxCommonDirectoryControl) },
+    { RC95_DISPATCH(RxCommonFileSystemControl) },
+    { RC95_DISPATCH(RxCommonDeviceControl) },
+    { RC95_DISPATCH(RxCommonDeviceControl) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonLockControl) },
+    { RC95_DISPATCH(RxCommonCleanup) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonQuerySecurity) },
+    { RC95_DISPATCH(RxCommonSetSecurity) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
+    { RC95_DISPATCH(RxCommonQueryQuotaInformation) },
+    { RC95_DISPATCH(RxCommonSetQuotaInformation) },
+    { RC95_DISPATCH(RxCommonUnimplemented) },
 };
 ULONG RxFsdEntryCount;
 LIST_ENTRY RxIrpsList;
@@ -1397,7 +1440,7 @@ RxCanonicalizeNameAndObtainNetRoot(
     }
 
     /* Get/Create the associated VNetRoot for opening */
-    Status = RxFindOrConstructVirtualNetRoot(RxContext, &CanonicalName, NetRootType, NetRootName);
+    Status = Rc95FindOrConstructVirtualNetRoot(RxContext, RxContext->CurrentIrp, &CanonicalName, NetRootType, NetRootName);
     if (!NT_SUCCESS(Status) && Status != STATUS_PENDING &&
         BooleanFlagOn(RxContext->Flags, RX_CONTEXT_FLAG_MAILSLOT_REPARSE))
     {
@@ -1407,7 +1450,7 @@ RxCanonicalizeNameAndObtainNetRoot(
         Status = RxFirstCanonicalize(RxContext, FileName, &CanonicalName, &NetRootType);
         if (NT_SUCCESS(Status))
         {
-            Status = RxFindOrConstructVirtualNetRoot(RxContext, &CanonicalName, NetRootType, NetRootName);
+            Status = Rc95FindOrConstructVirtualNetRoot(RxContext, RxContext->CurrentIrp, &CanonicalName, NetRootType, NetRootName);
         }
     }
 
@@ -1532,8 +1575,13 @@ RxCleanupPipeQueues(
  */
 NTSTATUS
 RxCloseAssociatedSrvOpen(
+#if (_WIN32_WINNT >= 0x0600)
+    IN PRX_CONTEXT RxContext OPTIONAL,
+    IN PFOBX Fobx)
+#else
     IN PFOBX Fobx,
     IN PRX_CONTEXT RxContext OPTIONAL)
+#endif
 {
     PFCB Fcb;
     NTSTATUS Status;
@@ -2060,14 +2108,14 @@ RxCommonCleanup(
             if (NodeType(Fcb) == RDBSS_NTC_STORAGE_TYPE_FILE)
             {
                 /* First, unlock */
-                FsRtlFastUnlockAll(&Fcb->Specific.Fcb.FileLock, FileObject, RxGetRequestorProcess(Context), Context);
+                FsRtlFastUnlockAll(RC95_FCB_FILE_LOCK(Fcb), FileObject, RxGetRequestorProcess(Context), Context);
 
                 /* If there are still locks to release, proceed */
                 if (Context->LowIoContext.ParamsFor.Locks.LockList != NULL)
                 {
-                    RxInitializeLowIoContext(&Context->LowIoContext, LOWIO_OP_UNLOCK_MULTIPLE);
+                    Rc95InitializeLowIo(Context, LOWIO_OP_UNLOCK_MULTIPLE, &Context->LowIoContext);
                     Context->LowIoContext.ParamsFor.Locks.Flags = 0;
-                    Status = RxLowIoLockControlShell(Context);
+                    Status = Rc95LowIoLockShell(Context, Context->CurrentIrp, Fcb);
                 }
 
                 /* Fix times and size */
@@ -2365,7 +2413,7 @@ RxCommonClose(
                     if (BooleanFlagOn(Fobx->Flags, FOBX_FLAG_DELETE_ON_CLOSE))
                     {
                         RxScavengeRelatedFobxs(Fcb);
-                        RxSynchronizeWithScavenger(Context);
+                        Rc95SynchronizeWithScavenger(Context, Fcb);
 
                         RxReleaseFcb(Context, Fcb);
 
@@ -2389,7 +2437,7 @@ RxCommonClose(
         }
         else
         {
-            RxCloseAssociatedSrvOpen(Fobx, Context);
+            Rc95CloseAssociatedSrvOpen(Context, Fobx);
             if (Fobx != NULL)
             {
                 RxDereferenceNetFobx(Fobx, LHS_ExclusiveLockHeld);
@@ -2761,7 +2809,7 @@ RxCommonDevFCBIoCtl(
     {
         if (Context->PostRequest)
         {
-            Context->ResumeRoutine = RxCommonDevFCBIoCtl;
+            Context->ResumeRoutine = RC95_DISPATCH(RxCommonDevFCBIoCtl);
             Status = RxFsdPostRequest(Context);
         }
     }
@@ -2798,8 +2846,8 @@ RxCommonDeviceControl(
     }
 
     /* Submit to mini-rdr */
-    RxInitializeLowIoContext(&Context->LowIoContext, LOWIO_OP_IOCTL);
-    Status = RxLowIoSubmit(Context, RxLowIoIoCtlShellCompletion);
+    Rc95InitializeLowIo(Context, LOWIO_OP_IOCTL, &Context->LowIoContext);
+    Status = Rc95SubmitLowIo(Context, Context->CurrentIrp, (PFCB)Context->pFcb, RxLowIoIoCtlShellCompletion);
     if (Status == STATUS_PENDING)
     {
         RxDereferenceAndDeleteRxContext_Real(Context);
@@ -2946,7 +2994,7 @@ RxCommonQueryInformation(
         PVOID Buffer;
 
         /* Get a writable buffer */
-        Buffer = RxMapSystemBuffer(Context);
+        Buffer = Rc95MapSystemBuffer(Context, Irp);
         if (Buffer == NULL)
         {
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -3279,7 +3327,7 @@ RxCommonRead(
     }
 
     /* Init the lowio context for possible forward */
-    RxInitializeLowIoContext(LowIoContext, LOWIO_OP_READ);
+    Rc95InitializeLowIo(RxContext, LOWIO_OP_READ, LowIoContext);
 
     PostRequest = FALSE;
     ReadCachingDisabled = FALSE;
@@ -3393,7 +3441,7 @@ RxCommonRead(
         /* Make sure FLOCK doesn't conflict */
         if (!PagingIo)
         {
-            if (!FsRtlCheckLockForReadAccess(&Fcb->Specific.Fcb.FileLock, Irp))
+            if (!FsRtlCheckLockForReadAccess(RC95_FCB_FILE_LOCK(Fcb), Irp))
             {
                 Status = STATUS_FILE_LOCK_CONFLICT;
                 _SEH2_LEAVE;
@@ -4088,7 +4136,7 @@ RxCommonWrite(
     }
 
     /* Initialize the low IO context for write */
-    RxInitializeLowIoContext(LowIoContext, LOWIO_OP_WRITE);
+    Rc95InitializeLowIo(RxContext, LOWIO_OP_WRITE, LowIoContext);
 
     /* Initialize our (many) booleans */
     RecursiveWriteThrough = FALSE;
@@ -4318,7 +4366,7 @@ RxCommonWrite(
         /* If not paging IO, check if write is allowed */
         if (!PagingIo)
         {
-            if (!FsRtlCheckLockForWriteAccess(&Fcb->Specific.Fcb.FileLock, Irp))
+            if (!FsRtlCheckLockForWriteAccess(RC95_FCB_FILE_LOCK(Fcb), Irp))
             {
                 _SEH2_TRY_RETURN(Status = STATUS_FILE_LOCK_CONFLICT);
             }
@@ -4346,7 +4394,7 @@ RxCommonWrite(
         }
 
         /* If we're being called by the lazywrite */
-        if (Fcb->Specific.Fcb.LazyWriteThread == PsGetCurrentThread())
+        if (InterlockedCompareExchangePointer(RC95_FCB_LAZY_WRITER(Fcb), NULL, NULL) == PsGetCurrentThread())
         {
             CalledByLazyWriter = TRUE;
 
@@ -4468,7 +4516,7 @@ RxCommonWrite(
         /* Check again whether we're allowed to write */
         if (!PagingIo)
         {
-            if (!FsRtlCheckLockForWriteAccess(&Fcb->Specific.Fcb.FileLock, Irp ))
+            if (!FsRtlCheckLockForWriteAccess(RC95_FCB_FILE_LOCK(Fcb), Irp ))
             {
                 _SEH2_TRY_RETURN(Status = STATUS_FILE_LOCK_CONFLICT);
             }
@@ -4853,11 +4901,19 @@ try_exit: NOTHING;
  * @implemented
  */
 NTSTATUS
+#if (_WIN32_WINNT < 0x0600)
 NTAPI
+#endif
 RxCompleteMdl(
-    IN PRX_CONTEXT RxContext)
+    IN PRX_CONTEXT RxContext
+#if (_WIN32_WINNT >= 0x0600)
+    , IN PIRP Irp
+#endif
+    )
 {
-    PIRP Irp;
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+#endif
     PFILE_OBJECT FileObject;
     PIO_STACK_LOCATION Stack;
 
@@ -4865,8 +4921,10 @@ RxCompleteMdl(
 
     PAGED_CODE();
 
-    Irp = RxContext->CurrentIrp;
-    Stack = RxContext->CurrentIrpSp;
+    if (Irp == NULL || Irp != RxContext->CurrentIrp)
+        return STATUS_INVALID_PARAMETER;
+
+    Stack = IoGetCurrentIrpStackLocation(Irp);
     FileObject = Stack->FileObject;
 
     /* We can only complete for IRP_MJ_READ and IRP_MJ_WRITE */
@@ -4903,6 +4961,17 @@ RxCompleteMdl(
 
     return STATUS_SUCCESS;
 }
+
+#if (_WIN32_WINNT >= 0x0600)
+/* RxCompleteMdl itself uses the WDK's default calling convention. */
+static NTSTATUS NTAPI
+Rc95CompleteMdlDispatch(PRX_CONTEXT Context, PIRP Irp)
+{
+    return RxCompleteMdl(Context, Irp);
+}
+#else
+#define Rc95CompleteMdlDispatch RxCompleteMdl
+#endif
 
 /*
  * @implemented
@@ -5174,7 +5243,7 @@ RxCreateFromNetRoot(
         }
 
         /* Create the FCB */
-        Fcb = RxCreateNetFcb(Context, (PV_NET_ROOT)Context->Create.pVNetRoot, NetRootName);
+        Fcb = Rc95CreateNetFcb(Context, Context->CurrentIrp, (PV_NET_ROOT)Context->Create.pVNetRoot, NetRootName);
         if (Fcb == NULL)
         {
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -5445,11 +5514,11 @@ RxCreateTreeConnect(
     }
 
     /* Mount if required */
-    Status = RxFindOrConstructVirtualNetRoot(RxContext, &CanonicalName, NetRootType, &RemainingName);
+    Status = Rc95FindOrConstructVirtualNetRoot(RxContext, RxContext->CurrentIrp, &CanonicalName, NetRootType, &RemainingName);
     if (Status == STATUS_NETWORK_CREDENTIAL_CONFLICT)
     {
         RxScavengeVNetRoots(RxContext->RxDeviceObject);
-        Status = RxFindOrConstructVirtualNetRoot(RxContext, &CanonicalName, NetRootType, &RemainingName);
+        Status = Rc95FindOrConstructVirtualNetRoot(RxContext, RxContext->CurrentIrp, &CanonicalName, NetRootType, &RemainingName);
     }
 
     if (!NT_SUCCESS(Status))
@@ -5711,7 +5780,7 @@ RxFastIoCheckIfPossible(
         }
 
         /* Check whether there's a lock conflict */
-        if (!FsRtlFastCheckLockForRead(&Fcb->Specific.Fcb.FileLock,
+        if (!FsRtlFastCheckLockForRead(RC95_FCB_FILE_LOCK(Fcb),
                                        FileOffset,
                                        &LargeLength,
                                        LockKey,
@@ -5733,7 +5802,7 @@ RxFastIoCheckIfPossible(
     }
 
     /* Check whether there's a lock conflict */
-    if (!FsRtlFastCheckLockForWrite(&Fcb->Specific.Fcb.FileLock,
+    if (!FsRtlFastCheckLockForWrite(RC95_FCB_FILE_LOCK(Fcb),
                                     FileOffset,
                                     &LargeLength,
                                     LockKey,
@@ -5950,7 +6019,7 @@ RxFindOrCreateFcb(
     {
         if (Fcb == NULL)
         {
-            Fcb = RxCreateNetFcb(RxContext, VNetRoot, NetRootName);
+            Fcb = Rc95CreateNetFcb(RxContext, RxContext->CurrentIrp, VNetRoot, NetRootName);
             if (Fcb == NULL)
             {
                 Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -6374,7 +6443,7 @@ RxFsdCommonDispatch(
             /* Handle the complete MDL case */
             if (BooleanFlagOn(MinorFunction, IRP_MN_COMPLETE))
             {
-                DispatchFunc = RxCompleteMdl;
+                DispatchFunc = Rc95CompleteMdlDispatch;
             }
             else
             {
@@ -6393,7 +6462,7 @@ RxFsdCommonDispatch(
                         if (IoGetRemainingStackSize() < 0xE00)
                         {
                             Context->PendingReturned = TRUE;
-                            Status = RxPostStackOverflowRead(Context);
+                            Status = Rc95PostOverflowRead(Context, (PFCB)Context->pFcb);
                             if (Status != STATUS_PENDING)
                             {
                                 Context->PendingReturned = FALSE;
@@ -6421,7 +6490,7 @@ RxFsdCommonDispatch(
                 /* Retry as long as we have */
                 do
                 {
-                    Status = DispatchFunc(Context);
+                    Status = Rc95CallDispatch(DispatchFunc, Context, Irp);
                 }
                 while (Status == STATUS_RETRY);
 
@@ -6645,7 +6714,7 @@ RxFspDispatch(
 
             NoComplete = BooleanFlagOn(RxContext->Flags, RX_CONTEXT_FLAG_NO_COMPLETE_FROM_FSP);
 
-            Status = RxContext->ResumeRoutine(RxContext);
+            Status = Rc95CallDispatch(RxContext->ResumeRoutine, RxContext, Irp);
             if (!NoComplete && Status != STATUS_PENDING)
             {
                 if (Status != STATUS_RETRY)
@@ -6931,10 +7000,12 @@ RxInitializeDispatchVectors(
     RxData.CacheManagerCallbacks.AcquireForReadAhead = RxAcquireFcbForReadAhead;
     RxData.CacheManagerCallbacks.ReleaseFromReadAhead = RxReleaseFcbFromReadAhead;
 
+#if (_WIN32_WINNT < 0x0600)
     RxData.CacheManagerNoOpCallbacks.AcquireForLazyWrite = RxNoOpAcquire;
     RxData.CacheManagerNoOpCallbacks.ReleaseFromLazyWrite = RxNoOpRelease;
     RxData.CacheManagerNoOpCallbacks.AcquireForReadAhead = RxNoOpAcquire;
     RxData.CacheManagerNoOpCallbacks.ReleaseFromReadAhead = RxNoOpRelease;
+#endif
 }
 
 NTSTATUS
@@ -7210,8 +7281,17 @@ RxLowIoIoCtlShellCompletion(
 
 NTSTATUS
 RxLowIoLockControlShell(
-    IN PRX_CONTEXT RxContext)
+    IN PRX_CONTEXT RxContext
+#if (_WIN32_WINNT >= 0x0600)
+    , IN PIRP Irp
+    , IN PFCB Fcb
+#endif
+    )
 {
+#if (_WIN32_WINNT >= 0x0600)
+    UNREFERENCED_PARAMETER(Irp);
+    UNREFERENCED_PARAMETER(Fcb);
+#endif
     UNIMPLEMENTED;
     return STATUS_NOT_IMPLEMENTED;
 }
@@ -7262,7 +7342,7 @@ RxLowIoReadShell(
     }
 
     /* And forward the read to the mini-rdr */
-    Status = RxLowIoSubmit(RxContext, RxLowIoReadShellCompletion);
+    Status = Rc95SubmitLowIo(RxContext, RxContext->CurrentIrp, Fcb, RxLowIoReadShellCompletion);
     DPRINT("RxLowIoReadShell(%p), Status: %lx\n", RxContext, Status);
 
     return Status;
@@ -7405,7 +7485,7 @@ RxLowIoWriteShell(
     }
 
     /* And forward the write to the mini-rdr */
-    Status = RxLowIoSubmit(RxContext, RxLowIoWriteShellCompletion);
+    Status = Rc95SubmitLowIo(RxContext, RxContext->CurrentIrp, Fcb, RxLowIoWriteShellCompletion);
     DPRINT("RxLowIoWriteShell(%p), Status: %lx\n", RxContext, Status);
 
     return Status;
@@ -7566,13 +7646,14 @@ RxNotifyChangeDirectory(
     SetFlag(RxContext->Flags, RX_CONTEXT_FLAG_WAIT);
 
     /* Initialize its lowio */
-    RxInitializeLowIoContext(&RxContext->LowIoContext, LOWIO_OP_NOTIFY_CHANGE_DIRECTORY);
+    Rc95InitializeLowIo(RxContext, LOWIO_OP_NOTIFY_CHANGE_DIRECTORY, &RxContext->LowIoContext);
 
     _SEH2_TRY
     {
         /* Lock user buffer */
         Stack = RxContext->CurrentIrpSp;
-        RxLockUserBuffer(RxContext, IoWriteAccess, Stack->Parameters.NotifyDirectory.Length);
+        Irp = RxContext->CurrentIrp;
+        Rc95LockUserBuffer(RxContext, Irp, IoWriteAccess, Stack->Parameters.NotifyDirectory.Length);
 
         /* Copy parameters from IO_STACK */
         RxContext->LowIoContext.ParamsFor.NotifyChangeDirectory.WatchTree = BooleanFlagOn(Stack->Flags, SL_WATCH_TREE);
@@ -7587,7 +7668,7 @@ RxNotifyChangeDirectory(
             RxContext->LowIoContext.ParamsFor.NotifyChangeDirectory.pNotificationBuffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
             if (RxContext->LowIoContext.ParamsFor.NotifyChangeDirectory.pNotificationBuffer != NULL)
             {
-                Status = RxLowIoSubmit(RxContext, RxLowIoNotifyChangeDirectoryCompletion);
+                Status = Rc95SubmitLowIo(RxContext, Irp, (PFCB)RxContext->pFcb, RxLowIoNotifyChangeDirectoryCompletion);
             }
             else
             {
@@ -7630,7 +7711,7 @@ RxpCancelRoutine(
     /* If we didn't find in overflow queue, try in blocking operations */
     else if (!RxCancelOperationInOverflowQueue(RxContext))
     {
-        RxCancelBlockingOperation(RxContext);
+        Rc95CancelBlockingOperation(RxContext, RxContext->CurrentIrp);
     }
 
     /* And delete the context */
@@ -7639,8 +7720,15 @@ RxpCancelRoutine(
 
 NTSTATUS
 RxPostStackOverflowRead (
-    IN PRX_CONTEXT RxContext)
+    IN PRX_CONTEXT RxContext
+#if (_WIN32_WINNT >= 0x0600)
+    , IN PFCB Fcb
+#endif
+    )
 {
+#if (_WIN32_WINNT >= 0x0600)
+    UNREFERENCED_PARAMETER(Fcb);
+#endif
     PAGED_CODE();
 
     UNIMPLEMENTED;
@@ -7671,13 +7759,13 @@ RxpPrepareCreateContextForReuse(
     if (RxContext->Create.pVNetRoot != NULL || RxContext->Create.NetNamePrefixEntry != NULL)
     {
         /* Remove our link and thus, dereference the VNetRoot */
-        RxpAcquirePrefixTableLockShared(RxContext->RxDeviceObject->pRxNetNameTable, TRUE, TRUE);
+        RxAcquirePrefixTableLockShared(RxContext->RxDeviceObject->pRxNetNameTable, TRUE);
         if (RxContext->Create.pVNetRoot != NULL)
         {
             RxDereferenceVNetRoot(RxContext->Create.pVNetRoot, TRUE);
             RxContext->Create.pVNetRoot = NULL;
         }
-        RxpReleasePrefixTableLock(RxContext->RxDeviceObject->pRxNetNameTable, TRUE);
+        RxReleasePrefixTableLock(RxContext->RxDeviceObject->pRxNetNameTable);
     }
 
     DPRINT("RxContext: %p prepared for reuse\n", RxContext);
@@ -7784,7 +7872,7 @@ RxPrefixClaim(
     /* It went fine, attempt to establish a connection (that way we know whether the prefix is accepted) */
     if (NT_SUCCESS(Status))
     {
-        Status = RxFindOrConstructVirtualNetRoot(RxContext, &CanonicalName, NetRootType, &NetRootName);
+        Status = Rc95FindOrConstructVirtualNetRoot(RxContext, RxContext->CurrentIrp, &CanonicalName, NetRootType, &NetRootName);
     }
     if (Status == STATUS_PENDING)
     {
@@ -7936,7 +8024,7 @@ RxPrePostIrp(
             {
                 Lock = IoWriteAccess;
             }
-            RxLockUserBuffer(RxContext, Lock, Stack->Parameters.Read.Length);
+            Rc95LockUserBuffer(RxContext, Irp, Lock, Stack->Parameters.Read.Length);
         }
     }
     else
@@ -7945,11 +8033,11 @@ RxPrePostIrp(
             RxContext->MajorFunction == IRP_MJ_QUERY_EA)
         {
             Lock = IoWriteAccess;
-            RxLockUserBuffer(RxContext, Lock, Stack->Parameters.QueryDirectory.Length);
+            Rc95LockUserBuffer(RxContext, Irp, Lock, Stack->Parameters.QueryDirectory.Length);
         }
         else if (RxContext->MajorFunction == IRP_MJ_SET_EA)
         {
-            RxLockUserBuffer(RxContext, Lock, Stack->Parameters.SetEa.Length);
+            Rc95LockUserBuffer(RxContext, Irp, Lock, Stack->Parameters.SetEa.Length);
         }
     }
 
@@ -8231,7 +8319,7 @@ RxQueryDirectory(
         /* Lock user buffer and forward to mini-rdr */
         if (NT_SUCCESS(Status))
         {
-            RxLockUserBuffer(RxContext, IoModifyAccess, Length);
+            Rc95LockUserBuffer(RxContext, RxContext->CurrentIrp, IoModifyAccess, Length);
             RxContext->Info.FileInformationClass = FileInfoClass;
             RxContext->Info.Buffer = RxNewMapUserBuffer(RxContext);
             RxContext->Info.Length = Length;
@@ -9575,7 +9663,7 @@ RxXXXControlFileCallthru(
     }
 
     /* Init the lowio context */
-    Status = RxLowIoPopulateFsctlInfo(Context);
+    Status = Rc95PopulateFsctl(Context, Context->CurrentIrp);
     if (!NT_SUCCESS(Status))
     {
         return Status;

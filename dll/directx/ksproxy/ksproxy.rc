@@ -8,6 +8,7 @@
 // Generated from the TEXTINCLUDE 2 resource.
 //
 #include "afxres.h"
+#include <reactos/version.h>
 
 /////////////////////////////////////////////////////////////////////////////
 #undef APSTUDIO_READONLY_SYMBOLS
@@ -69,12 +70,13 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Republic of CATV 95 WDM Streaming ActiveMovie Proxy"
             VALUE "FileDescription", "Republic of CATV 95 WDM Streaming ActiveMovie Proxy"
-            VALUE "FileVersion", "5, 3, 2600, 3264"
+            VALUE "FileVersion", "5.3.2600.3264"
             VALUE "InternalName", "ksproxy"
             VALUE "LegalCopyright", "Copyright (C) 2010"
             VALUE "OriginalFilename", "ksproxy.dll"
             VALUE "ProductName", "Republic of CATV 95 WDM Streaming ActiveMovie Proxy"
-            VALUE "ProductVersion", "5, 3, 2600, 3264"
+            VALUE "ProductVersion", "5.3.2600.3264"
+#include <reactos/rc95_version_values.rc>
         END
     END
     BLOCK "VarFileInfo"

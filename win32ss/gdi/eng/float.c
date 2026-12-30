@@ -36,6 +36,11 @@ APIENTRY
 EngRestoreFloatingPointState(
     _In_reads_(_Inexpressible_(statesize)) PVOID pBuffer)
 {
+#if defined(_M_AMD64) && (NTDDI_VERSION >= NTDDI_VISTA)
+    /* Match the Vista AMD64 DDI inline helper. */
+    UNREFERENCED_PARAMETER(pBuffer);
+    return TRUE;
+#else
     NTSTATUS Status;
     PWIN32K_FLOATING_SAVE State = (PWIN32K_FLOATING_SAVE)pBuffer;
 
@@ -55,6 +60,7 @@ EngRestoreFloatingPointState(
     }
 
     return TRUE;
+#endif
 }
 
 _Check_return_
@@ -71,6 +77,10 @@ EngSaveFloatingPointState(
     _Out_writes_bytes_opt_(cjBufferSize) PVOID pBuffer,
     _Inout_ ULONG cjBufferSize)
 {
+#if defined(_M_AMD64) && (NTDDI_VERSION >= NTDDI_VISTA)
+    /* No separately saved floating-point state is required by this DDI. */
+    return (!pBuffer || !cjBufferSize) ? 8 : TRUE;
+#else
     PWIN32K_FLOATING_SAVE State;
     NTSTATUS Status;
 
@@ -110,5 +120,6 @@ EngSaveFloatingPointState(
 
     State->IsFloatingPointSaved = TRUE;
     return TRUE;
+#endif
 }
 

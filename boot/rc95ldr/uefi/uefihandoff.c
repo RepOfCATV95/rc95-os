@@ -260,7 +260,8 @@ Rc95LdrUefiActivateRuntime(RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff,
        transfer fatal. Validate the complete graph and the newly populated
        runtime PTEs before the irreversible firmware virtual-mode call. */
     Block->Flags |= Flag;
-    if (Rc95LdrAmd64PreflightTransfer(Handoff) != Rc95LdrSuccess) {
+    if (!Rc95LdrRc95UpdateNt6Firmware(Block, Handoff->LoaderBlockSize) ||
+        Rc95LdrAmd64PreflightTransfer(Handoff) != Rc95LdrSuccess) {
         Block->Flags &= ~Flag;
         goto DisableRuntime;
     }
@@ -268,10 +269,14 @@ Rc95LdrUefiActivateRuntime(RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff,
     Status = Runtime->SetVirtualAddressMap(Size, Stride, Version, Map);
     if (Status == EFI_SUCCESS) {
         Block->Flags |= Flag;
+        if (!Rc95LdrRc95UpdateNt6Firmware(Block, Handoff->LoaderBlockSize))
+            UefiHandoffFatal();
         return;
     }
 DisableRuntime:
     Block->Flags &= ~Flag;
+    if (!Rc95LdrRc95UpdateNt6Firmware(Block, Handoff->LoaderBlockSize))
+        UefiHandoffFatal();
     /* No retry or boot-service call after exit. The OS can still boot
      * with runtime-variable services explicitly unavailable. */
 #if defined(RC95_UEFI_NATIVE_I386)
@@ -381,10 +386,15 @@ Rc95LdrUefiAmd64ExitBootServicesAndTransfer(
         return EFI_INVALID_PARAMETER;
 #else
     /* CR4.LA57 cannot be cleared while long-mode paging is active.
-       RC95 installs a four-level root: reject active five-level firmware
-       before ExitBootServices rather than interpreting the root as PML5. */
+       Match active firmware paging depth to the kernel ABI selected at
+       configure time so we never interpret a PML5 root as PML4 or vice versa. */
+#if defined(_AMD64_LA57_)
+    if ((Rc95LdrAmd64ReadCr4() & (UINT64_C(1) << 12)) == 0)
+        return EFI_UNSUPPORTED;
+#else
     if (Rc95LdrAmd64ReadCr4() & (UINT64_C(1) << 12))
         return EFI_UNSUPPORTED;
+#endif
 
     /* Validate the actual inactive root and frame before the irreversible
        exit, without translating or mutating any loader-block pointers. */

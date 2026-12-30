@@ -703,6 +703,12 @@ KDDEBUGGER_DATA64 KdDebuggerDataBlock =
     PtrToUL64(IopTriageDumpDataBlocks),
 
 #if (NTDDI_VERSION >= NTDDI_LONGHORN)
-#error KdDebuggerDataBlock requires other fields for this NT version!
+    0, /* VfCrashDataBlock: unavailable */
+    0, /* MmBadPagesDetected: unavailable */
+    0, /* MmZeroedPageSingleBitErrorsDetected: unavailable */
+#endif
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+    0, /* EtwpDebuggerData: unavailable */
+    0, /* OffsetPrcbContext: unavailable */
 #endif
 };

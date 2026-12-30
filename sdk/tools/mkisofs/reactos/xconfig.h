@@ -218,7 +218,7 @@
 /* For a nice "mkisofs -version" :) */
 #include <reactos/buildno.h>
 #define HOST_CPU "ReactOS"
-#define HOST_VENDOR KERNEL_VERSION_BUILD_STR
+#define HOST_VENDOR RC95_VERSION_STR
 #define HOST_OS REACTOS_COMPILER_NAME "-" REACTOS_COMPILER_VERSION
 
 #endif

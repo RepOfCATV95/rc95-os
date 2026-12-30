@@ -8,6 +8,7 @@
  */
 
 #include <win32k.h>
+#include <reactos/session/consoleroutekernel.h>
 
 DBG_DEFAULT_CHANNEL(UserMisc);
 
@@ -17,19 +18,15 @@ HANDLE gpidLogon = 0;
 BOOL FASTCALL
 co_IntRegisterLogonProcess(HANDLE ProcessId, BOOL Register)
 {
-    NTSTATUS Status;
-    PEPROCESS Process;
-
-    Status = PsLookupProcessByProcessId(ProcessId, &Process);
-    if (!NT_SUCCESS(Status))
+    /* Only the privileged process itself may register or unregister.
+     * A caller must never be able to claim the SAS/desktop-switch authority
+     * by supplying another process ID. */
+    if (!PsGetCurrentProcessSessionId() || ProcessId != PsGetCurrentProcessId() ||
+        !SeSinglePrivilegeCheck(SeExports->SeTcbPrivilege, UserMode))
     {
-        EngSetLastError(RtlNtStatusToDosError(Status));
+        EngSetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-
-    ProcessId = Process->UniqueProcessId;
-
-    ObDereferenceObject(Process);
 
     if (Register)
     {
@@ -37,6 +34,11 @@ co_IntRegisterLogonProcess(HANDLE ProcessId, BOOL Register)
         if (gpidLogon != 0)
             return FALSE;
 
+        if (!NT_SUCCESS(Rc95ConsoleRegisterSession(PsGetCurrentProcessSessionId())))
+        {
+            EngSetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
         gpidLogon = ProcessId;
     }
     else
@@ -45,6 +47,8 @@ co_IntRegisterLogonProcess(HANDLE ProcessId, BOOL Register)
         if (gpidLogon != ProcessId)
             return FALSE;
 
+        Rc95ConsoleUnregisterSession(PsGetCurrentProcessSessionId());
+        IntUnregisterSecureConsoleDesktop();
         gpidLogon = 0;
     }
 
@@ -77,6 +81,16 @@ NtUserCallNoParam(DWORD Routine)
 
     switch (Routine)
     {
+        case NOPARAM_ROUTINE_USERPWRCALLOUTWORKER:
+            if (PsGetCurrentProcess() != gpepCSRSS)
+            {
+                EngSetLastError(ERROR_ACCESS_DENIED);
+                break;
+            }
+            UserLeave();
+            IntDeployPowerCallout();
+            return TRUE;
+
         case NOPARAM_ROUTINE_CREATEMENU:
             Result = (DWORD_PTR)UserCreateMenu(GetW32ThreadInfo()->rpdesk, FALSE);
             break;
@@ -582,6 +596,14 @@ NtUserCallTwoParam(
 
         case TWOPARAM_ROUTINE_SETCURSORPOS:
             Ret = (DWORD_PTR)UserSetCursorPos((int)Param1, (int)Param2, 0, 0, FALSE);
+            break;
+
+        case TWOPARAM_ROUTINE_RC95_REGISTERPOWERSETTING:
+            Ret = IntRegisterPowerSettingWindow((HWND)Param1, (LPCGUID)Param2);
+            break;
+
+        case TWOPARAM_ROUTINE_RC95_UNREGISTERPOWERSETTING:
+            Ret = IntUnregisterPowerSettingWindow(Param1);
             break;
 
         case TWOPARAM_ROUTINE_UNHOOKWINDOWSHOOK:

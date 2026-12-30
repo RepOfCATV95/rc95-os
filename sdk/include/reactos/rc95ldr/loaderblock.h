@@ -1,8 +1,8 @@
 /*
  * PROJECT:    RC95-OS shared loader ABI
  * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
- * PURPOSE:    Define the bounded RC95 loader-block v2 wire format
- * COPYRIGHT:  Copyright 2027 CATV 95 Republic <dev@rc95-os.org>
+ * PURPOSE:    Define the bounded RC95 native loader-block wire format
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 #ifndef _REACTOS_RC95LDR_LOADERBLOCK_H_
 #define _REACTOS_RC95LDR_LOADERBLOCK_H_
@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define RC95LDR_RC95_LOADER_BLOCK_SIGNATURE 0x4c393552u
-#define RC95LDR_RC95_LOADER_BLOCK_VERSION 3u
+#define RC95LDR_RC95_LOADER_BLOCK_VERSION 6u
 /* BIOS AMD64 uses the kernel boot-loaded KSEG0 aperture, not user VA. */
 /* IA-32 BIOS cold boot uses the kernel system range below the PTE window. */
 #define RC95LDR_RC95_I386_BOOT_BASE UINT64_C(0x80000000)
@@ -57,6 +57,8 @@
  * flags retain the IA-32 ABI; firmware fields remain physical addresses. */
 #define RC95LDR_RC95_LOADER_BLOCK_I386_EFI_RUNTIME 8u
 #define RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME 16u
+/* Vista-shaped inner payload, translated into the current NT5 kernel ABI. */
+#define RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD 32u
 /* Last 1 GiB of the boot-loaded 512 GiB KSEG0 PML4 slot. The native
  * boot allocations occupy only its first 4 GiB; system PTEs start above it. */
 #define RC95LDR_AMD64_EFI_RUNTIME_BASE UINT64_C(0xfffff87fc0000000)
@@ -219,6 +221,86 @@ typedef struct _RC95LDR_RC95_KERNEL_LOADER_BLOCK
     } I386;
 } RC95LDR_RC95_KERNEL_LOADER_BLOCK;
 
+/* Native RC95 Vista-format payload. The prefix remains compatible with the
+ * legacy kernel graph; the firmware tail mirrors this project's NT6 SDK.
+ * This is not a claim of compatibility with an independently built Windows
+ * kernel or an undocumented Microsoft extension layout. */
+typedef struct _RC95LDR_RC95_NT6_FIRMWARE_INFORMATION
+{
+    uint32_t FirmwareFlags;
+    struct
+    {
+        uint32_t FirmwareVersion;
+        RC95LDR_RC95_PTR VirtualEfiRuntimeServices;
+        uint32_t SetVirtualAddressMapStatus;
+        uint32_t MissedMappingsCount;
+    } Efi;
+} RC95LDR_RC95_NT6_FIRMWARE_INFORMATION;
+
+typedef struct _RC95LDR_RC95_NT6_LOADER_BLOCK
+{
+    RC95LDR_RC95_KERNEL_LOADER_BLOCK Prefix;
+    RC95LDR_RC95_NT6_FIRMWARE_INFORMATION FirmwareInformation;
+} RC95LDR_RC95_NT6_LOADER_BLOCK;
+
+#define RC95LDR_RC95_NT6_BOOT_VIA_WINLOAD 1u
+#define RC95LDR_RC95_NT6_RUNTIME_UNAVAILABLE UINT32_MAX
+#define RC95LDR_NT6_ACPI_MAX 65536u
+#define RC95LDR_NT6_SMBIOS_MAX 65535u
+#define RC95LDR_NT6_SMBIOS_EPS_SIZE 31u
+#define RC95LDR_NT6_SMBIOS_TABLE_OFFSET 32u
+#define RC95LDR_NT6_DRIVER_DB_MAX (16u * 1024u)
+#define RC95LDR_NT6_AUX_PERFORMANCE 1u
+#define RC95LDR_NT6_AUX_HEADLESS 2u
+
+typedef struct _RC95LDR_NT6_PERFORMANCE
+{
+    uint64_t StartTime, EndTime; /* monotonic 100 ns units in RC95 */
+} RC95LDR_NT6_PERFORMANCE;
+
+typedef struct _RC95LDR_NT6_HEADLESS
+{
+    uint8_t UsedBiosSettings, DataBits, StopBits, Parity;
+    uint32_t BaudRate, PortNumber;
+    RC95LDR_RC95_PTR PortAddress; /* I/O port, not a virtual pointer */
+    uint16_t PciDeviceId, PciVendorId;
+    uint8_t PciBusNumber, PciSlotNumber, PciFunctionNumber;
+    uint32_t PciFlags;
+    uint32_t SystemGUID[4];
+    uint8_t IsMMIODevice, TerminalType;
+} RC95LDR_NT6_HEADLESS;
+
+/* RC95 SDK's Vista extension shape; unavailable optional resources remain
+ * zero. Vista kernels consume this extension directly.
+ * LoaderPagesSpanned is computed by the kernel from the final ownership map. */
+typedef struct _RC95LDR_RC95_NT6_LOADER_EXTENSION
+{
+    uint32_t Size;
+    struct
+    {
+        uint16_t Status, Reserved, DockingState, Capabilities;
+        uint32_t DockID, SerialNumber;
+    } Profile;
+    uint32_t MajorVersion, MinorVersion;
+    RC95LDR_RC95_PTR EmInfFileImage;
+    uint32_t EmInfFileSize;
+    RC95LDR_RC95_PTR TriageDumpBlock;
+    RC95LDR_RC95_PTR LoaderPagesSpanned;
+    RC95LDR_RC95_PTR HeadlessLoaderBlock, SMBiosEPSHeader, DrvDBImage;
+    uint32_t DrvDBSize;
+    RC95LDR_RC95_PTR NetworkLoaderBlock;
+#if UINTPTR_MAX == UINT32_MAX
+    RC95LDR_RC95_PTR HalpIRQLToTPR, HalpVectorToIRQL;
+#endif
+    RC95LDR_RC95_LIST_ENTRY FirmwareDescriptorListHead;
+    RC95LDR_RC95_PTR AcpiTable;
+    uint32_t AcpiTableSize, BootFlags;
+    RC95LDR_RC95_PTR LoaderPerformanceData;
+    RC95LDR_RC95_LIST_ENTRY BootApplicationPersistentData;
+    RC95LDR_RC95_PTR WmdTestResult;
+    uint32_t BootIdentifier[4];
+} RC95LDR_RC95_NT6_LOADER_EXTENSION;
+
 typedef struct _RC95LDR_RC95_NLS_DATA_BLOCK
 {
     RC95LDR_RC95_PTR AnsiCodePageData;
@@ -294,6 +376,9 @@ typedef struct _RC95LDR_RC95_NATIVE_LOADER_BLOCK
     RC95LDR_RC95_PTR KernelLoaderBlock;
     uint32_t KernelLoaderBlockSize;
     uint32_t Reserved2;
+    uint32_t Nt6AcpiTableSize, Nt6SmbiosTableSize;
+    uint32_t Nt6DriverDbSize, Nt6AuxFlags;
+    uint8_t Nt6BootIdentifier[16];
 } RC95LDR_RC95_NATIVE_LOADER_BLOCK;
 
 /* Stable native-dispatch diagnostics. Zero means valid; for indexed
@@ -333,6 +418,11 @@ int Rc95LdrValidateRc95NativeLoaderBlock(const void *Buffer,
                                         size_t AvailableSize,
                                         const void **KernelLoaderBlock);
 
+
+/* Refresh the Vista firmware tail after a prevalidated native UEFI map
+ * transition. Only callable on the low, loader-owned graph. */
+int Rc95LdrRc95UpdateNt6Firmware(RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
+                                size_t AvailableSize);
 
 /* Only call after validating the native graph. The address is physical
  * even when the list links have already been translated to kernel VA. */

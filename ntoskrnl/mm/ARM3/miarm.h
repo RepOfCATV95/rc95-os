@@ -256,7 +256,7 @@ extern const ULONG MmProtectToValue[32];
 //
 #define MI_GET_PAGE_COLOR(x)                ((x) & MmSecondaryColorMask)
 #define MI_GET_NEXT_COLOR()                 (MI_GET_PAGE_COLOR(++MmSystemPageColor))
-#define MI_GET_NEXT_PROCESS_COLOR(x)        (MI_GET_PAGE_COLOR(++(x)->NextPageColor))
+#define MI_GET_NEXT_PROCESS_COLOR(x)        (MI_GET_PAGE_COLOR(++RC95_PROCESS_PAGE_COLOR(x)))
 
 //
 // Prototype PTEs that don't yet have a pagefile association
@@ -540,9 +540,43 @@ typedef struct _MM_SESSION_SPACE
     PFN_NUMBER SpecialPagesInUse;
 #endif
     LONG ImageLoadingCount;
+    /* RC95 private, unpublished image backing. No entry points may be called
+     * until the per-session import/callout and service-table paths exist. */
+    PVOID StagedImageBase;
+    SIZE_T StagedImageSize;
+    PVOID StagedFontImageBase;
+    SIZE_T StagedFontImageSize;
+    BOOLEAN StagedImagesLinked;
+    volatile LONG Win32kImageState;
+    PDRIVER_OBJECT SessionWin32kDriver;
+    PVOID PublishedWin32kBase;
+    SIZE_T PublishedWin32kSize;
+    /* Stored in the globally mapped session data page. The service entries
+     * and callout targets themselves belong to the owning image. */
+    volatile LONG Win32kDispatchReady;
+    KSERVICE_TABLE_DESCRIPTOR Win32kServices[SSDT_MAX_ENTRIES];
+    WIN32_CALLOUTS_FPNS Win32kCallouts;
+    PRTL_ATOM_TABLE GlobalAtomTable;
 } MM_SESSION_SPACE, *PMM_SESSION_SPACE;
 
+/* Private image backing and view mappings share the session PDE allocator. */
+NTSTATUS
+MiSessionCommitPageTables(IN PVOID StartVa, IN PVOID EndVa);
+
+NTSTATUS
+MiStageSessionImage(IN PSECTION Section, OUT PVOID *ImageBase);
+
+VOID
+MiReleaseStagedSessionImage(VOID);
+
+#ifdef _M_AMD64
+VOID
+MiDestroySessionViewMap(PMMSESSION Session);
+#endif
+
 extern PMM_SESSION_SPACE MmSessionSpace;
+extern PETHREAD MiSessionImageInitializer;
+extern KGUARDED_MUTEX MiSessionImagePreparationMutex;
 extern MMPTE HyperTemplatePte;
 extern MMPDE ValidKernelPde;
 extern MMPTE ValidKernelPte;

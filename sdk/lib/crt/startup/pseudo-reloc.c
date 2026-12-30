@@ -18,6 +18,7 @@
 //#include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <stdarg.h>
 #include <memory.h>
 #include <internal.h>

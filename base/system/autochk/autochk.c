@@ -82,11 +82,7 @@ PrintString(char* fmt,...)
     RtlAnsiStringToUnicodeString(&UnicodeString,
                                  &AnsiString,
                                  TRUE);
-#ifdef WIN7_BOOT
-    NtDrawText(&UnicodeString);
-#else
-    NtDisplayString(&UnicodeString);
-#endif
+    NtDisplayMessage(&UnicodeString);
     RtlFreeUnicodeString(&UnicodeString);
 
     return Len;
@@ -105,11 +101,7 @@ EraseLine(
 
     /* Go to the beginning of the line */
     RtlInitUnicodeString(&UnicodeString, L"\r");
-#ifdef WIN7_BOOT
-    NtDrawText(&UnicodeString);
-#else
-    NtDisplayString(&UnicodeString);
-#endif
+    NtDisplayMessage(&UnicodeString);
 
     /* Fill the buffer chunk with spaces */
     Len = min(LineLength, ARRAYSIZE(buffer));
@@ -122,20 +114,12 @@ EraseLine(
         Len = min(LineLength, ARRAYSIZE(buffer));
         LineLength -= Len;
         UnicodeString.Length = Len * sizeof(WCHAR);
-#ifdef WIN7_BOOT
-        NtDrawText(&UnicodeString);
-#else
-        NtDisplayString(&UnicodeString);
-#endif
+        NtDisplayMessage(&UnicodeString);
     }
 
     /* Go to the beginning of the line */
     RtlInitUnicodeString(&UnicodeString, L"\r");
-#ifdef WIN7_BOOT
-    NtDrawText(&UnicodeString);
-#else
-    NtDisplayString(&UnicodeString);
-#endif
+    NtDisplayMessage(&UnicodeString);
 }
 
 static NTSTATUS

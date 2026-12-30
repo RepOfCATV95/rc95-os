@@ -7,6 +7,7 @@
  */
 
 #include <win32k.h>
+#include <reactos/session/consoleroutekernel.h>
 #include <napi.h>
 #include <winbase_undoc.h>
 
@@ -208,7 +209,11 @@ UserProcessDestroy(PEPROCESS Process)
      * Deregister logon application automatically
      */
     if (gpidLogon == ppiCurrent->peProcess->UniqueProcessId)
+    {
+        Rc95ConsoleUnregisterSession(PsGetProcessSessionId(ppiCurrent->peProcess));
+        IntUnregisterSecureConsoleDesktop();
         gpidLogon = 0;
+    }
 
     /* Close the current window station */
     UserSetProcessWindowStation(NULL);
@@ -478,7 +483,7 @@ InitThreadCallback(PETHREAD Thread)
     PKL pDefKL;
     BOOLEAN bFirstThread;
 
-    Process = Thread->ThreadsProcess;
+    Process = PsGetThreadProcess(Thread);
 
     pTeb = NtCurrentTeb();
     ASSERT(pTeb);
@@ -751,7 +756,7 @@ ExitThreadCallback(PETHREAD Thread)
     PTHREADINFO ptiCurrent;
     PWINDOWLIST pwl, pwlNext;
 
-    Process = Thread->ThreadsProcess;
+    Process = PsGetThreadProcess(Thread);
 
     /* Get the Win32 Thread */
     ptiCurrent = PsGetThreadWin32Thread(Thread);
@@ -957,9 +962,13 @@ DriverUnload(IN PDRIVER_OBJECT DriverObject)
     // TODO: Do more cleanup!
 
     FreeFontSupport();
+    CleanupRawInputImpl();
+    MsqCleanupImpl();
+    CleanupTimerImpl();
     ResetCsrApiPort();
     ResetCsrProcess();
     IntWin32PowerManagementCleanup();
+    CleanupUserImpl();
 }
 
 // Return on failure
@@ -969,7 +978,7 @@ DriverUnload(IN PDRIVER_OBJECT DriverObject)
     if (!NT_SUCCESS(Status)) \
     { \
         DPRINT1("Failed '%s' (0x%lx)\n", #x, Status); \
-        return Status; \
+        goto Fail; \
     } \
 }
 
@@ -982,7 +991,7 @@ DriverUnload(IN PDRIVER_OBJECT DriverObject)
     if (!NT_SUCCESS(Status))        \
     { \
         DPRINT1("Failed '%s' (0x%lx)\n", #x, Status); \
-        return Status; \
+        goto Fail; \
     } \
 }
 
@@ -999,29 +1008,13 @@ DriverEntry(
     IN PUNICODE_STRING RegistryPath)
 {
     NTSTATUS Status;
-    BOOLEAN Result;
     WIN32_CALLOUTS_FPNS CalloutData = {0};
     PVOID GlobalUserHeapBase = NULL;
 
-    /*
-     * Register user mode call interface
-     * (system service table index = 1)
-     */
-    Result = KeAddSystemServiceTable(Win32kSSDT,
-                                     NULL,
-                                     Win32kNumberOfSysCalls,
-                                     Win32kSSPT,
-                                     1);
-    if (Result == FALSE)
-    {
-        DPRINT1("Adding system services failed!\n");
-        return STATUS_UNSUCCESSFUL;
-    }
-
     hModuleWin = MmPageEntireDriver(DriverEntry);
+    if (!hModuleWin)
+        return STATUS_INVALID_IMAGE_FORMAT;
     DPRINT("Win32k hInstance 0x%p!\n", hModuleWin);
-
-    DriverObject->DriverUnload = DriverUnload;
 
     /* Register Object Manager Callbacks */
     CalloutData.ProcessCallout = Win32kProcessCallback;
@@ -1041,15 +1034,6 @@ DriverEntry(
     CalloutData.WindowStationParseProcedure = IntWinStaObjectParse;
     // CalloutData.WindowStationOpenProcedure = NULL;
 
-    /* Register our per-process and per-thread structures. */
-    PsEstablishWin32Callouts(&CalloutData);
-
-    /* Register service hook callbacks */
-#if DBG && defined(KDBG)
-    KdSystemDebugControl('CsoR', DbgPreServiceHook, ID_Win32PreServiceHook, 0, 0, 0, 0);
-    KdSystemDebugControl('CsoR', DbgPostServiceHook, ID_Win32PostServiceHook, 0, 0, 0, 0);
-#endif
-
     /* Create the global USER heap */
     GlobalUserHeap = UserCreateHeap(&GlobalUserHeapSection,
                                     &GlobalUserHeapBase,
@@ -1061,7 +1045,15 @@ DriverEntry(
     }
 
     /* Init the global user lock */
-    ExInitializeResourceLite(&UserLock);
+    UserLock = ExAllocatePoolWithTag(NonPagedPool, sizeof(*UserLock), USERTAG_SYSTEM);
+    if (!UserLock) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = ExInitializeResourceLite(UserLock);
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(UserLock, USERTAG_SYSTEM);
+        UserLock = NULL;
+        return Status;
+    }
 
     /* Lock while we use the heap (UserHeapAlloc asserts on this) */
     UserEnterExclusive();
@@ -1072,7 +1064,8 @@ DriverEntry(
     if (!gpsi)
     {
         DPRINT1("Failed allocate server info structure!\n");
-        return STATUS_UNSUCCESSFUL;
+        Status = STATUS_UNSUCCESSFUL;
+        goto Fail;
     }
 
     RtlZeroMemory(gpsi, sizeof(*gpsi));
@@ -1101,7 +1094,37 @@ DriverEntry(
     NT_ROF(InitTimerImpl());
     NT_ROF(InitDCEImpl());
 
+    /* Publish only after every initializer completed. A failed load
+     * must never leave a callable SSDT or process/object callback behind. */
+    Status = Rc95Win32kRegisterDispatch(Win32kSSDT,
+                                         Win32kNumberOfSysCalls,
+                                         Win32kSSPT,
+                                         &CalloutData);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("Registering Win32k dispatch failed: 0x%lx\n", Status);
+        goto Fail;
+    }
+
+    DriverObject->DriverUnload = DriverUnload;
+
+    /* Register service hook callbacks */
+#if DBG && defined(KDBG)
+    if (!Rc95Win32kIsPrivateImage((PVOID)DriverEntry))
+    {
+        KdSystemDebugControl('CsoR', DbgPreServiceHook, ID_Win32PreServiceHook, 0, 0, 0, 0);
+        KdSystemDebugControl('CsoR', DbgPostServiceHook, ID_Win32PostServiceHook, 0, 0, 0, 0);
+    }
+#endif
+
     return STATUS_SUCCESS;
+
+Fail:
+    CleanupRawInputImpl();
+    MsqCleanupImpl();
+    CleanupTimerImpl();
+    CleanupUserImpl();
+    return Status;
 }
 
 /* EOF */

@@ -304,7 +304,7 @@ endfunction()
 
 function(set_module_type_toolchain MODULE TYPE)
     # Set the PE image version numbers from the NT OS version ReactOS is based on
-    target_link_options(${MODULE} PRIVATE "/VERSION:5.01")
+    target_link_options(${MODULE} PRIVATE "/VERSION:${REACTOS_NT_MAJOR}.${REACTOS_NT_MINOR}")
 
     if((TYPE STREQUAL win32dll) OR (TYPE STREQUAL win32ocx) OR (TYPE STREQUAL cpl))
         target_link_options(${MODULE} PRIVATE /DLL)

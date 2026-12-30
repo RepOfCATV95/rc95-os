@@ -42,7 +42,10 @@ enum tagPOINTER_INPUT_TYPE {
   PT_TOUCHPAD
 };
 
+#ifndef _HPOWERNOTIFY_DEFINED
+#define _HPOWERNOTIFY_DEFINED
 typedef PVOID HPOWERNOTIFY, *PHPOWERNOTIFY;
+#endif
 typedef UINT32 POINTER_FLAGS;
 typedef DWORD POINTER_INPUT_TYPE;
 
@@ -498,24 +501,6 @@ BOOL WINAPI UserHandleGrantAccess(HANDLE handle, HANDLE job, BOOL grant)
     return TRUE;
 }
 #endif
-
-/**********************************************************************
- * RegisterPowerSettingNotification [USER32.@]
- */
-HPOWERNOTIFY WINAPI RegisterPowerSettingNotification(HANDLE recipient, const GUID *guid, DWORD flags)
-{
-    FIXME("(%p,%s,%lx): stub\n", recipient, debugstr_guid(guid), flags);
-    return (HPOWERNOTIFY)0xdeadbeef;
-}
-
-/**********************************************************************
- * UnregisterPowerSettingNotification [USER32.@]
- */
-BOOL WINAPI UnregisterPowerSettingNotification(HPOWERNOTIFY handle)
-{
-    FIXME("(%p): stub\n", handle);
-    return TRUE;
-}
 
 /**********************************************************************
  * RegisterSuspendResumeNotification (USER32.@)

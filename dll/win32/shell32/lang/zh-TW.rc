@@ -790,7 +790,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "顯示已安裝的印表機和傳真印表機並幫助您新增印表機。"
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "版本 %S (%S)"
+    IDS_ABOUT_VERSION_STRING "版本 %S"
 
     /* context menus */
     IDS_VIEW_LARGE "大圖示(&G)"

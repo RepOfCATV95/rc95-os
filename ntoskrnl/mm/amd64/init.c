@@ -95,7 +95,12 @@ MiInitializeSessionSpaceLayout(VOID)
     /* System view space ends at session space, so now that we know where
      * this is, we can compute the base address of system view space itself. */
     MmSystemViewSize = MI_SYSTEM_VIEW_SIZE;
-    MiSystemViewStart = (PUCHAR)MmSessionBase - MmSystemViewSize;
+    /* Reserve the entire session PML4 slot for per-session PDPTs. */
+    MiSystemViewStart = (PVOID)(((ULONG_PTR)MmSessionBase & ~((1ULL << 39) - 1)) -
+                                MmSystemViewSize);
+    ASSERT(MiAddressToPxi(MiSystemViewStart) != MiAddressToPxi(MmSessionBase));
+    ASSERT(MiAddressToPpe(MmSessionBase) ==
+           MiAddressToPpe((PUCHAR)MiSessionSpaceEnd - 1));
     ASSERT(IS_PAGE_ALIGNED(MiSystemViewStart));
 
     /* Sanity checks */
@@ -110,7 +115,7 @@ MiInitializeSessionSpaceLayout(VOID)
     MiSessionLastPte = MiAddressToPte(MiSessionSpaceEnd);
 
     /* Initialize the pointer to the session space structure */
-    MmSessionSpace = (PMM_SESSION_SPACE)Add2Ptr(MiSessionImageStart, 0x10000);
+    MmSessionSpace = (PMM_SESSION_SPACE)((PUCHAR)MiSessionImageStart - MI_ALLOCATION_FRAGMENT);
 }
 
 VOID
@@ -209,7 +214,7 @@ MiInitializePageTable(VOID)
     ASSERT(PxePhysicalAddress == __readcr3());
 
     /* Set directory base for the system process */
-    PsGetCurrentProcess()->Pcb.DirectoryTableBase[0] = PxePhysicalAddress;
+    RC95_PROCESS_DIRECTORY_BASE(&PsGetCurrentProcess()->Pcb) = PxePhysicalAddress;
 
     /* Enable global pages */
     __writecr4(__readcr4() | CR4_PGE);
@@ -241,6 +246,9 @@ MiInitializePageTable(VOID)
          PointerPxe <= MiAddressToPxe(MI_HIGHEST_SYSTEM_ADDRESS);
          PointerPxe++)
     {
+        /* Session mappings must never be copied from a shared boot PDPT. */
+        if (PointerPxe == MiAddressToPxe(MmSessionBase))
+            continue;
         /* Is the PXE already valid? */
         if (!PointerPxe->u.Hard.Valid)
         {
@@ -253,7 +261,7 @@ MiInitializePageTable(VOID)
         }
     }
     PxePfn = PFN_FROM_PXE(MiAddressToPxe((PVOID)HYPER_SPACE));
-    PsGetCurrentProcess()->Pcb.DirectoryTableBase[1] = PxePfn << PAGE_SHIFT;
+    RC95_PROCESS_HYPERSPACE_BASE(&PsGetCurrentProcess()->Pcb) = PxePfn << PAGE_SHIFT;
 
     /* Map PPEs for paged pool */
     MiMapPPEs(MmPagedPoolStart, MmPagedPoolEnd);
@@ -262,7 +270,7 @@ MiInitializePageTable(VOID)
     MiMapPPEs((PVOID)HYPER_SPACE, (PVOID)HYPER_SPACE_END);
 
     /* Setup PPEs for system space view */
-    MiMapPPEs(MiSystemViewStart, (PCHAR)MiSystemViewStart + MmSystemViewSize);
+    MiMapPPEs(MiSystemViewStart, (PCHAR)MiSystemViewStart + MmSystemViewSize - 1);
 
     /* Setup the mapping PDEs */
     MiMapPDEs((PVOID)MI_MAPPING_RANGE_START, (PVOID)MI_MAPPING_RANGE_END);

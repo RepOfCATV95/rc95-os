@@ -19,6 +19,10 @@ ULONG FsRtlPagingIoResourceSelector;
 CODE_SEG("INIT") NTSTATUS NTAPI FsRtlInitializeWorkerThread(VOID);
 extern KSEMAPHORE FsRtlpUncSemaphore;
 
+/* The reference is owned until the initial Session Manager reports completion. */
+static PVOID volatile FsRtlpVolumeStartupProcess;
+static volatile LONG FsRtlpVolumeStartupComplete;
+
 static const UCHAR LegalAnsiCharacterArray[] =
 {
   0,                                                                          /* CTRL+@, 0x00 */
@@ -152,6 +156,45 @@ static const UCHAR LegalAnsiCharacterArray[] =
 };
 
 const UCHAR * const FsRtlLegalAnsiCharacterArray = LegalAnsiCharacterArray;
+
+/* Volume startup completion is a one-way, boot-wide state. The boot loader
+ * starts the initial user process before this state can be published.
+ */
+VOID
+FsRtlpSetVolumeStartupProcess(
+    _In_ PEPROCESS Process)
+{
+    /* Consume the reference supplied by executive initialization. */
+    if (InterlockedCompareExchangePointer(&FsRtlpVolumeStartupProcess,
+                                          Process, NULL) != NULL)
+    {
+        ObDereferenceObject(Process);
+    }
+}
+
+VOID
+FsRtlpCompleteVolumeStartupApplications(VOID)
+{
+    PEPROCESS Process = PsGetCurrentProcess();
+
+    /* Only the initial session manager may publish the completion state.
+     * Exchanging the reference also makes repeated notifications harmless.
+     */
+    if (InterlockedCompareExchangePointer(&FsRtlpVolumeStartupProcess,
+                                          NULL, Process) == Process)
+    {
+        InterlockedExchange(&FsRtlpVolumeStartupComplete, TRUE);
+        ObDereferenceObject(Process);
+    }
+}
+
+BOOLEAN
+NTAPI
+FsRtlAreVolumeStartupApplicationsComplete(VOID)
+{
+    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    return InterlockedCompareExchange(&FsRtlpVolumeStartupComplete, 0, 0) != 0;
+}
 
 /* PRIVATE FUNCTIONS *********************************************************/
 

@@ -133,6 +133,9 @@ static int TestFinalMapHandoff(void)
         memset(&H, 0, sizeof(H));
         memset(&Block, 0, sizeof(Block));
         memset(&Root, 0, sizeof(Root));
+        Block.Signature = RC95LDR_RC95_LOADER_BLOCK_SIGNATURE;
+        Block.AbiVersion = RC95LDR_RC95_LOADER_BLOCK_VERSION;
+        Block.Size = sizeof(Block);
         Block.ConfigurationRoot = (uintptr_t)&Root;
         H.Signature = RC95LDR_HANDOFF_SIGNATURE;
         H.StructureSize = sizeof(H);

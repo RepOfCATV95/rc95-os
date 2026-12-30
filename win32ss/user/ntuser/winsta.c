@@ -10,6 +10,7 @@
  */
 
 #include <win32k.h>
+#include <reactos/session/consoleroutekernel.h>
 DBG_DEFAULT_CHANNEL(UserWinsta);
 
 /* GLOBALS *******************************************************************/
@@ -39,6 +40,8 @@ InitWindowStationImpl(VOID)
                                                 WINSTA_EXECUTE,
                                                 WINSTA_ACCESS_ALL};
 
+    if (Rc95Win32kIsPrivateImage((PVOID)InitWindowStationImpl))
+        return STATUS_SUCCESS;
     /* Set Winsta Object Attributes */
     ExWindowStationObjectType->TypeInfo.DefaultNonPagedPoolCharge = sizeof(WINSTATION_OBJECT);
     ExWindowStationObjectType->TypeInfo.GenericMapping = IntWindowStationMapping;
@@ -85,7 +88,10 @@ UserCreateWinstaDirectory(VOID)
                                NULL);
     Status = ZwCreateDirectoryObject(&ghWinStaDir, DIRECTORY_CREATE_OBJECT, &ObjectAttributes);
     if (!NT_SUCCESS(Status))
+    {
         ERR("Could not create %wZ directory (Status 0x%X)\n", &gustrWindowStationsDir, Status);
+        RtlFreeUnicodeString(&gustrWindowStationsDir);
+    }
     else
         TRACE("Created directory %wZ for session %lu\n", &gustrWindowStationsDir, SessionId);
 
@@ -114,9 +120,8 @@ IntWinStaObjectDelete(
         /* The window station must NOT be tagged as non-interactive */
         ASSERT(!(WinSta->Flags & WSS_NOIO));
 
-        /* Only Winlogon can close and delete the interactive window station */
-        ASSERT(gpidLogon == PsGetCurrentProcessId());
-
+        /* Object teardown can run after Winlogon has deregistered. */
+        Rc95ConsoleRevoke(WinSta->dwSessionId);
         InputWindowStation = NULL;
 
         /* Signal and cleanup the global desktop-switch event */
@@ -139,7 +144,8 @@ IntWinStaObjectDelete(
 
     UserEmptyClipboardData(WinSta);
 
-    RtlDestroyAtomTable(WinSta->AtomTable);
+    if (WinSta->AtomTable)
+        RtlDestroyAtomTable(WinSta->AtomTable);
 
     UserAssignmentUnlock((PVOID*)&WinSta->spklList);
 
@@ -250,6 +256,7 @@ IntValidateWindowStationHandle(
 {
     NTSTATUS Status;
 
+    *Object = NULL;
     if (WindowStation == NULL)
     {
         ERR("Invalid window station handle\n");
@@ -263,6 +270,14 @@ IntValidateWindowStationHandle(
                                        AccessMode,
                                        (PVOID*)Object,
                                        pObjectHandleInfo);
+
+    if (NT_SUCCESS(Status) && AccessMode == UserMode &&
+        (*Object)->dwSessionId != PsGetCurrentProcessSessionId())
+    {
+        ObDereferenceObject(*Object);
+        *Object = NULL;
+        Status = STATUS_ACCESS_DENIED;
+    }
 
     if (!NT_SUCCESS(Status))
         SetLastNtError(Status);
@@ -730,6 +745,13 @@ IntCreateWindowStation(
 
     /* Initialize the window station */
     InitializeListHead(&WindowStation->DesktopListHead);
+    Status = Rc95Win32kBindObject(WindowStation);
+    if (!NT_SUCCESS(Status))
+    {
+        ObDereferenceObject(WindowStation);
+        SetLastNtError(Status);
+        return Status;
+    }
     Status = RtlCreateAtomTable(37, &WindowStation->AtomTable);
     if (!NT_SUCCESS(Status))
     {
@@ -740,12 +762,10 @@ IntCreateWindowStation(
         return Status;
     }
 
-    if (InputWindowStation == NULL)
+    if (WindowStation->dwSessionId != 0 && InputWindowStation == NULL &&
+        gpidLogon == PsGetCurrentProcessId())
     {
         ERR("Initializing input window station\n");
-
-        /* Only Winlogon can create the interactive window station */
-        ASSERT(gpidLogon == PsGetCurrentProcessId());
 
         InputWindowStation = WindowStation;
         WindowStation->Flags &= ~WSS_NOIO;
@@ -790,8 +810,14 @@ IntCreateWindowStation(
 
         InitCursorImpl();
 
-        UserCreateSystemThread(ST_DESKTOP_THREAD);
-        UserCreateSystemThread(ST_RIT);
+        if (!UserCreateSystemThread(ST_DESKTOP_THREAD))
+        {
+            ObCloseHandle(hWinSta, OwnerMode);
+            SetLastNtError(STATUS_UNSUCCESSFUL);
+            return STATUS_UNSUCCESSFUL;
+        }
+        if (!UserCreateSystemThread(ST_RIT))
+            ERR("Failed to request the raw-input thread\n");
 
         /* Desktop functions require the desktop thread running so wait for it to initialize */
         UserLeaveCo();

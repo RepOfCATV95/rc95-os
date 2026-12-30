@@ -7,8 +7,8 @@ list(APPEND SOURCE
     miniport.cpp
     stream.cpp
     stream2.cpp
-    rtminiport.cpp
-    rtstream.cpp
+    # The WaveRT source is not yet compatible with CMiniport/CMiniportStream.
+    # Keep the working WaveCyclic/WavePCI miniports in all target builds.
     wavepciminiport.cpp
     wavepcistream.cpp
     wavecyclicminiport.cpp

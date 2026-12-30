@@ -654,6 +654,9 @@ GreOpenDCW(
     DPRINT("GreOpenDCW(%S, iType=%lu)\n",
            pustrDevice ? pustrDevice->Buffer : NULL, iType);
 
+    /* Service desktops must never acquire a physical display DC. */
+    if (bDisplay && !PsGetCurrentProcessSessionId())
+        return NULL;
     /* Get a PDEVOBJ for the device */
     ppdev = EngpGetPDEV(pustrDevice);
     if (!ppdev)

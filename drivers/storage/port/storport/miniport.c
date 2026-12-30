@@ -51,6 +51,9 @@ InitializeConfiguration(
     PortConfig->AtdiskPrimaryClaimed = ConfigInfo->AtDiskPrimaryAddressClaimed;
     PortConfig->AtdiskSecondaryClaimed = ConfigInfo->AtDiskSecondaryAddressClaimed;
     PortConfig->Dma32BitAddresses = TRUE;
+#if defined(_M_AMD64) || defined(_X86PAE_)
+    PortConfig->Dma64BitAddresses = SCSI_DMA64_SYSTEM_SUPPORTED;
+#endif
     PortConfig->DemandMode = FALSE;
     PortConfig->MapBuffers = InitData->MapBuffers;
 

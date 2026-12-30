@@ -21,19 +21,19 @@
 #define EFI_DUMMY_NAMESPACE_GUID_STRING "{00000000-0000-0000-0000-000000000000}"
 #define EFI_DUMMY_VARIABLE_NAME ""
 
-typedef enum _FIRMWARE_TYPE
+typedef enum TEST_FIRMWARE_TYPE
 {
-    FirmwareTypeUnknown,
-    FirmwareTypeBios,
-    FirmwareTypeUefi,
-    FirmwareTypeMax
-} FIRMWARE_TYPE, *PFIRMWARE_TYPE;
+    TEST_FirmwareTypeUnknown,
+    TEST_FirmwareTypeBios,
+    TEST_FirmwareTypeUefi,
+    TEST_FirmwareTypeMax
+} TEST_FIRMWARE_TYPE, *TEST_PFIRMWARE_TYPE;
 
 typedef
 _Success_(return)
 BOOL
 WINAPI
-FN_GetFirmwareType(_Out_ PFIRMWARE_TYPE FirmwareType);
+FN_GetFirmwareType(_Out_ TEST_PFIRMWARE_TYPE FirmwareType);
 
 static ULONG RandomSeed;
 static DWORD EfiVariableValue;
@@ -43,7 +43,7 @@ static VOID test_GetFirmwareType(BOOL bIsUEFI)
     BOOL bResult;
     HMODULE hKernel32;
     FN_GetFirmwareType* pfnGetFirmwareType;
-    FIRMWARE_TYPE FirmwareType = FirmwareTypeUnknown, FirmwareExpect;
+    TEST_FIRMWARE_TYPE FirmwareType = TEST_FirmwareTypeUnknown, FirmwareExpect;
 
     /* Load functions */
     hKernel32 = GetModuleHandleW(L"kernel32.dll");
@@ -59,7 +59,7 @@ static VOID test_GetFirmwareType(BOOL bIsUEFI)
         return;
     }
 
-    /* Test GetFirmwareType, should return FirmwareTypeBios or FirmwareTypeUefi */
+    /* Test GetFirmwareType, should return TEST_FirmwareTypeBios or TEST_FirmwareTypeUefi */
     bResult = pfnGetFirmwareType(&FirmwareType);
     ok(bResult,
        "GetFirmwareType failed with error: 0x%08lX\n",
@@ -68,7 +68,7 @@ static VOID test_GetFirmwareType(BOOL bIsUEFI)
     if (!bResult)
         return;
 
-    FirmwareExpect = (bIsUEFI ? FirmwareTypeUefi : FirmwareTypeBios);
+    FirmwareExpect = (bIsUEFI ? TEST_FirmwareTypeUefi : TEST_FirmwareTypeBios);
     ok(FirmwareType == FirmwareExpect,
        "FirmwareType is %d, but %d is expected.\n",
        FirmwareType, FirmwareExpect);

@@ -348,6 +348,29 @@ VOID
 NTAPI
 ExInitPoolLookasidePointers(VOID);
 
+extern GENERAL_LOOKASIDE ExpSmallNPagedPoolLookasideLists[NUMBER_POOL_LOOKASIDE_LISTS];
+extern GENERAL_LOOKASIDE ExpSmallPagedPoolLookasideLists[NUMBER_POOL_LOOKASIDE_LISTS];
+
+FORCEINLINE
+PGENERAL_LOOKASIDE
+ExpGetPoolLookaside(PKPRCB Prcb, POOL_TYPE PoolType, ULONG Index, BOOLEAN Global)
+{
+#if defined(_M_AMD64) || defined(_M_ARM)
+    /* These PRCB layouts contain embedded lists, not PP_LOOKASIDE_LIST
+     * pointers. Use fully initialized system lists, never reinterpret
+     * an embedded SLIST header as a pointer pair. */
+    UNREFERENCED_PARAMETER(Prcb);
+    UNREFERENCED_PARAMETER(Global);
+    return PoolType == PagedPool ? &ExpSmallPagedPoolLookasideLists[Index] :
+                                  &ExpSmallNPagedPoolLookasideLists[Index];
+#else
+    if (PoolType == PagedPool)
+        return Global ? Prcb->PPPagedLookasideList[Index].L : Prcb->PPPagedLookasideList[Index].P;
+    return Global ? Prcb->PPNPagedLookasideList[Index].L : Prcb->PPNPagedLookasideList[Index].P;
+#endif
+}
+
+
 /* Callback Functions ********************************************************/
 
 VOID

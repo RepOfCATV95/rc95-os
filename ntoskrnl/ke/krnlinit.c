@@ -196,10 +196,19 @@ KiInitSpinLocks(IN PKPRCB Prcb,
     }
 
     /* Initialize DPC Fields */
-    InitializeListHead(&Prcb->DpcData[DPC_NORMAL].DpcListHead);
-    KeInitializeSpinLock(&Prcb->DpcData[DPC_NORMAL].DpcLock);
-    Prcb->DpcData[DPC_NORMAL].DpcQueueDepth = 0;
-    Prcb->DpcData[DPC_NORMAL].DpcCount = 0;
+    for (i = 0; i < RTL_NUMBER_OF(Prcb->DpcData); ++i)
+    {
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+        Prcb->DpcData[i].DpcList.ListHead.Next = NULL;
+        Prcb->DpcData[i].DpcList.LastEntry = &Prcb->DpcData[i].DpcList.ListHead;
+        Prcb->DpcData[i].ActiveDpc = NULL;
+#else
+        InitializeListHead(&Prcb->DpcData[i].DpcListHead);
+#endif
+        KeInitializeSpinLock(&Prcb->DpcData[i].DpcLock);
+        Prcb->DpcData[i].DpcQueueDepth = 0;
+        Prcb->DpcData[i].DpcCount = 0;
+    }
     Prcb->DpcRoutineActive = FALSE;
     Prcb->MaximumDpcQueueDepth = KiMaximumDpcQueueDepth;
     Prcb->MinimumDpcRate = KiMinimumDpcRate;

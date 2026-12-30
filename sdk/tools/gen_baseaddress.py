@@ -106,6 +106,7 @@ PRIORITIES = (
     'snmpapi.dll',
     'spoolss.dll',
     'usp10.dll',
+    'rc95credprov.dll',
 )
 
 EXCLUDE = (

@@ -420,14 +420,14 @@ CShell32Module  gModule;
 
 STDAPI DllGetVersion(DLLVERSIONINFO *pdvi)
 {
-    /* FIXME: shouldn't these values come from the version resource? */
-    if (pdvi->cbSize == sizeof(DLLVERSIONINFO) ||
-        pdvi->cbSize == sizeof(DLLVERSIONINFO2))
+    /* The resource and this API share the Shell compatibility version. */
+    if (pdvi && (pdvi->cbSize == sizeof(DLLVERSIONINFO) ||
+                 pdvi->cbSize == sizeof(DLLVERSIONINFO2)))
     {
         pdvi->dwMajorVersion = WINE_FILEVERSION_MAJOR;
         pdvi->dwMinorVersion = WINE_FILEVERSION_MINOR;
         pdvi->dwBuildNumber = WINE_FILEVERSION_BUILD;
-        pdvi->dwPlatformID = WINE_FILEVERSION_PLATFORMID;
+        pdvi->dwPlatformID = DLLVER_PLATFORM_NT;
         if (pdvi->cbSize == sizeof(DLLVERSIONINFO2))
         {
             DLLVERSIONINFO2 *pdvi2 = (DLLVERSIONINFO2 *)pdvi;
@@ -436,7 +436,7 @@ STDAPI DllGetVersion(DLLVERSIONINFO *pdvi)
             pdvi2->ullVersion = MAKEDLLVERULL(WINE_FILEVERSION_MAJOR,
                                               WINE_FILEVERSION_MINOR,
                                               WINE_FILEVERSION_BUILD,
-                                              WINE_FILEVERSION_PLATFORMID);
+                                              WINE_FILEVERSION_REVISION);
         }
         TRACE("%u.%u.%u.%u\n",
               pdvi->dwMajorVersion, pdvi->dwMinorVersion,

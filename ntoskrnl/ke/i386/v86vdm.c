@@ -716,7 +716,7 @@ Ke386SetIOPL(VOID)
 
     /* IOPL was enabled for this process/thread */
     Process->Iopl = TRUE;
-    Thread->Iopl = TRUE;
+    KI_THREAD_IOPL(Thread) = TRUE;
 
     /* Get the trap frame on exit */
     TrapFrame = KeGetTrapFrame(Thread);

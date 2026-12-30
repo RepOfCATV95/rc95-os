@@ -18,13 +18,44 @@
 UNICODE_STRING SmpSystemRoot;
 ULONG AttachedSessionId = -1;
 BOOLEAN SmpDebug;
-HANDLE SmApiPort;
 HANDLE SmpInitialCommandProcessId;
 
 #define DEFAULT_SUBSYSTEM_DESC          L"Windows SubSystem"
 #define DEFAULT_INITIAL_COMMAND_DESC    L"Windows Logon Process"
 
+/* BootExecute can launch asynchronous programs, but volume startup cannot be
+ * declared complete until their process objects are signaled. */
+typedef struct _SMP_BOOT_PROCESS
+{
+    LIST_ENTRY Entry;
+    HANDLE ProcessHandle;
+} SMP_BOOT_PROCESS, *PSMP_BOOT_PROCESS;
+
+static LIST_ENTRY SmpBootProcesses = {&SmpBootProcesses, &SmpBootProcesses};
+static NTSTATUS SmpBootWaitStatus = STATUS_SUCCESS;
+
 /* FUNCTIONS ******************************************************************/
+
+NTSTATUS
+SmpWaitForBootExecute(VOID)
+{
+    NTSTATUS Status;
+    PSMP_BOOT_PROCESS BootProcess;
+
+    while (!IsListEmpty(&SmpBootProcesses))
+    {
+        BootProcess = CONTAINING_RECORD(RemoveHeadList(&SmpBootProcesses),
+                                        SMP_BOOT_PROCESS, Entry);
+        Status = NtWaitForSingleObject(BootProcess->ProcessHandle, FALSE, NULL);
+        if (!NT_SUCCESS(Status) && NT_SUCCESS(SmpBootWaitStatus))
+            SmpBootWaitStatus = Status;
+
+        NtClose(BootProcess->ProcessHandle);
+        RtlFreeHeap(RtlGetProcessHeap(), 0, BootProcess);
+    }
+
+    return SmpBootWaitStatus;
+}
 
 NTSTATUS
 NTAPI
@@ -39,6 +70,8 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
     NTSTATUS Status;
     RTL_USER_PROCESS_INFORMATION LocalProcessInfo;
     PRTL_USER_PROCESS_PARAMETERS ProcessParameters;
+    PSMP_BOOT_PROCESS BootProcess = NULL;
+    NTSTATUS ResumeStatus, WaitStatus;
 
     /* Use the input process information if we have it, otherwise use local */
     ProcessInfo = ProcessInformation;
@@ -111,6 +144,14 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
 
     /* Associate a session with this process */
     Status = SmpSetProcessMuSessionId(ProcessInfo->ProcessHandle, MuSessionId);
+    if (!NT_SUCCESS(Status))
+    {
+        NtTerminateProcess(ProcessInfo->ProcessHandle, Status);
+        NtClose(ProcessInfo->ThreadHandle);
+        NtClose(ProcessInfo->ProcessHandle);
+        ProcessInfo->ThreadHandle = ProcessInfo->ProcessHandle = NULL;
+        return Status;
+    }
 
     /* If the application is deferred (suspended), there's nothing to do */
     if (Flags & SMP_DEFERRED_FLAG) return Status;
@@ -118,17 +159,50 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
     /* Otherwise, get ready to start it, but make sure it's a native app */
     if (ProcessInfo->ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_NATIVE)
     {
-        /* Resume it */
-        NtResumeThread(ProcessInfo->ThreadHandle, NULL);
-        if (!(Flags & SMP_ASYNC_FLAG))
+        if ((Flags & (SMP_BOOT_EXECUTE_FLAG | SMP_ASYNC_FLAG)) ==
+            (SMP_BOOT_EXECUTE_FLAG | SMP_ASYNC_FLAG))
         {
-            /* Block on it unless Async was requested */
-            NtWaitForSingleObject(ProcessInfo->ThreadHandle, FALSE, NULL);
+            BootProcess = RtlAllocateHeap(RtlGetProcessHeap(), 0, sizeof(*BootProcess));
+            /* If tracking cannot be allocated, wait synchronously instead. */
+            if (!BootProcess)
+                Flags &= ~SMP_ASYNC_FLAG;
         }
 
-        /* It's up and running now, close our handles */
+        ResumeStatus = NtResumeThread(ProcessInfo->ThreadHandle, NULL);
+        if (!NT_SUCCESS(ResumeStatus))
+        {
+            NtTerminateProcess(ProcessInfo->ProcessHandle, ResumeStatus);
+            if (BootProcess)
+                RtlFreeHeap(RtlGetProcessHeap(), 0, BootProcess);
+
+            NtClose(ProcessInfo->ThreadHandle);
+            NtClose(ProcessInfo->ProcessHandle);
+            return ResumeStatus;
+        }
+
         NtClose(ProcessInfo->ThreadHandle);
-        NtClose(ProcessInfo->ProcessHandle);
+
+        if (BootProcess)
+        {
+            /* Retain the process handle until the end of the BootExecute pass. */
+            BootProcess->ProcessHandle = ProcessInfo->ProcessHandle;
+            InsertTailList(&SmpBootProcesses, &BootProcess->Entry);
+        }
+        else
+        {
+            if (!(Flags & SMP_ASYNC_FLAG))
+            {
+                /* Wait for the entire process rather than just its first thread. */
+                WaitStatus = NtWaitForSingleObject(ProcessInfo->ProcessHandle, FALSE, NULL);
+                if (!NT_SUCCESS(WaitStatus))
+                {
+                    if (Flags & SMP_BOOT_EXECUTE_FLAG)
+                        SmpBootWaitStatus = WaitStatus;
+                    Status = WaitStatus;
+                }
+            }
+            NtClose(ProcessInfo->ProcessHandle);
+        }
     }
     else
     {
@@ -192,7 +266,7 @@ SmpInvokeAutoChk(IN PUNICODE_STRING FileName,
                         Directory,
                         &Destination,
                         0,
-                        Flags & ~SMP_AUTOCHK_FLAG,
+                        Flags & ~(SMP_AUTOCHK_FLAG | SMP_ASYNC_FLAG),
                         NULL);
 
         /* Restore the BSD state */
@@ -280,7 +354,7 @@ NTSTATUS
 NTAPI
 SmpExecuteInitialCommand(IN ULONG MuSessionId,
                          IN PUNICODE_STRING InitialCommand,
-                         IN HANDLE InitialCommandProcess,
+                         OUT PHANDLE InitialCommandProcess,
                          OUT PHANDLE ReturnPid)
 {
     NTSTATUS Status;
@@ -288,17 +362,8 @@ SmpExecuteInitialCommand(IN ULONG MuSessionId,
     UNICODE_STRING Arguments, Directory, FileName;
     ULONG Flags = 0;
 
-    /* Check if we haven't yet connected to ourselves */
-    if (!SmApiPort)
-    {
-        /* Connect to ourselves, as a client */
-        Status = SmConnectToSm(NULL, NULL, 0, &SmApiPort);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("SMSS: Unable to connect to SM - Status == %lx\n", Status);
-            return Status;
-        }
-    }
+    *InitialCommandProcess = NULL;
+    if (ReturnPid) *ReturnPid = NULL;
 
     /* Parse the initial command line */
     Status = SmpParseCommandLine(InitialCommand,
@@ -357,13 +422,21 @@ SmpExecuteInitialCommand(IN ULONG MuSessionId,
         return Status;
     }
 
-    /* Return PID to the caller, and set this as the initial command PID */
-    if (ReturnPid) *ReturnPid = ProcessInfo.ClientId.UniqueProcess;
-    if (!MuSessionId) SmpInitialCommandProcessId = ProcessInfo.ClientId.UniqueProcess;
-
-    /* Now call our server execution function to wrap up its initialization */
-    Status = SmExecPgm(SmApiPort, &ProcessInfo, FALSE);
-    if (!NT_SUCCESS(Status)) DPRINT1("SMSS: SmExecPgm Failed. Status == %lx\n", Status);
+    /* Call the same internal handler directly, so an SM API worker need
+     * not consume another worker by sending a synchronous message to itself.
+     * SmpSbCreateSession consumes both original handles. */
+    Status = SmpSbCreateSession(NULL, NULL, &ProcessInfo, 0, NULL);
+    if (!NT_SUCCESS(Status))
+    {
+        NtTerminateProcess(*InitialCommandProcess, Status);
+        NtClose(*InitialCommandProcess);
+        *InitialCommandProcess = NULL;
+    }
+    else
+    {
+        if (ReturnPid) *ReturnPid = ProcessInfo.ClientId.UniqueProcess;
+        if (!MuSessionId) SmpInitialCommandProcessId = ProcessInfo.ClientId.UniqueProcess;
+    }
     return Status;
 }
 
@@ -525,18 +598,40 @@ _main(IN INT argc,
             _SEH2_LEAVE;
         }
 
-        /*  Check if we're already attached to a session */
-        Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
+        /* Detach the session leader only after obtaining the privilege. */
         if (AttachedSessionId != -1)
         {
-            /* Detach from it, we should be in no session right now */
-            Status = NtSetSystemInformation(SystemSessionDetach,
-                                            &AttachedSessionId,
-                                            sizeof(AttachedSessionId));
-            ASSERT(NT_SUCCESS(Status));
+            Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
+            if (NT_SUCCESS(Status))
+            {
+                Status = NtSetSystemInformation(SystemSessionDetach,
+                                                &AttachedSessionId,
+                                                sizeof(AttachedSessionId));
+                SmpReleasePrivilege(State);
+            }
+            if (!NT_SUCCESS(Status))
+            {
+                RtlInitUnicodeString(&DbgString, L"Session Manager DetachSession");
+                Parameters[1] = Status;
+                _SEH2_LEAVE;
+            }
             AttachedSessionId = -1;
         }
-        SmpReleasePrivilege(State);
+
+        /* Boot Session 0 is service-only. The first interactive session
+         * must have its own CSRSS and Winlogon before entering supervision. */
+        {
+            ULONG SessionId;
+            HANDLE CsrPid, WinlogonPid;
+            InterlockedExchange(&SmpInteractiveStartupEnabled, 1);
+            Status = SmpStartInteractiveSession(&SessionId, &CsrPid, &WinlogonPid);
+            if (!NT_SUCCESS(Status))
+            {
+                RtlInitUnicodeString(&DbgString, L"Session Manager InteractiveSession");
+                Parameters[1] = Status;
+                _SEH2_LEAVE;
+            }
+        }
 
         /* Wait on either CSRSS or the initial command to die */
         Status = NtWaitForMultipleObjects(RTL_NUMBER_OF(Handles),

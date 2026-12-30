@@ -102,7 +102,7 @@ HalInitSystem(
         /* Get command-line parameters */
         HalpGetParameters(LoaderBlock);
 
-#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_LONGHORN)
         HalBootViaEfi = LoaderBlock->FirmwareInformation.FirmwareTypeEfi;
 #else
         HalBootViaEfi = FALSE;
@@ -114,7 +114,7 @@ HalInitSystem(
 #endif
 
 #ifdef RC95_HAL_NATIVE_EFI
-        /* The RC95-specific query survives the NT 5.x loader conversion.
+        /* The RC95-specific query also supports legacy loader conversion.
          * It also distinguishes native EFI runtime from older EFI loaders. */
         HalpNativeEfiBoot = Rc95HalEfiIsNativeBoot();
         if (HalpNativeEfiBoot) HalBootViaEfi = TRUE;

@@ -791,7 +791,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Se vizualizează lista imprimantelor şi imprimantelor fax instalate."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Versiune %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Versiune %S"
 
     /* context menus */
     IDS_VIEW_LARGE "Pictograme mari"

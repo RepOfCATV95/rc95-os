@@ -24,6 +24,8 @@ InbvDriverInitialize(
 
 extern BOOLEAN InbvBootDriverInstalled;
 
+VOID NTAPI InbvFinishBootGraphics(VOID);
+
 INBV_DISPLAY_STATE
 NTAPI
 InbvGetDisplayState(VOID);

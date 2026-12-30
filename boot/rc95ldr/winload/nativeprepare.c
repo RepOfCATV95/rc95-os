@@ -1,3 +1,4 @@
+#include <reactos/rc95ldr/vistaaux.h>
 #include "rc95ldrnativeprepare.h"
 #include "rc95ldrbgfx.h"
 #include <string.h>
@@ -370,7 +371,9 @@ static RC95LDR_STATUS PrepareNativeLoaderBlockInternal(
     RC95LDR_DRIVER_LOAD_STATE state;
     RC95LDR_STATUS status;
     RC95LDR_OS_IDENTITY identity;RC95LDR_OS_PROFILE verifiedProfile;
-    size_t blockSize=0;
+    size_t blockSize=0, driverDatabaseSize=0;
+    RC95LDR_NT6_PERFORMANCE performance;
+    RC95LDR_NT6_HEADLESS headless;
     RC95LDR_LOADERSTATE_RESULT loaderState;
     RC95LDR_RC95_LOADERSTATE_RESULT rc95LoaderState;
     RC95LDR_RC95_CONFIG_COMPONENT_INPUT rc95Components[RC95LDR_CONFIG_COMPONENT_MAX];
@@ -421,6 +424,15 @@ static RC95LDR_STATUS PrepareNativeLoaderBlockInternal(
        request->BaseInput->Version!=RC95LDR_NATIVE_LOADER_INPUT_VERSION||!request->SystemHiveBytes||!request->SystemHiveSize||
        !request->LoaderBlockBuffer||!request->LoaderBlockCapacity)
         return Rc95LdrInvalidParameter;
+    if (request->Profile->OsFamily == Rc95LdrOsRc95 &&
+        request->ReadDriverDatabase) {
+        if (request->ReadDriverDatabase(request->DriverDatabaseContext,
+                result->DriverDatabaseScratch, sizeof(result->DriverDatabaseScratch),
+                &driverDatabaseSize) != Rc95LdrSuccess ||
+            driverDatabaseSize > sizeof(result->DriverDatabaseScratch) ||
+            !Rc95DriverDatabaseValid(result->DriverDatabaseScratch, (uint32_t)driverDatabaseSize))
+            driverDatabaseSize = 0;
+    }
     /* The IA-32 physical-memory ceiling is a paging-mode policy, not
        the AMD64 boot alias limit. Never truncate an AMD64 firmware map. */
     if(request->BaseInput->Architecture==Rc95LdrNtArchAmd64 &&
@@ -910,6 +922,11 @@ static RC95LDR_STATUS PrepareNativeLoaderBlockInternal(
         memset(&rc95BlockInput, 0, sizeof(rc95BlockInput));
         rc95BlockInput.StructureSize = sizeof(rc95BlockInput);
         rc95BlockInput.Version = RC95LDR_RC95_LOADER_INPUT_VERSION;
+#if (defined(RC95_KERNEL_ABI_NTDDI) && (RC95_KERNEL_ABI_NTDDI & 0xffff0000u) == 0x06000000u) || \
+    (!defined(RC95_KERNEL_ABI_NTDDI) && defined(REACTOS_TARGET_NTDDI) && \
+     (REACTOS_TARGET_NTDDI & 0xffff0000u) == 0x06000000u)
+        rc95BlockInput.PayloadVersion = Rc95LdrNtVersion6;
+#endif
         rc95BlockInput.OsMajorVersion = input.OsMajorVersion;
         rc95BlockInput.OsMinorVersion = input.OsMinorVersion;
         rc95BlockInput.OsBuildNumber = input.OsBuildNumber;
@@ -950,6 +967,45 @@ static RC95LDR_STATUS PrepareNativeLoaderBlockInternal(
             request->MetadataInput->Nls.OemSize;
         rc95BlockInput.NlsUnicodeDataSize =
             request->MetadataInput->Nls.UnicodeSize;
+        if (rc95BlockInput.PayloadVersion == Rc95LdrNtVersion6) {
+            const RC95LDR_PLATFORM_INVENTORY_RESULT *inventory = &result->PlatformInventory;
+            const RC95LDR_PLATFORM_INVENTORY_INPUT *firmware = request->PlatformInventoryInput;
+            uint64_t endMilliseconds;
+            memcpy(rc95BlockInput.BootIdentifier, request->BootIdentifier, 16);
+            if (driverDatabaseSize) {
+                rc95BlockInput.DriverDatabase = result->DriverDatabaseScratch;
+                rc95BlockInput.DriverDatabaseSize = (uint32_t)driverDatabaseSize;
+            }
+            if (request->StartTimeValid && request->QueryMonotonicMilliseconds &&
+                request->QueryMonotonicMilliseconds(request->MonotonicClockContext,
+                    &endMilliseconds) == Rc95LdrSuccess &&
+                endMilliseconds >= request->StartMilliseconds &&
+                endMilliseconds <= UINT64_MAX / 10000u) {
+                performance.StartTime = request->StartMilliseconds * 10000u;
+                performance.EndTime = endMilliseconds * 10000u;
+                rc95BlockInput.Performance = &performance;
+            }
+            if (!rc95BlockInput.FirmwareIsUefi) {
+                const uint8_t *ports = firmware->MapPhysical(firmware->FirmwareContext, 0x400u, 8);
+                if (Rc95BuildBiosHeadless(input.LoadOptions, ports, &headless))
+                    rc95BlockInput.Headless = &headless;
+            }
+
+            rc95BlockInput.AcpiRootSize = inventory->AcpiRootSize;
+            if (inventory->AcpiRootSize)
+                rc95BlockInput.AcpiRoot = firmware->MapPhysical(firmware->FirmwareContext,
+                    inventory->AcpiRootPhysicalAddress, inventory->AcpiRootSize);
+            /* The SDK's Vista EPS has a 16-bit table length. Keep larger
+               SMBIOS 3.x inventories in the ARC tree instead of truncating. */
+            if (inventory->Smbios.UsedTableLength <= RC95LDR_NT6_SMBIOS_MAX &&
+                inventory->Smbios.UsedTableLength) {
+                rc95BlockInput.SmbiosTableSize = inventory->Smbios.UsedTableLength;
+                rc95BlockInput.SmbiosTable = firmware->MapPhysical(firmware->FirmwareContext,
+                    inventory->Smbios.TableAddress, inventory->Smbios.UsedTableLength);
+                rc95BlockInput.SmbiosMajor = inventory->Smbios.MajorVersion;
+                rc95BlockInput.SmbiosMinor = inventory->Smbios.MinorVersion;
+            }
+        }
         status = Rc95LdrBuildRc95NativeLoaderBlock(&rc95BlockInput,
             request->LoaderBlockBuffer, request->LoaderBlockCapacity, &blockSize);
     }

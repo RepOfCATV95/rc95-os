@@ -1,0 +1,167 @@
+/*
+ * PROJECT:     RC95-OS Native Development Kit
+ * PURPOSE:     Vista ALPC native calls
+ * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
+
+#ifndef _ALPCFUNCS_H
+#define _ALPCFUNCS_H
+
+#include <alpctypes.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcImpersonateClientOfPort(HANDLE PortHandle, PPORT_MESSAGE PortMessage, ULONG Flags);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcCancelMessage(HANDLE PortHandle, ULONG Flags,
+                     PALPC_CONTEXT_ATTR MessageContext);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcSetInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS InformationClass,
+                       PVOID PortInformation, ULONG Length);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcCreatePortSection(HANDLE PortHandle, ULONG Flags, HANDLE SectionHandle,
+                         SIZE_T SectionSize, PALPC_HANDLE AlpcSectionHandle,
+                         PSIZE_T ActualSectionSize);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcDeletePortSection(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE SectionHandle);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcOpenSenderProcess(PHANDLE ProcessHandle, HANDLE PortHandle,
+                         PPORT_MESSAGE PortMessage, ULONG Flags,
+                         ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcOpenSenderThread(PHANDLE ThreadHandle, HANDLE PortHandle,
+                        PPORT_MESSAGE PortMessage, ULONG Flags,
+                        ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcQueryInformationMessage(HANDLE PortHandle, PPORT_MESSAGE PortMessage,
+                              ALPC_MESSAGE_INFORMATION_CLASS InformationClass,
+                              PVOID MessageInformation, ULONG Length, PULONG ReturnLength);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcCreatePort(PHANDLE PortHandle, POBJECT_ATTRIBUTES ObjectAttributes,
+                 PALPC_PORT_ATTRIBUTES PortAttributes);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcConnectPort(PHANDLE PortHandle, PUNICODE_STRING PortName,
+                  POBJECT_ATTRIBUTES ObjectAttributes,
+                  PALPC_PORT_ATTRIBUTES PortAttributes, ULONG Flags,
+                  PSID RequiredServerSid, PPORT_MESSAGE ConnectionMessage,
+                  PSIZE_T BufferLength, PALPC_MESSAGE_ATTRIBUTES OutMessageAttributes,
+                  PALPC_MESSAGE_ATTRIBUTES InMessageAttributes, PLARGE_INTEGER Timeout);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcAcceptConnectPort(PHANDLE PortHandle, HANDLE ConnectionPortHandle,
+                        ULONG Flags, POBJECT_ATTRIBUTES ObjectAttributes,
+                        PALPC_PORT_ATTRIBUTES PortAttributes, PVOID PortContext,
+                        PPORT_MESSAGE ConnectionRequest,
+                        PALPC_MESSAGE_ATTRIBUTES ConnectionMessageAttributes,
+                        BOOLEAN AcceptConnection);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcSendWaitReceivePort(HANDLE PortHandle, ULONG Flags, PPORT_MESSAGE SendMessage,
+                          PALPC_MESSAGE_ATTRIBUTES SendMessageAttributes,
+                          PPORT_MESSAGE ReceiveMessage, PSIZE_T BufferLength,
+                          PALPC_MESSAGE_ATTRIBUTES ReceiveMessageAttributes,
+                          PLARGE_INTEGER Timeout);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcDisconnectPort(HANDLE PortHandle, ULONG Flags);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcQueryInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS InformationClass,
+                       PVOID PortInformation, ULONG Length, PULONG ReturnLength);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcImpersonateClientOfPort(HANDLE PortHandle, PPORT_MESSAGE PortMessage, ULONG Flags);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcCancelMessage(HANDLE PortHandle, ULONG Flags,
+                     PALPC_CONTEXT_ATTR MessageContext);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcSetInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS InformationClass,
+                       PVOID PortInformation, ULONG Length);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcCreatePortSection(HANDLE PortHandle, ULONG Flags, HANDLE SectionHandle,
+                         SIZE_T SectionSize, PALPC_HANDLE AlpcSectionHandle,
+                         PSIZE_T ActualSectionSize);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcDeletePortSection(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE SectionHandle);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcOpenSenderProcess(PHANDLE ProcessHandle, HANDLE PortHandle,
+                         PPORT_MESSAGE PortMessage, ULONG Flags,
+                         ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcOpenSenderThread(PHANDLE ThreadHandle, HANDLE PortHandle,
+                        PPORT_MESSAGE PortMessage, ULONG Flags,
+                        ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcQueryInformationMessage(HANDLE PortHandle, PPORT_MESSAGE PortMessage,
+                              ALPC_MESSAGE_INFORMATION_CLASS InformationClass,
+                              PVOID MessageInformation, ULONG Length, PULONG ReturnLength);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcCreatePort(PHANDLE PortHandle, POBJECT_ATTRIBUTES ObjectAttributes,
+                 PALPC_PORT_ATTRIBUTES PortAttributes);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcConnectPort(PHANDLE PortHandle, PUNICODE_STRING PortName,
+                  POBJECT_ATTRIBUTES ObjectAttributes,
+                  PALPC_PORT_ATTRIBUTES PortAttributes, ULONG Flags,
+                  PSID RequiredServerSid, PPORT_MESSAGE ConnectionMessage,
+                  PSIZE_T BufferLength, PALPC_MESSAGE_ATTRIBUTES OutMessageAttributes,
+                  PALPC_MESSAGE_ATTRIBUTES InMessageAttributes, PLARGE_INTEGER Timeout);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcAcceptConnectPort(PHANDLE PortHandle, HANDLE ConnectionPortHandle,
+                        ULONG Flags, POBJECT_ATTRIBUTES ObjectAttributes,
+                        PALPC_PORT_ATTRIBUTES PortAttributes, PVOID PortContext,
+                        PPORT_MESSAGE ConnectionRequest,
+                        PALPC_MESSAGE_ATTRIBUTES ConnectionMessageAttributes,
+                        BOOLEAN AcceptConnection);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcSendWaitReceivePort(HANDLE PortHandle, ULONG Flags, PPORT_MESSAGE SendMessage,
+                          PALPC_MESSAGE_ATTRIBUTES SendMessageAttributes,
+                          PPORT_MESSAGE ReceiveMessage, PSIZE_T BufferLength,
+                          PALPC_MESSAGE_ATTRIBUTES ReceiveMessageAttributes,
+                          PLARGE_INTEGER Timeout);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcDisconnectPort(HANDLE PortHandle, ULONG Flags);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcQueryInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS InformationClass,
+                       PVOID PortInformation, ULONG Length, PULONG ReturnLength);
+
+#ifdef NTOS_MODE_USER
+NTSYSAPI ULONG NTAPI AlpcMaxAllowedMessageLength(VOID);
+NTSYSAPI ULONG NTAPI AlpcGetHeaderSize(ULONG AttributeFlags);
+NTSYSAPI NTSTATUS NTAPI
+AlpcInitializeMessageAttribute(ULONG AttributeFlags, PALPC_MESSAGE_ATTRIBUTES Buffer,
+                               SIZE_T BufferSize, PSIZE_T RequiredBufferSize);
+NTSYSAPI PVOID NTAPI
+AlpcGetMessageAttribute(PALPC_MESSAGE_ATTRIBUTES Buffer, ULONG AttributeFlag);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

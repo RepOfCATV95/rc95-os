@@ -1,6 +1,6 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502)
-add_definitions(-D_WIN32_WINNT=0x600)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
+add_definitions(-D_WIN32_WINNT=0x600 -DWINVER=0x600)
 
 spec2def(pdh.dll pdh.spec ADD_IMPORTLIB)
 

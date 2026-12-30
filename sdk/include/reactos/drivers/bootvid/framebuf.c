@@ -11,6 +11,7 @@
 #include <arc/arc.h>   // For CONFIGURATION_COMPONENT*
 #include <ndk/kefuncs.h>
 #include <drivers/bootvid/framebuf.h>
+#include <reactos/rc95ldr/bootedid.h>
 
 #if DBG
 #define DPRINT_TRACE DPRINT1
@@ -208,8 +209,10 @@ GetFramebufferVideoData(
     _Out_ PULONG VideoRamSize,
     _Out_ PCM_FRAMEBUF_DEVICE_DATA VideoConfigData,
     _In_ PVOID ConfigurationData,
-    _In_ ULONG ConfigurationDataLength)
+    _In_ ULONG ConfigurationDataLength,
+    _Out_opt_ PUCHAR Edid)
 {
+    if (Edid) RtlZeroMemory(Edid, RC95_EDID_BYTES);
     if (!ConfigurationData ||
         (ConfigurationDataLength < sizeof(CM_PARTIAL_RESOURCE_LIST)))
     {
@@ -274,6 +277,12 @@ GetFramebufferVideoData(
 
             /* Just copy the data */
             *VideoConfigData = *VideoData;
+            if (Edid)
+            {
+                const UCHAR *Block = Rc95EdidSuffix((const UCHAR *)(VideoData + 1),
+                    Descriptor->u.DeviceSpecificData.DataSize - sizeof(*VideoData));
+                if (Block) RtlCopyMemory(Edid, Block, RC95_EDID_BYTES);
+            }
 
             DPRINT_TRACE("**  FbBVid: Framebuffer at: 0x%I64X\n",
                 VideoRamAddress->QuadPart + VideoData->FrameBufferOffset);
@@ -476,7 +485,8 @@ FindBootDisplayFromLoaderARCTree(
     _Out_ PCM_FRAMEBUF_DEVICE_DATA VideoConfigData,
     _Out_opt_ PCM_MONITOR_DEVICE_DATA MonitorConfigData,
     _Out_opt_ PINTERFACE_TYPE Interface,
-    _Out_opt_ PULONG BusNumber)
+    _Out_opt_ PULONG BusNumber,
+    _Out_opt_ PUCHAR Edid)
 {
     PCONFIGURATION_COMPONENT_DATA ConfigurationRoot;
     PCONFIGURATION_COMPONENT_DATA Entry = NULL;
@@ -518,7 +528,7 @@ FindBootDisplayFromLoaderARCTree(
                                      VideoRamSize,
                                      VideoConfigData,
                                      Entry->ConfigurationData,
-                                     Entry->ComponentEntry.ConfigurationDataLength);
+                                     Entry->ComponentEntry.ConfigurationDataLength, Edid);
     if (!NT_SUCCESS(Status) ||
         (VideoRamAddress->QuadPart == 0) || (*VideoRamSize == 0))
     {
@@ -586,7 +596,8 @@ FindBootDisplay(
     _Out_ PCM_FRAMEBUF_DEVICE_DATA VideoConfigData,
     _Out_opt_ PCM_MONITOR_DEVICE_DATA MonitorConfigData,
     _Out_opt_ PINTERFACE_TYPE Interface,
-    _Out_opt_ PULONG BusNumber)
+    _Out_opt_ PULONG BusNumber,
+    _Out_opt_ PUCHAR Edid)
 {
     CM_MONITOR_DEVICE_DATA LocalMonitorConfigData = {0};
     INTERFACE_TYPE LocalInterface;
@@ -607,7 +618,7 @@ FindBootDisplay(
                                               VideoConfigData,
                                               &LocalMonitorConfigData,
                                               &LocalInterface,
-                                              &LocalBusNumber);
+                                              &LocalBusNumber, Edid);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Boot Display not found\n");

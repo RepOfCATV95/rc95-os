@@ -398,7 +398,11 @@ OFFSET(PbNormalDpcState, KPRCB, NormalDpcState), // 0x6dc
 OFFSET(PbDpcGate, KPRCB, DpcGate), // 0x700
 #else
 OFFSET(PbDpcSetEventRequest, KPRCB, DpcSetEventRequest), // 0x700
-OFFSET(PbDpcEvent, KPRCB, DpcEvent), // 0x700
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+OFFSET(PbDpcGate, KPRCB, DpcGate),
+#else
+OFFSET(PbDpcEvent, KPRCB, DpcEvent),
+#endif
 #endif
 OFFSET(PbKeSpinLockOrdering, KPRCB, KeSpinLockOrdering), // 0x744
 OFFSET(PbWaitListHead, KPRCB, WaitListHead), // 0x780

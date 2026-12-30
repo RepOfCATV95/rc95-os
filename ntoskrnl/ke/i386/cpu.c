@@ -290,6 +290,15 @@ KiGetFeatureBits(VOID)
     if (CpuFeatures & X86_FEATURE_SSE)     FeatureBits |= KF_XMMI;
     if (CpuFeatures & X86_FEATURE_SSE2)    FeatureBits |= KF_XMMI64;
 
+#if NTDDI_VERSION >= NTDDI_LONGHORN
+    {
+        ULONG Logical = (CpuFeatures & X86_FEATURE_HT) ? (UCHAR)(CpuInfo.Ebx >> 16) : 1;
+        if (!Logical) Logical = 1;
+        Prcb->LogicalProcessorsPerPhysicalProcessor = (UCHAR)Logical;
+        Prcb->LogicalProcessorsPerCore = KiGetLogicalProcessorsPerCore(Vendor, Logical);
+        if (Prcb->LogicalProcessorsPerCore > 1) KiSMTProcessorsPresent = TRUE;
+    }
+#else
     /* Check if the CPU has hyper-threading */
     if (CpuFeatures & X86_FEATURE_HT)
     {
@@ -306,6 +315,8 @@ KiGetFeatureBits(VOID)
         /* We only have a single CPU */
         Prcb->LogicalProcessorsPerPhysicalProcessor = 1;
     }
+
+#endif
 
     /* Check if CPUID 0x80000000 is supported */
     if (ExtendedCPUID)
@@ -395,6 +406,7 @@ NTAPI
 KiGetCacheInformation(VOID)
 {
     PKIPCR Pcr = (PKIPCR)KeGetPcr();
+    PCACHE_DESCRIPTOR CacheDescriptors;
     ULONG CacheCount;
 
     /* Set default L2 size */
@@ -403,15 +415,17 @@ KiGetCacheInformation(VOID)
 #if (NTDDI_VERSION >= NTDDI_VISTA)
     /* Retrieve the cache descriptors */
     PKPRCB Prcb = KeGetCurrentPrcb();
-    CacheCount = KiGetCpuCacheDescriptors(Prcb->Cache,
+    CacheDescriptors = Prcb->Cache;
+    CacheCount = KiGetCpuCacheDescriptors(CacheDescriptors,
                                           ARRAYSIZE(Prcb->Cache),
                                           KiGetCpuVendor());
     Prcb->CacheCount = CacheCount;
 #else
     /* Retrieve the cache descriptors */
-    CACHE_DESCRIPTOR CacheDescriptors[5];
+    CACHE_DESCRIPTOR LocalCacheDescriptors[5];
+    CacheDescriptors = LocalCacheDescriptors;
     CacheCount = KiGetCpuCacheDescriptors(CacheDescriptors,
-                                          ARRAYSIZE(CacheDescriptors),
+                                          ARRAYSIZE(LocalCacheDescriptors),
                                           KiGetCpuVendor());
 #endif
 

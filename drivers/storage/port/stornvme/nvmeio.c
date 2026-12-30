@@ -8,6 +8,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "stornvme.h"
+#include "nvmevalidate.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -43,77 +44,35 @@ NvmpBuildPrp(
     _In_ PSTOR_SCATTER_GATHER_LIST ScatterGather,
     _In_ PNVME_COMMAND Command)
 {
-    PULONGLONG List;
+    PULONGLONG List = NvmpContextPage(Context);
+    NVME_PRP_BUILDER Builder = {0};
     PHYSICAL_ADDRESS ListAddress;
-    ULONGLONG Address;
-    ULONG Element;
-    ULONG Offset;
-    ULONG Count = 0;
-    ULONG Length;
-
-    List = NvmpContextPage(Context);
+    ULONG Element, Length;
+    ULONG Total = SrbGetDataTransferLength(Context->Srb);
 
     for (Element = 0; Element < ScatterGather->NumberOfElements; Element++)
     {
-        Address = ScatterGather->List[Element].PhysicalAddress.QuadPart;
-        Length = ScatterGather->List[Element].Length;
-
-        Offset = (ULONG)(Address & (Adapter->PageSize - 1));
-        if (Offset != 0 && Count != 0)
-        {
-            DPRINT1("Transfer element %lu is not page aligned\n", Element);
+        if (!NvmpAppendPrp(&Builder, List, NVME_MAX_PRP_ENTRIES,
+                           Adapter->PageSize, Total,
+                           ScatterGather->List[Element].PhysicalAddress.QuadPart,
+                           ScatterGather->List[Element].Length))
             return FALSE;
-        }
-
-        while (Length != 0)
-        {
-            ULONG Step = Adapter->PageSize - Offset;
-
-            if (Step > Length)
-                Step = Length;
-
-            if (Count >= NVME_MAX_PRP_ENTRIES)
-            {
-                DPRINT1("Transfer needs more than %lu region pages\n",
-                        (ULONG)NVME_MAX_PRP_ENTRIES);
-                return FALSE;
-            }
-
-            List[Count++] = Address;
-
-            Address += Step;
-            Length -= Step;
-            Offset = 0;
-        }
     }
 
-    if (Count == 0)
-    {
-        DPRINT1("Transfer describes no memory\n");
+    if (!Total || Builder.Bytes != Total)
         return FALSE;
-    }
 
-    Command->PRP1 = List[0];
-
-    if (Count == 1)
+    Command->PRP1 = Builder.First;
+    if (Builder.Count <= 1)
     {
-        Command->PRP2 = 0;
+        Command->PRP2 = Builder.Count ? List[0] : 0;
         return TRUE;
     }
 
-    if (Count == 2)
-    {
-        Command->PRP2 = List[1];
-        return TRUE;
-    }
-
-    /* PRP2 points to a list holding every entry after the first */
-    ListAddress = StorPortGetPhysicalAddress(Adapter, NULL, &List[1], &Length);
-    if (ListAddress.QuadPart == 0 || Length < (Count - 1) * sizeof(*List))
-    {
-        DPRINT1("Region page list is not addressable\n");
+    ListAddress = StorPortGetPhysicalAddress(Adapter, NULL, List, &Length);
+    if ((ListAddress.QuadPart & (Adapter->PageSize - 1)) ||
+        Length < Builder.Count * sizeof(*List))
         return FALSE;
-    }
 
     Command->PRP2 = ListAddress.QuadPart;
 
@@ -124,7 +83,7 @@ NvmpBuildPrp(
 /**
  * @brief Builds an NVM Read or Write command from a SCSI READ or WRITE (10) or (16).
  *
- * The block count comes from the SRB transfer length, the CDB only supplies the LBA and FUA.
+ * The CDB block count must agree with the SRB transfer length and namespace range.
  *
  * @return TRUE if the request is ready to post, FALSE if it was already completed.
  */
@@ -139,43 +98,69 @@ NvmpBuildReadWrite(
     PNVME_COMMAND Command = &Context->Command;
     PSTOR_SCATTER_GATHER_LIST ScatterGather;
     ULONGLONG BlockAddress;
-    ULONG Length;
-    BOOLEAN Write;
+    ULONG Length, Blocks, Flags;
+    BOOLEAN Write, Verify;
+    PUCHAR Bytes = (PUCHAR)Cdb;
 
     Length = SrbGetDataTransferLength(Srb);
 
-    if ((SrbGetSrbFlags(Srb) & (SRB_FLAGS_DATA_IN | SRB_FLAGS_DATA_OUT)) == 0 ||
-        Length == 0 ||
-        (Length & (Namespace->BlockSize - 1)) != 0)
+    Write = (Bytes[0] == SCSIOP_WRITE || Bytes[0] == SCSIOP_WRITE16);
+    Verify = (Bytes[0] == SCSIOP_VERIFY || Bytes[0] == SCSIOP_VERIFY16);
+    Flags = SrbGetSrbFlags(Srb) & (SRB_FLAGS_DATA_IN | SRB_FLAGS_DATA_OUT);
+
+    if (Bytes[0] == SCSIOP_READ16 || Bytes[0] == SCSIOP_WRITE16 || Bytes[0] == SCSIOP_VERIFY16)
+    {
+        REVERSE_BYTES_QUAD(&BlockAddress, &Cdb->CDB16.LogicalBlock);
+        Blocks = ((ULONG)Bytes[10] << 24) | ((ULONG)Bytes[11] << 16) |
+                 ((ULONG)Bytes[12] << 8) | Bytes[13];
+    }
+    else
+    {
+        ULONG Address;
+        REVERSE_BYTES(&Address, &Cdb->CDB10.LogicalBlockByte0);
+        BlockAddress = Address;
+        Blocks = ((ULONG)Bytes[7] << 8) | Bytes[8];
+    }
+
+    if (Verify)
+    {
+        /* NVMe Verify is optional and does not implement SCSI BYTCHK. */
+        if (!Adapter->VerifySupported || (Bytes[1] & 0x06) || Length ||
+            Blocks > 65536 || BlockAddress > Namespace->BlockCount ||
+            (ULONGLONG)Blocks > Namespace->BlockCount - BlockAddress)
+        {
+            NvmpCompleteIllegalRequest(Adapter, Srb, SRB_STATUS_INVALID_REQUEST,
+                                       SCSI_ADSENSE_INVALID_CDB);
+            return FALSE;
+        }
+    }
+    else if (!NvmpValidBlockTransfer(BlockAddress, Blocks, Namespace->BlockCount,
+                                Namespace->BlockSize, Length,
+                                Adapter->MaximumTransferLength) ||
+        (Blocks && Flags != (Write ? SRB_FLAGS_DATA_OUT : SRB_FLAGS_DATA_IN)))
     {
         NvmpCompleteIllegalRequest(Adapter, Srb, SRB_STATUS_INVALID_REQUEST,
                                    SCSI_ADSENSE_INVALID_CDB);
         return FALSE;
     }
 
-    if (Cdb->CDB6GENERIC.OperationCode == SCSIOP_READ16 ||
-        Cdb->CDB6GENERIC.OperationCode == SCSIOP_WRITE16)
+    if (!Blocks)
     {
-        REVERSE_BYTES_QUAD(&BlockAddress, &Cdb->CDB16.LogicalBlock);
-    }
-    else
-    {
-        ULONG Address;
-
-        REVERSE_BYTES(&Address, &Cdb->CDB10.LogicalBlockByte0);
-        BlockAddress = Address;
+        NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_SUCCESS);
+        return FALSE;
     }
 
-    Write = (Cdb->CDB6GENERIC.OperationCode == SCSIOP_WRITE ||
-             Cdb->CDB6GENERIC.OperationCode == SCSIOP_WRITE16);
-
-    Command->CDW0.OPC = Write ? NVME_NVM_COMMAND_WRITE : NVME_NVM_COMMAND_READ;
+    Command->CDW0.OPC = Verify ? NVME_NVM_COMMAND_VERIFY :
+                        (Write ? NVME_NVM_COMMAND_WRITE : NVME_NVM_COMMAND_READ);
     Command->NSID = Namespace->NamespaceId;
     Command->u.READWRITE.LBALOW = (ULONG)BlockAddress;
     Command->u.READWRITE.LBAHIGH = (ULONG)(BlockAddress >> 32);
 
     /* 0 based */
-    Command->u.READWRITE.CDW12.NLB = (Length >> Namespace->BlockShift) - 1;
+    Command->u.READWRITE.CDW12.NLB = Blocks - 1;
+
+    if (Verify)
+        return TRUE;
 
     /* Byte 1 bit 3 in both the 10 and 16 byte forms */
     Command->u.READWRITE.CDW12.FUA = Cdb->CDB10.ForceUnitAccess;
@@ -209,19 +194,25 @@ NvmpBuildFlush(
     _In_ PVOID Srb)
 {
     PNVME_REQUEST_CONTEXT Context = SrbGetMiniportContext(Srb);
-    UCHAR Lun;
+    UCHAR Lun = 0xff;
+    PNVME_NAMESPACE Namespace;
 
-    /* No volatile write cache, nothing to flush */
+    SrbGetPathTargetLun(Srb, NULL, NULL, &Lun);
+
+    Namespace = NvmpNamespaceFromLun(Adapter, Lun);
+    if (!Namespace)
+    {
+        NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_NO_DEVICE);
+        return FALSE;
+    }
+    /* No volatile cache, nothing to flush after validating the LUN. */
     if (!Adapter->VolatileWriteCache)
     {
         NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_SUCCESS);
         return FALSE;
     }
-
-    SrbGetPathTargetLun(Srb, NULL, NULL, &Lun);
-
     Context->Command.CDW0.OPC = NVME_NVM_COMMAND_FLUSH;
-    Context->Command.NSID = (ULONG)Lun + 1;
+    Context->Command.NSID = Namespace->NamespaceId;
 
     return TRUE;
 }
@@ -286,7 +277,8 @@ NvmpPostCommand(
 
     /* Storport will retry it */
     if (!Submitted)
-        NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_BUSY);
+        NvmpCompleteRequest(Adapter, Srb, Adapter->State == NvmeAdapterFailed ?
+                            SRB_STATUS_NO_DEVICE : SRB_STATUS_BUSY);
 }
 
 
@@ -624,7 +616,9 @@ NvmpCompleteFromEntry(
     PNVME_REQUEST_CONTEXT Context;
     USHORT CommandId = Completion->DW3.CID;
 
-    if (CommandId >= Adapter->IoQueueDepth)
+    if (Completion->DW2.SQID != Adapter->IoQueue.QueueId ||
+        Completion->DW2.SQHD >= Adapter->IoQueue.Depth ||
+        CommandId >= Adapter->IoQueueDepth - 1)
     {
         DPRINT1("Completion names command %u, out of range\n", CommandId);
         return;

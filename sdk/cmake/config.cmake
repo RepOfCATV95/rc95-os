@@ -114,5 +114,104 @@ endif()
 set(USE_DUMMY_PSEH FALSE CACHE BOOL
 "Whether to disable PSEH support.")
 
-set(DLL_EXPORT_VERSION "0x502" CACHE STRING
-"The NT version the user mode DLLs target.")
+# DLL_EXPORT_VERSION was the public build selector before REACTOS_TARGET_NT.
+# Accept it on a fresh configuration, but use one selector thereafter.
+if(NOT DEFINED REACTOS_TARGET_NT AND DEFINED DLL_EXPORT_VERSION)
+    set(_REACTOS_DEFAULT_NT "${DLL_EXPORT_VERSION}")
+else()
+    set(_REACTOS_DEFAULT_NT "0x600")
+endif()
+set(REACTOS_TARGET_NT "${_REACTOS_DEFAULT_NT}" CACHE STRING
+"Target NT version (e.g. 0x502, 0x600, 0x601)")
+unset(_REACTOS_DEFAULT_NT)
+
+# Normalize equivalent literal spellings for spec2def and preprocessor users.
+math(EXPR REACTOS_TARGET_NT "${REACTOS_TARGET_NT}" OUTPUT_FORMAT HEXADECIMAL)
+
+set(DLL_EXPORT_VERSION "${REACTOS_TARGET_NT}" CACHE INTERNAL
+"The NT version the user mode DLLs target." FORCE)
+
+# Single source of truth for NT compatibility and executable resource versions.
+# These values must also apply to host tools, before the cross-compile branch.
+math(EXPR REACTOS_NT_MAJOR "${REACTOS_TARGET_NT} / 256")
+math(EXPR REACTOS_NT_MINOR "${REACTOS_TARGET_NT} % 256")
+math(EXPR _REACTOS_NT_VALUE "${REACTOS_TARGET_NT} + 0")
+if(_REACTOS_NT_VALUE EQUAL 0x502)
+    set(REACTOS_TARGET_NTDDI "0x05020200")
+elseif(_REACTOS_NT_VALUE EQUAL 0x600)
+    set(REACTOS_TARGET_NTDDI "0x06000200")
+elseif(_REACTOS_NT_VALUE EQUAL 0x601)
+    set(REACTOS_TARGET_NTDDI "0x06010100")
+elseif(_REACTOS_NT_VALUE EQUAL 0xA00)
+    set(REACTOS_TARGET_NTDDI "0x0A000010")
+else()
+    math(EXPR REACTOS_TARGET_NTDDI "${REACTOS_TARGET_NT} * 65536" OUTPUT_FORMAT HEXADECIMAL)
+endif()
+
+# The switch-vista executive implements the Vista SP2 private ABI.  The
+# Windows 7 compatibility selector changes product/exports, not the internal
+# dispatcher layout or loader-block ABI.  Keep the native ABI consistent
+# across the executive, HAL, generated offsets and dependent components.
+set(RC95_KERNEL_ABI_NT "${REACTOS_TARGET_NT}")
+set(RC95_KERNEL_ABI_NTDDI "${REACTOS_TARGET_NTDDI}")
+if(_REACTOS_NT_VALUE EQUAL 0x601)
+    set(RC95_KERNEL_ABI_NT "0x600")
+    set(RC95_KERNEL_ABI_NTDDI "0x06000200")
+endif()
+
+# Apply at directory scope before creating targets or preprocessing assembly.
+# Do not alter the product NTDDI, DLL exports, resource version or user SDK.
+function(rc95_use_kernel_headers)
+    if(NOT "${RC95_KERNEL_ABI_NT}" STREQUAL "${REACTOS_TARGET_NT}")
+        remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
+        add_definitions(-D_WIN32_WINNT=${RC95_KERNEL_ABI_NT}
+                        -DWINVER=${RC95_KERNEL_ABI_NT}
+                        -DNTDDI_VERSION=${RC95_KERNEL_ABI_NTDDI})
+    endif()
+endfunction()
+
+# Defaults are selected by NT generation; keep individual overrides available.
+if(_REACTOS_NT_VALUE GREATER_EQUAL 2560)
+    set(_REACTOS_DEFAULT_BUILD 26100)
+    set(_REACTOS_DEFAULT_QFE 1742)
+elseif(_REACTOS_NT_VALUE GREATER_EQUAL 1537)
+    set(_REACTOS_DEFAULT_BUILD 7601)
+    set(_REACTOS_DEFAULT_QFE 17514)
+elseif(_REACTOS_NT_VALUE GREATER_EQUAL 1536)
+    set(_REACTOS_DEFAULT_BUILD 6003)
+    set(_REACTOS_DEFAULT_QFE 20489)
+else()
+    set(_REACTOS_DEFAULT_BUILD 3790)
+    set(_REACTOS_DEFAULT_QFE 3959)
+endif()
+# AUTO stays in the cache, so changing the NT target cannot retain the
+# previous target's default build and QFE. Explicit overrides remain supported.
+set(REACTOS_PRODUCT_BUILD "AUTO" CACHE STRING "NT-compatible product build number (AUTO selects the target default)")
+set(REACTOS_PRODUCT_QFE "AUTO" CACHE STRING "NT-compatible product revision (AUTO selects the target default)")
+if(REACTOS_PRODUCT_BUILD STREQUAL "AUTO")
+    set(REACTOS_PRODUCT_BUILD "${_REACTOS_DEFAULT_BUILD}")
+endif()
+if(REACTOS_PRODUCT_QFE STREQUAL "AUTO")
+    set(REACTOS_PRODUCT_QFE "${_REACTOS_DEFAULT_QFE}")
+endif()
+unset(_REACTOS_DEFAULT_BUILD)
+unset(_REACTOS_DEFAULT_QFE)
+
+if(_REACTOS_NT_VALUE GREATER_EQUAL 1537)
+    set(_REACTOS_DEFAULT_IE "0x800")
+elseif(_REACTOS_NT_VALUE GREATER_EQUAL 1536)
+    set(_REACTOS_DEFAULT_IE "0x700")
+else()
+    set(_REACTOS_DEFAULT_IE "0x603")
+endif()
+set(REACTOS_TARGET_IE "AUTO" CACHE STRING "Internet Explorer header compatibility level (AUTO selects the target default)")
+if(REACTOS_TARGET_IE STREQUAL "AUTO")
+    set(REACTOS_TARGET_IE "${_REACTOS_DEFAULT_IE}")
+endif()
+unset(_REACTOS_DEFAULT_IE)
+
+# Graphics ABI defaults. Keep the Vista DDI baseline for newer targets unless
+# the graphics stack has been explicitly updated to support a newer DDI.
+set(REACTOS_TARGET_D3D_UMD "0x000C" CACHE STRING "D3D user-mode display interface version")
+set(REACTOS_TARGET_DXGKDDI "0x1052" CACHE STRING "Display miniport interface version")
+

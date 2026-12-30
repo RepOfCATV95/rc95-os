@@ -25,6 +25,9 @@ extern UCHAR HalpAPEntry16End[];
 
 static ULONG HalpStartedProcessorCount = 1;
 
+#define HALP_CR4_PAE  0x20ULL
+#define HALP_CR4_LA57 0x1000ULL
+
 /* The data layout is shared with HalpAPEntry16 in apentry.S. */
 typedef struct _HALP_AP_ENTRY_DATA
 {
@@ -35,7 +38,7 @@ typedef struct _HALP_AP_ENTRY_DATA
     USHORT GdtrPad;                     /* 0C */
     USHORT GdtrLimit;                   /* 0E */
     ULONG GdtrBase;                     /* 10 */
-    ULONG Reserved1;                    /* 14 */
+    ULONG BootstrapCr4;                 /* 14 */
     ULONG64 ProcessorState;             /* 18 */
     ULONG64 LoaderBlock;                /* 20 */
     ULONG64 PcrBase;                    /* 28 */
@@ -45,6 +48,7 @@ typedef struct _HALP_AP_ENTRY_DATA
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, PageTableRoot) == 0x08);
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, GdtrLimit) == 0x0E);
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, GdtrBase) == 0x10);
+C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, BootstrapCr4) == 0x14);
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, ProcessorState) == 0x18);
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, LoaderBlock) == 0x20);
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, PcrBase) == 0x28);
@@ -55,73 +59,121 @@ C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, Gdt) == 0x30);
 #endif
 
 /*
- * Build a temporary PML4 which retains all kernel mappings except the
- * identity-mapped first 512-GiB region. That region is replaced with a
- * four-level mapping of the five low-stub pages, allowing the AP to execute
- * its trampoline while using the kernel's high-half mappings.
+ * Build a temporary root table (PML5 for LA57 or PML4 for 4-level paging)
+ * which retains all kernel mappings except the identity-mapped first region.
+ * That region is replaced with a mapping of the low-stub pages, allowing the
+ * AP to execute its trampoline while using the kernel's high-half mappings.
  *
- * The page-table pages occupy low-stub pages 1 through 4:
- *   1 PML4, 2 PDPT, 3 PD, 4 PT.
+ * Page-table pages occupy low-stub pages:
+ *   4-level (5 pages): 1 PML4, 2 PDPT, 3 PD, 4 PT
+ *   LA57    (6 pages): 1 PML5, 2 PML4, 3 PDPT, 4 PD, 5 PT
  */
 static
 ULONG
-HalpSetupTemporaryMappings(VOID)
+HalpSetupTemporaryMappings(
+    _In_ BOOLEAN UseLa57)
 {
     PHYSICAL_ADDRESS CurrentRootAddress;
     PHYSICAL_ADDRESS PhysicalAddress;
     PULONG64 CurrentRoot;
+    PULONG64 Root;
     PULONG64 Pml4;
     PULONG64 Pdpt;
     PULONG64 Pd;
     PULONG64 Pt;
+    ULONG RequiredPages;
     ULONG StartPti;
     ULONG i;
+
+    RequiredPages = UseLa57 ? 6 : 5;
+    if (HALP_LOW_STUB_SIZE_IN_PAGES < RequiredPages)
+        return 0;
 
     if (HalpLowStub == NULL ||
         HalpLowStubPhysicalAddress.QuadPart == 0 ||
         HalpLowStubPhysicalAddress.QuadPart >= 0x100000 ||
+        HalpLowStubPhysicalAddress.QuadPart +
+            ((ULONG64)RequiredPages * PAGE_SIZE) > 0x100000 ||
         (HalpLowStubPhysicalAddress.QuadPart & (PAGE_SIZE - 1)) != 0)
     {
         return 0;
     }
 
-    Pml4 = (PULONG64)Add2Ptr(HalpLowStub, PAGE_SIZE);
-    Pdpt = (PULONG64)Add2Ptr(HalpLowStub, 2 * PAGE_SIZE);
-    Pd = (PULONG64)Add2Ptr(HalpLowStub, 3 * PAGE_SIZE);
-    Pt = (PULONG64)Add2Ptr(HalpLowStub, 4 * PAGE_SIZE);
+    for (i = 0; i < RequiredPages; ++i)
+    {
+        if (MmGetPhysicalAddress(Add2Ptr(HalpLowStub, i * PAGE_SIZE)).QuadPart !=
+            HalpLowStubPhysicalAddress.QuadPart + ((ULONG64)i * PAGE_SIZE))
+        {
+            return 0;
+        }
+    }
+
+    Root = (PULONG64)Add2Ptr(HalpLowStub, PAGE_SIZE);
+    if (UseLa57)
+    {
+        Pml4 = (PULONG64)Add2Ptr(HalpLowStub, 2 * PAGE_SIZE);
+        Pdpt = (PULONG64)Add2Ptr(HalpLowStub, 3 * PAGE_SIZE);
+        Pd = (PULONG64)Add2Ptr(HalpLowStub, 4 * PAGE_SIZE);
+        Pt = (PULONG64)Add2Ptr(HalpLowStub, 5 * PAGE_SIZE);
+    }
+    else
+    {
+        Pml4 = Root;
+        Pdpt = (PULONG64)Add2Ptr(HalpLowStub, 2 * PAGE_SIZE);
+        Pd = (PULONG64)Add2Ptr(HalpLowStub, 3 * PAGE_SIZE);
+        Pt = (PULONG64)Add2Ptr(HalpLowStub, 4 * PAGE_SIZE);
+    }
 
     CurrentRootAddress.QuadPart = __readcr3() & ~(ULONG64)(PAGE_SIZE - 1);
     CurrentRoot = HalpMapPhysicalMemory64(CurrentRootAddress, 1);
     if (CurrentRoot == NULL)
         return 0;
 
-    RtlCopyMemory(Pml4, CurrentRoot, PAGE_SIZE);
+    RtlCopyMemory(Root, CurrentRoot, PAGE_SIZE);
     HalpUnmapVirtualAddress(CurrentRoot, 1);
 
+    if (UseLa57)
+        RtlZeroMemory(Pml4, PAGE_SIZE);
     RtlZeroMemory(Pdpt, PAGE_SIZE);
     RtlZeroMemory(Pd, PAGE_SIZE);
     RtlZeroMemory(Pt, PAGE_SIZE);
 
     StartPti = (ULONG)(HalpLowStubPhysicalAddress.QuadPart >> PAGE_SHIFT);
-    if (StartPti + HALP_LOW_STUB_SIZE_IN_PAGES > (PAGE_SIZE / sizeof(ULONG64)))
+    if (StartPti + RequiredPages > (PAGE_SIZE / sizeof(ULONG64)))
         return 0;
 
-    for (i = 0; i < HALP_LOW_STUB_SIZE_IN_PAGES; ++i)
+    for (i = 0; i < RequiredPages; ++i)
     {
         Pt[StartPti + i] =
             (HalpLowStubPhysicalAddress.QuadPart + ((ULONG64)i * PAGE_SIZE)) |
             0x3;
     }
 
-    PhysicalAddress = HalpLowStubPhysicalAddress;
-    PhysicalAddress.QuadPart += 4 * PAGE_SIZE;
-    Pd[0] = PhysicalAddress.QuadPart | 0x3;
+    if (UseLa57)
+    {
+        PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 5 * PAGE_SIZE;
+        Pd[0] = PhysicalAddress.QuadPart | 0x3;
 
-    PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 3 * PAGE_SIZE;
-    Pdpt[0] = PhysicalAddress.QuadPart | 0x3;
+        PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 4 * PAGE_SIZE;
+        Pdpt[0] = PhysicalAddress.QuadPart | 0x3;
 
-    PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 2 * PAGE_SIZE;
-    Pml4[0] = PhysicalAddress.QuadPart | 0x3;
+        PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 3 * PAGE_SIZE;
+        Pml4[0] = PhysicalAddress.QuadPart | 0x3;
+
+        PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 2 * PAGE_SIZE;
+        Root[0] = PhysicalAddress.QuadPart | 0x3;
+    }
+    else
+    {
+        PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 4 * PAGE_SIZE;
+        Pd[0] = PhysicalAddress.QuadPart | 0x3;
+
+        PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 3 * PAGE_SIZE;
+        Pdpt[0] = PhysicalAddress.QuadPart | 0x3;
+
+        PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + 2 * PAGE_SIZE;
+        Root[0] = PhysicalAddress.QuadPart | 0x3;
+    }
 
     PhysicalAddress.QuadPart = HalpLowStubPhysicalAddress.QuadPart + PAGE_SIZE;
     if (PhysicalAddress.QuadPart >= 0x100000000ULL)
@@ -142,6 +194,8 @@ HalStartNextProcessor(
     PKPRCB Prcb;
     PKIPCR Pcr;
     PHYSICAL_ADDRESS StartupAddress;
+    ULONG64 ActiveCr4;
+    BOOLEAN UseLa57;
     ULONG PageTableRoot;
     ULONG ProcessorNumber;
     ULONG StubSize;
@@ -151,6 +205,26 @@ HalStartNextProcessor(
         HalpOnlyBootProcessor || HalpLowStub == NULL ||
         HalpLowStubPhysicalAddress.QuadPart == 0)
     {
+        return FALSE;
+    }
+
+    ActiveCr4 = __readcr4();
+    UseLa57 = (ActiveCr4 & HALP_CR4_LA57) != 0;
+
+#if defined(_AMD64_LA57_)
+    if (!UseLa57)
+    {
+        DPRINT1("HAL: LA57 kernel requires active CR4.LA57 before AP startup\n");
+        return FALSE;
+    }
+#endif
+
+    if ((ProcessorState->SpecialRegisters.Cr4 & HALP_CR4_PAE) == 0 ||
+        ((ProcessorState->SpecialRegisters.Cr4 & HALP_CR4_LA57) != 0) != UseLa57)
+    {
+        DPRINT1("HAL: AP CR4 (%I64x) disagrees with active paging mode (%I64x)\n",
+                ProcessorState->SpecialRegisters.Cr4,
+                ActiveCr4);
         return FALSE;
     }
 
@@ -174,10 +248,11 @@ HalStartNextProcessor(
         return FALSE;
     }
 
-    PageTableRoot = HalpSetupTemporaryMappings();
+    PageTableRoot = HalpSetupTemporaryMappings(UseLa57);
     if (PageTableRoot == 0)
     {
-        DPRINT1("HAL: failed to create AMD64 AP temporary page tables\n");
+        DPRINT1("HAL: failed to create AMD64%s AP temporary page tables\n",
+                UseLa57 ? " LA57" : "");
         return FALSE;
     }
 
@@ -192,7 +267,7 @@ HalStartNextProcessor(
     if ((PKPRCB)LoaderBlock->Prcb != Prcb ||
         ProcessorState->ContextFrame.Rip == 0)
     {
-        DPRINT1("HAL: inconsistent AMD64 AP loader/processor state for CPU %lu\\n",
+        DPRINT1("HAL: inconsistent AMD64 AP loader/processor state for CPU %lu\n",
                 ProcessorNumber);
         return FALSE;
     }
@@ -200,7 +275,7 @@ HalStartNextProcessor(
     Pcr = CONTAINING_RECORD(Prcb, KIPCR, Prcb);
     if (Pcr->Self != (PKPCR)Pcr || Pcr->CurrentPrcb != Prcb)
     {
-        DPRINT1("HAL: invalid AMD64 AP PCR/PRCB association for CPU %lu\\n",
+        DPRINT1("HAL: invalid AMD64 AP PCR/PRCB association for CPU %lu\n",
                 ProcessorNumber);
         return FALSE;
     }
@@ -214,6 +289,8 @@ HalStartNextProcessor(
     EntryData->GdtrBase =
         (ULONG)(HalpLowStubPhysicalAddress.QuadPart +
                 ((ULONG_PTR)EntryData->Gdt - (ULONG_PTR)HalpLowStub));
+    EntryData->BootstrapCr4 =
+        (ULONG)(HALP_CR4_PAE | (UseLa57 ? HALP_CR4_LA57 : 0));
     EntryData->ProcessorState = (ULONG64)(ULONG_PTR)ProcessorState;
     EntryData->LoaderBlock = (ULONG64)(ULONG_PTR)LoaderBlock;
     EntryData->PcrBase = (ULONG64)(ULONG_PTR)Pcr;

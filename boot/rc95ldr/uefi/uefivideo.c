@@ -48,6 +48,64 @@ UefiLocateGop(const RC95LDR_UEFI_IMAGE_CONTEXT *Image,
     return Status;
 }
 
+/* EFI_EDID_ACTIVE_PROTOCOL and EFI_EDID_DISCOVERED_PROTOCOL have the
+ * same layout. Use only the handle that owns the selected GOP, never an
+ * unrelated monitor returned by LocateProtocol on a multi-head machine. */
+typedef struct { UINT32 SizeOfEdid; UINT8 *Edid; } RC95_EFI_EDID;
+static EFI_GUID EdidActiveGuid =
+    {0xbd8c1056,0x9f36,0x44ec,{0x92,0xa8,0xa6,0x33,0x7f,0x81,0x79,0x86}};
+static EFI_GUID EdidDiscoveredGuid =
+    {0x1c0c34f6,0xd380,0x41fa,{0xa0,0x49,0x8a,0xd0,0x6c,0x1a,0x66,0xaa}};
+
+static void UefiQueryEdid(const RC95LDR_UEFI_IMAGE_CONTEXT *Image,
+    const EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, uint8_t *Edid)
+{
+    EFI_BOOT_SERVICES *Services = Image ? Image->BootServices : NULL;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *HandleGop = NULL;
+    RC95_EFI_EDID *Protocol = NULL;
+    EFI_HANDLE Handle, *Handles = NULL;
+    UINTN Count = 0, I;
+    memset(Edid, 0, RC95_EDID_BYTES);
+    if (!Services || !Image->SystemTable ||
+        Image->SystemTable->Hdr.HeaderSize <
+            offsetof(EFI_SYSTEM_TABLE, ConsoleOutHandle) + sizeof(EFI_HANDLE) ||
+        Services->Hdr.HeaderSize <
+            offsetof(EFI_BOOT_SERVICES, HandleProtocol) + sizeof(Services->HandleProtocol) ||
+        !Services->HandleProtocol) return;
+    Handle = Image->SystemTable->ConsoleOutHandle;
+    if (!Handle || EFI_ERROR(Services->HandleProtocol(Handle, &GraphicsOutputGuid,
+        (VOID **)&HandleGop)) || HandleGop != Gop) {
+        Handle = NULL;
+        if (Services->Hdr.HeaderSize >= offsetof(EFI_BOOT_SERVICES, LocateHandleBuffer) +
+                sizeof(Services->LocateHandleBuffer) && Services->LocateHandleBuffer &&
+            Services->FreePool) {
+            EFI_STATUS Status = Services->LocateHandleBuffer(ByProtocol,
+                &GraphicsOutputGuid, NULL, &Count, &Handles);
+            if (!EFI_ERROR(Status) && Handles && Count <= 4096) {
+                for (I = 0; I < Count; ++I) {
+                    HandleGop = NULL;
+                    if (!EFI_ERROR(Services->HandleProtocol(Handles[I], &GraphicsOutputGuid,
+                        (VOID **)&HandleGop)) && HandleGop == Gop) {
+                        Handle = Handles[I];
+                        break;
+                    }
+                }
+            }
+            if (Handles) Services->FreePool(Handles);
+        }
+        if (!Handle) return;
+    }
+    if (!EFI_ERROR(Services->HandleProtocol(Handle, &EdidActiveGuid, (VOID **)&Protocol)) &&
+        Protocol && Protocol->SizeOfEdid >= RC95_EDID_BYTES && Rc95EdidValid(Protocol->Edid)) {
+        memcpy(Edid, Protocol->Edid, RC95_EDID_BYTES);
+        return;
+    }
+    Protocol = NULL;
+    if (!EFI_ERROR(Services->HandleProtocol(Handle, &EdidDiscoveredGuid, (VOID **)&Protocol)) &&
+        Protocol && Protocol->SizeOfEdid >= RC95_EDID_BYTES && Rc95EdidValid(Protocol->Edid))
+        memcpy(Edid, Protocol->Edid, RC95_EDID_BYTES);
+}
+
 /* Translate only layouts whose memory representation is understood by BGFX.
    Arbitrary GOP bitmasks must never be mislabeled as RGB565. */
 static RC95LDR_STATUS
@@ -151,7 +209,11 @@ Rc95LdrUefiQueryFramebuffer(const RC95LDR_UEFI_IMAGE_CONTEXT *Image,
         return Rc95LdrUnsupported;
     Status = UefiLocateGop(Image, &Gop);
     if (EFI_ERROR(Status)) return MapVideoStatus(Status);
-    return Rc95LdrUefiQueryGopFramebuffer(Gop, Framebuffer);
+    {
+        RC95LDR_STATUS Result = Rc95LdrUefiQueryGopFramebuffer(Gop, Framebuffer);
+        if (Result == Rc95LdrSuccess) UefiQueryEdid(Image, Gop, Framebuffer->Edid);
+        return Result;
+    }
 }
 
 RC95LDR_STATUS
@@ -237,6 +299,7 @@ Rc95LdrUefiAcquireFramebuffer(void *Context,
     if (Status != Rc95LdrSuccess)
         return Status;
     *Framebuffer = Video->Framebuffer;
+    UefiQueryEdid(Video->Image, Video->Gop, Framebuffer->Edid);
     return Rc95LdrSuccess;
 }
 

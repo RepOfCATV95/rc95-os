@@ -1,6 +1,7 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
 add_definitions(
+    -DWINVER=0x602
     -D_WIN32_WINNT=0x602
     -DNTDDI_VERSION=0x06020000) # NTDDI_WIN8
 

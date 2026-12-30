@@ -1349,3 +1349,11 @@ FsRtlFreeFileLock(IN PFILE_LOCK FileLock)
     FsRtlUninitializeFileLock(FileLock);
     ExFreeToPagedLookasideList(&FsRtlFileLockLookasideList, FileLock);
 }
+
+
+BOOLEAN NTAPI
+FsRtlAreThereCurrentOrInProgressFileLocks(PFILE_LOCK FileLock)
+{
+    return FileLock->FastIoIsQuestionable ||
+           FileLock->LockRequestsInProgress != 0;
+}

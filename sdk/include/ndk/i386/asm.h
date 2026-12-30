@@ -82,6 +82,40 @@ Author:
 //
 // KTHREAD Offsets
 //
+/* Vista SP2 public-symbol offsets; Quantum is RC95's spare-byte tick budget. */
+#if (defined(NTDDI_VERSION) && (NTDDI_VERSION >= 0x06000200) && (NTDDI_VERSION < 0x06010000)) || \
+    (!defined(NTDDI_VERSION) && defined(REACTOS_TARGET_NTDDI) && \
+    (REACTOS_TARGET_NTDDI >= 0x06000200) && (REACTOS_TARGET_NTDDI < 0x06010000))
+#define KTHREAD_DEBUG_ACTIVE                    0x3
+#define KTHREAD_INITIAL_STACK                   0x28
+#define KTHREAD_STACK_LIMIT                     0x2C
+#define KTHREAD_TEB                             0x84
+#define KTHREAD_KERNEL_STACK                    0x30
+#define KTHREAD_ALERTED                         0x6E
+#define KTHREAD_APCSTATE_PROCESS                0x48
+#define KTHREAD_PENDING_USER_APC                0x4E
+#define KTHREAD_PENDING_KERNEL_APC              0x4D
+#define KTHREAD_CONTEXT_SWITCHES                0x58
+#define KTHREAD_STATE_                          0x5C
+#define KTHREAD_NPX_STATE                       0x5D
+#define KTHREAD_WAIT_IRQL                       0x5E
+#define KTHREAD_NEXT_PROCESSOR                  0x50
+#define KTHREAD_WAIT_REASON                     0x6C
+#define KTHREAD_PRIORITY                        0x4F
+#define KTHREAD_SWAP_BUSY                       0x6D
+#define KTHREAD_SERVICE_TABLE                   0x12C
+#define KTHREAD_PREVIOUS_MODE                   0xE7
+#define KTHREAD_COMBINED_APC_DISABLE            0x80
+#define KTHREAD_SPECIAL_APC_DISABLE             0x82
+#define KTHREAD_LARGE_STACK                     0x117
+#define KTHREAD_TRAP_FRAME                      0x120
+#define KTHREAD_CALLBACK_STACK                  0x128
+#define KTHREAD_APC_STATE_INDEX                 0x130
+#define KTHREAD_STACK_BASE                      0x174
+#define KTHREAD_QUANTUM                         0x179
+#define KTHREAD_KERNEL_TIME                     0x17C
+#define KTHREAD_USER_TIME                       0x1A8
+#else
 #define KTHREAD_DEBUG_ACTIVE                    0x03
 #define KTHREAD_INITIAL_STACK                   0x18
 #define KTHREAD_STACK_LIMIT                     0x1C
@@ -111,6 +145,7 @@ Author:
 #define KTHREAD_QUANTUM                         0x15D
 #define KTHREAD_KERNEL_TIME                     0x160
 #define KTHREAD_USER_TIME                       0x18C
+#endif
 
 //
 // KPROCESS Offsets

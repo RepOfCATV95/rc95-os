@@ -2174,6 +2174,9 @@ UINT WINAPI GetSystemDirectoryA(LPSTR,UINT);
 UINT WINAPI GetSystemDirectoryW(LPWSTR,UINT);
 
 VOID WINAPI GetSystemInfo(LPSYSTEM_INFO);
+#if (_WIN32_WINNT >= 0x0502)
+BOOL WINAPI GetNumaHighestNodeNumber(PULONG);
+#endif
 BOOL WINAPI GetSystemPowerStatus(_Out_ LPSYSTEM_POWER_STATUS);
 #if (_WIN32_WINNT >= 0x0502)
 BOOL WINAPI GetSystemRegistryQuota(_Out_opt_ PDWORD, _Out_opt_ PDWORD);

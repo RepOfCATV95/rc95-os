@@ -58,12 +58,11 @@ NvmpNextCompletion(
     Entry = &Queue->CompletionQueue[Queue->CompletionHead];
 
     /* Read the phase tag before the rest of the entry */
-    KeMemoryBarrier();
-
     Status.AsUshort = (USHORT)(Entry->DW3.AsUlong >> 16);
     if (Status.P != Queue->Phase)
         return FALSE;
 
+    KeMemoryBarrier();
     Completion->DW0 = Entry->DW0;
     Completion->DW1 = Entry->DW1;
     Completion->DW2.AsUlong = Entry->DW2.AsUlong;
@@ -76,6 +75,7 @@ NvmpNextCompletion(
         Queue->Phase ^= 1;
     }
 
+    KeMemoryBarrier();
     StorPortWriteRegisterUlong(Adapter,
                                NvmpCompletionDoorbell(Adapter, Queue->QueueId),
                                Queue->CompletionHead);
@@ -103,6 +103,9 @@ NvmpDrainAdminQueue(
     while (NvmpNextCompletion(Adapter, &Adapter->AdminQueue, &Completion))
     {
         Handled = TRUE;
+        if (Completion.DW2.SQID != Adapter->AdminQueue.QueueId ||
+            Completion.DW2.SQHD >= Adapter->AdminQueue.Depth)
+            continue;
         CommandId = Completion.DW3.CID;
 
         if (CommandId == NVME_POLLED_COMMAND_ID)
@@ -143,6 +146,9 @@ NvmpSubmitAdminRequest(
     ULONG Slots;
     ULONG Slot;
 
+    if (Adapter->AdminTimedOut || Adapter->AdminQueue.Depth < 2)
+        return FALSE;
+
     /* Room for the polled command too, and a full queue keeps one entry empty */
     Slots = min(NVME_ADMIN_SLOTS, Adapter->AdminQueue.Depth - 2);
 
@@ -178,6 +184,9 @@ NvmpIssueAdminCommand(
     ULONG Attempts;
     ULONG Limit;
 
+    if (Adapter->AdminTimedOut)
+        return FALSE;
+
     Command->CDW0.CID = NVME_POLLED_COMMAND_ID;
 
     Adapter->PolledDone = FALSE;
@@ -193,6 +202,8 @@ NvmpIssueAdminCommand(
 
         if (Attempts >= Limit)
         {
+            /* A timed-out CID cannot be reused until the controller is reset. */
+            Adapter->AdminTimedOut = TRUE;
             DPRINT1("Admin command 0x%02x timed out\n", Command->CDW0.OPC);
             return FALSE;
         }

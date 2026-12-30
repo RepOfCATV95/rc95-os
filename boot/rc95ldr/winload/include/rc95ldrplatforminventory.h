@@ -72,7 +72,7 @@ typedef struct _RC95LDR_PCI_BRIDGE {
 } RC95LDR_PCI_BRIDGE;
 typedef struct _RC95LDR_SMBIOS_INFO {
     uint8_t MajorVersion, MinorVersion, DocRevision, EntryPointRevision;
-    uint32_t TableLength, StructureCount;
+    uint32_t TableLength, StructureCount, UsedTableLength;
     uint64_t EntryPointAddress, TableAddress;
     char Manufacturer[RC95LDR_SMBIOS_STRING_MAX];
     char ProductName[RC95LDR_SMBIOS_STRING_MAX];
@@ -154,6 +154,7 @@ typedef struct _RC95LDR_PLATFORM_INVENTORY_RESULT {
     uint32_t PciSegmentCount,PciResourceCount,PciBridgeCount;
     RC95LDR_FIRMWARE_TOPOLOGY Topology;
     uint64_t AcpiRootPhysicalAddress;
+    uint32_t AcpiRootSize;
     uint16_t ApmVersion, ApmInstallationFlags;
     uint8_t AcpiBiosResource[RC95LDR_ACPI_BIOS_RESOURCE_MAX];
 } RC95LDR_PLATFORM_INVENTORY_RESULT;

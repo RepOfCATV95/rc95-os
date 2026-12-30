@@ -1493,7 +1493,7 @@ static
 NTSTATUS
 CmpQueryFlagsInformation(
     _In_ PCM_KEY_CONTROL_BLOCK Kcb,
-    _Out_ PKEY_USER_FLAGS_INFORMATION KeyFlagsInfo,
+    _Out_ PKEY_WOW64_FLAGS_INFORMATION KeyFlagsInfo,
     _In_ ULONG Length,
     _In_ PULONG ResultLength)
 {

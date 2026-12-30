@@ -780,7 +780,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Menampilkan printer terpasang dan printer faks serta membantu Anda menambahkan yang baru."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Versi %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Versi %S"
 
     /* context menus */
     IDS_VIEW_LARGE "Iko&n Besar"

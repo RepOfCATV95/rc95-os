@@ -356,15 +356,15 @@ KiSwapContextExit(IN PKTHREAD OldThread,
         }
 
         /* Switch address space and flush TLB */
-        __writecr3(NewProcess->DirectoryTableBase[0]);
+        __writecr3(RC95_PROCESS_DIRECTORY_BASE(NewProcess));
     }
 
     /* Update the old thread's cycle time */
     CurrentCycleTime = __rdtsc();
-    ElapsedCycles = CurrentCycleTime - Pcr->PrcbData.StartCycles;
-    NewCycleTime = ((PETHREAD)OldThread)->CycleTime + ElapsedCycles;
+    ElapsedCycles = KiElapsedCycles(CurrentCycleTime, Pcr->PrcbData.StartCycles);
+    NewCycleTime = KiReadThreadCycleTime(OldThread) + ElapsedCycles;
     KiWriteThreadCycleTime(OldThread, NewCycleTime);
-    InterlockedAdd64((PLONG64)&((PEPROCESS)OldProcess)->CycleTime, ElapsedCycles);
+    KiChargeProcessCycleTime(OldProcess, ElapsedCycles);
     Pcr->PrcbData.StartCycles = CurrentCycleTime;
 
     /* Clear GS */
@@ -451,7 +451,11 @@ KiSwapContextEntry(IN PKSWITCHFRAME SwitchFrame,
     OldThread->KernelStack = SwitchFrame;
 
     /* Set swapbusy to false for the new thread */
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+    NewThread->Running = FALSE;
+#else
     NewThread->SwapBusy = FALSE;
+#endif
 
     /* ISRs can change FPU state, so disable interrupts while checking */
     _disable();

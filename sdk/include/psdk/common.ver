@@ -6,11 +6,19 @@
  * PROGRAMMERS:     Alex Ionescu (alex.ionescu@reactos.org)
  */
 
+#if defined(RC_INVOKED) && defined(__REACTOS__)
+#include <reactos/version.h>
+#endif
+
 //
 // Copyright Year
 //
 #ifndef VER_LEGALCOPYRIGHT_YEARS
+#if defined(RC_INVOKED) && defined(__REACTOS__)
+#define VER_LEGALCOPYRIGHT_YEARS    "1997-" COPYRIGHT_YEAR
+#else
 #define VER_LEGALCOPYRIGHT_YEARS    "1981-2001"
+#endif
 #endif
 
 //
@@ -175,6 +183,9 @@ BEGIN
             VALUE "OriginalFilename",VER_ORIGINALFILENAME_STR
             VALUE "ProductName",     VER_PRODUCTNAME_STR
             VALUE "ProductVersion",  VER_PRODUCTVERSION_STR
+#ifdef __REACTOS__
+#include <reactos/rc95_version_values.rc>
+#endif
 #ifdef VER_OLESELFREGISTER
             VALUE "OleSelfRegister", "\0"
 #endif
@@ -191,6 +202,9 @@ BEGIN
             VALUE "OriginalFilename",VER_ORIGINALFILENAME_STR
             VALUE "ProductName",     VER_PRODUCTNAME_STR
             VALUE "ProductVersion",  VER_PRODUCTVERSION_STR
+#ifdef __REACTOS__
+#include <reactos/rc95_version_values.rc>
+#endif
 #ifdef VER_OLESELFREGISTER
             VALUE "OleSelfRegister", "\0"
 #endif

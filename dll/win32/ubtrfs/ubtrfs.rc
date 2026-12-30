@@ -8,6 +8,7 @@
 // Generated from the TEXTINCLUDE 2 resource.
 //
 #include "winres.h"
+#include <reactos/version.h>
 
 /////////////////////////////////////////////////////////////////////////////
 #undef APSTUDIO_READONLY_SYMBOLS
@@ -51,8 +52,8 @@ END
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,8,1,0
- PRODUCTVERSION 1,8,1,0
+ FILEVERSION RC95_VERSION_TUPLE
+ PRODUCTVERSION RC95_VERSION_TUPLE
  FILEFLAGSMASK 0x17L
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -68,12 +69,14 @@ BEGIN
         BLOCK "080904b0"
         BEGIN
             VALUE "FileDescription", "Btrfs utility DLL"
-            VALUE "FileVersion", "1.8.1"
+            VALUE "FileVersion", RC95_VERSION_RC
             VALUE "InternalName", "ubtrfs"
             VALUE "LegalCopyright", "Copyright (c) Mark Harmstone 2016-22"
             VALUE "OriginalFilename", "ubtrfs.dll"
-            VALUE "ProductName", "WinBtrfs"
-            VALUE "ProductVersion", "1.8.1"
+            VALUE "ProductName", "RC95-OS Btrfs"
+            VALUE "ProductVersion", RC95_VERSION_RC
+            VALUE "UpstreamVersion", "1.8.1"
+#include <reactos/rc95_version_values.rc>
         END
     END
     BLOCK "VarFileInfo"

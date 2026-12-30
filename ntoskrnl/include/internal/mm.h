@@ -649,6 +649,41 @@ MmDbgCopyMemory(
 // Determines if a given address is a session address
 //
 BOOLEAN
+MmIsCurrentSessionZero(VOID);
+
+ULONG
+MmGetCurrentMappedSessionId(VOID);
+
+NTSTATUS
+MmRegisterSessionWin32kDispatch(PULONG_PTR Base, ULONG Limit, PUCHAR Number,
+                               const WIN32_CALLOUTS_FPNS *Callouts);
+
+BOOLEAN
+MmGetSessionWin32kDispatch(PKSERVICE_TABLE_DESCRIPTOR *Services,
+                          PWIN32_CALLOUTS_FPNS *Callouts);
+
+PRTL_ATOM_TABLE
+MmGetSessionGlobalAtomTable(VOID);
+
+PVOID MmReferenceWin32kObjectSession(VOID);
+VOID MmDereferenceWin32kObjectSession(PVOID SessionReference);
+
+PRTL_ATOM_TABLE
+ExpGetOrCreateAtomTable(PRTL_ATOM_TABLE volatile *Table);
+
+NTSTATUS
+MmPrepareSessionWin32kImage(ULONG SessionId);
+
+NTSTATUS MmInitializeSessionWin32kImage(ULONG SessionId);
+
+BOOLEAN
+MmIsPublishedSessionImageAddress(PVOID Address);
+
+PVOID MmGetPublishedSessionWin32kBase(PVOID Address);
+PVOID MmGetSessionImageBase(PVOID Address);
+BOOLEAN MmIsSessionWin32kCode(PVOID Address);
+
+BOOLEAN
 NTAPI
 MmIsSessionAddress(
     IN PVOID Address
@@ -1757,6 +1792,13 @@ MmGrowKernelStack(
 );
 
 
+/* Version-aware address creation lock helpers. */
+VOID MiInitializeAddressCreationLock(PEPROCESS Process);
+PKTHREAD MiAddressCreationOwner(PEPROCESS Process);
+VOID MiAcquireAddressCreationLock(PEPROCESS Process);
+BOOLEAN MiTryAddressCreationLock(PEPROCESS Process);
+VOID MiReleaseAddressCreationLock(PEPROCESS Process);
+
 FORCEINLINE
 VOID
 MmLockAddressSpace(PMMSUPPORT AddressSpace)
@@ -1767,14 +1809,14 @@ MmLockAddressSpace(PMMSUPPORT AddressSpace)
     ASSERT(!PsGetCurrentThread()->OwnsSystemWorkingSetShared);
     ASSERT(!PsGetCurrentThread()->OwnsSessionWorkingSetExclusive);
     ASSERT(!PsGetCurrentThread()->OwnsSessionWorkingSetShared);
-    KeAcquireGuardedMutex(&CONTAINING_RECORD(AddressSpace, EPROCESS, Vm)->AddressCreationLock);
+    MiAcquireAddressCreationLock(CONTAINING_RECORD(AddressSpace, EPROCESS, Vm));
 }
 
 FORCEINLINE
 VOID
 MmUnlockAddressSpace(PMMSUPPORT AddressSpace)
 {
-    KeReleaseGuardedMutex(&CONTAINING_RECORD(AddressSpace, EPROCESS, Vm)->AddressCreationLock);
+    MiReleaseAddressCreationLock(CONTAINING_RECORD(AddressSpace, EPROCESS, Vm));
 }
 
 FORCEINLINE

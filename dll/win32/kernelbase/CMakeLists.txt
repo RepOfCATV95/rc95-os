@@ -1,6 +1,4 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502 -DWINVER=0x502)
-
 add_definitions(
     -D__WINESRC__
     -D_WINE
@@ -13,6 +11,7 @@ add_subdirectory(wine)
 spec2def(kernelbase_ros.dll kernelbase_ros.spec ADD_IMPORTLIB)
 
 add_library(kernelbase_ros MODULE
+    kernelbase_ros.rc
     client/japanese.c
     DllMain.c
     ${CMAKE_CURRENT_BINARY_DIR}/kernelbase_ros_stubs.c

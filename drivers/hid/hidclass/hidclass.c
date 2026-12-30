@@ -1374,21 +1374,47 @@ HidClass_Power(
     IN PDEVICE_OBJECT DeviceObject,
     IN PIRP Irp)
 {
-    PHIDCLASS_COMMON_DEVICE_EXTENSION CommonDeviceExtension;
-    CommonDeviceExtension = DeviceObject->DeviceExtension;
+    PHIDCLASS_COMMON_DEVICE_EXTENSION CommonDeviceExtension = DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    PHIDCLASS_PDO_DEVICE_EXTENSION Pdo;
+    NTSTATUS Status = Irp->IoStatus.Status;
 
     if (CommonDeviceExtension->IsFDO)
     {
+        /* The transport minidriver owns the physical device power transition. */
         IoCopyCurrentIrpStackLocationToNext(Irp);
         return HidClassFDO_DispatchRequest(DeviceObject, Irp);
     }
-    else
+
+    Pdo = DeviceObject->DeviceExtension;
+    if (Pdo->Removed)
+        Status = STATUS_DEVICE_REMOVED;
+    else if (Stack->MinorFunction == IRP_MN_SET_POWER ||
+             Stack->MinorFunction == IRP_MN_QUERY_POWER)
     {
-        Irp->IoStatus.Status = STATUS_SUCCESS;
-        PoStartNextPowerIrp(Irp);
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_SUCCESS;
+        if (Stack->Parameters.Power.Type == DevicePowerState &&
+            Stack->Parameters.Power.State.DeviceState >= PowerDeviceD0 &&
+            Stack->Parameters.Power.State.DeviceState <= PowerDeviceD3)
+        {
+            if (Stack->MinorFunction == IRP_MN_SET_POWER)
+                PoSetPowerState(DeviceObject, DevicePowerState, Stack->Parameters.Power.State);
+            Status = STATUS_SUCCESS;
+        }
+        else if (Stack->Parameters.Power.Type == SystemPowerState &&
+                 Stack->Parameters.Power.State.SystemState >= PowerSystemWorking &&
+                 Stack->Parameters.Power.State.SystemState < PowerSystemMaximum)
+            Status = STATUS_SUCCESS;
+        else
+            Status = STATUS_INVALID_PARAMETER;
     }
+    else if (Stack->MinorFunction == IRP_MN_WAIT_WAKE)
+        Status = STATUS_NOT_SUPPORTED;
+
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = 0;
+    PoStartNextPowerIrp(Irp);
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
 }
 
 NTSTATUS

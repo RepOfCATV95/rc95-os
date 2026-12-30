@@ -741,6 +741,7 @@ LRESULT co_UserFreeWindow(PWND Window,
    WndSetLastActive(Window, NULL);
 
    UserRefObjectCo(Window, &Ref);
+   IntRemovePowerSettingWindow(Window);
    UserMarkObjectDestroy(Window);
 
    IntDestroyScrollBars(Window);

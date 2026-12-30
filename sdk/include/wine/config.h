@@ -1200,7 +1200,7 @@
 #define PACKAGE_URL "https://reactos.org/"
 
 /* Define to the version of this package. */
-#define PACKAGE_VERSION KERNEL_VERSION_STR
+#define PACKAGE_VERSION RC95_VERSION_STR
 
 /* Define to the soname of the libcapi20 library. */
 /* #undef SONAME_LIBCAPI20 */

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <drivers/bootvid/framebuf.h>
+#include <reactos/rc95ldr/bootedid.h>
 
 /*
  * BGK framebuffer contract.
@@ -24,6 +25,7 @@ typedef struct _BGFX_FRAMEBUFFER
     ULONG GreenMask;
     ULONG BlueMask;
     ULONG ReservedMask;
+    UCHAR Edid[RC95_EDID_BYTES];
 } BGFX_FRAMEBUFFER, *PBGFX_FRAMEBUFFER;
 
 NTSTATUS
@@ -43,6 +45,8 @@ VOID
 NTAPI
 BgfxResetFramebuffer(VOID);
 
+VOID NTAPI BgfxClearAndResetFramebuffer(VOID);
+
 BOOLEAN
 NTAPI
 BgfxFillRectangle(
@@ -52,12 +56,14 @@ BgfxFillRectangle(
     _In_ ULONG Height,
     _In_ ULONG RgbColor);
 
+BOOLEAN NTAPI BgfxGetEdid(_Out_ PUCHAR Edid);
 ULONG NTAPI BgfxGetFramebufferWidth(VOID);
 ULONG NTAPI BgfxGetFramebufferHeight(VOID);
 BOOLEAN NTAPI BgfxBlitBitmap(_In_ ULONG Left, _In_ ULONG Top,
                               _In_ ULONG Width, _In_ ULONG Height,
                               _In_reads_(Width * Height) const ULONG *Pixels);
 
+BOOLEAN NTAPI BgfxHasBootFramebuffer(VOID);
 NTSTATUS NTAPI BgfxInitializeFramebuffer(VOID);
 
 /* Pure physical range validation, before any MMIO mapping. */

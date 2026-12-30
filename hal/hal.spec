@@ -111,3 +111,6 @@
 @ stdcall -version=0x0600+ -arch=i386,x86_64 x86BiosReadMemory(long long ptr long)
 @ stdcall -version=0x0502 -arch=x86_64 x86BiosWriteMemory(long long ptr long)
 @ stdcall -version=0x0600+ -arch=i386,x86_64 x86BiosWriteMemory(long long ptr long)
+
+; RC95-private data export used only for native boot preflight.
+@ extern -arch=i386,x86_64 -private Rc95LdrHalBootContract

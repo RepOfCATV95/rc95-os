@@ -2741,23 +2741,6 @@ RtlCreateUserProcess(
     _Out_ PRTL_USER_PROCESS_INFORMATION ProcessInfo
 );
 
-#if (NTDDI_VERSION >= NTDDI_WIN7)
-NTSYSAPI
-NTSTATUS
-NTAPI
-RtlCreateUserThread(
-    _In_ PVOID ThreadContext,
-    _Out_ HANDLE *OutThreadHandle,
-    _Reserved_ PVOID Reserved1,
-    _Reserved_ PVOID Reserved2,
-    _Reserved_ PVOID Reserved3,
-    _Reserved_ PVOID Reserved4,
-    _Reserved_ PVOID Reserved5,
-    _Reserved_ PVOID Reserved6,
-    _Reserved_ PVOID Reserved7,
-    _Reserved_ PVOID Reserved8
-);
-#else
 NTSYSAPI
 NTSTATUS
 NTAPI
@@ -2773,7 +2756,6 @@ RtlCreateUserThread(
     _Out_opt_ PHANDLE ThreadHandle,
     _Out_opt_ PCLIENT_ID ClientId
 );
-#endif
 
 NTSYSAPI
 PRTL_USER_PROCESS_PARAMETERS
@@ -4492,6 +4474,7 @@ RtlIpv4AddressToStringExA(
     _Inout_ PULONG AddressStringLength
 );
 
+NTSYSAPI
 NTSTATUS
 NTAPI
 RtlIpv4AddressToStringExW(

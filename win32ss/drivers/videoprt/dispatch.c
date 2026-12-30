@@ -24,6 +24,7 @@
 #include <ndk/inbvfuncs.h>
 #include <ndk/obfuncs.h>
 #include <ndk/psfuncs.h>
+#include <reactos/rc95power.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -569,6 +570,115 @@ IoctlName(ULONG Ioctl)
     return "<unknown ioctl code>";
 }
 
+/* Query only the primary legacy display endpoint. Adapter DPMS must be
+ * confirmed by the miniport; do not equate an IRP request or session switch
+ * with actual monitor power. Multi-monitor aggregation is a separate task. */
+static VOID
+VideoPortPublishDisplay(PVIDEO_PORT_DEVICE_EXTENSION Device, ULONG PowerState)
+{
+    static const GUID MonitorPower = {0x02731015, 0x4510, 0x4526,
+                                      {0x99,0xe6,0xe5,0xa1,0x7e,0xbd,0x1a,0xea}};
+    static const GUID ConsoleDisplay = {0x6fe69556, 0x704a, 0x47a0,
+                                        {0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
+    ULONG Value = MAXULONG;
+
+    if (Device->AdapterNumber || Device->DisplayNumber ||
+        Device->NumberOfSecondaryDisplays || Device->IsVgaDriver)
+        return;
+
+    switch (PowerState)
+    {
+        case VideoPowerOn: Value = 1; break;
+        case VideoPowerStandBy:
+        case VideoPowerSuspend:
+        case VideoPowerOff: Value = 0; break;
+        default: break;
+    }
+
+    Rc95PoReportPowerSetting(&MonitorPower, Value);
+    Rc95PoReportPowerSetting(&ConsoleDisplay, Value);
+}
+
+static VP_STATUS
+VideoPortReadDisplayPower(PVIDEO_PORT_DEVICE_EXTENSION Device,
+                          PVIDEO_POWER_MANAGEMENT Power)
+{
+    PVIDEO_HW_POWER_GET GetPower = Device->DriverExtension->InitializationData.HwGetPowerState;
+    VP_STATUS Result = ERROR_INVALID_FUNCTION;
+
+    RtlZeroMemory(Power, sizeof(*Power));
+    Power->Length = sizeof(*Power);
+    if (GetPower)
+        Result = GetPower(&Device->MiniPortDeviceExtension, DISPLAY_ADAPTER_HW_ID, Power);
+    if (Result == NO_ERROR && Power->Length >= sizeof(*Power))
+        VideoPortPublishDisplay(Device, Power->PowerState);
+    else
+    {
+        VideoPortPublishDisplay(Device, VideoPowerUnspecified);
+        if (Result == NO_ERROR)
+            Result = ERROR_INVALID_PARAMETER;
+    }
+    return Result;
+}
+
+static NTSTATUS
+VideoPortPowerControl(PDEVICE_OBJECT DeviceObject, PIRP Irp, BOOLEAN Set)
+{
+    PVIDEO_PORT_DEVICE_EXTENSION Device = DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    PVIDEO_POWER_MANAGEMENT Buffer = Irp->AssociatedIrp.SystemBuffer;
+    VIDEO_POWER_MANAGEMENT Power;
+    PVIDEO_HW_POWER_SET SetPower;
+    VP_STATUS Result;
+
+    PAGED_CODE();
+    Irp->IoStatus.Information = 0;
+    if (!Device->Common.Fdo)
+        return STATUS_NOT_SUPPORTED;
+    if (!Buffer || (Set ? Stack->Parameters.DeviceIoControl.InputBufferLength :
+                          Stack->Parameters.DeviceIoControl.OutputBufferLength) < sizeof(Power))
+        return STATUS_BUFFER_TOO_SMALL;
+    if (Set)
+    {
+        Power = *Buffer;
+        if (Power.Length < sizeof(Power) ||
+            Power.PowerState <= VideoPowerUnspecified || Power.PowerState >= VideoPowerMaximum)
+            return STATUS_INVALID_PARAMETER;
+    }
+
+    KeWaitForSingleObject(&Device->DeviceLock, Executive, KernelMode, FALSE, NULL);
+    if (Set)
+    {
+        SetPower = Device->DriverExtension->InitializationData.HwSetPowerState;
+        Result = SetPower ? SetPower(&Device->MiniPortDeviceExtension,
+                                      DISPLAY_ADAPTER_HW_ID, &Power) : ERROR_INVALID_FUNCTION;
+        if (Result == NO_ERROR)
+        {
+            /* A GET is the observation; SET success alone is not proof. */
+            (VOID)VideoPortReadDisplayPower(Device, &Power);
+        }
+    }
+    else
+    {
+        Result = VideoPortReadDisplayPower(Device, &Power);
+        if (Result == NO_ERROR)
+        {
+            *Buffer = Power;
+            Irp->IoStatus.Information = sizeof(Power);
+        }
+    }
+    KeReleaseMutex(&Device->DeviceLock, FALSE);
+    switch (Result)
+    {
+        case NO_ERROR: return STATUS_SUCCESS;
+        case ERROR_INVALID_FUNCTION: return STATUS_NOT_SUPPORTED;
+        case ERROR_INVALID_PARAMETER: return STATUS_INVALID_PARAMETER;
+        case ERROR_DEV_NOT_EXIST: return STATUS_DEVICE_DOES_NOT_EXIST;
+        case ERROR_NOT_ENOUGH_MEMORY: return STATUS_INSUFFICIENT_RESOURCES;
+        default: return STATUS_UNSUCCESSFUL;
+    }
+}
+
 static
 NTSTATUS
 VideoPortUseDeviceInSession(
@@ -598,8 +708,12 @@ VideoPortUseDeviceInSession(
         if (DeviceExtension->SessionId == -1)
         {
             /* Use this session and return success */
+            VIDEO_POWER_MANAGEMENT Power;
             DeviceExtension->SessionId = PsGetCurrentProcessSessionId();
             SessionState->bSuccess = TRUE;
+            KeWaitForSingleObject(&DeviceExtension->DeviceLock, Executive, KernelMode, FALSE, NULL);
+            (VOID)VideoPortReadDisplayPower(DeviceExtension, &Power);
+            KeReleaseMutex(&DeviceExtension->DeviceLock, FALSE);
         }
         else
         {
@@ -829,8 +943,8 @@ IntVideoPortDispatchDeviceControl(
 
         case IOCTL_VIDEO_SET_POWER_MANAGEMENT:
         case IOCTL_VIDEO_GET_POWER_MANAGEMENT:
-            WARN_(VIDEOPRT, "- IOCTL_VIDEO_GET/SET_POWER_MANAGEMENT are UNIMPLEMENTED!\n");
-            Status = STATUS_NOT_IMPLEMENTED;
+            Status = VideoPortPowerControl(DeviceObject, Irp,
+                                            IoControlCode == IOCTL_VIDEO_SET_POWER_MANAGEMENT);
             break;
 
         case IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS:

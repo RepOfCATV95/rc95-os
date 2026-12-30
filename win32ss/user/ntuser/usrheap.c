@@ -186,6 +186,8 @@ UserCreateHeap(OUT PVOID *SectionObject,
     PWIN32HEAP pHeap = NULL;
     NTSTATUS Status;
 
+    *SectionObject = NULL;
+    *SystemBase = NULL;
     SizeHeap.QuadPart = HeapSize;
 
     /* Create the section and map it into session space */
@@ -223,6 +225,8 @@ UserCreateHeap(OUT PVOID *SectionObject,
 
     if (pHeap == NULL)
     {
+        MmUnmapViewInSessionSpace(*SystemBase);
+        *SystemBase = NULL;
         ObDereferenceObject(*SectionObject);
         *SectionObject = NULL;
 

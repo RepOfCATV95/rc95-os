@@ -17,16 +17,16 @@
  *   0C GdtrPad            USHORT
  *   0E GdtrLimit          USHORT
  *   10 GdtrBase           ULONG  physical address of GDT
- *   14 Reserved2          ULONG
+ *   14 BootstrapCr4       ULONG  CR4.PAE (plus CR4.LA57 for 5-level paging)
  *   18 ProcessorState     ULONG64 KPROCESSOR_STATE pointer
  *   20 LoaderBlock        ULONG64 LOADER_PARAMETER_BLOCK pointer
  *   28 PcrBase            ULONG64 base address for IA32_GS_BASE
  *   30 Gdt                three 64-bit descriptors
  *
- * The temporary PML4 remains active after the transition. It must preserve
- * the kernel's normal high-half mappings while adding the low-stub identity
- * mapping, because execution continues in this copied page until the final
- * jump to KiSystemStartup.
+ * The temporary root (PML4 or PML5 for LA57) remains active after the
+ * transition. It must preserve the kernel's normal high-half mappings while
+ * adding the low-stub identity mapping, because execution continues in this
+ * copied page until the final jump to KiSystemStartup.
  */
 
 #include <asm.inc>
@@ -70,8 +70,11 @@ HalpAPEntry16:
     AP_EMIT8 HEX(66), HEX(0F), HEX(01), HEX(16)        /* lgdt fword ptr [disp16] */
     AP_EMIT16 ZERO_OFFSET(HalpAPEntryData + HEX(0E))
 
-    /* Enable PAE before loading the PML4. */
+    /* Enable PAE (and LA57 when requested via BootstrapCr4) while CR0.PG = 0
+     * before loading CR3 and activating long-mode paging. */
     AP_EMIT8 HEX(0F), HEX(20), HEX(E0)                 /* mov eax, cr4 */
+    AP_EMIT8 HEX(66), HEX(0B), HEX(06)                 /* or eax, dword ptr [BootstrapCr4] */
+    AP_EMIT16 ZERO_OFFSET(HalpAPEntryData + HEX(14))
     AP_EMIT8 HEX(66), HEX(0D)                          /* or eax, CR4.PAE */
     AP_EMIT32 HEX(20)
     AP_EMIT8 HEX(0F), HEX(22), HEX(E0)                 /* mov cr4, eax */
@@ -108,7 +111,7 @@ HalpAPEntryData:
     AP_EMIT16 0                                        /* GdtrPad */
     AP_EMIT16 0                                        /* GdtrLimit */
     AP_EMIT32 0                                         /* GdtrBase */
-    AP_EMIT32 0                                         /* Reserved2 */
+    AP_EMIT32 HEX(20)                                   /* BootstrapCr4 */
     AP_EMIT64 0                                         /* ProcessorState */
     AP_EMIT64 0                                         /* LoaderBlock */
     AP_EMIT64 0                                         /* PcrBase */
@@ -145,7 +148,14 @@ HalpAPEntry32:
     jz HalpAPHalt
     mov cr3, rax
 
-    /* Keep PAE enabled and use the BSP's paging/cache configuration. */
+    /* CR4.LA57 cannot change while CR0.PG is set. Fail closed if the active
+     * paging mode disagrees with the BSP's saved CR4 before writing CR4. */
+    mov rax, cr4
+    xor rax, qword ptr [rsi + PsCr4]
+    test eax, HEX(1000)
+    jnz HalpAPHalt
+
+    /* Keep PAE (and LA57 when active) enabled with the BSP's CR4 policy. */
     mov rax, qword ptr [rsi + PsCr4]
     or eax, HEX(20)
     mov cr4, rax

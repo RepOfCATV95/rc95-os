@@ -1059,7 +1059,17 @@ HalpQueryVectorInput(
     if (HalGetVectorInputOverride == NULL)
         return STATUS_NOT_FOUND;
 
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+    {
+        GROUP_AFFINITY GroupAffinity = {0};
+        INTERRUPT_REMAPPING_INFO IntRemapInfo = {0};
+
+        GroupAffinity.Mask = HalpDefaultInterruptAffinity;
+        Status = HalGetVectorInputOverride(Vector, &GroupAffinity, Input, Polarity, &IntRemapInfo);
+    }
+#else
     Status = HalGetVectorInputOverride(Vector, HalpDefaultInterruptAffinity, Input, Polarity);
+#endif
     if (NT_SUCCESS(Status) && !HalpFindIoApicInput(*Input, &Unit))
     {
         DPRINT1("No I/O APIC serves input %lu of vector 0x%lx\n", *Input, Vector);

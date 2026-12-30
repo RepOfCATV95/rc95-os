@@ -9,6 +9,7 @@
 /* INCLUDES ******************************************************************/
 
 #include <win32k.h>
+#include <reactos/session/consoleroutekernel.h>
 DBG_DEFAULT_CHANNEL(UserDesktop);
 
 #include <reactos/buildno.h>
@@ -19,8 +20,12 @@ UserInitializeDesktop(PDESKTOP pdesk, PUNICODE_STRING DesktopName, PWINSTATION_O
 static NTSTATUS
 IntMapDesktopView(IN PDESKTOP pdesk);
 
+static NTSTATUS IntMapDesktopViewForProcess(IN PDESKTOP pdesk, IN PEPROCESS Process);
+
 static NTSTATUS
 IntUnmapDesktopView(IN PDESKTOP pdesk);
+
+static NTSTATUS IntUnmapDesktopViewForProcess(IN PDESKTOP pdesk, IN PEPROCESS Process);
 
 static VOID
 IntFreeDesktopHeap(IN PDESKTOP pdesk);
@@ -151,6 +156,14 @@ IntDesktopObjectParse(IN PVOID ParseObject,
     /* Assign the session ID to the desktop */
     Desktop->dwSessionId = PsGetCurrentProcessSessionId(); // gSessionId
     ASSERT(Desktop->dwSessionId == WinStaObject->dwSessionId);
+    InitializeListHead(&Desktop->ListEntry);
+
+    Status = Rc95Win32kBindObject(Desktop);
+    if (!NT_SUCCESS(Status))
+    {
+        ObDereferenceObject(Desktop);
+        return Status;
+    }
 
     /* Assign security to the desktop we have created */
     Status = IntAssignDesktopSecurityOnParse(WinStaObject, Desktop, AccessState);
@@ -195,12 +208,14 @@ IntDesktopObjectDelete(
         co_UserDestroyWindow(pdesk->spwndMessage);
 
     /* Remove the desktop from the window station's list of associated desktops */
-    RemoveEntryList(&pdesk->ListEntry);
+    if (pdesk->rpwinstaParent)
+        RemoveEntryList(&pdesk->ListEntry);
 
     /* Free the heap */
     IntFreeDesktopHeap(pdesk);
 
-    ObDereferenceObject(pdesk->rpwinstaParent);
+    if (pdesk->rpwinstaParent)
+        ObDereferenceObject(pdesk->rpwinstaParent);
 
     return STATUS_SUCCESS;
 }
@@ -236,12 +251,13 @@ IntDesktopObjectOpen(
 {
     NTSTATUS Ret;
     PWIN32_OPENMETHOD_PARAMETERS OpenParameters = Parameters;
-    PPROCESSINFO ppi = PsGetProcessWin32Process(OpenParameters->Process);
+    PEPROCESS Process = OpenParameters->Process ? OpenParameters->Process : PsGetCurrentProcess();
+    PPROCESSINFO ppi = PsGetProcessWin32Process(Process);
     if (ppi == NULL)
         return STATUS_SUCCESS;
 
     UserEnterExclusive();
-    Ret = IntMapDesktopView((PDESKTOP)OpenParameters->Object);
+    Ret = IntMapDesktopViewForProcess((PDESKTOP)OpenParameters->Object, Process);
     UserLeave();
     return Ret;
 }
@@ -253,7 +269,8 @@ IntDesktopObjectClose(
 {
     NTSTATUS Ret;
     PWIN32_CLOSEMETHOD_PARAMETERS CloseParameters = Parameters;
-    PPROCESSINFO ppi = PsGetProcessWin32Process(CloseParameters->Process);
+    PEPROCESS Process = CloseParameters->Process ? CloseParameters->Process : PsGetCurrentProcess();
+    PPROCESSINFO ppi = PsGetProcessWin32Process(Process);
     if (ppi == NULL)
     {
         /* This happens when the process leaks desktop handles.
@@ -262,7 +279,7 @@ IntDesktopObjectClose(
     }
 
     UserEnterExclusive();
-    Ret = IntUnmapDesktopView((PDESKTOP)CloseParameters->Object);
+    Ret = IntUnmapDesktopViewForProcess((PDESKTOP)CloseParameters->Object, Process);
     UserLeave();
     return Ret;
 }
@@ -280,10 +297,13 @@ InitDesktopImpl(VOID)
                                           DESKTOP_EXECUTE,
                                           DESKTOP_ALL_ACCESS};
 
-    /* Set Desktop Object Attributes */
-    ExDesktopObjectType->TypeInfo.DefaultNonPagedPoolCharge = sizeof(DESKTOP);
-    ExDesktopObjectType->TypeInfo.GenericMapping = IntDesktopMapping;
-    ExDesktopObjectType->TypeInfo.ValidAccessMask = DESKTOP_ALL_ACCESS;
+    /* The object type itself is global; only the boot image configures it. */
+    if (!Rc95Win32kIsPrivateImage((PVOID)InitDesktopImpl))
+    {
+        ExDesktopObjectType->TypeInfo.DefaultNonPagedPoolCharge = sizeof(DESKTOP);
+        ExDesktopObjectType->TypeInfo.GenericMapping = IntDesktopMapping;
+        ExDesktopObjectType->TypeInfo.ValidAccessMask = DESKTOP_ALL_ACCESS;
+    }
 
     /* Allocate memory for the event structure */
     gpDesktopThreadStartedEvent = ExAllocatePoolWithTag(NonPagedPool,
@@ -371,6 +391,12 @@ GetSystemVersionString(OUT PWSTR pwszzVersion,
         BuildLabString.Length = 0;
         CSDVersionString.Length = 0;
     }
+    /* Use the generated label if the registry is not initialized yet. */
+    if (!BuildLabString.Length)
+    {
+        RtlStringCchPrintfW(BuildLabBuffer, RTL_NUMBER_OF(BuildLabBuffer), L"%S", RC95_VERSION_STR);
+        RtlInitUnicodeString(&BuildLabString, BuildLabBuffer);
+    }
     /* NULL-terminate the strings */
     BuildLabString.Buffer[BuildLabString.Length / sizeof(WCHAR)] = UNICODE_NULL;
     CSDVersionString.Buffer[CSDVersionString.Length / sizeof(WCHAR)] = UNICODE_NULL;
@@ -403,7 +429,8 @@ GetSystemVersionString(OUT PWSTR pwszzVersion,
         /* String for Safe Mode */
         Status = RtlStringCchPrintfW(pwszzVersion,
                                      cchDest,
-                                     L"Republic of CATV 95 Version %u.%u (Build %u%s)\n",
+                                     L"RC95-OS %wZ\nNT %u.%u (Build %u%s)\n",
+                                     &BuildLabString,
                                      SharedUserData->NtMajorVersion,
                                      SharedUserData->NtMinorVersion,
                                      (VerInfo.dwBuildNumber & 0xFFFF),
@@ -441,11 +468,8 @@ GetSystemVersionString(OUT PWSTR pwszzVersion,
         /* Multi-string for Normal Mode */
         Status = RtlStringCchPrintfW(pwszzVersion,
                                      cchDest,
-#if defined(_WIN64) && !defined(NEW_VISTA)
-                                     L"Republic of CATV 95 x64 Edition Version %u.%u (Build %u%s)\n",
-#else
-                                     L"Republic of CATV 95 Version %u.%u (Build %u%s)\n",
-#endif
+                                     L"RC95-OS %wZ\nNT %u.%u (Build %u%s)\n",
+                                     &BuildLabString,
                                      SharedUserData->NtMajorVersion,
                                      SharedUserData->NtMinorVersion,
                                      (VerInfo.dwBuildNumber & 0xFFFF),
@@ -475,12 +499,7 @@ GetSystemVersionString(OUT PWSTR pwszzVersion,
         /* Fall-back string */
         Status = RtlStringCchPrintfW(pwszzVersion,
                                      cchDest,
-#if defined(_WIN64) && !defined(NEW_VISTA)
-                                     L"Republic of CATV 95 x64 Edition Version %S %wZ\n",
-#else
-                                     L"Republic of CATV 95 Version %S %wZ\n",
-#endif
-                                     KERNEL_VERSION_STR,
+                                     L"RC95-OS %wZ\n",
                                      &BuildLabString);
         if (!NT_SUCCESS(Status))
         {
@@ -1273,12 +1292,21 @@ IntValidateDesktopHandle(
 {
     NTSTATUS Status;
 
+    *Object = NULL;
     Status = ObReferenceObjectByHandle(Desktop,
                                        DesiredAccess,
                                        ExDesktopObjectType,
                                        AccessMode,
                                        (PVOID*)Object,
                                        NULL);
+
+    if (NT_SUCCESS(Status) && AccessMode == UserMode &&
+        (*Object)->dwSessionId != PsGetCurrentProcessSessionId())
+    {
+        ObDereferenceObject(*Object);
+        *Object = NULL;
+        Status = STATUS_ACCESS_DENIED;
+    }
 
     TRACE("IntValidateDesktopHandle: handle:0x%p obj:0x%p access:0x%x Status:0x%lx\n",
           Desktop, *Object, DesiredAccess, Status);
@@ -1646,7 +1674,8 @@ co_IntShowDesktop(PDESKTOP Desktop, ULONG Width, ULONG Height, BOOL bRedraw)
     if (!bRedraw)
         flags |= SWP_NOREDRAW;
 
-    co_WinPosSetWindowPos(pwnd, NULL, 0, 0, Width, Height, flags);
+    if (!co_WinPosSetWindowPos(pwnd, NULL, 0, 0, Width, Height, flags))
+        return STATUS_UNSUCCESSFUL;
 
     if (bRedraw)
         co_UserRedrawWindow( pwnd, NULL, 0, RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_INVALIDATE );
@@ -1659,11 +1688,11 @@ IntHideDesktop(PDESKTOP Desktop)
 {
     PWND DesktopWnd;
 
+    if (!Desktop)
+        return STATUS_INVALID_PARAMETER;
     DesktopWnd = IntGetWindowObject(Desktop->DesktopWindow);
-    if (! DesktopWnd)
-    {
-        return ERROR_INVALID_WINDOW_HANDLE;
-    }
+    if (!DesktopWnd)
+        return STATUS_INVALID_HANDLE;
     DesktopWnd->style &= ~WS_VISIBLE;
 
     return STATUS_SUCCESS;
@@ -3072,11 +3101,19 @@ NtUserSwitchDesktop(HDESK hdesk)
     NTSTATUS Status;
     BOOL bRedrawDesktop;
     BOOL Ret = FALSE;
+    ULONG SessionId = PsGetCurrentProcessSessionId();
+    ULONG Cookie = 0;
+    PDESKTOP PreviousDesktop;
 
     UserEnterExclusive();
     TRACE("Enter NtUserSwitchDesktop(0x%p)\n", hdesk);
+    if (!SessionId)
+    {
+        EngSetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
 
-    Status = IntValidateDesktopHandle(hdesk, UserMode, 0, &pdesk);
+    Status = IntValidateDesktopHandle(hdesk, UserMode, DESKTOP_SWITCHDESKTOP, &pdesk);
     if (!NT_SUCCESS(Status))
     {
         ERR("Validation of desktop handle 0x%p failed\n", hdesk);
@@ -3090,7 +3127,29 @@ NtUserSwitchDesktop(HDESK hdesk)
         goto Exit;
     }
 
-    if (pdesk == gpdeskInputDesktop)
+    /* A detached secondary session may select its secure logon desktop,
+     * but cannot render or claim devices. Endpoint registration only
+     * succeeds for a fully published session-local Win32k image. */
+    if (SessionId != 0 && SharedUserData->ActiveConsoleId != SessionId)
+    {
+        Status = IntRegisterSecureConsoleDesktop(pdesk);
+        ObDereferenceObject(pdesk);
+        if (!NT_SUCCESS(Status)) SetLastNtError(Status);
+        Ret = NT_SUCCESS(Status);
+        goto Exit;
+    }
+
+    if (SharedUserData->ActiveConsoleId != SessionId &&
+        (SharedUserData->ActiveConsoleId != MAXULONG ||
+         gpidLogon != PsGetCurrentProcessId()))
+    {
+        ObDereferenceObject(pdesk);
+        EngSetLastError(ERROR_ACCESS_DENIED);
+        goto Exit;
+    }
+
+    if (pdesk == gpdeskInputDesktop &&
+        SharedUserData->ActiveConsoleId == SessionId)
     {
         ObDereferenceObject(pdesk);
         WARN("NtUserSwitchDesktop called for active desktop\n");
@@ -3123,6 +3182,18 @@ NtUserSwitchDesktop(HDESK hdesk)
 
     TRACE("Switching from desktop 0x%p to 0x%p\n", gpdeskInputDesktop, pdesk);
 
+    /* First attachment is a transaction even when no source is attached.
+     * A future graphics/input handoff will use the same kernel transaction
+     * after quiescing the outgoing device route. */
+    if (SharedUserData->ActiveConsoleId != SessionId &&
+        !NT_SUCCESS(Rc95ConsoleBegin(RC95_CONSOLE_NONE, SessionId, &Cookie)))
+    {
+        ObDereferenceObject(pdesk);
+        EngSetLastError(ERROR_BUSY);
+        goto Exit;
+    }
+    PreviousDesktop = gpdeskInputDesktop;
+    if (PreviousDesktop) ObReferenceObject(PreviousDesktop);
     bRedrawDesktop = FALSE;
 
     /* The first time SwitchDesktop is called, gpdeskInputDesktop is NULL */
@@ -3142,14 +3213,36 @@ NtUserSwitchDesktop(HDESK hdesk)
     gpdeskInputDesktop = pdesk;
 
     /* Show the new desktop window */
-    co_IntShowDesktop(pdesk, UserGetSystemMetrics(SM_CXSCREEN), UserGetSystemMetrics(SM_CYSCREEN), bRedrawDesktop);
+    Status = co_IntShowDesktop(pdesk, UserGetSystemMetrics(SM_CXSCREEN),
+                               UserGetSystemMetrics(SM_CYSCREEN), bRedrawDesktop);
+    if (!NT_SUCCESS(Status) || InputWindowStation != pdesk->rpwinstaParent ||
+        (Cookie && !NT_SUCCESS(Rc95ConsoleComplete(Cookie, TRUE))) ||
+        SharedUserData->ActiveConsoleId != SessionId)
+    {
+        IntHideDesktop(pdesk);
+        if (InputWindowStation == pdesk->rpwinstaParent)
+        {
+            InputWindowStation->ActiveDesktop = PreviousDesktop;
+            gpdeskInputDesktop = PreviousDesktop;
+            if (PreviousDesktop)
+                co_IntShowDesktop(PreviousDesktop, UserGetSystemMetrics(SM_CXSCREEN),
+                                  UserGetSystemMetrics(SM_CYSCREEN), TRUE);
+        }
+        if (PreviousDesktop) ObDereferenceObject(PreviousDesktop);
+        if (Cookie) Rc95ConsoleComplete(Cookie, FALSE);
+        ObDereferenceObject(pdesk);
+        EngSetLastError(ERROR_NOT_READY);
+        goto Exit;
+    }
+
+    if (PreviousDesktop) ObDereferenceObject(PreviousDesktop);
 
     // TODO: Request hard-error popups to be respawned to the new desktop.
 
     /* Notify waiters that a desktop has been switched on the
      * interactive window station: pulse the legacy (NT 3.5+)
      * event and send the desktop-switch notification (Vista+) */
-    KePulseEvent(gpDesktopSwitchEvent, EVENT_INCREMENT, FALSE);
+    if (gpDesktopSwitchEvent) KePulseEvent(gpDesktopSwitchEvent, EVENT_INCREMENT, FALSE);
 #if (_WIN32_WINNT >= _WIN32_WINNT_VISTA)
     IntNotifyWinEvent(EVENT_SYSTEM_DESKTOPSWITCH, NULL, OBJID_WINDOW, CHILDID_SELF, 0);
 #endif
@@ -3284,13 +3377,21 @@ Quit:
 static NTSTATUS
 IntUnmapDesktopView(IN PDESKTOP pdesk)
 {
+    return IntUnmapDesktopViewForProcess(pdesk, PsGetCurrentProcess());
+}
+
+static NTSTATUS
+IntUnmapDesktopViewForProcess(IN PDESKTOP pdesk, IN PEPROCESS Process)
+{
     PPROCESSINFO ppi;
     PW32HEAP_USER_MAPPING HeapMapping, *PrevLink;
     NTSTATUS Status = STATUS_SUCCESS;
 
     TRACE("IntUnmapDesktopView called for desktop object %p\n", pdesk);
 
-    ppi = PsGetCurrentProcessWin32Process();
+    ppi = PsGetProcessWin32Process(Process);
+    if (!ppi)
+        return STATUS_INVALID_PARAMETER;
 
     /*
      * Unmap if we're the last thread using the desktop.
@@ -3308,7 +3409,7 @@ IntUnmapDesktopView(IN PDESKTOP pdesk)
                 *PrevLink = HeapMapping->Next;
 
                 TRACE("ppi 0x%p unmapped heap of desktop 0x%p\n", ppi, pdesk);
-                Status = MmUnmapViewOfSection(PsGetCurrentProcess(),
+                Status = MmUnmapViewOfSection(Process,
                                               HeapMapping->UserMapping);
 
                 ObDereferenceObject(pdesk);
@@ -3328,6 +3429,12 @@ IntUnmapDesktopView(IN PDESKTOP pdesk)
 static NTSTATUS
 IntMapDesktopView(IN PDESKTOP pdesk)
 {
+    return IntMapDesktopViewForProcess(pdesk, PsGetCurrentProcess());
+}
+
+static NTSTATUS
+IntMapDesktopViewForProcess(IN PDESKTOP pdesk, IN PEPROCESS Process)
+{
     PPROCESSINFO ppi;
     PW32HEAP_USER_MAPPING HeapMapping, *PrevLink;
     PVOID UserBase = NULL;
@@ -3337,7 +3444,9 @@ IntMapDesktopView(IN PDESKTOP pdesk)
 
     TRACE("IntMapDesktopView called for desktop object 0x%p\n", pdesk);
 
-    ppi = PsGetCurrentProcessWin32Process();
+    ppi = PsGetProcessWin32Process(Process);
+    if (!ppi)
+        return STATUS_INVALID_PARAMETER;
 
     /*
      * Find out if another thread already mapped the desktop heap.
@@ -3361,7 +3470,7 @@ IntMapDesktopView(IN PDESKTOP pdesk)
     /* We're the first, map the heap */
     Offset.QuadPart = 0;
     Status = MmMapViewOfSection(pdesk->hsectionDesktop,
-                                PsGetCurrentProcess(),
+                                Process,
                                 &UserBase,
                                 0,
                                 0,
@@ -3382,7 +3491,7 @@ IntMapDesktopView(IN PDESKTOP pdesk)
     HeapMapping = UserHeapAlloc(sizeof(*HeapMapping));
     if (HeapMapping == NULL)
     {
-        MmUnmapViewOfSection(PsGetCurrentProcess(), UserBase);
+        MmUnmapViewOfSection(Process, UserBase);
         ERR("UserHeapAlloc() failed!\n");
         return STATUS_NO_MEMORY;
     }

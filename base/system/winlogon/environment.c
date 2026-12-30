@@ -34,12 +34,7 @@ BuildVolatileEnvironment(
     IN HKEY hKeyCurrentUser)
 {
     WCHAR szPath[MAX_PATH + 1];
-    LPCWSTR wstr;
-    SIZE_T size;
-    WCHAR szEnvKey[MAX_PATH];
     WCHAR szEnvValue[1024];
-    SIZE_T length;
-    LPWSTR eqptr, endptr;
     DWORD dwDisp;
     LONG lError;
     HKEY hKeyVolatileEnv;
@@ -63,46 +58,11 @@ BuildVolatileEnvironment(
         return;
     }
 
-    /* Parse the environment variables and add them to the volatile environment key */
-    if (Session->Profile->dwType == WLX_PROFILE_TYPE_V2_0 &&
-        Session->Profile->pszEnvironment != NULL)
-    {
-        wstr = Session->Profile->pszEnvironment;
-        while (*wstr != UNICODE_NULL)
-        {
-            size = wcslen(wstr) + 1;
-
-            eqptr = wcschr(wstr, L'=');
-
-            if (eqptr != NULL)
-            {
-                endptr = eqptr;
-
-                endptr--;
-                while (iswspace(*endptr))
-                    endptr--;
-
-                length = (SIZE_T)(endptr - wstr + 1);
-
-                wcsncpy(szEnvKey, wstr, length);
-                szEnvKey[length] = 0;
-
-                eqptr++;
-                while (iswspace(*eqptr))
-                    eqptr++;
-                wcscpy(szEnvValue, eqptr);
-
-                RegSetValueExW(hKeyVolatileEnv,
-                               szEnvKey,
-                               0,
-                               REG_SZ,
-                               (LPBYTE)szEnvValue,
-                               (wcslen(szEnvValue) + 1) * sizeof(WCHAR));
-            }
-
-            wstr += size;
-        }
-    }
+    /* The authenticated domain is the local logon server for the built-in provider. */
+    if (Session->Domain &&
+        SUCCEEDED(StringCchPrintfW(szEnvValue, ARRAYSIZE(szEnvValue), L"\\\\%s", Session->Domain)))
+        RegSetValueExW(hKeyVolatileEnv, L"LOGONSERVER", 0, REG_SZ,
+                       (LPBYTE)szEnvValue, (wcslen(szEnvValue) + 1) * sizeof(WCHAR));
 
     /* Set the 'APPDATA' and 'LOCALAPPDATA' environment variables */
     lError = RegOpenKeyExW(hKeyCurrentUser,
