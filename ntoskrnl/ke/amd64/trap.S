@@ -1098,7 +1098,7 @@ FUNC KiConvertToGuiThread
 
     /* Check for failure */
     test rax, rax
-    jz KiConvertToGuiThreadFailed
+    jz KiConvertToGuiThreadNoMemory
 
     /* OldStack = KeSwitchKernelStack((PVOID)NewStack, (PVOID)(NewStack - KERNEL_LARGE_STACK_COMMIT )); */
     mov rcx, rax
@@ -1123,21 +1123,17 @@ AlreadyLargeStack:
     /* Disable interrupts for return */
     cli
 
-    // Restore register parameters
-    mov rcx, [rsp + 48 + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Rip]
-    mov rdx, [rsp + 48 + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Rdx]
-    mov r8, [rsp + 48 + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_R8]
-    mov r9, [rsp + 48 + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_R9]
-
+    /* KiSystemCall64Again reloads the original argument registers. */
     /* Run KiSystemCallHandler again */
     add rsp, 48
     jmp KiSystemCall64Again
 
+KiConvertToGuiThreadNoMemory:
+    mov eax, HEX(C0000017) // STATUS_NO_MEMORY
 KiConvertToGuiThreadFailed:
 
-    /* Clean up the stack and return failure */
+    /* Preserve the worker status, rather than reporting all failures as OOM. */
     add rsp, 40
-    mov eax, HEX(C0000017) // STATUS_NO_MEMORY
     ret
 
 ENDFUNC

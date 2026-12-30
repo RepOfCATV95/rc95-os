@@ -16,9 +16,6 @@
 #define TAG_NVME_QUEUE      'QvNS'
 #define TAG_NVME_IDENTIFY   'IvNS'
 
-/* MLBAR bits 31:14 hold the register base, MUBAR has the upper half */
-#define NVME_MLBAR_ADDRESS_MASK 0xFFFFC000
-
 /* CAP.TO is in 500 ms units */
 #define NVME_TIMEOUT_UNIT_MS    500
 
@@ -143,6 +140,7 @@ typedef struct _NVME_ADAPTER_EXTENSION
     /* Mapped registers and the doorbells after them */
     PNVME_CONTROLLER_REGISTERS Registers;
     PULONG Doorbells;
+    ULONG RegisterLength;
 
     NVME_CONTROLLER_CAPABILITIES Capabilities;
     NVME_VERSION Version;
@@ -173,6 +171,7 @@ typedef struct _NVME_ADAPTER_EXTENSION
     /* Result of the polled admin command */
     NVME_COMPLETION_ENTRY PolledCompletion;
     BOOLEAN PolledDone;
+    BOOLEAN AdminTimedOut;
 
     /* Uncached extension holding the queues and the scratch page */
     PVOID QueueMemory;
@@ -193,8 +192,9 @@ typedef struct _NVME_ADAPTER_EXTENSION
 
     /* VWC, flushes are required */
     BOOLEAN VolatileWriteCache;
+    BOOLEAN VerifySupported;
 
-    /* Indexed by NSID - 1 */
+    /* Indexed by LUN; NamespaceId contains the actual controller NSID. */
     NVME_NAMESPACE Namespaces[NVME_MAX_NAMESPACES];
 
     /* Outstanding requests, indexed by command identifier */
@@ -207,8 +207,6 @@ typedef struct _NVME_ADAPTER_EXTENSION
 
     /* Crash dump or hibernation stack */
     BOOLEAN DumpMode;
-
-    BOOLEAN MessageInterrupts;
 
     /* Set from HwInitialize on, the queue lock is only usable once interrupts are connected */
     BOOLEAN InterruptsConnected;
@@ -235,11 +233,10 @@ NvmpCompletionDoorbell(
                     (((2 * QueueId) + 1) * Adapter->DoorbellStride));
 }
 
-/* Excludes the interrupt routine, which only holds its message lock in per message mode */
+/* Both completion queues use vector zero and the port interrupt lock. */
 typedef struct _NVME_QUEUE_LOCK
 {
     STOR_LOCK_HANDLE Handle;
-    ULONG OldIrql;
 } NVME_QUEUE_LOCK, *PNVME_QUEUE_LOCK;
 
 FORCEINLINE
@@ -251,10 +248,7 @@ NvmpAcquireQueueLock(
     if (!Adapter->InterruptsConnected)
         return;
 
-    if (Adapter->MessageInterrupts)
-        StorPortAcquireMSISpinLock(Adapter, 0, &Lock->OldIrql);
-    else
-        StorPortAcquireSpinLock(Adapter, InterruptLock, NULL, &Lock->Handle);
+    StorPortAcquireSpinLock(Adapter, InterruptLock, NULL, &Lock->Handle);
 }
 
 FORCEINLINE
@@ -266,10 +260,7 @@ NvmpReleaseQueueLock(
     if (!Adapter->InterruptsConnected)
         return;
 
-    if (Adapter->MessageInterrupts)
-        StorPortReleaseMSISpinLock(Adapter, 0, Lock->OldIrql);
-    else
-        StorPortReleaseSpinLock(Adapter, &Lock->Handle);
+    StorPortReleaseSpinLock(Adapter, &Lock->Handle);
 }
 
 /* nvmectrl.c */

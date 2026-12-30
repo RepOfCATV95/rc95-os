@@ -6,7 +6,7 @@ list(APPEND SOURCE
     ${CMAKE_CURRENT_BINARY_DIR}/cryptnet_stubs.c
     ${CMAKE_CURRENT_BINARY_DIR}/cryptnet.def)
 
-add_library(cryptnet MODULE ${SOURCE})
+add_library(cryptnet MODULE ${SOURCE} cryptnet.rc)
 set_module_type(cryptnet win32dll)
 target_link_libraries(cryptnet wine wine_dll_register)
 add_delay_importlibs(cryptnet wininet)

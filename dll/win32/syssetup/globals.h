@@ -113,7 +113,13 @@ VOID
 SetAutoAdminLogon(VOID);
 
 /* wizard.c */
-VOID
+DWORD
+QueryUpgradeSecondStage(PBOOL Upgrade);
+
+BOOL
+IsUpgradeSecondStage(VOID);
+
+BOOL
 InstallWizard(VOID);
 
 VOID

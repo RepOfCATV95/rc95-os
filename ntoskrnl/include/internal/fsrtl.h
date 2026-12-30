@@ -144,6 +144,14 @@ FsRtlInitSystem(
 extern PERESOURCE FsRtlPagingIoResources;
 extern PAGED_LOOKASIDE_LIST FsRtlFileLockLookasideList;
 
+/* Volume startup completion. The first routine consumes a process reference. */
+VOID
+FsRtlpSetVolumeStartupProcess(
+    _In_ PEPROCESS Process);
+
+VOID
+FsRtlpCompleteVolumeStartupApplications(VOID);
+
 //
 // File locking routine
 //

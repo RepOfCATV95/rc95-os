@@ -191,4 +191,26 @@ UnregisterDeviceNotification(HDEVNOTIFY Handle)
     return TRUE;
 }
 
+/* RC95 window-scoped power notification registration. The kernel validates
+ * window ownership and captures the GUID; the return value is an opaque ID. */
+HPOWERNOTIFY WINAPI
+RegisterPowerSettingNotification(HANDLE Recipient, LPCGUID Guid, DWORD Flags)
+{
+    if (Flags != DEVICE_NOTIFY_WINDOW_HANDLE)
+    {
+        SetLastError(Flags == DEVICE_NOTIFY_SERVICE_HANDLE ?
+                     ERROR_CALL_NOT_IMPLEMENTED : ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    return (HPOWERNOTIFY)NtUserCallTwoParam((DWORD_PTR)Recipient, (DWORD_PTR)Guid,
+                                            TWOPARAM_ROUTINE_RC95_REGISTERPOWERSETTING);
+}
+
+BOOL WINAPI
+UnregisterPowerSettingNotification(HPOWERNOTIFY Handle)
+{
+    return (BOOL)NtUserCallTwoParam((DWORD_PTR)Handle, 0,
+                                  TWOPARAM_ROUTINE_RC95_UNREGISTERPOWERSETTING);
+}
+
 /* EOF */

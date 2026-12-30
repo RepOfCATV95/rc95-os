@@ -135,7 +135,7 @@ INT cmd_ver (LPTSTR param)
         return 0;
     }
 
-    ConOutResPrintf(STRING_CMD_SHELLINFO, _T(KERNEL_VERSION_STR), _T(KERNEL_VERSION_BUILD_STR));
+    ConOutResPrintf(STRING_CMD_SHELLINFO, _T(RC95_VERSION_STR));
     ConOutChar(_T('\n'));
     ConOutResPuts(STRING_VERSION_RUNNING_ON);
     PrintOSVersion();

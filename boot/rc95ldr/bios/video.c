@@ -71,6 +71,33 @@ DecodeModeLayout(const uint8_t *Info, uint32_t *Pitch,
     return 0;
 }
 
+/* VBE/DDC 4F15: query controller 0, then read EDID block 0.
+ * DDC is optional even on VBE 2.0/3.0; failure must not reject a mode. */
+static void
+BiosQueryEdid(const RC95LDR_BIOS_SERVICES *Services, uint8_t *Edid)
+{
+    RC95LDR_BIOS_REGISTERS Reg;
+    void *Mapping = NULL;
+    memset(Edid, 0, RC95_EDID_BYTES);
+    if (!Services || Services->ScratchLength < RC95_EDID_BYTES) return;
+    memset(&Reg, 0, sizeof(Reg));
+    Reg.Eax = 0x4F15u;
+    if (Services->InvokeInterrupt(Services->Context, 0x10, &Reg) != Rc95LdrSuccess ||
+        (uint16_t)Reg.Eax != 0x004Fu || !(Reg.Ebx & 3u)) return;
+    if (Services->MapLowMemory(Services->Context, Services->ScratchPhysical,
+        RC95_EDID_BYTES, &Mapping) != Rc95LdrSuccess || !Mapping) return;
+    memset(Mapping, 0, RC95_EDID_BYTES);
+    memset(&Reg, 0, sizeof(Reg));
+    Reg.Eax = 0x4F15u;
+    Reg.Ebx = 1u; /* Read EDID; CX controller 0, DX block 0. */
+    Reg.Es = (uint16_t)(Services->ScratchPhysical >> 4);
+    Reg.Edi = Services->ScratchPhysical & 0x0fu;
+    if (Services->InvokeInterrupt(Services->Context, 0x10, &Reg) == Rc95LdrSuccess &&
+        (uint16_t)Reg.Eax == 0x004Fu && Rc95EdidValid(Mapping))
+        memcpy(Edid, Mapping, RC95_EDID_BYTES);
+    Services->UnmapLowMemory(Services->Context, Mapping, RC95_EDID_BYTES);
+}
+
 static RC95LDR_STATUS
 QueryMode(RC95LDR_BIOS_VIDEO *Video, uint16_t ModeId, uint8_t **ModeInfo)
 {
@@ -176,6 +203,8 @@ BiosSetGraphicsModeById(RC95LDR_BIOS_VIDEO *Video, uint16_t ModeId,
     Status = Rc95LdrBgfxValidateFramebuffer(&Video->Framebuffer);
     if (Status != Rc95LdrSuccess)
         memset(&Video->Framebuffer, 0, sizeof(Video->Framebuffer));
+    else
+        BiosQueryEdid(Video->Text.Services, Video->Framebuffer.Edid);
     return Status;
 }
 
@@ -267,7 +296,10 @@ Rc95LdrBiosQueryFramebuffer(void *Context, RC95LDR_BGFX_FRAMEBUFFER *Framebuffer
     Candidate.PixelsPerScanLine = Pitch / BytesPerPixel;
     Candidate.PixelFormat = Format;
     Status = Rc95LdrBgfxValidateFramebuffer(&Candidate);
-    if (Status == Rc95LdrSuccess) *Framebuffer = Candidate;
+    if (Status == Rc95LdrSuccess) {
+        BiosQueryEdid(Services, Candidate.Edid);
+        *Framebuffer = Candidate;
+    }
     return Status;
 }
 

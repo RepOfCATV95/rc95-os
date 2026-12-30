@@ -9,6 +9,8 @@
 #include "rc95ldrarchprepare.h"
 #include "rc95ldrmetadata.h"
 #include "rc95ldrplatforminventory.h"
+#include <reactos/rc95ldr/efiruntime.h>
+#include <reactos/rc95ldr/vistaaux.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -174,6 +176,49 @@ static void TestRc95FirmwareValidation(void)
     in.FirmwareMap=(uint64_t)(uintptr_t)map;
     in.FirmwareMapSize=240;
     in.FirmwareMapDescriptorSize=48;
+    in.PayloadVersion = Rc95LdrNtVersion6;
+    in.FirmwareVersion = 0x20000;
+    assert(Rc95LdrBuildRc95NativeLoaderBlock(&in,buffer,sizeof(block.Bytes),&used)==Rc95LdrSuccess);
+    {
+        RC95LDR_RC95_NATIVE_LOADER_BLOCK *Native = (void *)buffer;
+        RC95LDR_RC95_NT6_LOADER_BLOCK *Vista = (void *)(uintptr_t)Native->KernelLoaderBlock;
+        assert(Vista->FirmwareInformation.FirmwareFlags == 1u);
+        assert(Vista->FirmwareInformation.Efi.FirmwareVersion == in.FirmwareVersion);
+        assert(!Vista->FirmwareInformation.Efi.VirtualEfiRuntimeServices);
+        assert(Vista->FirmwareInformation.Efi.SetVirtualAddressMapStatus ==
+            RC95LDR_RC95_NT6_RUNTIME_UNAVAILABLE);
+        if (sizeof(void*) == 8u) {
+            assert(Rc95LdrValidateRc95NativeLoaderBlock(buffer,used,&kernelBlock));
+            Vista->FirmwareInformation.Efi.VirtualEfiRuntimeServices = 1;
+            assert(!Rc95LdrValidateRc95NativeLoaderBlock(buffer,used,&kernelBlock));
+            assert(Rc95LdrRc95UpdateNt6Firmware(Native,used));
+            assert(Rc95LdrValidateRc95NativeLoaderBlock(buffer,used,&kernelBlock));
+            {
+                /* A final runtime-map descriptor resolves the physical table
+                   into its dedicated EFI aperture, never the boot alias. */
+                uint32_t Type = RC95_EFI_DATA;
+                uint64_t Physical = 0x500000u, Virtual = RC95LDR_AMD64_EFI_RUNTIME_BASE;
+                uint64_t Pages = 1, Attr = RC95_EFI_RUNTIME;
+                uintptr_t Saved = Native->FirmwareServices;
+                memset(map, 0, sizeof(map));
+                memcpy(map, &Type, 4); memcpy(map+8, &Physical, 8);
+                memcpy(map+16, &Virtual, 8); memcpy(map+24, &Pages, 8);
+                memcpy(map+32, &Attr, 8);
+                Native->FirmwareServices = (uintptr_t)Physical;
+                Native->Flags |= RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME;
+                assert(Rc95LdrRc95UpdateNt6Firmware(Native,used));
+                assert(Vista->FirmwareInformation.Efi.VirtualEfiRuntimeServices == Virtual);
+                assert(!Vista->FirmwareInformation.Efi.SetVirtualAddressMapStatus);
+                Native->Flags &= ~RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME;
+                Native->FirmwareServices = Saved;
+                assert(Rc95LdrRc95UpdateNt6Firmware(Native,used));
+                assert(!Vista->FirmwareInformation.Efi.VirtualEfiRuntimeServices);
+                assert(Rc95LdrValidateRc95NativeLoaderBlock(buffer,used,&kernelBlock));
+            }
+        }
+    }
+    in.PayloadVersion = Rc95LdrNtVersion5;
+    in.FirmwareVersion = 0;
     assert(Rc95LdrBuildRc95NativeLoaderBlock(&in,buffer,sizeof(block.Bytes),&used)==Rc95LdrSuccess);
     if (sizeof(void *) == 4u) {
         /* A BIOS-only tree is not a usable IA-32 UEFI handoff. */
@@ -1056,6 +1101,28 @@ static void TestExpandDriverPathsAndNonBootDependencies(void)
 }
 /* Check the actual kernel hardware tree layout, rather than only testing
  * RC95 builder/validator structs against themselves. */
+static void TestVistaSdkLayout(void)
+{
+#if (RC95_ARC_LOADER_NTDDI & 0xffff0000u) == 0x06000000u
+#define EXT_OFFSET(Field) assert(offsetof(LOADER_PARAMETER_EXTENSION, Field) == \
+    offsetof(RC95LDR_RC95_NT6_LOADER_EXTENSION, Field))
+    assert(sizeof(LOADER_PARAMETER_BLOCK)==sizeof(RC95LDR_RC95_NT6_LOADER_BLOCK));
+    assert(offsetof(LOADER_PARAMETER_BLOCK,FirmwareInformation)==
+           offsetof(RC95LDR_RC95_NT6_LOADER_BLOCK,FirmwareInformation));
+    assert(sizeof(LOADER_PARAMETER_EXTENSION)==sizeof(RC95LDR_RC95_NT6_LOADER_EXTENSION));
+    EXT_OFFSET(Size); EXT_OFFSET(Profile); EXT_OFFSET(MajorVersion);
+    EXT_OFFSET(MinorVersion); EXT_OFFSET(LoaderPagesSpanned);
+    EXT_OFFSET(HeadlessLoaderBlock); EXT_OFFSET(SMBiosEPSHeader);
+    EXT_OFFSET(FirmwareDescriptorListHead); EXT_OFFSET(AcpiTable);
+    EXT_OFFSET(LoaderPerformanceData); EXT_OFFSET(BootApplicationPersistentData);
+    EXT_OFFSET(BootIdentifier);
+    assert(sizeof(HEADLESS_LOADER_BLOCK)==sizeof(RC95LDR_NT6_HEADLESS));
+    assert(offsetof(HEADLESS_LOADER_BLOCK,PortAddress)==offsetof(RC95LDR_NT6_HEADLESS,PortAddress));
+    assert(sizeof(LOADER_PERFORMANCE_DATA)==sizeof(RC95LDR_NT6_PERFORMANCE));
+#undef EXT_OFFSET
+#endif
+}
+
 static void TestConfigurationNodeLayout(void)
 {
 #define SAME_OFFSET(Native, Rc95) \
@@ -1079,9 +1146,51 @@ static void TestConfigurationNodeLayout(void)
 #undef SAME_OFFSET
 }
 
+/* Minimal RC95 SDB: database with one string reference and one
+ * root-level string-table item. No external copyrighted data. */
+static const uint8_t TestDriverDb[] = {
+    1,0,0,0, 0,0,0,0, 's','d','b','f',
+    1,0x70, 6,0,0,0, 1,0x60, 6,0,0,0,
+    1,0x78, 10,0,0,0, 1,0x88, 4,0,0,0, 'A',0,0,0
+};
+
+static void TestVistaAuxiliaryData(void)
+{
+    uint8_t Db[sizeof(TestDriverDb)];
+    uint8_t Ports[8] = {0xf8,3, 0xf8,2, 0,0, 0,0};
+    RC95LDR_NT6_HEADLESS Headless;
+    RC95LDR_NT6_PERFORMANCE Perf = {10000, 20000};
+    uint8_t Id[16] = {0};
+    assert(Rc95DriverDatabaseValid(TestDriverDb, sizeof(TestDriverDb)));
+    memcpy(Db, TestDriverDb, sizeof(Db));
+    Db[20] = 7;
+    assert(!Rc95DriverDatabaseValid(Db, sizeof(Db)));
+    memcpy(Db, TestDriverDb, sizeof(Db));
+    Db[39] = 1;
+    assert(!Rc95DriverDatabaseValid(Db, sizeof(Db)));
+    memcpy(Db, TestDriverDb, sizeof(Db));
+    Db[14] = 0xff;
+    assert(!Rc95DriverDatabaseValid(Db, sizeof(Db)));
+    assert(!Rc95DriverDatabaseValid(TestDriverDb, sizeof(TestDriverDb)-1));
+    assert(Rc95BuildBiosHeadless("/redirect=COM2 REDIRECTBAUDRATE=57600", Ports, &Headless));
+    assert(Headless.PortAddress == 0x2f8 && Headless.BaudRate == 57600);
+    assert(!Rc95BuildBiosHeadless("DEBUGPORT=COM2", Ports, &Headless));
+    assert(!Rc95BuildBiosHeadless("REDIRECT=COM3", Ports, &Headless));
+    assert(!Rc95BuildBiosHeadless("REDIRECT=COM1 REDIRECT=COM2", Ports, &Headless));
+    assert(!Rc95BuildBiosHeadless("REDIRECT=COM1 REDIRECTBAUDRATE=99999999999", Ports, &Headless));
+    assert(Rc95PerformanceValid(&Perf));
+    Perf.EndTime = 1;
+    assert(!Rc95PerformanceValid(&Perf));
+    assert(Rc95BootIdentifierValid(Id));
+    Id[7] = 0x40; Id[8] = 0x80;
+    assert(Rc95BootIdentifierValid(Id));
+    Id[8] = 0x20;
+    assert(!Rc95BootIdentifierValid(Id));
+}
+
 /* Linux/x64 can place a realistic BIOS fixture below 4 GiB. The test
  * checks every type of retained pointer, without dereferencing kernel VAs. */
-static void TestHigherHalfLoaderBlock(void)
+static void TestHigherHalfLoaderBlock(int VistaPayload)
 {
 #if defined(__linux__) && defined(__x86_64__)
     uint8_t *m = mmap(NULL, 0x8000u, PROT_READ | PROT_WRITE,
@@ -1107,7 +1216,15 @@ static void TestHigherHalfLoaderBlock(void)
     const void *validated;
     size_t used, j;
     uint64_t alias, bias = RC95LDR_RC95_AMD64_BOOT_BASE;
-    uintptr_t savedDriver, savedName, savedLink, savedRoot;
+    uintptr_t savedDriver, savedName, savedLink, savedRoot, savedExtension = 0;
+    uintptr_t savedAcpi = 0, savedEps = 0, savedDb = 0, savedPerf = 0, savedHeadless = 0;
+    RC95LDR_NT6_PERFORMANCE perf = {10000, 230000};
+    RC95LDR_NT6_HEADLESS headless;
+    uint8_t ports[8] = {0xf8,3, 0xf8,2, 0,0, 0,0};
+    uint32_t savedTablePhysical = 0;
+    uint8_t acpi[40] = { 'R','S','D','T', 40,0,0,0, 1 };
+    uint8_t smbios[] = { 0,4,0,0, 'X',0,0, 127,4,0xff,0xff,0,0 };
+    uint32_t PayloadFlag = VistaPayload ? RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD : 0;
     assert(m != MAP_FAILED);
     b = (void *)m;
     root = (void *)(m + 0x4000); child = root + 1;
@@ -1161,6 +1278,21 @@ static void TestHigherHalfLoaderBlock(void)
     assert(Rc95LdrBuildFinalMemoryMap(fw,2,reservations.Entries,reservations.Count,
         &map)==Rc95LdrSuccess);
     in.StructureSize=sizeof(in); in.Version=RC95LDR_RC95_LOADER_INPUT_VERSION;
+    in.PayloadVersion = VistaPayload ? Rc95LdrNtVersion6 : Rc95LdrNtVersion5;
+    if (VistaPayload) {
+        uint8_t sum = 0;
+        acpi[36] = 0x10;
+        for (j = 0; j < sizeof(acpi); ++j) sum += acpi[j];
+        acpi[9] = (uint8_t)(0u - sum);
+        in.AcpiRoot = acpi; in.AcpiRootSize = sizeof(acpi);
+        in.SmbiosTable = smbios; in.SmbiosTableSize = sizeof(smbios);
+        in.SmbiosMajor = 3; in.SmbiosMinor = 2;
+        in.Performance = &perf;
+        assert(Rc95BuildBiosHeadless("REDIRECT=COM1", ports, &headless));
+        in.Headless = &headless;
+        in.DriverDatabase = TestDriverDb; in.DriverDatabaseSize = sizeof(TestDriverDb);
+        in.BootIdentifier[0] = 0x45; in.BootIdentifier[7] = 0x40; in.BootIdentifier[8] = 0x80;
+    }
     in.Architecture=Rc95LdrNtArchAmd64; in.MachineType=0x8664;
     in.SystemHive=(void *)(uintptr_t)0x200000; in.RegistryLength=32;
     in.SystemHiveAllocationSize=4096; in.Modules=modules; in.ModuleCount=5;
@@ -1176,7 +1308,7 @@ static void TestHigherHalfLoaderBlock(void)
     assert(!validated);
     assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
     assert(!Rc95LdrTranslateRc95Amd64LoaderBlock(b,used,&alias) && !alias);
-    assert(!b->Flags);
+    assert(b->Flags == PayloadFlag);
     reservations=baseReservations;
     assert(Rc95LdrRegisterNativeAllocations(modules,5,allocations.Entries,
         allocations.Count,0,&reservations)==Rc95LdrSuccess);
@@ -1214,6 +1346,69 @@ static void TestHigherHalfLoaderBlock(void)
     assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==0);
     assert(Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
     k=(void *)(uintptr_t)validated;
+    if (VistaPayload) {
+        RC95LDR_RC95_NT6_LOADER_EXTENSION *Ext = (void *)(uintptr_t)k->Extension;
+        RC95LDR_RC95_NT6_LOADER_BLOCK *Vista = (void *)k;
+        savedExtension = k->Extension;
+        assert(Ext && Ext->Size == sizeof(*Ext) && Ext->MajorVersion == 6);
+        assert(Ext->BootFlags == RC95LDR_RC95_NT6_BOOT_VIA_WINLOAD);
+        assert(!Vista->FirmwareInformation.FirmwareFlags);
+        savedDb = Ext->DrvDBImage;
+        savedPerf = Ext->LoaderPerformanceData;
+        savedHeadless = Ext->HeadlessLoaderBlock;
+        assert(Ext->DrvDBSize == sizeof(TestDriverDb));
+        assert(!memcmp((void *)savedDb, TestDriverDb, sizeof(TestDriverDb)));
+        assert(!memcmp((void *)savedPerf, &perf, sizeof(perf)));
+        assert(!memcmp((void *)savedHeadless, &headless, sizeof(headless)));
+        assert(!memcmp(Ext->BootIdentifier, in.BootIdentifier, 16));
+        assert(b->Nt6AuxFlags == (RC95LDR_NT6_AUX_PERFORMANCE | RC95LDR_NT6_AUX_HEADLESS));
+        ((RC95LDR_NT6_PERFORMANCE *)savedPerf)->EndTime = 1;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        ((RC95LDR_NT6_PERFORMANCE *)savedPerf)->EndTime = perf.EndTime;
+        ((RC95LDR_NT6_HEADLESS *)savedHeadless)->PortAddress = 0x1234;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        ((RC95LDR_NT6_HEADLESS *)savedHeadless)->PortAddress = headless.PortAddress;
+        ((uint8_t *)savedDb)[20] = 7;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        ((uint8_t *)savedDb)[20] = 6;
+        b->Nt6BootIdentifier[8] ^= 0x80;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        b->Nt6BootIdentifier[8] ^= 0x80;
+        Ext->DrvDBImage++;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        Ext->DrvDBImage = savedDb;
+        savedAcpi = Ext->AcpiTable;
+        savedEps = Ext->SMBiosEPSHeader;
+        assert(Ext->AcpiTableSize == sizeof(acpi));
+        assert(b->Nt6SmbiosTableSize == sizeof(smbios));
+        assert(!memcmp((void *)savedAcpi, acpi, sizeof(acpi)));
+        assert(!memcmp((void *)savedEps, "_SM_", 4));
+        memcpy(&savedTablePhysical, (void *)(savedEps+24), 4);
+        assert(savedTablePhysical == savedEps + RC95LDR_NT6_SMBIOS_TABLE_OFFSET);
+        assert(!memcmp((void *)(uintptr_t)savedTablePhysical, smbios, sizeof(smbios)));
+        ((uint8_t *)savedAcpi)[9] ^= 1;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        ((uint8_t *)savedAcpi)[9] ^= 1;
+        ((uint8_t *)savedEps)[21] ^= 1;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        ((uint8_t *)savedEps)[21] ^= 1;
+        ((uint8_t *)(uintptr_t)savedTablePhysical)[1] = 3;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        ((uint8_t *)(uintptr_t)savedTablePhysical)[1] = 4;
+        Ext->AcpiTable++;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        Ext->AcpiTable = savedAcpi;
+        Ext->MinorVersion = 1;
+        assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==
+            RC95LDR_RC95_VALIDATION_KERNEL_BLOCK);
+        Ext->MinorVersion = 0;
+        k->Extension++;
+        assert(!Rc95LdrValidateRc95NativeLoaderBlock(b,used,&validated));
+        k->Extension = savedExtension;
+        Ext->FirmwareDescriptorListHead.Flink = 0;
+        assert(!Rc95LdrCanTranslateRc95Amd64LoaderBlock(b,used));
+        Ext->FirmwareDescriptorListHead.Flink = (uintptr_t)&Ext->FirmwareDescriptorListHead;
+    }
     module=(void *)(uintptr_t)b->LoadOrderListHead.Flink;
     driver=(void *)(uintptr_t)k->BootDriverListHead.Flink;
     descriptor=(void *)(uintptr_t)k->MemoryDescriptorListHead.Flink;
@@ -1227,29 +1422,46 @@ static void TestHigherHalfLoaderBlock(void)
     module->ImageBase++;
     /* Text breadcrumbs are an AMD64 BIOS-only opt-in. Preserve the flag
        across pointer translation, reject it on EFI and reject unknown bits. */
-    b->Flags = RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE;
+    b->Flags = PayloadFlag | RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE;
     assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==0);
     b->FirmwareIsUefi = 1;
     assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==
         RC95LDR_RC95_VALIDATION_HEADER);
     b->FirmwareIsUefi = 0;
-    b->Flags = RC95LDR_RC95_LOADER_BLOCK_I386_PAE;
+    b->Flags = PayloadFlag | RC95LDR_RC95_LOADER_BLOCK_I386_PAE;
     assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==
         RC95LDR_RC95_VALIDATION_HEADER);
     assert(!Rc95LdrTranslateRc95Amd64LoaderBlock(b,used,&alias) && !alias);
     b->Flags = 0x80000000u; /* Unknown, rather than the newly assigned PAE bit. */
     assert(Rc95LdrValidateRc95NativeLoaderBlockDetail(b,used,&validated)==
         RC95LDR_RC95_VALIDATION_HEADER);
-    b->Flags = RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE;
+    b->Flags = PayloadFlag | RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE;
     assert(Rc95LdrCanTranslateRc95Amd64LoaderBlock(b,used));
     assert(k->LoadOrderListHead.Flink==savedLink && k->ConfigurationRoot==savedRoot);
     assert(module->FullImagePath.Buffer==savedName && driver->ModuleEntry==savedDriver);
-    assert(b->Flags==RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE);
+    assert(b->Flags==(PayloadFlag | RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE));
     assert(Rc95LdrTranslateRc95Amd64LoaderBlock(b,used,&alias));
     assert(alias==bias+(uintptr_t)b && b->Flags==
-        (RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF |
+        (PayloadFlag | RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF |
          RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE));
     assert(b->KernelLoaderBlock==bias+(uintptr_t)k);
+    if (VistaPayload) {
+        RC95LDR_RC95_NT6_LOADER_EXTENSION *Ext = (void *)savedExtension;
+        uint32_t physical;
+        assert(k->Extension == bias + savedExtension);
+        assert(Ext->AcpiTable == bias + savedAcpi);
+        assert(Ext->SMBiosEPSHeader == bias + savedEps);
+        assert(Ext->DrvDBImage == bias + savedDb);
+        assert(Ext->LoaderPerformanceData == bias + savedPerf);
+        assert(Ext->HeadlessLoaderBlock == bias + savedHeadless);
+        assert(((RC95LDR_NT6_HEADLESS *)savedHeadless)->PortAddress == 0x3f8);
+        memcpy(&physical, (void *)(savedEps+24), 4);
+        assert(physical == savedTablePhysical);
+        assert(Ext->FirmwareDescriptorListHead.Flink ==
+            bias + (uintptr_t)&Ext->FirmwareDescriptorListHead);
+        assert(Ext->BootApplicationPersistentData.Blink ==
+            bias + (uintptr_t)&Ext->BootApplicationPersistentData);
+    }
     assert(k->LoadOrderListHead.Flink==bias+savedLink);
     assert(k->ConfigurationRoot==bias+savedRoot);
     assert(k->RegistryBase==bias+0x200000 && b->SystemHive==k->RegistryBase);
@@ -1265,6 +1477,6 @@ static void TestHigherHalfLoaderBlock(void)
 #endif
 }
 
-int main(void){TestConfigurationNodeLayout();TestHigherHalfLoaderBlock();TestSystemHiveDependencyIntegration();TestBootGroupDependencies();TestSegmentedHiveValue();TestExpandDriverPathsAndNonBootDependencies();TestDependencyMultiSzValidation();TestMetadataBuilder();TestAutomaticPlatformInventory();TestNativeLayouts();TestRc95FirmwareValidation();TestHiveRootBounds();TestReactOsDelegatesToRosLoad();TestHandoffPreflightIsFailClosed();puts("RC95LDR native loader ABI and hive tests passed");return 0;}
+int main(void){TestConfigurationNodeLayout();TestVistaSdkLayout();TestVistaAuxiliaryData();TestHigherHalfLoaderBlock(0);TestHigherHalfLoaderBlock(1);TestSystemHiveDependencyIntegration();TestBootGroupDependencies();TestSegmentedHiveValue();TestExpandDriverPathsAndNonBootDependencies();TestDependencyMultiSzValidation();TestMetadataBuilder();TestAutomaticPlatformInventory();TestNativeLayouts();TestRc95FirmwareValidation();TestHiveRootBounds();TestReactOsDelegatesToRosLoad();TestHandoffPreflightIsFailClosed();puts("RC95LDR native loader ABI and hive tests passed");return 0;}
 
 

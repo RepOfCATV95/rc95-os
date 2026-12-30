@@ -310,11 +310,11 @@ PspDeleteProcess(IN PVOID ObjectBody)
     }
 
     /* Check if we have an exception port */
-    if (Process->ExceptionPort)
+    if (RC95_PROCESS_EXCEPTION_PORT(Process))
     {
         /* Deference the Exception Port */
-        ObDereferenceObject(Process->ExceptionPort);
-        Process->ExceptionPort = NULL;
+        ObDereferenceObject(RC95_PROCESS_EXCEPTION_PORT(Process));
+        RC95_PROCESS_EXCEPTION_PORT(Process) = NULL;
     }
 
     /* Check if we have a section object */
@@ -459,6 +459,9 @@ PspDeleteThread(IN PVOID ObjectBody)
 
         /* Remove us from the list */
         RemoveEntryList(&Thread->ThreadListEntry);
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+        PspClearCrossThreadFlag(Thread, CT_THREAD_INSERTED_BIT);
+#endif
 
         /* Release the lock */
         ExReleasePushLockExclusive(&Process->ProcessLock);
@@ -482,8 +485,10 @@ PspExitThread(IN NTSTATUS ExitStatus)
     PTEB Teb;
     PEPROCESS CurrentProcess;
     PETHREAD Thread, OtherThread, PreviousThread = NULL;
+#if (NTDDI_VERSION < NTDDI_LONGHORN)
     PVOID DeallocationStack;
     SIZE_T Dummy;
+#endif
     BOOLEAN Last = FALSE;
     PTERMINATION_PORT TerminationPort, NextPort;
     PLIST_ENTRY FirstEntry, CurrentEntry;
@@ -745,7 +750,7 @@ PspExitThread(IN NTSTATUS ExitStatus)
                                             sizeof(PORT_MESSAGE);
 
         /* Make sure the process has an exception port */
-        if (CurrentProcess->ExceptionPort)
+        if (RC95_PROCESS_EXCEPTION_PORT(CurrentProcess))
         {
             /* Save the Create Time */
             TerminationMsg.CreateTime = Thread->CreateTime;
@@ -754,7 +759,7 @@ PspExitThread(IN NTSTATUS ExitStatus)
             while (TRUE)
             {
                 /* Send the LPC Message */
-                Status = LpcRequestPort(CurrentProcess->ExceptionPort,
+                Status = LpcRequestPort(RC95_PROCESS_EXCEPTION_PORT(CurrentProcess),
                                         &TerminationMsg.h);
                 if ((Status == STATUS_NO_MEMORY) ||
                     (Status == STATUS_INSUFFICIENT_RESOURCES))
@@ -768,16 +773,8 @@ PspExitThread(IN NTSTATUS ExitStatus)
         }
     }
 
-    /* Rundown Win32 Thread if there is one */
-    if (Thread->Tcb.Win32Thread) PspW32ThreadCallout(Thread,
-                                                     PsW32ThreadCalloutExit);
-
-    /* If we are the last thread and have a W32 Process */
-    if ((Last) && (CurrentProcess->Win32Process))
-    {
-        /* Run it down too */
-        PspW32ProcessCallout(CurrentProcess, FALSE);
-    }
+    /* Use the callback set that owns this process and thread. */
+    PspExitWin32kThread(Thread, Last);
 
     /* Make sure Stack Swap is enabled */
     if (!Thread->Tcb.EnableStackSwap)
@@ -890,7 +887,7 @@ PspExitThread(IN NTSTATUS ExitStatus)
     KeEnterCriticalRegion();
 
     /* Disable APC queueing, force a resumption */
-    Thread->Tcb.ApcQueueable = FALSE;
+    KI_SET_THREAD_FLAG(&Thread->Tcb, ApcQueueable, 6, FALSE);
     KeForceResumeThread(&Thread->Tcb);
 
     /* Re-enable APCs */
@@ -1160,7 +1157,7 @@ PspExitProcess(IN BOOLEAN LastThread,
             /* Check if we are part of a job that has a completion port
                and do I/O completion if needed */
             if (Process->Job->CompletionPort &&
-                !FlagOn(Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE))
+                !FlagOn(RC95_PROCESS_JOB_STATUS(Process), PSP_JOB_NOT_REALLY_ACTIVE))
             {
                 (VOID)PspSendJobMessageLocked(Process->Job,
                                               JOB_OBJECT_MSG_EXIT_PROCESS,

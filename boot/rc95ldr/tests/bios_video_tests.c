@@ -20,7 +20,7 @@ typedef struct _VBE_TEST_CONTEXT {
     uint16_t LastModeQuery;
     uint32_t PhysicalBase;
     uint32_t GetModeCalls, GetPitchCalls, SetModeCalls;
-    int Rgb565, FailModeQuery, AllowSetMode;
+    int Rgb565, FailModeQuery, AllowSetMode, EdidAvailable, EdidCorrupt;
     unsigned TextModeCalls;
 } VBE_TEST_CONTEXT;
 
@@ -73,6 +73,19 @@ VbeTestInterrupt(void *Context, uint8_t Interrupt,
         Test->ModeList[2] = 0xFF;
         Test->ModeList[3] = 0xFF;
         Registers->Eax = 0x004F;
+        return Rc95LdrSuccess;
+    }
+    if ((uint16_t)Registers->Eax == 0x4F15u) {
+        if (!Test->EdidAvailable) return Rc95LdrUnsupported;
+        if (Registers->Ebx == 0) Registers->Ebx = 2;
+        else {
+            assert(Registers->Ebx == 1 && Registers->Ecx == 0 && Registers->Edx == 0);
+            assert(Registers->Es == 0x900 && Registers->Edi == 0);
+            memset(Info,0,RC95_EDID_BYTES);
+            memset(Info+1,0xff,6);
+            Info[18]=1; Info[127]=Test->EdidCorrupt ? 4 : 5;
+        }
+        Registers->Eax = 0x004f;
         return Rc95LdrSuccess;
     }
     if ((uint16_t)Registers->Eax == 0x4F03u) {
@@ -295,10 +308,12 @@ int main(void)
            Current logical pitch can differ from the mode-info default. */
         Firmware.CurrentMode = 0xC118u;
         Firmware.CurrentPitch = 2688u;
+        Firmware.EdidAvailable = 1;
         assert(!BiosVideo.Framebuffer.Base);
         assert(Rc95LdrBiosQueryFramebuffer(&BiosVideo, &View) == Rc95LdrSuccess);
         assert(Firmware.LastModeQuery == 0x118u);
         assert(View.Base == (void *)(uintptr_t)0xE0000000u);
+        assert(Rc95EdidValid(View.Edid));
         assert(View.Width == 640 && View.Height == 400 && View.PixelsPerScanLine == 672);
         assert(View.Size == 2688u * 400u && View.PixelFormat == RC95LDR_BGFX_PIXEL_BGRX8888);
         assert(Firmware.GetModeCalls == 1 && Firmware.GetPitchCalls == 1 && !Firmware.SetModeCalls);
@@ -323,9 +338,11 @@ int main(void)
 
         /* Capture RGB565 when firmware supplies only mode-info pitch. */
         Firmware.Rgb565 = 1;
+        Firmware.EdidCorrupt = 1;
         Firmware.CurrentPitch = 0;
         assert(Rc95LdrBiosQueryFramebuffer(&BiosVideo, &View) == Rc95LdrSuccess);
         assert(View.PixelFormat == RC95LDR_BGFX_PIXEL_RGB565 && View.Size == 1280u * 400u);
+        assert(!Rc95EdidValid(View.Edid));
         /* Mode changes and malformed active data never return stale metadata. */
         Firmware.CurrentMode = 3;
         assert(Rc95LdrBiosQueryFramebuffer(&BiosVideo, &View) == Rc95LdrUnsupported);

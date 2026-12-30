@@ -27,6 +27,8 @@
 /* INCLUDES *****************************************************************/
 
 #include <rx.h>
+#include "../rxfcbcompat.h"
+#include "../rxiomigrate.h"
 #include <pseh/pseh2.h>
 #include <dfs.h>
 
@@ -204,17 +206,22 @@ RxAcquireFcbForLazyWrite(
     /* The received context is a FCB */
     ASSERT(NodeType(Fcb) == RDBSS_NTC_FCB);
     ASSERT_CORRECT_FCB_STRUCTURE(Fcb);
-    ASSERT(Fcb->Specific.Fcb.LazyWriteThread == NULL);
 
     /* Acquire the paging resource (shared) */
     Ret = ExAcquireResourceSharedLite(Fcb->Header.PagingIoResource, Wait);
     if (Ret)
     {
+        /* Claim the single lazy-writer slot before publishing tracker state. */
+        if (InterlockedCompareExchangePointer(RC95_FCB_LAZY_WRITER(Fcb),
+                                              PsGetCurrentThread(), NULL) != NULL)
+        {
+            ExReleaseResourceLite(Fcb->Header.PagingIoResource);
+            return FALSE;
+        }
+
         /* Update tracker information */
         Fcb->PagingIoResourceFile = __FILE__;
         Fcb->PagingIoResourceLine = __LINE__;
-        /* Lazy writer thread is the current one */
-        Fcb->Specific.Fcb.LazyWriteThread = PsGetCurrentThread();
 
         /* There is no top level IRP */
         ASSERT(RxIsThisTheTopLevelIrp(NULL));
@@ -226,8 +233,8 @@ RxAcquireFcbForLazyWrite(
         {
             Fcb->PagingIoResourceFile = NULL;
             Fcb->PagingIoResourceLine = 0;
+            InterlockedExchangePointer(RC95_FCB_LAZY_WRITER(Fcb), NULL);
             ExReleaseResourceLite(Fcb->Header.PagingIoResource);
-            Fcb->Specific.Fcb.LazyWriteThread = NULL;
         }
     }
 
@@ -326,13 +333,12 @@ RxAllocateFcbObject(
     PVOID Buffer, PAPNBuffer;
     PNON_PAGED_FCB NonPagedFcb;
     PMINIRDR_DISPATCH Dispatch;
-    ULONG NonPagedSize, FobxSize, SrvOpenSize, FcbSize;
+    ULONG FobxSize, SrvOpenSize, FcbSize;
 
     PAGED_CODE();
 
     Dispatch = RxDeviceObject->Dispatch;
 
-    NonPagedSize = 0;
     FobxSize = 0;
     SrvOpenSize = 0;
     FcbSize = 0;
@@ -377,14 +383,6 @@ RxAllocateFcbObject(
             FcbSize += QuadAlign(Dispatch->MRxFcbSize);
         }
 
-        /* If we're asked to allocate from nonpaged, also allocate the NON_PAGED_FCB
-         * Otherwise, it will be allocated later on, specifically
-         */
-        if (PoolType == NonPagedPool)
-        {
-            NonPagedSize = sizeof(NON_PAGED_FCB);
-        }
-
         /* And if it's not for a rename operation also allcoate the internal SRV_OPEN and FOBX and their extensions */
         if (NodeType != RDBSS_NTC_OPENTARGETDIR_FCB)
         {
@@ -410,7 +408,7 @@ RxAllocateFcbObject(
     /* Otherwise, allocate it */
     else
     {
-        Buffer = RxAllocatePoolWithTag(PoolType, NameSize + FcbSize + SrvOpenSize + FobxSize + NonPagedSize, RX_FCB_POOLTAG);
+        Buffer = RxAllocatePoolWithTag(PoolType, NameSize + FcbSize + SrvOpenSize + FobxSize, RX_FCB_POOLTAG);
         if (Buffer == NULL)
         {
             return NULL;
@@ -442,24 +440,17 @@ RxAllocateFcbObject(
             Fobx = Add2Ptr(Buffer, FcbSize + SrvOpenSize);
         }
 
-        /* If we were not allocated from non paged, allocate the NON_PAGED_FCB now */
-        if (PoolType != NonPagedPool)
+        /* Keep private state outside the public FCB and mini-rdr extensions. */
+        NonPagedFcb = RxAllocatePoolWithTag(NonPagedPool, sizeof(RC95_NONPAGED_FCB_ALLOCATION),
+                                            RX_NONPAGEDFCB_POOLTAG);
+        if (NonPagedFcb == NULL)
         {
-            NonPagedFcb = RxAllocatePoolWithTag(NonPagedPool, sizeof(NON_PAGED_FCB), RX_NONPAGEDFCB_POOLTAG);
-            if (NonPagedFcb == NULL)
-            {
+            if (AlreadyAllocatedObject == NULL)
                 RxFreePoolWithTag(Buffer, RX_FCB_POOLTAG);
-                return NULL;
-            }
+            return NULL;
+        }
 
-            PAPNBuffer = Add2Ptr(Buffer, FcbSize + SrvOpenSize + FobxSize);
-        }
-        /* Otherwise, just point at the right place in what has been allocated previously */
-        else
-        {
-            NonPagedFcb = Add2Ptr(Fobx, FobxSize);
-            PAPNBuffer = Add2Ptr(Fobx, FobxSize + NonPagedSize);
-        }
+        PAPNBuffer = Add2Ptr(Buffer, FcbSize + SrvOpenSize + FobxSize);
     }
 
     /* If we have allocated a SRV_OPEN, initialize it */
@@ -503,6 +494,7 @@ RxAllocateFcbObject(
 
         Fcb->NonPaged = NonPagedFcb;
         ZeroAndInitializeNodeType(Fcb->NonPaged, RDBSS_NTC_NONPAGED_FCB, sizeof(NON_PAGED_FCB));
+        *RC95_FCB_LAZY_WRITER(Fcb) = NULL;
 #if DBG
         Fcb->CopyOfNonPaged = NonPagedFcb;
         NonPagedFcb->FcbBackPointer = Fcb;
@@ -721,7 +713,11 @@ RxBootstrapWorkerThreadDispatcher(
  */
 VOID
 RxCancelBlockingOperation(
-    IN OUT PRX_CONTEXT RxContext)
+    IN OUT PRX_CONTEXT RxContext
+#if (_WIN32_WINNT >= 0x0600)
+    , IN PIRP Irp
+#endif
+    )
 {
     PFOBX Fobx;
     BOOLEAN PostRequest;
@@ -734,8 +730,17 @@ RxCancelBlockingOperation(
     /* Acquire the pipe mutex */
     ExAcquireFastMutex(&RxContextPerFileSerializationMutex);
 
+#if (_WIN32_WINNT >= 0x0600)
+    if (Irp == NULL || Irp != RxContext->CurrentIrp)
+    {
+        ExReleaseFastMutex(&RxContextPerFileSerializationMutex);
+        return;
+    }
+#endif
+
     /* If that's a blocking pipe operation which is not the CCB one, then handle it */
     if (BooleanFlagOn(RxContext->FlagsForLowIo, RXCONTEXT_FLAG4LOWIO_PIPE_SYNC_OPERATION) &&
+        Fobx != NULL &&
         RxContext->RxContextSerializationQLinks.Flink != NULL &&
         RxContext != CONTAINING_RECORD(&Fobx->Specific.NamedPipe.ReadSerializationQueue, RX_CONTEXT, RxContextSerializationQLinks) &&
         RxContext != CONTAINING_RECORD(&Fobx->Specific.NamedPipe.WriteSerializationQueue, RX_CONTEXT, RxContextSerializationQLinks))
@@ -885,7 +890,7 @@ RxChangeBufferingState(
                     {
                         DPRINT("Oplock break close for %p\n", SrvOpen);
 
-                        RxCloseAssociatedSrvOpen(Fobx, RxContext);
+                        Rc95CloseAssociatedSrvOpen(RxContext, Fobx);
                     }
                     /* Otherwise, inform the mini-rdr about completion */
                     else
@@ -1261,9 +1266,15 @@ RxConstructNetRoot(
 NTSTATUS
 RxConstructSrvCall(
     IN PRX_CONTEXT RxContext,
+#if (_WIN32_WINNT >= 0x0600)
+    IN PIRP Irp,
+#endif
     IN PSRV_CALL SrvCall,
     OUT PLOCK_HOLDING_STATE LockHoldingState)
 {
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+#endif
     NTSTATUS Status;
     PRX_PREFIX_TABLE PrefixTable;
     PRDBSS_DEVICE_OBJECT RxDeviceObject;
@@ -1271,6 +1282,9 @@ RxConstructSrvCall(
     PMRX_SRVCALL_CALLBACK_CONTEXT CallbackContext;
 
     PAGED_CODE();
+
+    if (Irp == NULL || Irp != RxContext->CurrentIrp)
+        return STATUS_INVALID_PARAMETER;
 
     DPRINT("RxConstructSrvCall(%p, %p, %p)\n", RxContext, SrvCall, LockHoldingState);
 
@@ -1311,7 +1325,7 @@ RxConstructSrvCall(
     /* If we're async, we'll post, otherwise, we'll have to wait for completion */
     if (BooleanFlagOn(RxContext->Flags, RX_CONTEXT_FLAG_ASYNC_OPERATION))
     {
-        RxPrePostIrp(RxContext, RxContext->CurrentIrp);
+        RxPrePostIrp(RxContext, Irp);
     }
     else
     {
@@ -1364,12 +1378,21 @@ RxConstructSrvCall(
 NTSTATUS
 RxConstructVirtualNetRoot(
     IN PRX_CONTEXT RxContext,
+#if (_WIN32_WINNT >= 0x0600)
+    IN PIRP Irp,
+#endif
     IN PUNICODE_STRING CanonicalName,
     IN NET_ROOT_TYPE NetRootType,
+#if (_WIN32_WINNT >= 0x0600)
+    IN BOOLEAN TreeConnect,
+#endif
     OUT PV_NET_ROOT *VirtualNetRootPointer,
     OUT PLOCK_HOLDING_STATE LockHoldingState,
     OUT PRX_CONNECTION_ID RxConnectionId)
 {
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+#endif
     NTSTATUS Status;
     PV_NET_ROOT VNetRoot;
     RX_BLOCK_CONDITION Condition;
@@ -1377,12 +1400,16 @@ RxConstructVirtualNetRoot(
 
     PAGED_CODE();
 
+    *VirtualNetRootPointer = NULL;
+    if (Irp == NULL || Irp != RxContext->CurrentIrp)
+        return STATUS_INVALID_PARAMETER;
+
     ASSERT(*LockHoldingState != LHS_LockNotHeld);
 
     VNetRoot = NULL;
     Condition = Condition_Bad;
     /* Before creating the VNetRoot, try to find the appropriate connection */
-    Status = RxFindOrCreateConnections(RxContext, CanonicalName, NetRootType,
+    Status = Rc95FindOrCreateConnections(RxContext, Irp, CanonicalName, NetRootType, TreeConnect,
                                        &LocalNetRootName, &FilePathName,
                                        LockHoldingState, RxConnectionId);
     /* Found and active */
@@ -1397,7 +1424,7 @@ RxConstructVirtualNetRoot(
         }
 
         /* Dereference previous VNetRoot */
-        RxDereferenceVNetRoot(RxContext->Create.pVNetRoot->pNetRoot, *LockHoldingState);
+        RxDereferenceVNetRoot((PV_NET_ROOT)RxContext->Create.pVNetRoot, *LockHoldingState);
         /* Reset and start construct (new structures will replace old ones) */
         RxContext->Create.pSrvCall = NULL;
         RxContext->Create.pNetRoot = NULL;
@@ -1433,8 +1460,6 @@ RxConstructVirtualNetRoot(
             DPRINT("RxConstructVirtualNetRoot() = Status: %x\n", Status);
             return Status;
         }
-
-        *LockHoldingState = LHS_ExclusiveLockHeld;
 
         VNetRoot = (PV_NET_ROOT)RxContext->Create.pVNetRoot;
         Condition = Condition_Good;
@@ -1480,9 +1505,15 @@ RxConstructVirtualNetRoot(
 PFCB
 RxCreateNetFcb(
     IN PRX_CONTEXT RxContext,
+#if (_WIN32_WINNT >= 0x0600)
+    IN PIRP Irp,
+#endif
     IN PV_NET_ROOT VNetRoot,
     IN PUNICODE_STRING Name)
 {
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+#endif
     PFCB Fcb;
     BOOLEAN FakeFcb;
     PNET_ROOT NetRoot;
@@ -1492,6 +1523,9 @@ RxCreateNetFcb(
     PRDBSS_DEVICE_OBJECT RxDeviceObject;
 
     PAGED_CODE();
+
+    if (Irp == NULL || Irp != RxContext->CurrentIrp)
+        return NULL;
 
     /* We need a decent VNetRoot */
     ASSERT(VNetRoot != NULL && NodeType(VNetRoot) == RDBSS_NTC_V_NETROOT);
@@ -1503,7 +1537,7 @@ RxCreateNetFcb(
     RxDeviceObject = NetRoot->pSrvCall->RxDeviceObject;
     ASSERT(RxDeviceObject == RxContext->RxDeviceObject);
 
-    Stack = RxContext->CurrentIrpSp;
+    Stack = IoGetCurrentIrpStackLocation(Irp);
 
     /* Do we need to create a fake FCB? Like for renaming */
     FakeFcb = BooleanFlagOn(Stack->Flags, SL_OPEN_TARGET_DIRECTORY) &&
@@ -2246,7 +2280,7 @@ RxDereference(
 
             ASSERT(SrvCall->RxDeviceObject != NULL);
             ASSERT(RxIsPrefixTableLockAcquired(SrvCall->RxDeviceObject->pRxNetNameTable));
-            RxFinalizeSrvCall(SrvCall, TRUE, TRUE);
+            Rc95FinalizeSrvCall(SrvCall, TRUE, TRUE);
             break;
         }
 
@@ -2891,7 +2925,7 @@ RxFinalizeNetFcb(
         /* Free any FCB_LOCK */
         if (NodeType(ThisFcb) == RDBSS_NTC_STORAGE_TYPE_FILE)
         {
-            FsRtlUninitializeFileLock(&ThisFcb->Specific.Fcb.FileLock);
+            FsRtlUninitializeFileLock(RC95_FCB_FILE_LOCK(ThisFcb));
 
             while (ThisFcb->BufferedLocks.List != NULL)
             {
@@ -3010,7 +3044,7 @@ RxFinalizeNetFobx(
         {
             NTSTATUS Status;
 
-            Status = RxCloseAssociatedSrvOpen(ThisFobx, FALSE);
+            Status = Rc95CloseAssociatedSrvOpen(NULL, ThisFobx);
             DPRINT("Closing SRV_OPEN %p for %p: %x\n", SrvOpen, ThisFobx, Status);
         }
 
@@ -3163,12 +3197,17 @@ RxFinalizeNetRoot(
 BOOLEAN
 RxFinalizeSrvCall(
     OUT PSRV_CALL ThisSrvCall,
+#if (_WIN32_WINNT < 0x0600)
     IN BOOLEAN RecursiveFinalize,
+#endif
     IN BOOLEAN ForceFinalize)
 {
     PRX_PREFIX_TABLE PrefixTable;
 
     PAGED_CODE();
+#if (_WIN32_WINNT < 0x0600)
+    UNREFERENCED_PARAMETER(RecursiveFinalize);
+#endif
 
     ASSERT(NodeType(ThisSrvCall) == RDBSS_NTC_SRVCALL);
 
@@ -3192,7 +3231,7 @@ RxFinalizeSrvCall(
         /* Remove ourselves from prefix table */
         RxRemovePrefixTableEntry(PrefixTable, &ThisSrvCall->PrefixEntry);
 
-        /* Remember our third arg, in case we get queued for later execution */
+        /* Remember the force-finalize flag, in case we get queued for later execution */
         if (ForceFinalize)
         {
             SetFlag(ThisSrvCall->Flags, SRVCALL_FLAG_FORCE_FINALIZED);
@@ -3440,14 +3479,23 @@ RxFinalizeVNetRoot(
 NTSTATUS
 RxFindOrConstructVirtualNetRoot(
     IN PRX_CONTEXT RxContext,
+#if (_WIN32_WINNT >= 0x0600)
+    IN PIRP Irp,
+#endif
     IN PUNICODE_STRING CanonicalName,
     IN NET_ROOT_TYPE NetRootType,
     IN PUNICODE_STRING RemainingName)
 {
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+#endif
     ULONG Flags;
     NTSTATUS Status;
     PVOID Container;
     BOOLEAN Construct;
+#if (_WIN32_WINNT >= 0x0600)
+    BOOLEAN TreeConnect;
+#endif
     PV_NET_ROOT VNetRoot;
     RX_CONNECTION_ID ConnectionID;
     PRDBSS_DEVICE_OBJECT RxDeviceObject;
@@ -3455,6 +3503,12 @@ RxFindOrConstructVirtualNetRoot(
 
     PAGED_CODE();
 
+    if (Irp == NULL || Irp != RxContext->CurrentIrp)
+        return STATUS_INVALID_PARAMETER;
+
+#if (_WIN32_WINNT >= 0x0600)
+    TreeConnect = RxContext->Create.ThisIsATreeConnectOpen;
+#endif
     RxDeviceObject = RxContext->RxDeviceObject;
     ASSERT(RxDeviceObject->Dispatch != NULL);
     ASSERT(NodeType(RxDeviceObject->Dispatch) == RDBSS_NTC_MINIRDR_DISPATCH);
@@ -3484,7 +3538,7 @@ RxFindOrConstructVirtualNetRoot(
     while (TRUE)
     {
         PNET_ROOT NetRoot;
-        PV_NET_ROOT SavedVNetRoot;
+        PV_NET_ROOT SavedVNetRoot = NULL;
 
         /* Look in prefix table */
         Container = RxPrefixTableLookupName(RxDeviceObject->pRxNetNameTable, CanonicalName, RemainingName, &ConnectionID);
@@ -3571,11 +3625,12 @@ RxFindOrConstructVirtualNetRoot(
                 /* Reference VNetRoot we'll keep, and dereference current */
                 else if (SavedVNetRoot != VNetRoot)
                 {
-                    RxDereferenceVNetRoot(VNetRoot, LockHoldingState);
                     if (SavedVNetRoot != NULL)
                     {
                         RxReferenceVNetRoot(SavedVNetRoot);
                     }
+                    RxDereferenceVNetRoot(VNetRoot, LockHoldingState);
+                    VNetRoot = SavedVNetRoot;
                 }
             }
 
@@ -3594,13 +3649,6 @@ RxFindOrConstructVirtualNetRoot(
         }
 
         /* Otherwise, prepare for second pass, exclusive, making sure we can acquire without delay */
-        if (RxAcquirePrefixTableLockExclusive(RxDeviceObject->pRxNetNameTable, FALSE))
-        {
-            RxReleasePrefixTableLock(RxDeviceObject->pRxNetNameTable);
-            LockHoldingState = LHS_ExclusiveLockHeld;
-            break;
-        }
-
         RxReleasePrefixTableLock(RxDeviceObject->pRxNetNameTable);
         RxAcquirePrefixTableLockExclusive(RxDeviceObject->pRxNetNameTable, TRUE);
         LockHoldingState = LHS_ExclusiveLockHeld;
@@ -3611,7 +3659,7 @@ RxFindOrConstructVirtualNetRoot(
     {
         ASSERT(LockHoldingState == LHS_ExclusiveLockHeld);
 
-        Status = RxConstructVirtualNetRoot(RxContext, CanonicalName, NetRootType, &VNetRoot, &LockHoldingState, &ConnectionID);
+        Status = Rc95ConstructVirtualNetRoot(RxContext, Irp, CanonicalName, NetRootType, TreeConnect, &VNetRoot, &LockHoldingState, &ConnectionID);
         ASSERT(Status != STATUS_SUCCESS || LockHoldingState != LHS_LockNotHeld);
 
         if (Status == STATUS_SUCCESS)
@@ -3674,13 +3722,23 @@ RxFindOrConstructVirtualNetRoot(
 NTSTATUS
 RxFindOrCreateConnections(
     _In_ PRX_CONTEXT RxContext,
+#if (_WIN32_WINNT >= 0x0600)
+    _In_ PIRP Irp,
+#endif
     _In_ PUNICODE_STRING CanonicalName,
     _In_ NET_ROOT_TYPE NetRootType,
+#if (_WIN32_WINNT >= 0x0600)
+    _In_ BOOLEAN TreeConnect,
+#endif
     _Out_ PUNICODE_STRING LocalNetRootName,
     _Out_ PUNICODE_STRING FilePathName,
     _Inout_ PLOCK_HOLDING_STATE LockState,
     _In_ PRX_CONNECTION_ID RxConnectionId)
 {
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+    BOOLEAN TreeConnect = RxContext->Create.ThisIsATreeConnectOpen;
+#endif
     PVOID Container;
     PSRV_CALL SrvCall;
     PNET_ROOT NetRoot;
@@ -3690,6 +3748,9 @@ RxFindOrCreateConnections(
     UNICODE_STRING RemainingName, NetRootName;
 
     PAGED_CODE();
+
+    if (Irp == NULL || Irp != RxContext->CurrentIrp)
+        return STATUS_INVALID_PARAMETER;
 
     DPRINT("RxFindOrCreateConnections(%p, %wZ, %x, %p, %p, %p, %p)\n",
            RxContext, CanonicalName, NetRootType, LocalNetRootName,
@@ -3701,7 +3762,7 @@ RxFindOrCreateConnections(
     LocalNetRootName->Buffer = CanonicalName->Buffer;
 
     /* UNC path, split it */
-    if (FilePathName->Buffer[1] == ';')
+    if (FilePathName->Length >= 2 * sizeof(WCHAR) && FilePathName->Buffer[1] == ';')
     {
         BOOLEAN Slash;
         USHORT i, Length;
@@ -3817,6 +3878,14 @@ RetryLookup:
                         if (SrvCall->Condition == Condition_Good &&
                             SrvCall->RxDeviceObject == RxContext->RxDeviceObject)
                         {
+                            if (*LockState == LHS_SharedLockHeld)
+                            {
+                                RxReleasePrefixTableLock(PrefixTable);
+                                RxAcquirePrefixTableLockExclusive(PrefixTable, TRUE);
+                                *LockState = LHS_ExclusiveLockHeld;
+                                goto RetryLookup;
+                            }
+
                             RxContext->Create.pVNetRoot = (PMRX_V_NET_ROOT)VNetRoot;
                             RxContext->Create.pNetRoot = (PMRX_NET_ROOT)NetRoot;
                             RxContext->Create.pSrvCall = (PMRX_SRV_CALL)SrvCall;
@@ -3826,10 +3895,10 @@ RetryLookup:
                         }
                     }
 
-                    /* If VNetRoot was well constructed, it means the connection is active */
+                    /* A bad connection cannot be returned as active. */
                     if (VNetRoot->ConstructionStatus == STATUS_SUCCESS)
                     {
-                        Status = STATUS_CONNECTION_ACTIVE;
+                        Status = STATUS_BAD_NETWORK_PATH;
                     }
                     else
                     {
@@ -3864,10 +3933,10 @@ RetryLookup:
                     /* If it's not good... */
                     if (SrvCall->Condition != Condition_Good)
                     {
-                        /* But SRV_CALL was well constructed, assume a connection was active */
+                        /* A previously successful construction does not make a bad SrvCall usable. */
                         if (SrvCall->Status == STATUS_SUCCESS)
                         {
-                            Status = STATUS_CONNECTION_ACTIVE;
+                            Status = STATUS_BAD_NETWORK_PATH;
                         }
                         else
                         {
@@ -3892,16 +3961,10 @@ RetryLookup:
             /* Now, we want exclusive lock */
             if (*LockState == LHS_SharedLockHeld)
             {
-                if (!RxAcquirePrefixTableLockExclusive(PrefixTable, FALSE))
-                {
-                    RxReleasePrefixTableLock(PrefixTable);
-                    RxAcquirePrefixTableLockExclusive(PrefixTable, TRUE);
-                    *LockState = LHS_ExclusiveLockHeld;
-                    goto RetryLookup;
-                }
-
                 RxReleasePrefixTableLock(PrefixTable);
+                RxAcquirePrefixTableLockExclusive(PrefixTable, TRUE);
                 *LockState = LHS_ExclusiveLockHeld;
+                goto RetryLookup;
             }
 
             ASSERT(*LockState == LHS_ExclusiveLockHeld);
@@ -3932,14 +3995,17 @@ RetryLookup:
             Container = SrvCall;
 
             /* Construct SRV_CALL, ie, use mini-rdr */
-            Status = RxConstructSrvCall(RxContext, SrvCall, LockState);
+            Status = Rc95ConstructSrvCall(RxContext, Irp, SrvCall, LockState);
             ASSERT(Status != STATUS_SUCCESS || RxIsPrefixTableLockAcquired(PrefixTable));
             if (Status != STATUS_SUCCESS)
             {
                 DPRINT1("RxConstructSrvCall() = Status: %x\n", Status);
-                RxAcquirePrefixTableLockExclusive(PrefixTable, TRUE);
+                if (*LockState == LHS_LockNotHeld)
+                {
+                    RxAcquirePrefixTableLockExclusive(PrefixTable, TRUE);
+                    *LockState = LHS_ExclusiveLockHeld;
+                }
                 RxDereferenceSrvCall(SrvCall, *LockState);
-                RxReleasePrefixTableLock(PrefixTable);
                 _SEH2_LEAVE;
             }
 
@@ -3993,12 +4059,9 @@ RetryLookup:
         }
         else
         {
-            PIO_STACK_LOCATION Stack;
-
             ASSERT(*LockState == LHS_ExclusiveLockHeld);
 
-            Stack = RxContext->CurrentIrpSp;
-            if (BooleanFlagOn(Stack->Parameters.Create.Options, FILE_CREATE_TREE_CONNECTION))
+            if (TreeConnect)
             {
                 RxExclusivePrefixTableLockToShared(PrefixTable);
                 *LockState = LHS_SharedLockHeld;
@@ -4064,8 +4127,8 @@ RxFinishFcbInitialization(
         {
             if (OldType != RDBSS_NTC_STORAGE_TYPE_FILE)
             {
-                RxInitializeLowIoPerFcbInfo(&((PFCB)Fcb)->Specific.Fcb.LowIoPerFcbInfo);
-                FsRtlInitializeFileLock(&((PFCB)Fcb)->Specific.Fcb.FileLock, RxLockOperationCompletion,
+                RxInitializeLowIoPerFcbInfo(RC95_FCB_LOWIO((PFCB)Fcb));
+                FsRtlInitializeFileLock(RC95_FCB_FILE_LOCK(((PFCB)Fcb)), RxLockOperationCompletion,
                                         RxUnlockOperation);
 
                 ((PFCB)Fcb)->BufferedLocks.List = NULL;
@@ -4170,7 +4233,7 @@ RxFinishSrvCallConstruction(
         /* Otherwise, call resume routine and done! */
         else
         {
-            Status = Context->ResumeRoutine(Context);
+            Status = Rc95CallDispatch(Context->ResumeRoutine, Context, Context->CurrentIrp);
             if (Status != STATUS_PENDING)
             {
                 RxCompleteRequest(Context, Status);
@@ -4297,8 +4360,8 @@ RxFreeFcbObject(
 
         SetFlag(Fcb->Header.Flags, FSRTL_FLAG_ACQUIRE_MAIN_RSRC_SH);
 
-        /* If there was a non-paged FCB allocated, free it */
-        if (!BooleanFlagOn(Fcb->FcbState, FCB_STATE_PAGING_FILE))
+        /* The nonpaged state is always separately allocated. */
+        if (Fcb->NonPaged != NULL)
         {
             RxFreePoolWithTag(Fcb->NonPaged, RX_NONPAGEDFCB_POOLTAG);
         }
@@ -4772,22 +4835,27 @@ RxInitializeFcbTable(
 VOID
 NTAPI
 RxInitializeLowIoContext(
+#if (_WIN32_WINNT >= 0x0600)
+    IN PRX_CONTEXT RxContext,
+    IN ULONG Operation,
+    OUT PLOWIO_CONTEXT LowIoContext)
+#else
     OUT PLOWIO_CONTEXT LowIoContext,
     IN ULONG Operation)
+#endif
 {
-    PRX_CONTEXT RxContext;
+#if (_WIN32_WINNT < 0x0600)
+    PRX_CONTEXT RxContext = CONTAINING_RECORD(LowIoContext, RX_CONTEXT, LowIoContext);
+#endif
     PIO_STACK_LOCATION Stack;
 
     PAGED_CODE();
 
-    RxContext = CONTAINING_RECORD(LowIoContext, RX_CONTEXT, LowIoContext);
-    ASSERT(LowIoContext == &RxContext->LowIoContext);
-
     Stack = RxContext->CurrentIrpSp;
 
     KeInitializeEvent(&RxContext->SyncEvent, NotificationEvent, FALSE);
-    RxContext->LowIoContext.ResourceThreadId = (ERESOURCE_THREAD)PsGetCurrentThread();
-    RxContext->LowIoContext.Operation = Operation;
+    LowIoContext->ResourceThreadId = (ERESOURCE_THREAD)PsGetCurrentThread();
+    LowIoContext->Operation = Operation;
 
     switch (Operation)
     {
@@ -4797,18 +4865,18 @@ RxInitializeLowIoContext(
              * they will be asserted when lowio request will be submit to mini-rdr
              * See LowIoSubmit()
              */
-            RxContext->LowIoContext.ParamsFor.ReadWrite.ByteOffset = 0xFFFFFFEE;
-            RxContext->LowIoContext.ParamsFor.ReadWrite.ByteCount = 0xEEEEEEEE;
-            RxContext->LowIoContext.ParamsFor.ReadWrite.Key = Stack->Parameters.Read.Key;
+            LowIoContext->ParamsFor.ReadWrite.ByteOffset = 0xFFFFFFEE;
+            LowIoContext->ParamsFor.ReadWrite.ByteCount = 0xEEEEEEEE;
+            LowIoContext->ParamsFor.ReadWrite.Key = Stack->Parameters.Read.Key;
 
             /* Keep track of paging IOs */
             if (BooleanFlagOn(RxContext->CurrentIrp->Flags, IRP_PAGING_IO))
             {
-                RxContext->LowIoContext.ParamsFor.ReadWrite.Flags = LOWIO_READWRITEFLAG_PAGING_IO;
+                LowIoContext->ParamsFor.ReadWrite.Flags = LOWIO_READWRITEFLAG_PAGING_IO;
             }
             else
             {
-                RxContext->LowIoContext.ParamsFor.ReadWrite.Flags = 0;
+                LowIoContext->ParamsFor.ReadWrite.Flags = 0;
             }
 
             break;
@@ -4816,12 +4884,12 @@ RxInitializeLowIoContext(
         case LOWIO_OP_FSCTL:
         case LOWIO_OP_IOCTL:
             /* This will be initialized later on with a call to RxLowIoPopulateFsctlInfo() */
-            RxContext->LowIoContext.ParamsFor.FsCtl.Flags = 0;
-            RxContext->LowIoContext.ParamsFor.FsCtl.InputBufferLength = 0;
-            RxContext->LowIoContext.ParamsFor.FsCtl.pInputBuffer = NULL;
-            RxContext->LowIoContext.ParamsFor.FsCtl.OutputBufferLength = 0;
-            RxContext->LowIoContext.ParamsFor.FsCtl.pOutputBuffer = NULL;
-            RxContext->LowIoContext.ParamsFor.FsCtl.MinorFunction = 0;
+            LowIoContext->ParamsFor.FsCtl.Flags = 0;
+            LowIoContext->ParamsFor.FsCtl.InputBufferLength = 0;
+            LowIoContext->ParamsFor.FsCtl.pInputBuffer = NULL;
+            LowIoContext->ParamsFor.FsCtl.OutputBufferLength = 0;
+            LowIoContext->ParamsFor.FsCtl.pOutputBuffer = NULL;
+            LowIoContext->ParamsFor.FsCtl.MinorFunction = 0;
             break;
 
         /* Nothing to do for these */
@@ -5248,17 +5316,21 @@ RxIsThisACscAgentOpen(
 VOID
 RxLockUserBuffer(
     IN PRX_CONTEXT RxContext,
+#if (_WIN32_WINNT >= 0x0600)
+    IN PIRP Irp,
+#endif
     IN LOCK_OPERATION Operation,
     IN ULONG BufferLength)
 {
-    PIRP Irp;
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+#endif
     PMDL Mdl = NULL;
 
     PAGED_CODE();
 
     _SEH2_TRY
     {
-        Irp = RxContext->CurrentIrp;
         /* If we already have a MDL, make sure it's locked */
         if (Irp->MdlAddress != NULL)
         {
@@ -5291,8 +5363,12 @@ RxLockUserBuffer(
         Status = _SEH2_GetExceptionCode();
 
         /* Free the possible MDL we have allocated */
-        IoFreeMdl(Mdl);
-        Irp->MdlAddress = NULL;
+        if (Mdl != NULL)
+        {
+            if (Irp->MdlAddress == Mdl)
+                Irp->MdlAddress = NULL;
+            IoFreeMdl(Mdl);
+        }
 
         RxContext->Flags |= RX_CONTEXT_FLAG_NO_EXCEPTION_BREAKPOINT;
 
@@ -5374,10 +5450,16 @@ RxLowIoCompletionTail(
 NTSTATUS
 NTAPI
 RxLowIoPopulateFsctlInfo(
-    IN PRX_CONTEXT RxContext)
+    IN PRX_CONTEXT RxContext
+#if (_WIN32_WINNT >= 0x0600)
+    , IN PIRP Irp
+#endif
+    )
 {
     PMDL Mdl;
-    PIRP Irp;
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+#endif
     UCHAR Method;
     PIO_STACK_LOCATION Stack;
 
@@ -5385,8 +5467,7 @@ RxLowIoPopulateFsctlInfo(
 
     DPRINT("RxLowIoPopulateFsctlInfo(%p)\n", RxContext);
 
-    Irp = RxContext->CurrentIrp;
-    Stack = RxContext->CurrentIrpSp;
+    Stack = IoGetCurrentIrpStackLocation(Irp);
 
     /* Copy stack parameters */
     RxContext->LowIoContext.ParamsFor.FsCtl.FsControlCode = Stack->Parameters.FileSystemControl.FsControlCode;
@@ -5440,8 +5521,16 @@ NTSTATUS
 NTAPI
 RxLowIoSubmit(
     IN PRX_CONTEXT RxContext,
+#if (_WIN32_WINNT >= 0x0600)
+    IN PIRP Irp,
+    IN PFCB Fcb,
+#endif
     IN PLOWIO_COMPLETION_ROUTINE CompletionRoutine)
 {
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+    PFCB Fcb = (PFCB)RxContext->pFcb;
+#endif
     NTSTATUS Status;
     USHORT Operation;
     BOOLEAN Synchronous;
@@ -5451,7 +5540,15 @@ RxLowIoSubmit(
 
     PAGED_CODE();
 
+    /* The asynchronous completion path owns the IRP associated with this context. */
+    if (Irp == NULL || Irp != RxContext->CurrentIrp || CompletionRoutine == NULL)
+        return STATUS_INVALID_PARAMETER;
+
     LowIoContext = &RxContext->LowIoContext;
+    if ((LowIoContext->Operation == LOWIO_OP_READ || LowIoContext->Operation == LOWIO_OP_WRITE) &&
+        (Fcb == NULL || Fcb != (PFCB)RxContext->pFcb))
+        return STATUS_INVALID_PARAMETER;
+
     Synchronous = !BooleanFlagOn(RxContext->Flags, RX_CONTEXT_FLAG_ASYNC_OPERATION);
 
     LowIoContext->CompletionRoutine = CompletionRoutine;
@@ -5469,31 +5566,27 @@ RxLowIoSubmit(
             ASSERT(LowIoContext->ParamsFor.ReadWrite.ByteCount != 0xEEEEEEEE);
 
             /* Lock the buffer */
-            RxLockUserBuffer(RxContext,
-                             (Operation == LOWIO_OP_READ ? IoWriteAccess : IoReadAccess),
-                             LowIoContext->ParamsFor.ReadWrite.ByteCount);
+            Rc95LockUserBuffer(RxContext, Irp,
+                               (Operation == LOWIO_OP_READ ? IoWriteAccess : IoReadAccess),
+                               LowIoContext->ParamsFor.ReadWrite.ByteCount);
             if (RxNewMapUserBuffer(RxContext) == NULL)
             {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
-            LowIoContext->ParamsFor.ReadWrite.Buffer = RxContext->CurrentIrp->MdlAddress;
+            LowIoContext->ParamsFor.ReadWrite.Buffer = Irp->MdlAddress;
 
             /* If that's a paging IO, initialize serial operation */
             if (BooleanFlagOn(LowIoContext->ParamsFor.ReadWrite.Flags, LOWIO_READWRITEFLAG_PAGING_IO))
             {
-                PFCB Fcb;
-
-                Fcb = (PFCB)RxContext->pFcb;
-
                 ExAcquireFastMutexUnsafe(&RxLowIoPagingIoSyncMutex);
                 RxContext->BlockedOpsMutex = &RxLowIoPagingIoSyncMutex;
                 if (Operation == LOWIO_OP_READ)
                 {
-                    InsertTailList(&Fcb->Specific.Fcb.PagingIoReadsOutstanding, &RxContext->RxContextSerializationQLinks);
+                    InsertTailList(&RC95_FCB_LOWIO(Fcb)->PagingIoReadsOutstanding, &RxContext->RxContextSerializationQLinks);
                 }
                 else
                 {
-                    InsertTailList(&Fcb->Specific.Fcb.PagingIoWritesOutstanding, &RxContext->RxContextSerializationQLinks);
+                    InsertTailList(&RC95_FCB_LOWIO(Fcb)->PagingIoWritesOutstanding, &RxContext->RxContextSerializationQLinks);
                 }
 
                 ExReleaseFastMutexUnsafe(&RxLowIoPagingIoSyncMutex);
@@ -5504,7 +5597,7 @@ RxLowIoSubmit(
         case LOWIO_OP_FSCTL:
         case LOWIO_OP_IOCTL:
             /* Set FSCTL/IOCTL parameters */
-            Status = RxLowIoPopulateFsctlInfo(RxContext);
+            Status = Rc95PopulateFsctl(RxContext, Irp);
             /* Check whether we're consistent: a length means a buffer */
             if (NT_SUCCESS(Status))
             {
@@ -5547,7 +5640,7 @@ RxLowIoSubmit(
             /* If not synchronous, we're likely to return before the operation is finished */
             if (!BooleanFlagOn(RxContext->Flags, RX_CONTEXT_FLAG_IN_FSP))
             {
-                IoMarkIrpPending(RxContext->CurrentIrp);
+                IoMarkIrpPending(Irp);
             }
         }
 
@@ -5580,7 +5673,7 @@ RxLowIoSubmit(
                         {
                             if (!BooleanFlagOn(RxContext->Flags, RX_CONTEXT_FLAG_IN_FSP))
                             {
-                                RxContext->CurrentIrpSp->Flags &= ~SL_PENDING_RETURNED;
+                                IoGetCurrentIrpStackLocation(Irp)->Flags &= ~SL_PENDING_RETURNED;
                             }
 
                             InterlockedDecrement((volatile long *)&RxContext->ReferenceCount);
@@ -5606,17 +5699,23 @@ RxLowIoSubmit(
  */
 PVOID
 RxMapSystemBuffer(
-    IN PRX_CONTEXT RxContext)
+    IN PRX_CONTEXT RxContext
+#if (_WIN32_WINNT >= 0x0600)
+    , IN PIRP Irp
+#endif
+    )
 {
-    PIRP Irp;
+#if (_WIN32_WINNT < 0x0600)
+    PIRP Irp = RxContext->CurrentIrp;
+#else
+    UNREFERENCED_PARAMETER(RxContext);
+#endif
 
     PAGED_CODE();
 
-    Irp = RxContext->CurrentIrp;
-    /* We should have a MDL (buffered IOs are not supported!) */
+    /* A direct-I/O request must be mapped through its MDL. */
     if (Irp->MdlAddress != NULL)
     {
-        ASSERT(FALSE);
         return MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
     }
 
@@ -6054,7 +6153,7 @@ RxpDestroySrvCall(
     RxAcquirePrefixTableLockExclusive(PrefixTable, TRUE);
     InterlockedDecrement((volatile long *)&SrvCall->NodeReferenceCount);
     /* And finalize for real, with the right context */
-    RxFinalizeSrvCall(SrvCall, FALSE, ForceFinalize);
+    Rc95FinalizeSrvCall(SrvCall, FALSE, ForceFinalize);
     RxReleasePrefixTableLock(PrefixTable);
 }
 
@@ -7526,6 +7625,7 @@ RxReleaseFcbFromLazyWrite(
     PVOID Context)
 {
     PFCB Fcb;
+    PVOID Owner;
 
     PAGED_CODE();
 
@@ -7533,9 +7633,6 @@ RxReleaseFcbFromLazyWrite(
     /* The received context is a FCB */
     ASSERT(NodeType(Fcb) == RDBSS_NTC_FCB);
     ASSERT_CORRECT_FCB_STRUCTURE(Fcb);
-
-    /* Lazy writer is releasing lock, so forget about it */
-    Fcb->Specific.Fcb.LazyWriteThread = NULL;
 
     /* If we were top level IRP, unwind */
     if (RxGetTopIrpIfRdbssIrp() == (PIRP)FSRTL_CACHE_TOP_LEVEL_IRP)
@@ -7546,6 +7643,10 @@ RxReleaseFcbFromLazyWrite(
     /* And finally, release the lock */
     Fcb->PagingIoResourceFile = NULL;
     Fcb->PagingIoResourceLine = 0;
+    Owner = InterlockedCompareExchangePointer(RC95_FCB_LAZY_WRITER(Fcb),
+                                              NULL, PsGetCurrentThread());
+    ASSERT(Owner == PsGetCurrentThread());
+    (void)Owner;
     ExReleaseResourceLite(Fcb->Header.PagingIoResource);
 }
 
@@ -8162,8 +8263,15 @@ RxSpinUpWorkerThreads(
 
 VOID
 RxSynchronizeWithScavenger(
-    IN PRX_CONTEXT RxContext)
+    IN PRX_CONTEXT RxContext
+#if (_WIN32_WINNT >= 0x0600)
+    , IN PFCB Fcb
+#endif
+    )
 {
+#if (_WIN32_WINNT >= 0x0600)
+    UNREFERENCED_PARAMETER(Fcb);
+#endif
     UNIMPLEMENTED;
 }
 

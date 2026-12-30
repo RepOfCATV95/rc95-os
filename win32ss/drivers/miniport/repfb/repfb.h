@@ -18,6 +18,7 @@
 #undef __BROKEN__
 #include <video.h>
 #include <drivers/bootvid/framebuf.h>
+#include <reactos/rc95ldr/bootedid.h>
 
 typedef struct _REPFb_DEVICE_EXTENSION
 {
@@ -37,6 +38,11 @@ typedef struct _REPFb_DEVICE_EXTENSION
     ULONG GreenMask;
     ULONG BlueMask;
     ULONG ReservedMask;
+    UCHAR Edid[RC95_EDID_BYTES];
+
+    KMUTEX MappingLock;
+    PVOID MappedVideoRam;
+    ULONG MappingCount;
 
     BOOLEAN AdapterFound;
     BOOLEAN Initialized;

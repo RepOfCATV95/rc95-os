@@ -467,9 +467,7 @@ OFFSET(PbIdleThread, KPRCB, IdleThread),
 OFFSET(PbNestingLevel, KPRCB, NestingLevel),
 OFFSET(PbRspBase, KPRCB, RspBase),
 OFFSET(PbPrcbLock, KPRCB, PrcbLock),
-#if (NTDDI_VERSION >= NTDDI_VISTA)
-OFFSET(PbPriorityState, KPRCB, PriorityState),
-#endif /* (NTDDI_VERSION >= NTDDI_VISTA) */
+/* The AMD64 KPRCB declaration has no PriorityState member. */
 OFFSET(PbSetMember, KPRCB, SetMember), // not Win 10
 OFFSET(PbProcessorState, KPRCB, ProcessorState),
 OFFSET(PbCpuType, KPRCB, CpuType),
@@ -824,19 +822,7 @@ OFFSET(UcContextLock, RTL_UMS_CONTEXT, ContextLock),
 OFFSET(UcPrimaryUmsContext, RTL_UMS_CONTEXT, PrimaryUmsContext),
 SIZE(RTL_UMS_CONTEXT_LENGTH, RTL_UMS_CONTEXT),
 
-HEADER("KUMS_CONTEXT_HEADER offsets"),
-OFFSET(UchStackTop, KUMS_CONTEXT_HEADER, StackTop),
-OFFSET(UchStackSize, KUMS_CONTEXT_HEADER, StackSize),
-OFFSET(UchRspOffset, KUMS_CONTEXT_HEADER, RspOffset),
-OFFSET(UchRip, KUMS_CONTEXT_HEADER, Rip),
-OFFSET(UchFltSave, KUMS_CONTEXT_HEADER, FltSave),
-OFFSET(UchFlags, KUMS_CONTEXT_HEADER, Flags),
-OFFSET(UchTrapFrame, KUMS_CONTEXT_HEADER, TrapFrame),
-OFFSET(UchExceptionFrame, KUMS_CONTEXT_HEADER, ExceptionFrame),
-SIZE(KUMS_CONTEXT_HEADER_LENGTH, KUMS_CONTEXT_HEADER),
-
-HEADER("UMS_CONTROL_BLOCK offsets"),
-OFFSET(UcbUmsTeb, UMS_CONTROL_BLOCK, UmsTeb),
+/* Private UMS kernel types are not implemented by RC95. */
 #endif
 
 HEADER("XSTATE_CONFIGURATION offsets"),
@@ -859,18 +845,12 @@ SIZE(XsaHeaderLength, XSAVE_AREA_HEADER),
 //CONSTANT(CFlushSize),
 
 HEADER("KTHREAD offsets"),
-#if (NTDDI_VERSION >= NTDDI_VISTA)
-OFFSET(ThTebMappedLowVa, KTHREAD, TebMappedLowVa), // not Win 10
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+OFFSET(ThTebMappedLowVa, KTHREAD, TebMappedLowVa),
 OFFSET(ThUcb, KTHREAD, Ucb),
-//OFFSET(ThBase, KTHREAD, Base?),
-//OFFSET(ThLimit, KTHREAD, Limit?),
 #endif
 
-#if (NTDDI_VERSION >= NTDDI_VISTA)
-HEADER("KPROCESS offsets"),
-OFFSET(PrLdtSystemDescriptor, KPROCESS, LdtSystemDescriptor), // not Win 10
-OFFSET(PrLdtBaseAddress, KPROCESS, LdtBaseAddress), // not Win 10
-#endif
+/* LDT members are not present in the current AMD64 KPROCESS declaration. */
 
 
 /// ROS definitions

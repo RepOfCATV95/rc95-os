@@ -65,7 +65,16 @@ SampAddRelativeTimeToTime(IN LARGE_INTEGER AbsoluteTime,
 {
     LARGE_INTEGER NewTime;
 
-    NewTime.QuadPart = AbsoluteTime.QuadPart - RelativeTime.QuadPart;
+    /* Relative password ages are negative, including the never-expire
+     * sentinel. Saturate instead of overflowing signed NT time. */
+    if (RelativeTime.QuadPart < 0 &&
+        AbsoluteTime.QuadPart > MAXLONGLONG + RelativeTime.QuadPart)
+        NewTime.QuadPart = MAXLONGLONG;
+    else if (RelativeTime.QuadPart > 0 &&
+             AbsoluteTime.QuadPart < RelativeTime.QuadPart)
+        NewTime.QuadPart = 0;
+    else
+        NewTime.QuadPart = AbsoluteTime.QuadPart - RelativeTime.QuadPart;
 
     if (NewTime.QuadPart < 0)
         NewTime.QuadPart = 0;
@@ -7892,7 +7901,7 @@ SamrChangePasswordUser(IN SAMPR_HANDLE UserHandle,
     SAM_USER_FIXED_DATA UserFixedData;
     SAM_DOMAIN_FIXED_DATA DomainFixedData;
     LARGE_INTEGER SystemTime;
-    NTSTATUS Status;
+    NTSTATUS Status, UpdateStatus;
 
     DBG_UNREFERENCED_LOCAL_VARIABLE(StoredLmPresent);
     DBG_UNREFERENCED_LOCAL_VARIABLE(StoredNtPresent);
@@ -7992,9 +8001,13 @@ SamrChangePasswordUser(IN SAMPR_HANDLE UserHandle,
             goto done;
         }
 
-        if (DomainFixedData.MinPasswordAge.QuadPart > 0)
+        if (DomainFixedData.MinPasswordAge.QuadPart != 0 &&
+            UserFixedData.PasswordLastSet.QuadPart != 0 &&
+            !(UserFixedData.UserAccountControl & USER_PASSWORD_EXPIRED))
         {
-            if (SystemTime.QuadPart < (UserFixedData.PasswordLastSet.QuadPart + DomainFixedData.MinPasswordAge.QuadPart))
+            LARGE_INTEGER Earliest = SampAddRelativeTimeToTime(
+                UserFixedData.PasswordLastSet, DomainFixedData.MinPasswordAge);
+            if (SystemTime.QuadPart < Earliest.QuadPart)
             {
                 Status = STATUS_ACCOUNT_RESTRICTION;
                 goto done;
@@ -8110,6 +8123,7 @@ SamrChangePasswordUser(IN SAMPR_HANDLE UserHandle,
         {
             /* Update PasswordLastSet */
             UserFixedData.PasswordLastSet.QuadPart = SystemTime.QuadPart;
+            UserFixedData.UserAccountControl &= ~USER_PASSWORD_EXPIRED;
 
             /* Set the fixed size user data */
             Length = sizeof(SAM_USER_FIXED_DATA);
@@ -8129,14 +8143,22 @@ SamrChangePasswordUser(IN SAMPR_HANDLE UserHandle,
 
         /* Set the fixed size user data */
         Length = sizeof(SAM_USER_FIXED_DATA);
-        Status = SampSetObjectAttribute(UserObject,
+        UpdateStatus = SampSetObjectAttribute(UserObject,
                                         L"F",
                                         REG_BINARY,
                                         &UserFixedData,
                                         Length);
+        if (!NT_SUCCESS(UpdateStatus))
+            TRACE("Failed to update bad-password counters (Status %lx)\n", UpdateStatus);
     }
 
 done:
+    RtlSecureZeroMemory(&StoredLmPassword, sizeof(StoredLmPassword));
+    RtlSecureZeroMemory(&StoredNtPassword, sizeof(StoredNtPassword));
+    RtlSecureZeroMemory(&OldLmPassword, sizeof(OldLmPassword));
+    RtlSecureZeroMemory(&NewLmPassword, sizeof(NewLmPassword));
+    RtlSecureZeroMemory(&OldNtPassword, sizeof(OldNtPassword));
+    RtlSecureZeroMemory(&NewNtPassword, sizeof(NewNtPassword));
     RtlReleaseResource(&SampResource);
 
     return Status;

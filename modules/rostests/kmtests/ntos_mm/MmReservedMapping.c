@@ -328,6 +328,101 @@ TestMap(
     ExFreePool(Mdl);
 }
 
+#ifdef _M_AMD64
+typedef struct _TB_REMAP_TEST
+{
+    volatile ULONG *Address;
+    ULONG Expected;
+    volatile LONG Mismatches;
+    volatile LONG Seen[MAXIMUM_PROCESSORS];
+} TB_REMAP_TEST;
+
+static ULONG_PTR NTAPI
+TestTbReadOnProcessor(ULONG_PTR Argument)
+{
+    TB_REMAP_TEST *Test = (TB_REMAP_TEST *)Argument;
+    ULONG Cpu = KeGetCurrentProcessorNumber();
+
+    /* No test logging or allocation at IPI_LEVEL. */
+    if (*Test->Address != Test->Expected)
+        InterlockedIncrement(&Test->Mismatches);
+    if (Cpu < RTL_NUMBER_OF(Test->Seen))
+        InterlockedIncrement(&Test->Seen[Cpu]);
+    return 0;
+}
+
+static VOID
+TestSmpReservedRemap(VOID)
+{
+    ULONG_PTR (NTAPI *Broadcast)(PKIPI_BROADCAST_WORKER, ULONG_PTR);
+    PHYSICAL_ADDRESS Low, High, Skip;
+    PMDL Mdls[2] = {NULL, NULL};
+    PVOID Mapping = NULL, Mapped;
+    TB_REMAP_TEST Test;
+    KAFFINITY Active;
+    ULONG Round, Cpu, Index;
+    const ULONG Tag = 'BTmK';
+
+    Broadcast = KmtGetSystemRoutineAddress(L"KeIpiGenericCall");
+    if (skip(Broadcast != NULL, "KeIpiGenericCall unavailable\n"))
+        return;
+    Active = KeQueryActiveProcessors();
+    if (skip((Active & (Active - 1)) != 0, "Requires multiple active processors\n"))
+        return;
+
+    Low.QuadPart = Skip.QuadPart = 0;
+    High.QuadPart = -1;
+    for (Index = 0; Index < RTL_NUMBER_OF(Mdls); ++Index)
+    {
+        Mdls[Index] = MmAllocatePagesForMdl(Low, High, Skip, PAGE_SIZE);
+        if (skip(Mdls[Index] != NULL, "No physical page for remap test\n"))
+            goto Cleanup;
+        if (skip(MmGetMdlByteCount(Mdls[Index]) == PAGE_SIZE, "Partial MDL\n"))
+            goto Cleanup;
+    }
+
+    Mapping = MmAllocateMappingAddress(PAGE_SIZE, Tag);
+    if (skip(Mapping != NULL, "No reserved VA for remap test\n"))
+        goto Cleanup;
+
+    for (Round = 0; Round < 16; ++Round)
+    {
+        PMDL Mdl = Mdls[Round & 1];
+        Mapped = MmMapLockedPagesWithReservedMapping(Mapping, Tag, Mdl, MmCached);
+        if (skip(Mapped != NULL, "Mapping round %lu failed\n", Round))
+            break;
+        RtlZeroMemory(&Test, sizeof(Test));
+        Test.Address = Mapped;
+        Test.Expected = 0x95c00000 | Round;
+        *Test.Address = Test.Expected;
+        KeMemoryBarrier();
+
+        /* Populate every active CPU's translation, then unmap synchronously.
+         * The next round uses the same VA but a different physical page. */
+        Broadcast(TestTbReadOnProcessor, (ULONG_PTR)&Test);
+        ok_eq_long(Test.Mismatches, 0);
+        for (Cpu = 0; Cpu < RTL_NUMBER_OF(Test.Seen); ++Cpu)
+        {
+            if (Active & ((KAFFINITY)1 << Cpu))
+                ok_eq_long(Test.Seen[Cpu], 1);
+        }
+        MmUnmapReservedMapping(Mapped, Tag, Mdl);
+    }
+
+Cleanup:
+    if (Mapping)
+        MmFreeMappingAddress(Mapping, Tag);
+    for (Index = 0; Index < RTL_NUMBER_OF(Mdls); ++Index)
+    {
+        if (Mdls[Index])
+        {
+            MmFreePagesFromMdl(Mdls[Index]);
+            ExFreePoolWithTag(Mdls[Index], 0);
+        }
+    }
+}
+#endif
+
 START_TEST(MmReservedMapping)
 {
     PVOID Mapping;
@@ -338,6 +433,9 @@ START_TEST(MmReservedMapping)
         trace("Not ReactOS\n");
 
     pMmAllocatePagesForMdlEx = KmtGetSystemRoutineAddress(L"MmAllocatePagesForMdlEx");
+#ifdef _M_AMD64
+    TestSmpReservedRemap();
+#endif
 
     /* one byte - single page */
     Mapping = MmAllocateMappingAddress(1, 'MRmK');

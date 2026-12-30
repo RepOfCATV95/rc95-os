@@ -560,23 +560,26 @@ typedef struct _LOADER_PARAMETER_CI_EXTENSION
 // See http://www.geoffchappell.com/studies/windows/km/ntoskrnl/structs/loader_parameter_extension.htm
 // for more details.
 //
+/* ARC, executive and assembly structures use the same selected SDK target. */
+#define RC95_ARC_LOADER_NTDDI NTDDI_VERSION
+
 typedef struct _LOADER_PARAMETER_EXTENSION
 {
     ULONG Size;
     PROFILE_PARAMETER_BLOCK Profile;
-#if (NTDDI_VERSION < NTDDI_WIN7)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN7)
     ULONG MajorVersion;
     ULONG MinorVersion;
 #endif
     PVOID EmInfFileImage;
     ULONG EmInfFileSize;
     PVOID TriageDumpBlock;
-#if (NTDDI_VERSION >= NTDDI_WINXP)
-#if (NTDDI_VERSION < NTDDI_WIN8)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WINXP)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN8)
     ULONG_PTR LoaderPagesSpanned;
 #endif
     PHEADLESS_LOADER_BLOCK HeadlessLoaderBlock;
-#if (NTDDI_VERSION < NTDDI_WIN10)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN10)
     PSMBIOS_TABLE_HEADER SMBiosEPSHeader;
 #else
     PSMBIOS3_TABLE_HEADER SMBiosEPSHeader;
@@ -584,51 +587,51 @@ typedef struct _LOADER_PARAMETER_EXTENSION
     PVOID DrvDBImage;
     ULONG DrvDBSize;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WINXPSP1)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WINXPSP1)
     PNETWORK_LOADER_BLOCK NetworkLoaderBlock;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WS03)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WS03)
 #ifdef _X86_
     PUCHAR HalpIRQLToTPR;
     PUCHAR HalpVectorToIRQL;
 #endif
     LIST_ENTRY FirmwareDescriptorListHead;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WS03SP1)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WS03SP1)
     PVOID AcpiTable;
     ULONG AcpiTableSize;
 #endif
 /** NT-version-dependent flags **/
-#if (OSVER(NTDDI_VERSION) == NTDDI_LONGHORN)
+#if (OSVER(RC95_ARC_LOADER_NTDDI) == NTDDI_LONGHORN)
     ULONG BootViaWinload:1;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WIN7)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN7)
     ULONG LastBootSucceeded:1;
     ULONG LastBootShutdown:1;
     ULONG IoPortAccessSupported:1;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WIN8)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN8)
     ULONG BootDebuggerActive:1;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WINBLUE)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WINBLUE)
     ULONG StrongCodeGuarantees:1;
     ULONG HardStrongCodeGuarantees:1;
     ULONG SidSharingDisabled:1;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WIN10)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN10)
     ULONG TpmInitialized:1;
     ULONG VsmConfigured:1;
     ULONG IumEnabled:1;
 #endif
-#if (OSVER(NTDDI_VERSION) == NTDDI_LONGHORN)
+#if (OSVER(RC95_ARC_LOADER_NTDDI) == NTDDI_LONGHORN)
     ULONG Reserved:31;
-#elif (NTDDI_VERSION == NTDDI_WIN7)
+#elif (RC95_ARC_LOADER_NTDDI == NTDDI_WIN7)
     ULONG Reserved:29;
-#elif (NTDDI_VERSION == NTDDI_WIN8)
+#elif (RC95_ARC_LOADER_NTDDI == NTDDI_WIN8)
     ULONG Reserved:28;
-#elif (NTDDI_VERSION == NTDDI_WINBLUE)
+#elif (RC95_ARC_LOADER_NTDDI == NTDDI_WINBLUE)
     ULONG Reserved:25;
-#elif (NTDDI_VERSION == NTDDI_WIN10)
+#elif (RC95_ARC_LOADER_NTDDI == NTDDI_WIN10)
     ULONG Reserved:22;
 #elif defined(__REACTOS__)
     ULONG BootViaWinload:1;
@@ -640,7 +643,7 @@ typedef struct _LOADER_PARAMETER_EXTENSION
     LIST_ENTRY BootApplicationPersistentData;
     PVOID WmdTestResult;
     GUID BootIdentifier;
-#if (NTDDI_VERSION >= NTDDI_WIN7)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN7)
     ULONG ResumePages;
     PVOID DumpHeader;
     PVOID BgContext;
@@ -649,14 +652,14 @@ typedef struct _LOADER_PARAMETER_EXTENSION
     LIST_ENTRY AttachedHives;
     ULONG MemoryCachingRequirementsCount;
     PVOID MemoryCachingRequirements;
-#if (NTDDI_VERSION < NTDDI_WIN8)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN8)
     TPM_BOOT_ENTROPY_LDR_RESULT TpmBootEntropyResult;
 #else
     BOOT_ENTROPY_LDR_RESULT BootEntropyResult;
 #endif
     ULONGLONG ProcessorCounterFrequency;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WIN8)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN8)
     LOADER_PARAMETER_HYPERVISOR_EXTENSION HypervisorExtension;
     GUID HardwareConfigurationId;
     LIST_ENTRY HalExtensionModuleList;
@@ -666,7 +669,7 @@ typedef struct _LOADER_PARAMETER_EXTENSION
     ULONGLONG InternalBootFlags;
     PVOID WfsFPData;
     ULONG WfsFPDataSize;
-#if (NTDDI_VERSION < NTDDI_WINBLUE)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WINBLUE)
     PVOID KdExtension[12]; //LOADER_PARAMETER_KD_EXTENSION KdExtension;
 #else
     LOADER_BUGCHECK_PARAMETERS BugcheckParameters;
@@ -678,11 +681,11 @@ typedef struct _LOADER_PARAMETER_EXTENSION
     UNICODE_STRING SmbiosVersion;
     UNICODE_STRING EfiVersion;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WINBLUE)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WINBLUE)
     DEBUG_DEVICE_DESCRIPTOR *KdDebugDevice;
     OFFLINE_CRASHDUMP_CONFIGURATION_TABLE OfflineCrashdumpConfigurationTable;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WIN10)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN10)
     UNICODE_STRING ManufacturingProfile;
     PVOID BbtBuffer;
     ULONG64 XsaveAllowedFeatures;
@@ -770,10 +773,10 @@ typedef struct _EFI_FIRMWARE_INFORMATION
     PVIRTUAL_EFI_RUNTIME_SERVICES VirtualEfiRuntimeServices;
     ULONG SetVirtualAddressMapStatus;
     ULONG MissedMappingsCount;
-#if (NTDDI_VERSION >= NTDDI_WIN8)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN8)
     LIST_ENTRY FirmwareResourceList;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WINBLUE)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WINBLUE)
     PVOID EfiMemoryMap;
     ULONG EfiMemoryMapSize;
     ULONG EfiMemoryMapDescriptorSize;
@@ -788,7 +791,7 @@ typedef struct _PCAT_FIRMWARE_INFORMATION
 typedef struct _FIRMWARE_INFORMATION_LOADER_BLOCK
 {
     ULONG FirmwareTypeEfi:1;
-#if (NTDDI_VERSION < NTDDI_WIN10)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN10)
     ULONG Reserved:31;
 #else
     ULONG EfiRuntimeUseIum:1;
@@ -811,7 +814,7 @@ typedef struct _FIRMWARE_INFORMATION_LOADER_BLOCK
 //
 typedef struct _LOADER_PARAMETER_BLOCK
 {
-#if (NTDDI_VERSION >= NTDDI_WIN7)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN7)
     ULONG OsMajorVersion;
     ULONG OsMinorVersion;
     ULONG Size;
@@ -820,11 +823,11 @@ typedef struct _LOADER_PARAMETER_BLOCK
     LIST_ENTRY LoadOrderListHead;
     LIST_ENTRY MemoryDescriptorListHead;
     LIST_ENTRY BootDriverListHead;
-#if (NTDDI_VERSION >= NTDDI_WIN8)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN8)
     LIST_ENTRY EarlyLaunchListHead;
     LIST_ENTRY CoreDriverListHead;
 #endif
-#if (NTDDI_VERSION >= NTDDI_WIN10)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN10)
     LIST_ENTRY CoreExtensionsDriverListHead;
     LIST_ENTRY TpmCoreDriverListHead;
 #endif
@@ -832,7 +835,7 @@ typedef struct _LOADER_PARAMETER_BLOCK
     ULONG_PTR Prcb;
     ULONG_PTR Process;
     ULONG_PTR Thread;
-#if (NTDDI_VERSION >= NTDDI_WIN8)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_WIN8)
     ULONG KernelStackSize;
 #endif
     ULONG RegistryLength;
@@ -845,13 +848,13 @@ typedef struct _LOADER_PARAMETER_BLOCK
     PSTR LoadOptions;
     PNLS_DATA_BLOCK NlsData;
     PARC_DISK_INFORMATION ArcDiskInformation;
-#if (NTDDI_VERSION < NTDDI_WIN8)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN8)
     PVOID OemFontFile;
 #endif
-#if (NTDDI_VERSION < NTDDI_WIN7)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN7)
     struct _SETUP_LOADER_BLOCK *SetupLdrBlock;
 #endif
-#if (NTDDI_VERSION < NTDDI_WIN2K)
+#if (RC95_ARC_LOADER_NTDDI < NTDDI_WIN2K)
     ULONG Spare1;
 #else
     PLOADER_PARAMETER_EXTENSION Extension;
@@ -864,7 +867,7 @@ typedef struct _LOADER_PARAMETER_BLOCK
         PPC_LOADER_BLOCK PowerPC;
         ARM_LOADER_BLOCK Arm;
     } u;
-#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_LONGHORN)
     FIRMWARE_INFORMATION_LOADER_BLOCK FirmwareInformation;
 #endif
 } LOADER_PARAMETER_BLOCK, *PLOADER_PARAMETER_BLOCK;

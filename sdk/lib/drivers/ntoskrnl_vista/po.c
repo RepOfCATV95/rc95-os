@@ -9,6 +9,7 @@
 #include <ntifs.h>
 #include <debug.h>
 
+#ifndef RC95_NATIVE_POWER_SETTINGS
 #define TAG_POPS 'sPoP'
 
 /*
@@ -109,6 +110,8 @@ PoUnregisterPowerSettingCallback(
     return STATUS_INVALID_PARAMETER;
 }
 
+#endif /* RC95_NATIVE_POWER_SETTINGS */
+
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTKRNLVISTAAPI
 BOOLEAN
@@ -127,6 +130,7 @@ PoQueryWatchdogTime(
     return FALSE;
 }
 
+#ifndef RC95_NATIVE_POWER_SETTINGS
 /*
  * System wake flag of an IRP.
  *
@@ -197,6 +201,8 @@ PoGetSystemWake(
 
     return Found;
 }
+
+#endif /* !RC95_NATIVE_POWER_SETTINGS */
 
 /*
  * Device busy notification.

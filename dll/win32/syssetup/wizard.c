@@ -29,7 +29,7 @@
 #define NDEBUG
 #include <debug.h>
 
-static BOOL IsUpgradeSecondStage(VOID);
+static BOOL WizardCompleted;
 
 typedef struct _REGISTRATIONDATA
 {
@@ -2532,8 +2532,15 @@ ItemCompletionThread(
     /* Step 1 - Installing start menu items */
     InstallStartMenuItems(pItemsData);
 
-    /* Step 2 - Saving Settings */
-    SaveSettings(pItemsData);
+    /* Fresh-install security defaults reset account, password, audit and
+     * domain policies. Keep the existing SECURITY and SAM settings on upgrade. */
+    if (!IsUpgradeSecondStage())
+        SaveSettings(pItemsData);
+    else
+    {
+        SendMessage(hwndDlg, PM_ITEM_START, 2, 0);
+        SendMessage(hwndDlg, PM_ITEM_END, 2, ERROR_SUCCESS);
+    }
 
     /* Step 3 - Install optional components */
     InstallOptionalComponents(pItemsData);
@@ -2598,7 +2605,7 @@ ShowItemError(
     WCHAR Title[64];
 
     if (FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
-                       NULL, LastError, 0, ErrorMessage, 0, NULL) == 0)
+                       NULL, LastError, 0, (LPWSTR)&ErrorMessage, 0, NULL) == 0)
     {
         if (LoadStringW(hDllInstance, IDS_UNKNOWN_ERROR,
                         UnknownError,
@@ -2788,46 +2795,14 @@ ProcessPageDlgProc(HWND hwndDlg,
 }
 
 
-/* Only clear the upgrade marker on an actual finish path, not WM_DESTROY. */
-static BOOL
-CompleteUpgradeSecondStage(VOID)
-{
-    HKEY Key;
-    LONG Error;
-    DWORD Value, Type, Size = sizeof(Value);
-
-    Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0,
-                          KEY_QUERY_VALUE | KEY_SET_VALUE, &Key);
-    if (Error != ERROR_SUCCESS)
-        return FALSE;
-
-    Error = RegQueryValueExW(Key, L"UpgradeInProgress", NULL, &Type,
-                             (LPBYTE)&Value, &Size);
-    if (Error == ERROR_FILE_NOT_FOUND)
-        Error = ERROR_SUCCESS;
-    else if (Error == ERROR_SUCCESS && Type == REG_DWORD &&
-             Size == sizeof(Value) && Value == 1)
-    {
-        Error = RegDeleteValueW(Key, L"UpgradeInProgress");
-        if (Error == ERROR_FILE_NOT_FOUND)
-            Error = ERROR_SUCCESS;
-        if (Error == ERROR_SUCCESS)
-            Error = RegFlushKey(Key);
-    }
-    RegCloseKey(Key);
-    if (Error != ERROR_SUCCESS)
-        DPRINT1("Upgrade completion registry cleanup failed: %ld\n", Error);
-    return Error == ERROR_SUCCESS;
-}
-
 static VOID
-SetInstallationCompleted(IN BOOL Unattended)
+SetInstallationCompleted(IN BOOL Upgrade)
 {
     HKEY hKey = 0;
-    DWORD InProgress = 0;
     DWORD InstallDate;
 
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion",
+    if (!Upgrade &&
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion",
                       0, KEY_WRITE, &hKey) == ERROR_SUCCESS)
     {
         InstallDate = (DWORD)time(NULL);
@@ -2835,14 +2810,6 @@ SetInstallationCompleted(IN BOOL Unattended)
         RegCloseKey(hKey);
     }
 
-    UNREFERENCED_PARAMETER(Unattended);
-
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0, KEY_WRITE, &hKey) == ERROR_SUCCESS)
-    {
-        RegSetValueExW(hKey, L"SystemSetupInProgress", 0, REG_DWORD, (LPBYTE)&InProgress, sizeof(InProgress));
-
-        RegCloseKey(hKey);
-    }
 }
 
 static INT_PTR CALLBACK
@@ -2866,10 +2833,10 @@ FinishDlgProc(HWND hwndDlg,
                                (LPARAM)TRUE);
             if (SetupData->UnattendSetup)
             {
+                BOOL Upgrade = IsUpgradeSecondStage();
                 KillTimer(hwndDlg, 1);
-                SetInstallationCompleted(TRUE);
-                if (!CompleteUpgradeSecondStage())
-                    break;
+                SetInstallationCompleted(Upgrade);
+                WizardCompleted = TRUE;
                 PostQuitMessage(0);
             }
 
@@ -2881,7 +2848,6 @@ FinishDlgProc(HWND hwndDlg,
 
         case WM_DESTROY:
         {
-            SetInstallationCompleted(FALSE);
             PostQuitMessage(0);
             return TRUE;
         }
@@ -2930,13 +2896,13 @@ FinishDlgProc(HWND hwndDlg,
                 }
 
                 case PSN_WIZFINISH:
-                    if (!CompleteUpgradeSecondStage())
-                    {
-                        SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, TRUE);
-                        return TRUE;
-                    }
+                {
+                    BOOL Upgrade = IsUpgradeSecondStage();
+                    SetInstallationCompleted(Upgrade);
+                    WizardCompleted = TRUE;
                     DestroyWindow(GetParent(hwndDlg));
                     break;
+                }
 
                 default:
                     break;
@@ -3453,29 +3419,44 @@ ProcessSetupInf(
     ProcessUnattendSection(pSetupData);
 }
 
-/* Read the mode left in the installed SYSTEM hive by first-stage Setup. */
-static BOOL
-IsUpgradeSecondStage(VOID)
+/* Read the mode left in the installed SYSTEM hive by first-stage Setup.
+ * An unreadable/malformed marker must not be mistaken for a fresh install. */
+DWORD
+QueryUpgradeSecondStage(PBOOL Upgrade)
 {
     HKEY Key;
     DWORD Value = 0, Type = 0, Size = sizeof(Value);
-    BOOL Upgrade = FALSE;
+    LONG Error;
 
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0,
-                      KEY_QUERY_VALUE, &Key) == ERROR_SUCCESS)
-    {
-        if (RegQueryValueExW(Key, L"UpgradeInProgress", NULL, &Type,
-                             (LPBYTE)&Value, &Size) == ERROR_SUCCESS &&
-            Type == REG_DWORD && Size == sizeof(Value) && Value == 1)
-            Upgrade = TRUE;
-        RegCloseKey(Key);
-    }
-    return Upgrade;
+    *Upgrade = FALSE;
+    Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0,
+                          KEY_QUERY_VALUE, &Key);
+    if (Error != ERROR_SUCCESS)
+        return Error;
+    Error = RegQueryValueExW(Key, L"UpgradeInProgress", NULL, &Type,
+                             (LPBYTE)&Value, &Size);
+    RegCloseKey(Key);
+    if (Error == ERROR_FILE_NOT_FOUND)
+        return ERROR_SUCCESS;
+    if (Error != ERROR_SUCCESS)
+        return Error;
+    if (Type != REG_DWORD || Size != sizeof(Value) || Value > 1)
+        return ERROR_INVALID_DATA;
+
+    *Upgrade = (Value == 1);
+    return ERROR_SUCCESS;
+}
+
+BOOL
+IsUpgradeSecondStage(VOID)
+{
+    BOOL Upgrade;
+    return QueryUpgradeSecondStage(&Upgrade) == ERROR_SUCCESS && Upgrade;
 }
 
 typedef DWORD(WINAPI *PFNREQUESTWIZARDPAGES)(PDWORD, HPROPSHEETPAGE *, PSETUPDATA);
 
-VOID
+BOOL
 InstallWizard(VOID)
 {
     PROPSHEETHEADER psh = {0};
@@ -3490,6 +3471,7 @@ InstallWizard(VOID)
     DWORD dwPageCount = 10, dwNetworkPageCount = 0;
     BOOL UpgradeSecondStage;
 
+    WizardCompleted = FALSE;
     LogItem(L"BEGIN_SECTION", L"InstallWizard");
 
     /* Allocate setup data */
@@ -3652,9 +3634,11 @@ InstallWizard(VOID)
 
     /* Display the wizard */
     hWnd = (HWND)PropertySheet(&psh);
+    if (!hWnd || hWnd == (HWND)-1)
+        goto CleanupWizard;
     ShowWindow(hWnd, SW_SHOW);
 
-    while (GetMessage(&msg, NULL, 0, 0))
+    while (GetMessage(&msg, NULL, 0, 0) > 0)
     {
         if (!IsDialogMessage(hWnd, &msg))
         {
@@ -3663,6 +3647,7 @@ InstallWizard(VOID)
         }
     }
 
+CleanupWizard:
     DeleteObject(pSetupData->hBoldFont);
     DeleteObject(pSetupData->hTitleFont);
 
@@ -3683,6 +3668,7 @@ done:
         HeapFree(GetProcessHeap(), 0, pSetupData);
 
     LogItem(L"END_SECTION", L"InstallWizard");
+    return WizardCompleted;
 }
 
 /* EOF */

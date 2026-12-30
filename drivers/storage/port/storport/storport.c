@@ -1332,11 +1332,14 @@ StorPortGetUncachedExtension(
         return DeviceExtension->UncachedExtensionVirtualBase;
 
     // FIXME: Set DMA stuff here?
-    DeviceDescription.Version = DEVICE_DESCRIPTION_VERSION;
+    RtlZeroMemory(&DeviceDescription, sizeof(DeviceDescription));
+    DeviceDescription.Version = DEVICE_DESCRIPTION_VERSION1;
     DeviceDescription.Master = ConfigInfo->Master;
     DeviceDescription.ScatterGather = ConfigInfo->ScatterGather;
     DeviceDescription.DemandMode = ConfigInfo->DemandMode;
     DeviceDescription.Dma32BitAddresses = ConfigInfo->Dma32BitAddresses;
+    DeviceDescription.Dma64BitAddresses =
+        (ConfigInfo->Dma64BitAddresses & SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED) != 0;
     DeviceDescription.BusNumber = ConfigInfo->SystemIoBusNumber;
     DeviceDescription.DmaChannel = ConfigInfo->DmaChannel;
     DeviceDescription.InterfaceType = ConfigInfo->AdapterInterfaceType;
@@ -1348,7 +1351,8 @@ StorPortGetUncachedExtension(
     DeviceExtension->DmaAdapter =
         IoGetDmaAdapter(DeviceExtension->PhysicalDevice, &DeviceDescription, &NumberOfMapRegisters);
 
-    NT_ASSERT(DeviceExtension->DmaAdapter);
+    if (!DeviceExtension->DmaAdapter)
+        return NULL;
 
     /* FIXME: AdapterInterfaceType is exposed here and I think it's convenient to initialize
        HwInitData in FDO extension right here. Needs review. */

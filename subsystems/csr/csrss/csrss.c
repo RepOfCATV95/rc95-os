@@ -56,21 +56,24 @@ _main(int argc,
                             sizeof(BasePriority));
 
 #if defined (_X86_)
-    /* Give us IOPL so that we can access the VGA registers */
-    Status = NtSetInformationProcess(NtCurrentProcess(),
-                                     ProcessUserModeIOPL,
-                                     NULL,
-                                     0);
-    if (!NT_SUCCESS(Status))
+    /* Only the boot console CSRSS may access the physical VGA registers. */
+    if (NtCurrentPeb()->SessionId == 0)
     {
-        /* Raise a hard error */
-        DPRINT1("CSRSS: Could not raise IOPL, Status: 0x%08lx\n", Status);
-        Status = NtRaiseHardError(STATUS_IO_PRIVILEGE_FAILED,
-                                  0,
-                                  0,
-                                  NULL,
-                                  OptionOk,
-                                  &Response);
+        Status = NtSetInformationProcess(NtCurrentProcess(),
+                                         ProcessUserModeIOPL,
+                                         NULL,
+                                         0);
+        if (!NT_SUCCESS(Status))
+        {
+            /* Raise a hard error */
+            DPRINT1("CSRSS: Could not raise IOPL, Status: 0x%08lx\n", Status);
+            Status = NtRaiseHardError(STATUS_IO_PRIVILEGE_FAILED,
+                                      0,
+                                      0,
+                                      NULL,
+                                      OptionOk,
+                                      &Response);
+        }
     }
 #endif
 

@@ -1,3 +1,9 @@
+/*
+ * PROJECT:    RC95LDR
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Portable PE image loading and validation interfaces
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 #ifndef _RC95LDR_PE_H_
 #define _RC95LDR_PE_H_
 #include "rc95ldr.h"
@@ -55,6 +61,11 @@ RC95LDR_STATUS Rc95LdrPeResolveMappedImports(void *, size_t,
 /* Visit unbound import thunks without writing the IAT. Visitor addresses are ignored. */
 RC95LDR_STATUS Rc95LdrPeVisitMappedImports(void *, size_t,
     RC95LDR_PE_IMPORT_RESOLVER, void *);
+/* Resolve and validate every address without changing import slots. */
+RC95LDR_STATUS Rc95LdrPePreflightMappedImports(void *, size_t,
+    RC95LDR_PE_IMPORT_RESOLVER, void *);
+RC95LDR_STATUS Rc95LdrPeCheckMappedNativeImage(const void *, size_t,
+    uint16_t Machine, uint32_t ProductNtddi);
 /* A forwarder is a bounded string borrowed from the mapped export directory;
  * Address remains zero. Callers must resolve it through admitted modules. */
 RC95LDR_STATUS Rc95LdrPeFindMappedExportEx(const void *Image, size_t ImageSize,
@@ -62,6 +73,17 @@ RC95LDR_STATUS Rc95LdrPeFindMappedExportEx(const void *Image, size_t ImageSize,
     uint64_t *Address, const char **Forwarder);
 RC95LDR_STATUS Rc95LdrPeFindMappedExport(const void *, size_t, uint64_t,
     const char *, uint16_t, int, uint64_t *);
+/* Inspect an RC95-private kernel data export in a validated mapped image.
+ * NotFound means the image predates the contract; Unsupported means a
+ * well-formed contract is incompatible with the selected loader. A zero
+ * ExpectedProductNtddi skips only the product-generation comparison. */
+RC95LDR_STATUS Rc95LdrPeCheckRc95KernelContract(const void *Image,
+    const RC95LDR_PE_INFO *Info, uint64_t VirtualBase,
+    uint32_t ExpectedProductNtddi, uint32_t ExpectedPagingMode);
+/* Validate the HAL's distinct contract using bounded mapped headers. */
+RC95LDR_STATUS Rc95LdrPeCheckRc95HalContract(const void *Image, size_t ImageSize,
+    uint64_t VirtualBase, uint16_t ExpectedMachine, uint32_t ExpectedProductNtddi,
+    uint32_t ExpectedPagingMode);
 /* Executable support DLLs may omit their entry point but must be PE DLLs
    with mapped executable sections; imports still require a resolver. */
 RC95LDR_STATUS Rc95LdrPeValidateLibrary(const void *, size_t, uint16_t,

@@ -1,6 +1,6 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502)
-add_definitions(-D_WIN32_WINNT=0x600)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
+add_definitions(-D_WIN32_WINNT=0x600 -DWINVER=0x600)
 include_directories(${REACTOS_SOURCE_DIR}/sdk/include/wine)
 
 spec2def(combase.dll combase.spec ADD_IMPORTLIB)

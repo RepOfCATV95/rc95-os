@@ -21,7 +21,6 @@ DisplayGopBitmap(
     _In_ BOOLEAN InText
     );
 
-CODE_SEG("INIT")
 VOID
 NTAPI
 KillBGFXEngine(VOID);

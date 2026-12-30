@@ -146,7 +146,7 @@ CConfiguration::GetSystemInformation()
 
     /* Get the build from the define */
     ss << "&revision=";
-    ss << KERNEL_VERSION_COMMIT_HASH;
+    ss << RC95_VERSION_COMMIT_HASH;
 
     ss << "&platform=";
 

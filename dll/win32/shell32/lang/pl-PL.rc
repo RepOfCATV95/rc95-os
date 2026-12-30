@@ -792,7 +792,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Dodawaj lub usuwaj drukarki, wyświetlaj kolejki wydruku lub zarządzaj nimi, zmieniaj ustawienia drukarek i preferencje drukowania."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Wersja %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Wersja %S"
 
     /* context menus */
     IDS_VIEW_LARGE "&Duże ikony"

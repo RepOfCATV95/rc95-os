@@ -20,6 +20,8 @@ static EFI_GRAPHICS_OUTPUT_MODE_INFORMATION ModeInfo[4];
 static UINT8 Framebuffer[1024u * 768u * 4u];
 static int GopAvailable, ConsoleGopAvailable;
 static UINT32 ConsoleGopCalls;
+static UINT8 TestEdid[RC95_EDID_BYTES];
+static struct { UINT32 SizeOfEdid; UINT8 *Edid; } EdidProtocol = {RC95_EDID_BYTES, TestEdid};
 static UINT32 SetModeCalls, QueryModeCalls;
 static EFI_STATUS SetModeStatusOverride;
 static UINTN FramebufferSizeOverride;
@@ -104,7 +106,14 @@ static EFI_STATUS EFIAPI TestHandleProtocol(EFI_HANDLE Handle, EFI_GUID *Protoco
     VOID **Interface)
 {
     assert(Handle == SystemTable.ConsoleOutHandle);
-    (void)Protocol;
+    if (Protocol->Data1 == 0xbd8c1056u) {
+        *Interface = &EdidProtocol;
+        return EFI_SUCCESS;
+    }
+    if (Protocol->Data1 == 0x1c0c34f6u) {
+        *Interface = NULL;
+        return EFI_NOT_FOUND;
+    }
     ++ConsoleGopCalls;
     *Interface = ConsoleGopAvailable ? &Gop : NULL;
     return ConsoleGopAvailable ? EFI_SUCCESS : EFI_UNSUPPORTED;
@@ -571,12 +580,20 @@ int main(void)
         BootServices.HandleProtocol = TestHandleProtocol;
         GopAvailable = 0;
         ConsoleGopAvailable = 1;
+        memset(TestEdid,0,sizeof(TestEdid));
+        memset(TestEdid+1,0xff,6);
+        TestEdid[18]=1; TestEdid[127]=5;
         assert(Rc95LdrUefiQueryFramebuffer(&Image, &FramebufferView) == Rc95LdrSuccess);
-        assert(ConsoleGopCalls == 1);
+        assert(ConsoleGopCalls == 2);
+        assert(Rc95EdidValid(FramebufferView.Edid));
+        TestEdid[127] ^= 1;
+        assert(Rc95LdrUefiQueryFramebuffer(&Image, &FramebufferView) == Rc95LdrSuccess);
+        assert(!Rc95EdidValid(FramebufferView.Edid));
         ConsoleGopAvailable = 0;
         GopAvailable = 1;
         assert(Rc95LdrUefiQueryFramebuffer(&Image, &FramebufferView) == Rc95LdrSuccess);
-        assert(ConsoleGopCalls == 2);
+        assert(ConsoleGopCalls == 6);
+        assert(!Rc95EdidValid(FramebufferView.Edid));
         GopAvailable = 0;
         assert(Rc95LdrUefiQueryFramebuffer(&Image, &FramebufferView) == Rc95LdrNotFound);
         assert(!FramebufferView.Base);

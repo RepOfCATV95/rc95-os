@@ -50,6 +50,7 @@
 #include <ndk/kefuncs.h>
 #include <ndk/ldrfuncs.h>
 #include <ndk/lpcfuncs.h>
+#include <ndk/alpcfuncs.h>
 #include <ndk/mmfuncs.h>
 #include <ndk/muptypes.h>
 #include <ndk/obfuncs.h>

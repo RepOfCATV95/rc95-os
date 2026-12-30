@@ -128,6 +128,9 @@ PciSetPowerManagedDevicePowerState(IN PPCI_PDO_EXTENSION DeviceExtension,
     PCI_PM_CAPABILITY PmCaps;
     ULONG CapsOffset;
 
+    if (DeviceState < PowerDeviceD0 || DeviceState > PowerDeviceD3)
+        return STATUS_INVALID_PARAMETER;
+
     /* Assume success */
     Status = STATUS_SUCCESS;
 
@@ -149,8 +152,15 @@ PciSetPowerManagedDevicePowerState(IN PPCI_PDO_EXTENSION DeviceExtension,
                                              PCI_CAPABILITY_ID_POWER_MANAGEMENT,
                                              &PmCaps.Header,
                                              sizeof(PCI_PM_CAPABILITY));
-        ASSERT(CapsOffset);
-        ASSERT(DeviceState != PowerDeviceUnspecified);
+        if (!CapsOffset)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+
+        if ((DeviceState == PowerDeviceD1 && !PmCaps.PMC.Capabilities.Support.D1) ||
+            (DeviceState == PowerDeviceD2 && !PmCaps.PMC.Capabilities.Support.D2))
+            return STATUS_NOT_SUPPORTED;
+
+        /* PME status is write-one-to-clear, not a writable state bit. */
+        PmCaps.PMCSR.ControlStatus.PMEStatus = 0;
 
         /* Check if the device is being powered up */
         if (DeviceState == PowerDeviceD0)

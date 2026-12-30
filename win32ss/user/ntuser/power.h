@@ -52,6 +52,12 @@ extern PFAST_MUTEX gpPowerCalloutMutexLock;
 extern PKEVENT gpPowerRequestCalloutEvent;
 extern PKTHREAD gpPowerCalloutMutexOwnerThread;
 
+ULONG_PTR IntRegisterPowerSettingWindow(HWND Window, LPCGUID UserGuid);
+BOOL IntUnregisterPowerSettingWindow(ULONG_PTR Cookie);
+VOID IntRemovePowerSettingWindow(PWND Window);
+VOID IntDispatchPowerNotifications(VOID);
+VOID IntDeployPowerCallout(VOID);
+
 //
 // Function prototypes
 //

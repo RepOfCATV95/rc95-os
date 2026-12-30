@@ -1,3 +1,5 @@
+# This driver uses the currently implemented kernel DDI, not Win7-only imports.
+rc95_use_kernel_headers()
 
 list(APPEND SOURCE
     blockdev.c

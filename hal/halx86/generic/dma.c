@@ -153,6 +153,8 @@ static DMA_OPERATIONS HalpDmaOperations = {
 };
 #endif
 
+#include "dmavalidate.h"
+
 #define MAX_MAP_REGISTERS 64
 
 #define TAG_DMA ' AMD'
@@ -322,6 +324,29 @@ HalpGrowMapBuffers(IN PADAPTER_OBJECT AdapterObject,
      */
     KeAcquireSpinLock(&AdapterObject->SpinLock, &OldIrql);
 
+    {
+        ULONG Slots = MapRegisterCount, i;
+        ULONGLONG Previous = 0, Current = (ULONGLONG)PhysicalAddress.QuadPart;
+        BOOLEAN HavePrevious = AdapterObject->NumberOfMapRegisters != 0;
+        if (HavePrevious)
+            Previous = (ULONGLONG)AdapterObject->MapRegisterBase[
+                AdapterObject->NumberOfMapRegisters - 1].PhysicalAddress.QuadPart;
+        for (i = 0; i < MapRegisterCount; ++i, Current += PAGE_SIZE)
+        {
+            if (HavePrevious && (Previous + PAGE_SIZE != Current ||
+                (!HalpEisaDma && ((Previous ^ Current) & ~0xffffULL))))
+                ++Slots;
+            Previous = Current;
+            HavePrevious = TRUE;
+        }
+        if (Slots > MAX_MAP_REGISTERS - AdapterObject->NumberOfMapRegisters)
+        {
+            KeReleaseSpinLock(&AdapterObject->SpinLock, OldIrql);
+            MmFreeContiguousMemory(VirtualAddress);
+            return FALSE;
+        }
+    }
+
     /*
      * Setup map register entries for the buffer allocated. Each entry has
      * a virtual and physical address and corresponds to PAGE_SIZE large
@@ -346,11 +371,12 @@ HalpGrowMapBuffers(IN PADAPTER_OBJECT AdapterObject,
             if (CurrentEntry != AdapterObject->MapRegisterBase)
             {
                 PreviousEntry = CurrentEntry - 1;
-                if ((PreviousEntry->PhysicalAddress.LowPart + PAGE_SIZE) == PhysicalAddress.LowPart)
+                if ((PreviousEntry->PhysicalAddress.QuadPart + PAGE_SIZE) == PhysicalAddress.QuadPart)
                 {
                     if (!HalpEisaDma)
                     {
-                        if ((PreviousEntry->PhysicalAddress.LowPart ^ PhysicalAddress.LowPart) & 0xFFFF0000)
+                        if (((ULONGLONG)PreviousEntry->PhysicalAddress.QuadPart ^
+                             (ULONGLONG)PhysicalAddress.QuadPart) & ~0xffffULL)
                         {
                             CurrentEntry++;
                             AdapterObject->NumberOfMapRegisters++;
@@ -369,7 +395,7 @@ HalpGrowMapBuffers(IN PADAPTER_OBJECT AdapterObject,
             CurrentEntry->VirtualAddress = VirtualAddress;
             CurrentEntry->PhysicalAddress = PhysicalAddress;
 
-            PhysicalAddress.LowPart += PAGE_SIZE;
+            PhysicalAddress.QuadPart += PAGE_SIZE;
             VirtualAddress = (PVOID)((ULONG_PTR)VirtualAddress + PAGE_SIZE);
 
             CurrentEntry++;
@@ -433,6 +459,7 @@ HalpDmaAllocateMasterAdapter(VOID)
                   SizeOfBitmap * sizeof(ROS_MAP_REGISTER_ENTRY));
     if (!HalpGrowMapBuffers(MasterAdapter, 0x10000))
     {
+        ExFreePoolWithTag(MasterAdapter->MapRegisterBase, TAG_DMA);
         ExFreePool(MasterAdapter);
         return NULL;
     }
@@ -711,7 +738,8 @@ HalGetAdapter(IN PDEVICE_DESCRIPTION DeviceDescription,
     MaximumLength = DeviceDescription->MaximumLength & MAXLONG;
     if ((DeviceDescription->ScatterGather) &&
         ((DeviceDescription->InterfaceType == Eisa) ||
-         (DeviceDescription->InterfaceType == PCIBus)))
+         (DeviceDescription->InterfaceType == PCIBus)) &&
+        DeviceDescription->Dma64BitAddresses && DeviceDescription->Master)
     {
         MapRegisters = 0;
     }
@@ -967,107 +995,108 @@ HalFreeCommonBuffer(IN PADAPTER_OBJECT AdapterObject,
                                        CacheEnabled ? MmCached : MmNonCached);
 }
 
-typedef struct _SCATTER_GATHER_CONTEXT {
+typedef struct _SCATTER_GATHER_CONTEXT
+{
     BOOLEAN UsingUserBuffer;
-	PADAPTER_OBJECT AdapterObject;
-	PMDL Mdl;
-	PUCHAR CurrentVa;
-	ULONG Length;
-	PDRIVER_LIST_CONTROL AdapterListControlRoutine;
-	PVOID AdapterListControlContext, MapRegisterBase;
-	ULONG MapRegisterCount;
-	BOOLEAN WriteToDevice;
-	WAIT_CONTEXT_BLOCK Wcb;
+    PADAPTER_OBJECT AdapterObject;
+    PMDL Mdl;
+    PUCHAR CurrentVa;
+    PUCHAR SystemVa;
+    ULONG Length;
+    PDRIVER_LIST_CONTROL AdapterListControlRoutine;
+    PVOID AdapterListControlContext, MapRegisterBase;
+    ULONG MapRegisterCount;
+    BOOLEAN WriteToDevice;
+    WAIT_CONTEXT_BLOCK Wcb;
+    SCATTER_GATHER_LIST List;
 } SCATTER_GATHER_CONTEXT, *PSCATTER_GATHER_CONTEXT;
 
-// FIXME: This value needs to be calculated at runtime
-#define MAX_SG_ELEMENTS 0x30
+/* Resolve each MDL page independently. The SG element's reserved field
+ * records a one-based bounce-register index, if one was needed. */
+static ULONGLONG
+HalpSgPageAddress(PMDL Mdl, PUCHAR Va)
+{
+    PPFN_NUMBER Pfn = MmGetMdlPfnArray(Mdl);
+    return ((ULONGLONG)Pfn[((ULONG_PTR)Va - (ULONG_PTR)Mdl->StartVa) >> PAGE_SHIFT]
+            << PAGE_SHIFT) + BYTE_OFFSET(Va);
+}
 
 IO_ALLOCATION_ACTION
 NTAPI
 HalpScatterGatherAdapterControl(IN PDEVICE_OBJECT DeviceObject,
                                 IN PIRP Irp,
-								IN PVOID MapRegisterBase,
-								IN PVOID Context)
+                                IN PVOID MapRegisterBase,
+                                IN PVOID Context)
 {
-	PSCATTER_GATHER_CONTEXT AdapterControlContext = Context;
-	PADAPTER_OBJECT AdapterObject = AdapterControlContext->AdapterObject;
-	PSCATTER_GATHER_LIST ScatterGatherList;
-	PSCATTER_GATHER_ELEMENT TempElements;
-	ULONG ElementCount = 0, RemainingLength = AdapterControlContext->Length;
-	PUCHAR CurrentVa = AdapterControlContext->CurrentVa;
-    // RemainingLength / PAGE_SIZE + 1 for the remainder of our division
-    // + 1 for a safety cushion gives a good safe value. Using the
-    // min function with MAX_SG_ELEMENTS keeps us from getting too large.
-    ULONG Est_SG_Elements = min(RemainingLength / PAGE_SIZE + 2, MAX_SG_ELEMENTS);
+    PSCATTER_GATHER_CONTEXT Sg = Context;
+    PADAPTER_OBJECT Adapter = Sg->AdapterObject;
+    PSCATTER_GATHER_LIST List = &Sg->List;
+    PROS_MAP_REGISTER_ENTRY Registers =
+        (PROS_MAP_REGISTER_ENTRY)((ULONG_PTR)MapRegisterBase & ~MAP_BASE_SW_SG);
+    ULONG Remaining = Sg->Length, Count = 0, Bounce = 0;
+    PUCHAR Va = Sg->CurrentVa;
+    ULONGLONG Maximum = (ULONGLONG)HalpGetAdapterMaximumPhysicalAddress(Adapter).QuadPart;
 
-	/* Store the map register base for later in HalPutScatterGatherList */
-	AdapterControlContext->MapRegisterBase = MapRegisterBase;
+    Sg->MapRegisterBase = MapRegisterBase;
+    if (!Adapter->ScatterGather)
+    {
+        /* The software-SG adapter uses one contiguous (possibly bounced)
+         * transfer, with the legacy map/flush protocol. */
+        List->Elements[0].Length = Remaining;
+        List->Elements[0].Address = IoMapTransfer(Adapter, Sg->Mdl,
+            MapRegisterBase, Va, &List->Elements[0].Length, Sg->WriteToDevice);
+        ASSERT(List->Elements[0].Length == Remaining);
+        Count = 1;
+    }
+    else
+    {
+        while (Remaining)
+        {
+            PSCATTER_GATHER_ELEMENT Element = &List->Elements[Count];
+            ULONG Offset = BYTE_OFFSET(Va);
+            ULONG Length = min(Remaining, PAGE_SIZE - Offset);
+            ULONGLONG Address = HalpSgPageAddress(Sg->Mdl, Va);
 
-    // FIXME: HACK Allocate TempElements from pool to minimize stack usage.
-    // A more efficient algorithm should be found to avoid allocations during S/G I/O operations.
-    TempElements = ExAllocatePoolUninitialized(NonPagedPool,
-                                               sizeof(*TempElements) * Est_SG_Elements,
-                                               TAG_DMA);
-    if (!TempElements)
-	{
-		DPRINT1("Scatter/gather list construction failed!\n");
-		return DeallocateObject;
-	}
+            if (!HalpDmaRangeFits(Address, Length, Maximum))
+            {
+                ASSERT(Registers && Bounce < Sg->MapRegisterCount);
+                Element->Reserved = Bounce + 1;
+                Address = (ULONGLONG)Registers[Bounce].PhysicalAddress.QuadPart + Offset;
+                if (Sg->WriteToDevice)
+                    RtlCopyMemory((PUCHAR)Registers[Bounce].VirtualAddress + Offset,
+                                  Sg->SystemVa + (Va - Sg->CurrentVa), Length);
+                ++Bounce;
+            }
+            else if (Count && !List->Elements[Count - 1].Reserved)
+            {
+                PSCATTER_GATHER_ELEMENT Previous = &List->Elements[Count - 1];
+                ULONGLONG Start = (ULONGLONG)Previous->Address.QuadPart;
+                /* Preserve the 4GB DMA boundary and avoid length overflow. */
+                if (Start + Previous->Length == Address &&
+                    (Start >> 32) == (Address >> 32) &&
+                    Length <= MAXULONG - Previous->Length)
+                {
+                    Previous->Length += Length;
+                    Va += Length;
+                    Remaining -= Length;
+                    continue;
+                }
+            }
 
-	while (RemainingLength > 0 && ElementCount < MAX_SG_ELEMENTS)
-	{
-	    TempElements[ElementCount].Length = RemainingLength;
-		TempElements[ElementCount].Reserved = 0;
-	    TempElements[ElementCount].Address = IoMapTransfer(AdapterObject,
-		                                                   AdapterControlContext->Mdl,
-														   MapRegisterBase,
-														   CurrentVa + (AdapterControlContext->Length - RemainingLength),
-														   &TempElements[ElementCount].Length,
-														   AdapterControlContext->WriteToDevice);
-		if (TempElements[ElementCount].Length == 0)
-			break;
-
-		DPRINT("Allocated one S/G element: 0x%I64u with length: 0x%x\n",
-		        TempElements[ElementCount].Address.QuadPart,
-				TempElements[ElementCount].Length);
-
-		ASSERT(TempElements[ElementCount].Length <= RemainingLength);
-		RemainingLength -= TempElements[ElementCount].Length;
-		ElementCount++;
-	}
-
-    DPRINT("Est_SG_Elements %d\n", Est_SG_Elements);
-    DPRINT("ElementCount is %d\n", ElementCount);
-
-	if (RemainingLength > 0)
-	{
-		DPRINT1("Scatter/gather list construction failed!\n");
-        ExFreePoolWithTag(TempElements, TAG_DMA);
-		return DeallocateObject;
-	}
-
-	ScatterGatherList = ExAllocatePoolWithTag(NonPagedPool,
-	                                          sizeof(SCATTER_GATHER_LIST) + sizeof(SCATTER_GATHER_ELEMENT) * ElementCount,
-											  TAG_DMA);
-	ASSERT(ScatterGatherList);
-
-	ScatterGatherList->NumberOfElements = ElementCount;
-	ScatterGatherList->Reserved = (ULONG_PTR)AdapterControlContext;
-	RtlCopyMemory(ScatterGatherList->Elements,
-	              TempElements,
-				  sizeof(SCATTER_GATHER_ELEMENT) * ElementCount);
-
-    ExFreePoolWithTag(TempElements, TAG_DMA);
-
-	DPRINT("Initiating S/G DMA with %d element(s)\n", ElementCount);
-
-	AdapterControlContext->AdapterListControlRoutine(DeviceObject,
-	                                                 Irp,
-													 ScatterGatherList,
-													 AdapterControlContext->AdapterListControlContext);
-
-	return DeallocateObjectKeepRegisters;
+            Element->Address.QuadPart = Address;
+            Element->Length = Length;
+            ++Count;
+            Va += Length;
+            Remaining -= Length;
+        }
+    }
+    List->NumberOfElements = Count;
+    List->Reserved = (ULONG_PTR)Sg;
+    KeMemoryBarrier();
+    Sg->AdapterListControlRoutine(DeviceObject, Irp, List,
+                                  Sg->AdapterListControlContext);
+    /* The client may already have returned/freed the list in its callback. */
+    return DeallocateObjectKeepRegisters;
 }
 
 /**
@@ -1145,32 +1174,39 @@ HalpScatterGatherAdapterControl(IN PDEVICE_OBJECT DeviceObject,
                          IN PSCATTER_GATHER_LIST ScatterGather,
 						 IN BOOLEAN WriteToDevice)
 {
-    PSCATTER_GATHER_CONTEXT AdapterControlContext = (PSCATTER_GATHER_CONTEXT)ScatterGather->Reserved;
-	ULONG i;
+    PSCATTER_GATHER_CONTEXT Sg;
+    PROS_MAP_REGISTER_ENTRY Registers;
+    PUCHAR Va;
+    ULONG i;
 
-	for (i = 0; i < ScatterGather->NumberOfElements; i++)
-	{
-	     IoFlushAdapterBuffers(AdapterObject,
-		                       AdapterControlContext->Mdl,
-							   AdapterControlContext->MapRegisterBase,
-							   AdapterControlContext->CurrentVa,
-							   ScatterGather->Elements[i].Length,
-							   AdapterControlContext->WriteToDevice);
-		 AdapterControlContext->CurrentVa += ScatterGather->Elements[i].Length;
-	}
+    if (!ScatterGather) return;
+    Sg = (PSCATTER_GATHER_CONTEXT)ScatterGather->Reserved;
+    ASSERT(Sg->AdapterObject == AdapterObject && Sg->WriteToDevice == WriteToDevice);
+    Registers = (PROS_MAP_REGISTER_ENTRY)((ULONG_PTR)Sg->MapRegisterBase & ~MAP_BASE_SW_SG);
+    Va = Sg->CurrentVa;
+    KeMemoryBarrier();
 
-	IoFreeMapRegisters(AdapterObject,
-	                   AdapterControlContext->MapRegisterBase,
-					   AdapterControlContext->MapRegisterCount);
+    if (!AdapterObject->ScatterGather)
+        IoFlushAdapterBuffers(AdapterObject, Sg->Mdl, Sg->MapRegisterBase,
+                              Va, Sg->Length, Sg->WriteToDevice);
+    else if (!Sg->WriteToDevice)
+    {
+        for (i = 0; i < ScatterGather->NumberOfElements; ++i)
+        {
+            PSCATTER_GATHER_ELEMENT Element = &ScatterGather->Elements[i];
+            if (Element->Reserved)
+                RtlCopyMemory(Sg->SystemVa + (Va - Sg->CurrentVa),
+                              (PUCHAR)Registers[Element->Reserved - 1].VirtualAddress +
+                                  BYTE_OFFSET(Va),
+                              Element->Length);
+            Va += Element->Length;
+        }
+    }
 
-
-	ExFreePoolWithTag(ScatterGather, TAG_DMA);
-
-    /* If this is our buffer, release it */
-    if (!AdapterControlContext->UsingUserBuffer)
-        ExFreePoolWithTag(AdapterControlContext, TAG_DMA);
-
-    DPRINT("S/G DMA has finished!\n");
+    if (Sg->MapRegisterBase)
+        IoFreeMapRegisters(AdapterObject, Sg->MapRegisterBase, Sg->MapRegisterCount);
+    if (!Sg->UsingUserBuffer)
+        ExFreePoolWithTag(Sg, TAG_DMA);
 }
 
 NTSTATUS
@@ -1183,17 +1219,60 @@ HalCalculateScatterGatherListSize(
     OUT PULONG ScatterGatherListSize,
     OUT PULONG pNumberOfMapRegisters)
 {
-    ULONG NumberOfMapRegisters;
-    ULONG SgSize;
+    ULONG Pages, Registers = 0, Remaining;
+    PUCHAR Va = CurrentVa;
+    ULONGLONG Maximum;
+    SIZE_T Size;
 
-    UNIMPLEMENTED_ONCE;
+    if (!AdapterObject || !ScatterGatherListSize || !Length)
+        return STATUS_INVALID_PARAMETER;
+    *ScatterGatherListSize = 0;
+    if (pNumberOfMapRegisters) *pNumberOfMapRegisters = 0;
+    /* System DMA cannot consume an arbitrary SG list. */
+    if (!AdapterObject->MasterDevice)
+        return STATUS_NOT_SUPPORTED;
 
-    NumberOfMapRegisters = PAGE_ROUND_UP(Length) >> PAGE_SHIFT;
-    SgSize = sizeof(SCATTER_GATHER_CONTEXT);
+    if (Mdl)
+    {
+        ULONG_PTR Start = (ULONG_PTR)MmGetMdlVirtualAddress(Mdl);
+        if (!(Mdl->MdlFlags & (MDL_PAGES_LOCKED | MDL_SOURCE_IS_NONPAGED_POOL | MDL_PARTIAL)) ||
+            (ULONG_PTR)Va < Start ||
+            !HalpDmaSubrangeFits((ULONG_PTR)Va - Start, Length, MmGetMdlByteCount(Mdl)) ||
+            (ULONG_PTR)Va > MAXULONG_PTR - Length)
+            return STATUS_INVALID_PARAMETER;
+        Pages = HalpDmaSpanPages(BYTE_OFFSET(Va), Length);
+    }
+    else
+    {
+        Pages = HalpDmaSpanPages(Va ? BYTE_OFFSET(Va) : PAGE_SIZE - 1, Length);
+    }
 
-    *ScatterGatherListSize = SgSize;
-    if (pNumberOfMapRegisters) *pNumberOfMapRegisters = NumberOfMapRegisters;
+    if (!AdapterObject->ScatterGather || !Mdl)
+        Registers = AdapterObject->NeedsMapRegisters ? Pages : 0;
+    else
+    {
+        Maximum = (ULONGLONG)HalpGetAdapterMaximumPhysicalAddress(AdapterObject).QuadPart;
+        Remaining = Length;
+        while (Remaining)
+        {
+            ULONG Part = min(Remaining, PAGE_SIZE - BYTE_OFFSET(Va));
+            if (!HalpDmaRangeFits(HalpSgPageAddress(Mdl, Va), Part, Maximum))
+                ++Registers;
+            Va += Part;
+            Remaining -= Part;
+        }
+        if (Registers && !AdapterObject->NeedsMapRegisters)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
+    if (Mdl && Registers > AdapterObject->MapRegistersPerChannel)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Size = FIELD_OFFSET(SCATTER_GATHER_CONTEXT, List.Elements) +
+           (SIZE_T)Pages * sizeof(SCATTER_GATHER_ELEMENT);
+    if (Size > MAXULONG)
+        return STATUS_INTEGER_OVERFLOW;
+    *ScatterGatherListSize = (ULONG)Size;
+    if (pNumberOfMapRegisters) *pNumberOfMapRegisters = Registers;
     return STATUS_SUCCESS;
 }
 
@@ -1249,6 +1328,10 @@ HalBuildScatterGatherList(
     ULONG SgSize, NumberOfMapRegisters;
     PSCATTER_GATHER_CONTEXT ScatterGatherContext;
     BOOLEAN UsingUserBuffer;
+    PUCHAR SystemVa = NULL;
+
+    if (!Mdl || !DeviceObject || !ExecutionRoutine)
+        return STATUS_INVALID_PARAMETER;
 
     Status = HalCalculateScatterGatherListSize(AdapterObject,
                                                Mdl,
@@ -1258,9 +1341,19 @@ HalBuildScatterGatherList(
                                                &NumberOfMapRegisters);
     if (!NT_SUCCESS(Status)) return Status;
 
+    if (NumberOfMapRegisters)
+    {
+        SystemVa = MmGetSystemAddressForMdlSafe(Mdl, HighPagePriority);
+        if (!SystemVa)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        SystemVa += (ULONG_PTR)CurrentVa - (ULONG_PTR)MmGetMdlVirtualAddress(Mdl);
+    }
+
     if (ScatterGatherBuffer)
     {
         /* Checking if user buffer is enough */
+        if ((ULONG_PTR)ScatterGatherBuffer & (TYPE_ALIGNMENT(SCATTER_GATHER_CONTEXT) - 1))
+            return STATUS_INVALID_PARAMETER;
         if (ScatterGatherBufferLength < SgSize)
         {
             return STATUS_BUFFER_TOO_SMALL;
@@ -1278,6 +1371,7 @@ HalBuildScatterGatherList(
     }
 
     {
+        RtlZeroMemory(ScatterGatherBuffer, SgSize);
         ScatterGatherContext = (PSCATTER_GATHER_CONTEXT)ScatterGatherBuffer;
 
         /* Fill the scatter-gather context */
@@ -1285,6 +1379,7 @@ HalBuildScatterGatherList(
         ScatterGatherContext->AdapterObject = AdapterObject;
         ScatterGatherContext->Mdl = Mdl;
         ScatterGatherContext->CurrentVa = CurrentVa;
+        ScatterGatherContext->SystemVa = SystemVa;
         ScatterGatherContext->Length = Length;
         ScatterGatherContext->MapRegisterCount = NumberOfMapRegisters;
         ScatterGatherContext->AdapterListControlRoutine = ExecutionRoutine;
@@ -1492,6 +1587,10 @@ HalAllocateAdapterChannel(IN PADAPTER_OBJECT AdapterObject,
 
     ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
+    if (AdapterObject->NeedsMapRegisters &&
+        NumberOfMapRegisters > AdapterObject->MapRegistersPerChannel)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
     /* Set up the wait context block in case we can't run right away. */
     WaitContextBlock->DeviceRoutine = ExecutionRoutine;
     WaitContextBlock->NumberOfMapRegisters = NumberOfMapRegisters;
@@ -1568,6 +1667,15 @@ HalAllocateAdapterChannel(IN PADAPTER_OBJECT AdapterObject,
                 WorkItem->NumberOfMapRegisters = NumberOfMapRegisters;
 
                 ExQueueWorkItem(&WorkItem->WorkQueueItem, DelayedWorkQueue);
+            }
+
+            else
+            {
+                RemoveEntryList(&AdapterObject->AdapterQueue);
+                AdapterObject->NumberOfMapRegisters = 0;
+                KeReleaseSpinLock(&MasterAdapter->SpinLock, OldIrql);
+                IoFreeAdapterChannel(AdapterObject);
+                return STATUS_INSUFFICIENT_RESOURCES;
             }
 
             KeReleaseSpinLock(&MasterAdapter->SpinLock, OldIrql);
@@ -1662,9 +1770,9 @@ IoFreeAdapterChannel(IN PADAPTER_OBJECT AdapterObject)
          */
         if (AdapterObject->NumberOfMapRegisters)
         {
-            IoFreeMapRegisters(AdapterObject,
-                               AdapterObject->MapRegisterBase,
-                               AdapterObject->NumberOfMapRegisters);
+            ULONG Registers = AdapterObject->NumberOfMapRegisters;
+            AdapterObject->NumberOfMapRegisters = 0;
+            IoFreeMapRegisters(AdapterObject, AdapterObject->MapRegisterBase, Registers);
         }
 
         DeviceQueueEntry = KeRemoveDeviceQueue(&AdapterObject->ChannelWaitQueue);
@@ -1677,7 +1785,8 @@ IoFreeAdapterChannel(IN PADAPTER_OBJECT AdapterObject)
         AdapterObject->CurrentWcb = WaitContextBlock;
         AdapterObject->NumberOfMapRegisters = WaitContextBlock->NumberOfMapRegisters;
 
-        if ((WaitContextBlock->NumberOfMapRegisters) && (AdapterObject->MasterAdapter))
+        Index = MAXULONG;
+        if ((WaitContextBlock->NumberOfMapRegisters) && (AdapterObject->NeedsMapRegisters))
         {
             KeAcquireSpinLock(&MasterAdapter->SpinLock, &OldIrql);
 
@@ -1776,6 +1885,7 @@ IoFreeMapRegisters(IN PADAPTER_OBJECT AdapterObject,
         PROS_MAP_REGISTER_ENTRY RealMapRegisterBase;
 
         RealMapRegisterBase = (PROS_MAP_REGISTER_ENTRY)((ULONG_PTR)MapRegisterBase & ~MAP_BASE_SW_SG);
+        RealMapRegisterBase->Counter = 0;
         RtlClearBits(MasterAdapter->MapRegisters,
                      (ULONG)(RealMapRegisterBase - MasterAdapter->MapRegisterBase),
                      NumberOfMapRegisters);
@@ -1819,16 +1929,6 @@ IoFreeMapRegisters(IN PADAPTER_OBJECT AdapterObject,
                 /* fall through */
 
             case DeallocateObject:
-                if (AdapterObject->NumberOfMapRegisters)
-                {
-                    KeAcquireSpinLock(&MasterAdapter->SpinLock, &OldIrql);
-                    RtlClearBits(MasterAdapter->MapRegisters,
-                                 (ULONG)(AdapterObject->MapRegisterBase -
-                                         MasterAdapter->MapRegisterBase),
-                                 AdapterObject->NumberOfMapRegisters);
-                    KeReleaseSpinLock(&MasterAdapter->SpinLock, OldIrql);
-                }
-
                 IoFreeAdapterChannel(AdapterObject);
                 break;
 
@@ -1978,18 +2078,16 @@ IoFlushAdapterBuffers(IN PADAPTER_OBJECT AdapterObject,
     {
         if ((ULONG_PTR)MapRegisterBase & MAP_BASE_SW_SG)
         {
-            if (RealMapRegisterBase->Counter != MAXULONG)
+            if (RealMapRegisterBase->Counter == MAXULONG)
             {
-                if ((SlaveDma) && !(AdapterObject->IgnoreCount))
-                {
-                    Length -= HalReadDmaCounter(AdapterObject);
-                }
+                if (SlaveDma && !AdapterObject->IgnoreCount)
+                    Length -= min(Length, HalReadDmaCounter(AdapterObject));
+                HalpCopyBufferMap(Mdl,
+                                  RealMapRegisterBase,
+                                  CurrentVa,
+                                  Length,
+                                  FALSE);
             }
-            HalpCopyBufferMap(Mdl,
-                              RealMapRegisterBase,
-                              CurrentVa,
-                              Length,
-                              FALSE);
         }
         else
         {
@@ -2000,7 +2098,8 @@ IoFlushAdapterBuffers(IN PADAPTER_OBJECT AdapterObject,
             PhysicalAddress.QuadPart += BYTE_OFFSET(CurrentVa);
 
             HighestAcceptableAddress = HalpGetAdapterMaximumPhysicalAddress(AdapterObject);
-            if ((PhysicalAddress.QuadPart + Length) > HighestAcceptableAddress.QuadPart)
+            if (!HalpDmaRangeFits((ULONGLONG)PhysicalAddress.QuadPart, Length,
+                                 (ULONGLONG)HighestAcceptableAddress.QuadPart))
             {
                 HalpCopyBufferMap(Mdl,
                                   RealMapRegisterBase,
@@ -2109,12 +2208,17 @@ IoMapTransfer(IN PADAPTER_OBJECT AdapterObject,
             MdlPage2 = *(MdlPagesPtr + 1);
             if (MdlPage1 + 1 != MdlPage2) break;
             if ((MdlPage1 ^ MdlPage2) & ~0xFFFFF) break;
-            TransferLength += PAGE_SIZE;
+            TransferLength += min(PAGE_SIZE, *Length - TransferLength);
             MdlPagesPtr++;
         }
 
         if (TransferLength < *Length) *Length = TransferLength;
-
+        if (AdapterObject && !HalpDmaRangeFits((ULONGLONG)PhysicalAddress.QuadPart,
+            *Length, (ULONGLONG)HalpGetAdapterMaximumPhysicalAddress(AdapterObject).QuadPart))
+        {
+            *Length = 0;
+            PhysicalAddress.QuadPart = 0;
+        }
         return PhysicalAddress;
     }
 
@@ -2135,7 +2239,7 @@ IoMapTransfer(IN PADAPTER_OBJECT AdapterObject,
         MdlPage2 = *(MdlPagesPtr + 1);
         if (MdlPage1 + 1 != MdlPage2) break;
         if (!HalpEisaDma && ((MdlPage1 ^ MdlPage2) & ~0xF)) break;
-        TransferLength += PAGE_SIZE;
+        TransferLength += min(PAGE_SIZE, *Length - TransferLength);
         MdlPagesPtr++;
     }
 
@@ -2164,7 +2268,7 @@ IoMapTransfer(IN PADAPTER_OBJECT AdapterObject,
          */
         UseMapRegisters = FALSE;
         Counter = RealMapRegisterBase->Counter;
-        RealMapRegisterBase->Counter += BYTES_TO_PAGES(ByteOffset + TransferLength);
+        RealMapRegisterBase->Counter += HalpDmaSpanPages(ByteOffset, TransferLength);
 
         /*
          * Check if the buffer doesn't exceed the highest physical address
@@ -2172,7 +2276,8 @@ IoMapTransfer(IN PADAPTER_OBJECT AdapterObject,
          * store the data.
          */
         HighestAcceptableAddress = HalpGetAdapterMaximumPhysicalAddress(AdapterObject);
-        if ((PhysicalAddress.QuadPart + TransferLength) > HighestAcceptableAddress.QuadPart)
+        if (!HalpDmaRangeFits((ULONGLONG)PhysicalAddress.QuadPart, TransferLength,
+                             (ULONGLONG)HighestAcceptableAddress.QuadPart))
         {
             UseMapRegisters = TRUE;
             PhysicalAddress = RealMapRegisterBase[Counter].PhysicalAddress;

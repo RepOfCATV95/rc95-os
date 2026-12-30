@@ -3,6 +3,14 @@ Signature = "$Windows NT$"
 
 [AddReg]
 
+; RC95 password credential provider
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{9C3A9F90-087D-4B15-B4CF-734FDBBB5D7E}","",0x00000000,"RC95 Password Credential Provider"
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Provider Filters\{9C3A9F90-087D-4B15-B4CF-734FDBBB5D7E}","",0x00000000,"RC95 Password Scenario Filter"
+HKLM,"SOFTWARE\RC95\CredentialProviders\{9C3A9F90-087D-4B15-B4CF-734FDBBB5D7E}","Enabled",0x00010003,1
+HKLM,"SOFTWARE\Classes\CLSID\{9C3A9F90-087D-4B15-B4CF-734FDBBB5D7E}","",0x00000000,"RC95 Password Credential Provider"
+HKLM,"SOFTWARE\Classes\CLSID\{9C3A9F90-087D-4B15-B4CF-734FDBBB5D7E}\InprocServer32","",0x00020000,"%SystemRoot%\system32\rc95credprov.dll"
+HKLM,"SOFTWARE\Classes\CLSID\{9C3A9F90-087D-4B15-B4CF-734FDBBB5D7E}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+
 ; Applications
 HKLM,"SOFTWARE\Classes\Applications\notepad.exe\shell\open\command","",0x00020000,"%SystemRoot%\system32\notepad.exe ""%1"""
 HKLM,"SOFTWARE\Classes\Applications\mspaint.exe\shell\open\command","",0x00020000,"%SystemRoot%\system32\mspaint.exe ""%1"""
@@ -1760,11 +1768,10 @@ HKLM,"SOFTWARE\ReactOS\ReactOS\CurrentVersion\IFS","BtrFS",0x00000000,"ubtrfs.dl
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","ConsoleShell",0x00020000,"%SystemRoot%\system32\cmd.exe"
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","Shell",0x00020000,"%SystemRoot%\explorer.exe"
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","Userinit",0x00020000,"%SystemRoot%\system32\userinit.exe"
-HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","AutoAdminLogon",0x00000000,"1"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","AutoAdminLogon",0x00000000,"0"
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","LogonType",0x00010001,0
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","DefaultDomainName",0x00000000,""
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","DefaultUserName",0x00000000,""
-HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","DefaultPassword",0x00000000,""
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Notify",,0x00000012
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Notify\ScCertProp",,0x00000012
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Notify\ScCertProp","DllName",0x00020000,"wlnotify.dll"

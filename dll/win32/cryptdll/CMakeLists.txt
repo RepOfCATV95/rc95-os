@@ -5,7 +5,7 @@ list(APPEND SOURCE
     ${CMAKE_CURRENT_BINARY_DIR}/cryptdll.def
     ${CMAKE_CURRENT_BINARY_DIR}/cryptdll_stubs.c)
 
-add_library(cryptdll MODULE ${SOURCE})
+add_library(cryptdll MODULE ${SOURCE} cryptdll.rc)
 set_module_type(cryptdll win32dll)
 target_link_libraries(cryptdll wine)
 add_importlibs(cryptdll advapi32 msvcrt kernel32 ntdll)

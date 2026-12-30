@@ -227,7 +227,7 @@ KiTimerExpiration(IN PKDPC Dpc,
                     {
 #if DBG
                         /* Clear DPC Time */
-                        Prcb->DebugDpcTime = 0;
+                        KI_DPC_DEBUG_TIME(Prcb) = 0;
 #endif
 
                         /* Call the DPC */
@@ -275,7 +275,7 @@ KiTimerExpiration(IN PKDPC Dpc,
                     {
 #if DBG
                         /* Clear DPC Time */
-                        Prcb->DebugDpcTime = 0;
+                        KI_DPC_DEBUG_TIME(Prcb) = 0;
 #endif
 
                         /* Call the DPC */
@@ -313,7 +313,7 @@ KiTimerExpiration(IN PKDPC Dpc,
         {
 #if DBG
             /* Clear DPC Time */
-            Prcb->DebugDpcTime = 0;
+            KI_DPC_DEBUG_TIME(Prcb) = 0;
 #endif
 
             /* Call the DPC */
@@ -440,7 +440,7 @@ KiTimerListExpire(IN PLIST_ENTRY ExpiredListHead,
         {
 #if DBG
             /* Clear DPC Time */
-            Prcb->DebugDpcTime = 0;
+            KI_DPC_DEBUG_TIME(Prcb) = 0;
 #endif
 
             /* Call the DPC */
@@ -481,19 +481,19 @@ KiQuantumEnd(VOID)
     KiAcquirePrcbLock(Prcb);
 
     /* Check if Quantum expired */
-    if (Thread->Quantum <= 0)
+    if (KiGetThreadQuantum(Thread) <= 0)
     {
         /* Check if we're real-time and with quantums disabled */
         if ((Thread->Priority >= LOW_REALTIME_PRIORITY) &&
             (Thread->ApcState.Process->DisableQuantum))
         {
             /* Otherwise, set maximum quantum */
-            Thread->Quantum = MAX_QUANTUM;
+            KiSetThreadQuantum(Thread, MAX_QUANTUM);
         }
         else
         {
             /* Reset the new Quantum */
-            Thread->Quantum = Thread->QuantumReset;
+            KiSetThreadQuantum(Thread, Thread->QuantumReset);
 
             /* Calculate new priority */
             Thread->Priority = KiComputeNewPriority(Thread, 1);
@@ -557,12 +557,71 @@ KiQuantumEnd(VOID)
     KeLowerIrql(DISPATCH_LEVEL);
 }
 
+/* The NT6 PRCB stores a single-linked queue with an explicit tail.
+ * KDPC's first list pointer is used as the link; no backward link is needed. */
+static VOID
+KiInsertDpcList(PKDPC_DATA Data, PKDPC Dpc, BOOLEAN AtHead)
+{
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    PSINGLE_LIST_ENTRY Entry = (PSINGLE_LIST_ENTRY)&Dpc->DpcListEntry;
+    PSINGLE_LIST_ENTRY Head = &Data->DpcList.ListHead;
+    if (AtHead)
+    {
+        Entry->Next = Head->Next;
+        Head->Next = Entry;
+        if (!Entry->Next) Data->DpcList.LastEntry = Entry;
+    }
+    else
+    {
+        Entry->Next = NULL;
+        Data->DpcList.LastEntry->Next = Entry;
+        Data->DpcList.LastEntry = Entry;
+    }
+    Dpc->DpcListEntry.Blink = NULL;
+#else
+    if (AtHead) InsertHeadList(&Data->DpcListHead, &Dpc->DpcListEntry);
+    else InsertTailList(&Data->DpcListHead, &Dpc->DpcListEntry);
+#endif
+}
+
+static BOOLEAN
+KiRemoveDpcList(PKDPC_DATA Data, PKDPC Dpc)
+{
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    PSINGLE_LIST_ENTRY Head = &Data->DpcList.ListHead;
+    PSINGLE_LIST_ENTRY Entry = (PSINGLE_LIST_ENTRY)&Dpc->DpcListEntry;
+    PSINGLE_LIST_ENTRY Prev = Head;
+    while (Prev->Next && Prev->Next != Entry) Prev = Prev->Next;
+    if (!Prev->Next) return FALSE;
+    Prev->Next = Entry->Next;
+    if (Data->DpcList.LastEntry == Entry) Data->DpcList.LastEntry = Prev;
+    return TRUE;
+#else
+    RemoveEntryList(&Dpc->DpcListEntry);
+    return TRUE;
+#endif
+}
+
+static PKDPC
+KiPopDpcList(PKDPC_DATA Data)
+{
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    PSINGLE_LIST_ENTRY Entry = Data->DpcList.ListHead.Next;
+    if (!Entry) return NULL;
+    Data->DpcList.ListHead.Next = Entry->Next;
+    if (!Entry->Next) Data->DpcList.LastEntry = &Data->DpcList.ListHead;
+    return CONTAINING_RECORD(Entry, KDPC, DpcListEntry);
+#else
+    if (IsListEmpty(&Data->DpcListHead)) return NULL;
+    return CONTAINING_RECORD(RemoveHeadList(&Data->DpcListHead), KDPC, DpcListEntry);
+#endif
+}
+
 VOID
 FASTCALL
 KiRetireDpcList(IN PKPRCB Prcb)
 {
     PKDPC_DATA DpcData;
-    PLIST_ENTRY ListHead, DpcEntry;
     PKDPC Dpc;
     PKDEFERRED_ROUTINE DeferredRoutine;
     PVOID DeferredContext, SystemArgument1, SystemArgument2;
@@ -573,7 +632,6 @@ KiRetireDpcList(IN PKPRCB Prcb)
 
     /* Get data and list variables before starting anything else */
     DpcData = &Prcb->DpcData[DPC_NORMAL];
-    ListHead = &DpcData->DpcListHead;
 
     /* Main outer loop */
     do
@@ -599,14 +657,11 @@ KiRetireDpcList(IN PKPRCB Prcb)
         {
             /* Lock the DPC data and get the DPC entry*/
             KeAcquireSpinLockAtDpcLevel(&DpcData->DpcLock);
-            DpcEntry = ListHead->Flink;
+            Dpc = KiPopDpcList(DpcData);
 
             /* Make sure we have an entry */
-            if (DpcEntry != ListHead)
+            if (Dpc)
             {
-                /* Remove the DPC from the list */
-                RemoveEntryList(DpcEntry);
-                Dpc = CONTAINING_RECORD(DpcEntry, KDPC, DpcListEntry);
 
                 /* Clear its DPC data and save its parameters */
                 Dpc->DpcData = NULL;
@@ -620,7 +675,7 @@ KiRetireDpcList(IN PKPRCB Prcb)
 
 #if DBG
                 /* Clear DPC Time */
-                Prcb->DebugDpcTime = 0;
+                KI_DPC_DEBUG_TIME(Prcb) = 0;
 #endif
 
                 /* Release the lock */
@@ -783,12 +838,12 @@ KeInsertQueueDpc(IN PKDPC Dpc,
         if (Dpc->Importance == HighImportance)
         {
             /* Pre-empty other DPCs */
-            InsertHeadList(&DpcData->DpcListHead, &Dpc->DpcListEntry);
+            KiInsertDpcList(DpcData, Dpc, TRUE);
         }
         else
         {
             /* Add it at the end */
-            InsertTailList(&DpcData->DpcListHead, &Dpc->DpcListEntry);
+            KiInsertDpcList(DpcData, Dpc, FALSE);
         }
 
         /* Check if this is the DPC on the threaded list */
@@ -892,11 +947,10 @@ KeRemoveQueueDpc(IN PKDPC Dpc)
         KiAcquireSpinLock(&DpcData->DpcLock);
 
         /* Make sure that the data didn't change */
-        if (DpcData == Dpc->DpcData)
+        if (DpcData == Dpc->DpcData && KiRemoveDpcList(DpcData, Dpc))
         {
             /* Remove the DPC */
             DpcData->DpcQueueDepth--;
-            RemoveEntryList(&Dpc->DpcListEntry);
             Dpc->DpcData = NULL;
             Removed = TRUE;
         }

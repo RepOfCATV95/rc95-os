@@ -1,5 +1,5 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
 
 list(APPEND SOURCE
     aacs.c
@@ -30,7 +30,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
 endif()
 
 target_compile_definitions(cdrom PRIVATE DEBUG_USE_KDPRINT 
-    WDF_DEVICE_NO_WDMSEC_H _WIN32_WINNT=0x603 NTDDI_VERSION=0x06030000)
+    WDF_DEVICE_NO_WDMSEC_H _WIN32_WINNT=0x603 WINVER=0x603 NTDDI_VERSION=0x06030000)
 
 target_link_libraries(cdrom ntoskrnl_vista libcntpr ${PSEH_LIB})
 add_importlibs(cdrom wdfldr ntoskrnl hal)

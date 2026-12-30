@@ -41,6 +41,44 @@ PspDeleteProcessSecurity(IN PEPROCESS Process)
     }
 }
 
+/*
+ * Vista's public packed client-security context mirrors RC95's existing
+ * reference-counted impersonation state under the thread security lock.
+ * The existing allocation remains private until the token routines are
+ * fully converted to packed storage.
+ */
+static
+VOID
+PspPublishClientSecurity(_Inout_ PETHREAD Thread)
+{
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    PPS_IMPERSONATION_INFORMATION Info = Thread->ImpersonationInfo;
+    ULONG_PTR Data = 0;
+
+    if (Thread->ActiveImpersonationInfo && Info)
+    {
+        ASSERT(((ULONG_PTR)Info->Token & 7) == 0);
+        Data = (ULONG_PTR)Info->Token |
+            ((ULONG_PTR)Info->ImpersonationLevel & 3) |
+            (Info->EffectiveOnly ? 4 : 0);
+
+        if (Info->CopyOnOpen)
+            PspSetCrossThreadFlag(Thread, CT_COPY_TOKEN_ON_OPEN_BIT);
+        else
+            PspClearCrossThreadFlag(Thread, CT_COPY_TOKEN_ON_OPEN_BIT);
+    }
+    else
+    {
+        PspClearCrossThreadFlag(Thread, CT_COPY_TOKEN_ON_OPEN_BIT);
+    }
+
+    InterlockedExchangePointer((PVOID volatile*)&Thread->ClientSecurity.ImpersonationToken,
+                               (PVOID)Data);
+#else
+    UNREFERENCED_PARAMETER(Thread);
+#endif
+}
+
 VOID
 NTAPI
 PspDeleteThreadSecurity(IN PETHREAD Thread)
@@ -64,6 +102,7 @@ PspDeleteThreadSecurity(IN PETHREAD Thread)
         PspClearCrossThreadFlag(Thread, CT_ACTIVE_IMPERSONATION_INFO_BIT);
         Thread->ImpersonationInfo = NULL;
     }
+    PspPublishClientSecurity(Thread);
 }
 
 NTSTATUS
@@ -588,6 +627,7 @@ PsRevertThreadToSelf(IN PETHREAD Thread)
         }
 
         /* Release thread security */
+        PspPublishClientSecurity(Thread);
         PspUnlockThreadSecurityExclusive(Thread);
 
         /* Check if we had a token */
@@ -644,6 +684,7 @@ PsImpersonateClient(IN PETHREAD Thread,
             }
 
             /* Unlock the process and write TEB information */
+            PspPublishClientSecurity(Thread);
             PspUnlockThreadSecurityExclusive(Thread);
             PspWriteTebImpersonationInfo(Thread, PsGetCurrentThread());
         }
@@ -783,6 +824,7 @@ PsImpersonateClient(IN PETHREAD Thread,
         }
 
         /* Unlock the thread */
+        PspPublishClientSecurity(Thread);
         PspUnlockThreadSecurityExclusive(Thread);
 
         /* Write impersonation info to the TEB */
@@ -965,6 +1007,7 @@ PsDisableImpersonation(IN PETHREAD Thread,
         }
 
         /* Unlock thread security */
+        PspPublishClientSecurity(Thread);
         PspUnlockThreadSecurityExclusive(Thread);
 
         /* If we had impersonation info, return true */
@@ -1025,6 +1068,7 @@ PsRestoreImpersonation(IN PETHREAD Thread,
     }
 
     /* Unlock the thread */
+    PspPublishClientSecurity(Thread);
     PspUnlockThreadSecurityExclusive(Thread);
 
     /* Dereference the token */

@@ -3,7 +3,10 @@
 Configure a separate IA-32 build directory with `-DARCH=i386 -DRC95_I386_PAE=ON`.
 The default remains non-PAE. Use RC95LDR, the kernel, HAL and boot drivers
 from the same build; the 32-bit PAE and non-PAE paging ABIs are not
-interchangeable. This option has no effect on AMD64.
+interchangeable. This option has no effect on AMD64. The native Vista-target
+loader now checks the kernel's private boot compatibility record before
+handoff. The record distinguishes PAE from non-PAE independently of the
+executable filename, so renaming a mismatched kernel cannot bypass the check.
 
 ## Kernel build targets
 

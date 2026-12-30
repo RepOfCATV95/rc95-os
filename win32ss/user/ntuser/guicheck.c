@@ -21,12 +21,15 @@ static LONG NrGuiAppsRunning = 0;
 static BOOL FASTCALL
 co_AddGuiApp(PPROCESSINFO W32Data)
 {
+    if (!PsGetCurrentProcessSessionId() ||
+        SharedUserData->ActiveConsoleId != PsGetCurrentProcessSessionId())
+        return TRUE; /* no screen PDEV creation in a detached session */
     W32Data->W32PF_flags |= W32PF_CREATEDWINORDC;
     if (InterlockedIncrement(&NrGuiAppsRunning) == 1)
     {
         BOOL Initialized;
 
-        Initialized = co_IntInitializeDesktopGraphics();
+        Initialized = IntGetScreenDC() != NULL; /* initialized by console activation */
 
         if (!Initialized)
         {
@@ -41,11 +44,11 @@ co_AddGuiApp(PPROCESSINFO W32Data)
 static void FASTCALL
 RemoveGuiApp(PPROCESSINFO W32Data)
 {
+    if (!(W32Data->W32PF_flags & W32PF_CREATEDWINORDC)) return;
     W32Data->W32PF_flags &= ~W32PF_CREATEDWINORDC;
-    if (InterlockedDecrement(&NrGuiAppsRunning) == 0)
-    {
-        IntEndDesktopGraphics();
-    }
+    InterlockedDecrement(&NrGuiAppsRunning);
+    /* Physical graphics are owned by the console transaction, not by the
+     * lifetime of the last application that requested a DC. */
 }
 
 BOOL FASTCALL

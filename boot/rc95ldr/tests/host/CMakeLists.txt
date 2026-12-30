@@ -114,6 +114,7 @@ set_target_properties(rc95ldr_bcd_device_tests PROPERTIES
 add_test(NAME rc95ldr_bcd_device_tests COMMAND rc95ldr_bcd_device_tests)
 
 add_executable(rc95ldr_loaderblock_hive_tests ../loaderblock_hive_tests.c)
+target_compile_definitions(rc95ldr_loaderblock_hive_tests PRIVATE NTDDI_VERSION=0x06000200 _WIN32_WINNT=0x0600 REACTOS_TARGET_NTDDI=0x06000200)
 target_link_libraries(rc95ldr_loaderblock_hive_tests PRIVATE rc95ldr_winload_policy)
 target_include_directories(rc95ldr_loaderblock_hive_tests PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/../../core/include

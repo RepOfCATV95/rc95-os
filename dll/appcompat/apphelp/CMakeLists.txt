@@ -1,8 +1,11 @@
 
 include_directories(${SHIMLIB_DIR})
 
-remove_definitions(-D_WIN32_WINNT=0x502 -DWINVER=0x502)
-add_definitions(-D_WIN32_WINNT=0x601 -DWINVER=0x601)
+# AppHelp needs Windows 7 declarations even when the platform target is older.
+if(REACTOS_TARGET_NT LESS 0x601)
+    remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
+    add_definitions(-D_WIN32_WINNT=0x0601 -DWINVER=0x0601)
+endif()
 #add_definitions(-DSDBAPI_DEBUG_ALLOC)
 
 spec2def(apphelp.dll apphelp.spec ADD_IMPORTLIB)

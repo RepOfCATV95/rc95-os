@@ -14,6 +14,8 @@
 /* Minimal WDK ABI shim: four-byte packing and architecture-specific
  * descriptor size (KAFFINITY in the interrupt union). No firmware calls. */
 #define RC95_REPFB_H
+#include <reactos/rc95ldr/bootedid.h>
+typedef uint8_t UCHAR;
 typedef uint8_t BOOLEAN;
 typedef uint32_t ULONG, *PULONG;
 typedef uint64_t ULONGLONG;
@@ -66,6 +68,7 @@ typedef struct
     ULONG VideoRamLength, FrameBufferOffset, FrameBufferLength;
     ULONG Width, Height, PixelsPerScanLine, BitsPerPixel, BytesPerPixel, ScreenStride;
     ULONG RedMask, GreenMask, BlueMask, ReservedMask;
+    UCHAR Edid[RC95_EDID_BYTES];
     BOOLEAN AdapterFound, Initialized;
 } REPFb_DEVICE_EXTENSION, *PREPFb_DEVICE_EXTENSION;
 
@@ -78,7 +81,7 @@ typedef struct
 #endif
 #define PAYLOAD (8 + 2 * DESCRIPTOR_SIZE)
 #define TOTAL (PAYLOAD + 44)
-static union { uint64_t Alignment; uint8_t Data[TOTAL]; } Blob;
+static union { uint64_t Alignment; uint8_t Data[TOTAL + RC95_EDID_SUFFIX_BYTES]; } Blob;
 static REPFb_DEVICE_EXTENSION Extension;
 
 static void Put32(size_t Offset, ULONG Value)
@@ -138,6 +141,23 @@ int main(void)
     Validate(TOTAL, TRUE);
     assert(Extension.BlueMask == 0xFF);
 
+    /* Legacy records have no EDID; the optional suffix is bounded and
+       validated independently of the geometry. */
+    assert(!Rc95EdidValid(Extension.Edid));
+    memcpy(Blob.Data+TOTAL,"RCED",4);
+    Blob.Data[TOTAL+4]=1;
+    memset(Blob.Data+TOTAL+RC95_EDID_SUFFIX_HEADER+1,0xff,6);
+    Blob.Data[TOTAL+RC95_EDID_SUFFIX_HEADER+18]=1;
+    Blob.Data[TOTAL+RC95_EDID_SUFFIX_BYTES-1]=5;
+    Put32(12+DESCRIPTOR_SIZE,44+RC95_EDID_SUFFIX_BYTES);
+    Validate(TOTAL+RC95_EDID_SUFFIX_BYTES,TRUE);
+    assert(Rc95EdidValid(Extension.Edid));
+    Validate(TOTAL+RC95_EDID_SUFFIX_BYTES-1,FALSE);
+    Blob.Data[TOTAL+RC95_EDID_SUFFIX_BYTES-1]^=1;
+    Validate(TOTAL+RC95_EDID_SUFFIX_BYTES,TRUE);
+    assert(!Rc95EdidValid(Extension.Edid));
+    Build(32,0xFF0000,0xFF00,0xFF);
+
     /* Nonzero offset and padded pitch must fit the aperture. */
     Put32(PAYLOAD + 8, 4096);
     Validate(TOTAL, FALSE);
@@ -177,16 +197,20 @@ int main(void)
     Put64(12, 0x7FFFFFFFFFFFFFFCULL);
     Validate(TOTAL, FALSE);
     Put64(12, 0xFFFFFFFCULL);
-#ifdef _M_IX86
+#if defined(_M_IX86) && !defined(_X86PAE_)
     Validate(TOTAL, FALSE);
 #else
     Validate(TOTAL, TRUE);
 #endif
     Put64(12, 0x120000000ULL);
-#ifdef _M_IX86
+#if defined(_M_IX86) && !defined(_X86PAE_)
     Validate(TOTAL, FALSE);
 #else
     Validate(TOTAL, TRUE);
+#endif
+#ifdef _X86PAE_
+    Put64(12, 1ULL << 38);
+    Validate(TOTAL, FALSE);
 #endif
     Build(16, 0x7C00, 0x03E0, 0x001F);
     Validate(TOTAL, FALSE);

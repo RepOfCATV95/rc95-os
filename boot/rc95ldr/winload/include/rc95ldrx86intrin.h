@@ -10,6 +10,7 @@
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #define RC95LDR_BUILD_X86 1
 #include <intrin.h>
+#include <immintrin.h>
 #elif defined(__i386__) || defined(__x86_64__)
 #define RC95LDR_BUILD_X86 1
 #else
@@ -102,6 +103,34 @@ static __inline uint64_t Rc95LdrReadTsc(void)
     __asm__ volatile("rdtsc" : "=a"(Low), "=d"(High));
     return ((uint64_t)High << 32) | Low;
 #endif
+}
+/* Bounded hardware-generated per-boot identifier; old CPUs return absent.
+ * This value identifies the boot session and is not used as a security key. */
+static __inline int Rc95LdrGenerateBootIdentifier(uint8_t Id[16])
+{
+    uint32_t A, B, C, D, Word, I, Attempt, J;
+    uint8_t Bytes[16];
+    if (!Id || !Rc95LdrCpuidQuery(1, 0, &A, &B, &C, &D) || !(C & (1u << 30)))
+        return 0;
+    for (I = 0; I < 4; ++I) {
+        for (Attempt = 0; Attempt < 10; ++Attempt) {
+            unsigned char Success;
+#if defined(_MSC_VER)
+            unsigned int NativeWord;
+            Success = (unsigned char)_rdrand32_step(&NativeWord);
+            Word = NativeWord;
+#else
+            __asm__ volatile("rdrand %0; setc %1" : "=r"(Word), "=qm"(Success) :: "cc");
+#endif
+            if (Success) break;
+        }
+        if (Attempt == 10) return 0;
+        for (J = 0; J < 4; ++J) Bytes[I * 4 + J] = (uint8_t)(Word >> (J * 8));
+    }
+    Bytes[7] = (uint8_t)((Bytes[7] & 0x0fu) | 0x40u);
+    Bytes[8] = (uint8_t)((Bytes[8] & 0x3fu) | 0x80u);
+    for (I = 0; I < 16; ++I) Id[I] = Bytes[I];
+    return 1;
 }
 #endif
 #endif

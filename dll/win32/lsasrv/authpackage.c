@@ -626,7 +626,11 @@ LsapCallAuthenticationPackage(PLSA_API_MSG RequestMsg,
     }
 
     if (LocalBuffer != NULL)
+    {
+        RtlSecureZeroMemory(LocalBuffer,
+                            RequestMsg->CallAuthenticationPackage.Request.SubmitBufferLength);
         RtlFreeHeap(RtlGetProcessHeap(), 0, LocalBuffer);
+    }
 
     return Status;
 }
@@ -1755,7 +1759,11 @@ done:
 
     /* Free the local authentication info buffer */
     if (LocalAuthInfo != NULL)
+    {
+        RtlSecureZeroMemory(LocalAuthInfo,
+                            RequestMsg->LogonUser.Request.AuthenticationInformationLength);
         RtlFreeHeap(RtlGetProcessHeap(), 0, LocalAuthInfo);
+    }
 
     /* Free the token information */
     if (TokenInformation != NULL)

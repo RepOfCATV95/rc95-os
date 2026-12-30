@@ -792,7 +792,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Показывает установленные принтеры и факсы и поможет вам добавить новые."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Версия %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Версия %S"
 
     /* context menus */
     IDS_VIEW_LARGE "&Крупные значки"

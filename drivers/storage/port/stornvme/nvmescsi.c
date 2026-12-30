@@ -34,7 +34,7 @@ static const UCHAR NvmpHexDigits[] = "0123456789ABCDEF";
 /* FUNCTIONS ******************************************************************/
 
 /**
- * @brief Returns the active namespace for a LUN, which is NSID - 1.
+ * @brief Returns the active namespace mapped to a LUN.
  */
 PNVME_NAMESPACE
 NvmpNamespaceFromLun(
@@ -106,6 +106,7 @@ NvmpCompleteIllegalRequest(
     _In_ UCHAR SrbStatus,
     _In_ UCHAR AdditionalSenseCode)
 {
+    SrbSetDataTransferLength(Srb, 0);
     SrbSetSrbStatus(Srb, SrbStatus);
     NvmpSetSenseData(Srb, SCSISTAT_CHECK_CONDITION, SCSI_SENSE_ILLEGAL_REQUEST,
                      AdditionalSenseCode, 0);
@@ -343,7 +344,7 @@ NvmpInquiryVpd(
             else
             {
                 IdentifierLength = 4 + sizeof(Adapter->ModelNumber) +
-                                   4 + sizeof(Adapter->SerialNumber);
+                                   8 + sizeof(Adapter->SerialNumber);
             }
 
             Needed = 8 + IdentifierLength;
@@ -373,8 +374,8 @@ NvmpInquiryVpd(
                 Identifier += 4;
                 RtlCopyMemory(Identifier, Adapter->ModelNumber, sizeof(Adapter->ModelNumber));
                 Identifier += sizeof(Adapter->ModelNumber);
-                NvmpWriteHex(Identifier, (USHORT)Namespace->NamespaceId, 4);
-                Identifier += 4;
+                NvmpWriteHex(Identifier, Namespace->NamespaceId, 8);
+                Identifier += 8;
                 RtlCopyMemory(Identifier, Adapter->SerialNumber, sizeof(Adapter->SerialNumber));
             }
 
@@ -564,26 +565,29 @@ NvmpReportLuns(
 {
     PUCHAR Buffer = SrbGetDataBuffer(Srb);
     ULONG Length = SrbGetDataTransferLength(Srb);
-    ULONG ListLength = Adapter->NamespaceCount * 8;
-    ULONG Lun;
+    ULONG ListLength = 0, Lun, Offset = 8;
 
-    if (Buffer == NULL || Length < 8 + ListLength)
+    for (Lun = 0; Lun < Adapter->NamespaceCount; Lun++)
+        if (Adapter->Namespaces[Lun].Present)
+            ListLength += 8;
+
+    if (Buffer == NULL || Length < 8)
     {
-        /* Only the list length, so the caller can retry with a larger buffer */
-        if (Buffer != NULL && Length >= 4)
-            REVERSE_BYTES(Buffer, &ListLength);
-
+        SrbSetDataTransferLength(Srb, 0);
         NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_DATA_OVERRUN);
         return;
     }
-
-    RtlZeroMemory(Buffer, 8 + ListLength);
+    /* Advertise the complete list length, even if the allocation is short. */
+    RtlZeroMemory(Buffer, min(Length, 8 + ListLength));
     REVERSE_BYTES(Buffer, &ListLength);
-
-    /* Single level LUN, peripheral device addressing */
-    for (Lun = 0; Lun < Adapter->NamespaceCount; Lun++)
-        Buffer[8 + (Lun * 8) + 1] = (UCHAR)Lun;
-
+    for (Lun = 0; Lun < Adapter->NamespaceCount && Length - Offset >= 8; Lun++)
+    {
+        if (!Adapter->Namespaces[Lun].Present)
+            continue;
+        Buffer[Offset + 1] = (UCHAR)Lun;
+        Offset += 8;
+    }
+    SrbSetDataTransferLength(Srb, Offset);
     NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_SUCCESS);
 }
 
@@ -860,10 +864,16 @@ NvmpBuildScsi(
     PNVME_REQUEST_CONTEXT Context = SrbGetMiniportContext(Srb);
     PNVME_NAMESPACE Namespace;
     PCDB Cdb;
-    UCHAR PathId;
-    UCHAR TargetId;
-    UCHAR Lun;
+    UCHAR PathId = 0xff;
+    UCHAR TargetId = 0xff;
+    UCHAR Lun = 0xff;
+    ULONG CdbLength, Required;
 
+    if (Context == NULL)
+    {
+        NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_ERROR);
+        return FALSE;
+    }
     RtlZeroMemory(Context, sizeof(*Context));
     Context->Srb = Srb;
 
@@ -872,18 +882,39 @@ NvmpBuildScsi(
     Namespace = NvmpNamespaceFromLun(Adapter, Lun);
 
     if (Adapter->State != NvmeAdapterRunning || PathId != 0 || TargetId != 0 ||
-        Namespace == NULL || Cdb == NULL || SrbGetCdbLength(Srb) < 6)
+        Cdb == NULL || SrbGetCdbLength(Srb) < 6)
     {
         NvmpCompleteIllegalRequest(Adapter, Srb, SRB_STATUS_NO_DEVICE,
                                    SCSI_ADSENSE_ILLEGAL_COMMAND);
         return FALSE;
     }
 
+    CdbLength = SrbGetCdbLength(Srb);
+    /* Validate the size before any handler reads command-specific fields. */
+    switch (Cdb->CDB6GENERIC.OperationCode >> 5)
+    {
+        case 0: Required = 6; break;
+        case 1:
+        case 2: Required = 10; break;
+        case 4: Required = 16; break;
+        case 5: Required = 12; break;
+        default: Required = 6; break;
+    }
+    if (CdbLength < Required)
+    {
+        NvmpCompleteIllegalRequest(Adapter, Srb, SRB_STATUS_INVALID_REQUEST,
+                                   SCSI_ADSENSE_INVALID_CDB);
+        return FALSE;
+    }
+    if (Namespace == NULL && Cdb->CDB6GENERIC.OperationCode != SCSIOP_REPORT_LUNS)
+    {
+        NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_NO_DEVICE);
+        return FALSE;
+    }
+
     switch (Cdb->CDB6GENERIC.OperationCode)
     {
         case SCSIOP_TEST_UNIT_READY:
-        case SCSIOP_VERIFY:
-        case SCSIOP_VERIFY16:
             NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_SUCCESS);
             return FALSE;
 
@@ -907,6 +938,8 @@ NvmpBuildScsi(
         case SCSIOP_START_STOP_UNIT:
             return NvmpBuildStartStop(Adapter, Srb, Context, Cdb);
 
+        case SCSIOP_VERIFY:
+        case SCSIOP_VERIFY16:
         case SCSIOP_READ:
         case SCSIOP_WRITE:
         case SCSIOP_READ16:
@@ -914,6 +947,7 @@ NvmpBuildScsi(
             return NvmpBuildReadWrite(Adapter, Srb, Namespace, Context, Cdb);
 
         case SCSIOP_SYNCHRONIZE_CACHE:
+        case SCSIOP_SYNCHRONIZE_CACHE16:
             return NvmpBuildFlush(Adapter, Srb);
 
         default:

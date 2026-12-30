@@ -17,7 +17,14 @@
  */
 
 #ifdef _WIN32
-# define _WIN32_WINNT 0x0600    /* For InitOnceExecuteOnce(). */
+# if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#  undef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0600    /* For InitOnceExecuteOnce(). */
+# endif
+# if !defined(WINVER) || WINVER < _WIN32_WINNT
+#  undef WINVER
+#  define WINVER _WIN32_WINNT
+# endif
 #endif
 
 #include "vkd3d_common.h"

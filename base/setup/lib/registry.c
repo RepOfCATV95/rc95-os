@@ -1047,6 +1047,30 @@ IsPreservedUpgradeProductValue(PCWSTR Value)
            !_wcsicmp(Value, L"ProductSuite");
 }
 
+/* Keep this allowlist restricted to the built-in password provider from
+ * hivesft.inf. Do not import third-party COM classes or authentication policy. */
+static BOOLEAN
+IsUpgradeCredentialProviderValue(PCWSTR Key, PCWSTR Value)
+{
+#define PASSWORD_CLSID L"{9C3A9F90-087D-4B15-B4CF-734FDBBB5D7E}"
+    static const WCHAR Provider[] =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\" PASSWORD_CLSID;
+    static const WCHAR Filter[] =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters\\" PASSWORD_CLSID;
+    static const WCHAR Policy[] = L"SOFTWARE\\RC95\\CredentialProviders\\" PASSWORD_CLSID;
+    static const WCHAR Class[] = L"SOFTWARE\\Classes\\CLSID\\" PASSWORD_CLSID;
+    static const WCHAR Server[] = L"SOFTWARE\\Classes\\CLSID\\" PASSWORD_CLSID L"\\InprocServer32";
+#undef PASSWORD_CLSID
+
+    if (!_wcsicmp(Key, Policy))
+        return !_wcsicmp(Value, L"Enabled");
+    if (!_wcsicmp(Key, Server))
+        return !*Value || !_wcsicmp(Value, L"ThreadingModel");
+    return !*Value && (!_wcsicmp(Key, Provider) ||
+                       !_wcsicmp(Key, Filter) ||
+                       !_wcsicmp(Key, Class));
+}
+
 static BOOLEAN
 UpgradeRegistrySection(HINF Inf, PCWSTR Section, HANDLE System, HANDLE Software,
                        ULONG ControlSet)
@@ -1110,6 +1134,12 @@ UpgradeRegistrySection(HINF Inf, PCWSTR Section, HANDLE System, HANDLE Software,
                 return FALSE;
             Hive = Software;
         }
+        else if (IsUpgradeCredentialProviderValue(Key, Value))
+        {
+            if (!NT_SUCCESS(RtlStringCchCopyW(Target, ARRAYSIZE(Target), Key + 9)))
+                return FALSE;
+            Hive = Software;
+        }
         else continue;
         RtlInitUnicodeString(&Name, Target);
         InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, Hive, NULL);
@@ -1117,7 +1147,9 @@ UpgradeRegistrySection(HINF Inf, PCWSTR Section, HANDLE System, HANDLE Software,
         if (!NT_SUCCESS(Status)) return FALSE;
         RtlInitUnicodeString(&ValueName, Value);
         /* Keep administrator-selected startup modes and explicit no-clobber values. */
-        if (!_wcsicmp(Value, L"Start") || (Flags & FLG_ADDREG_NOCLOBBER))
+        if (!_wcsicmp(Value, L"Start") ||
+            (!_wcsicmp(Value, L"Enabled") && IsUpgradeCredentialProviderValue(Key, Value)) ||
+            (Flags & FLG_ADDREG_NOCLOBBER))
         {
             Status = NtQueryValueKey(Handle, &ValueName, KeyValueBasicInformation,
                                      NULL, 0, &Needed);
@@ -1156,6 +1188,7 @@ SetOfflineSetupProgress(PUNICODE_STRING Root, BOOLEAN Upgrade)
     NTSTATUS Status, Unload;
     ULONG Disposition;
     ULONG Enabled = 1, Disabled = 0;
+    static const WCHAR SetupCommand[] = L"\"%SystemRoot%\\system32\\setup.exe\" -newsetup";
 
     if (!Root || !Root->Buffer)
         return STATUS_INVALID_PARAMETER;
@@ -1191,6 +1224,20 @@ SetOfflineSetupProgress(PUNICODE_STRING Root, BOOLEAN Upgrade)
     RtlInitUnicodeString(&Name, L"UpgradeInProgress");
     Status = NtSetValueKey(Key, &Name, 0, REG_DWORD,
                            Upgrade ? &Enabled : &Disabled, sizeof(Enabled));
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    /* Winlogon gates second-stage launch on SetupType, not the progress
+     * markers. Rearm both fresh and upgrade installs, using the installed
+     * system directory rather than PATH or a stale previous command. */
+    RtlInitUnicodeString(&Name, L"CmdLine");
+    Status = NtSetValueKey(Key, &Name, 0, REG_EXPAND_SZ,
+                           (PVOID)SetupCommand, sizeof(SetupCommand));
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    RtlInitUnicodeString(&Name, L"SetupType");
+    Status = NtSetValueKey(Key, &Name, 0, REG_DWORD, &Enabled, sizeof(Enabled));
     if (NT_SUCCESS(Status))
         Status = NtFlushKey(Key);
 

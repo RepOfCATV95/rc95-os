@@ -6,9 +6,9 @@ extern "C" {
 
 #if(_WIN32_WINNT >= 0x0600)
 #ifdef _MSC_VER
-#define MSWSOCKDEF_INLINE __inline
+#define MSWSOCKDEF_INLINE static __inline
 #else
-#define MSWSOCKDEF_INLINE extern inline
+#define MSWSOCKDEF_INLINE static inline
 #endif
 #endif /* (_WIN32_WINNT>=0x0600) */
 
@@ -21,7 +21,8 @@ extern "C" {
 
 #ifdef _WS2DEF_
 
-const UCHAR sockaddr_size[AF_MAX];
+/* The SDK declares an external table; do not define it in every TU. */
+extern const UCHAR sockaddr_size[AF_MAX];
 
 MSWSOCKDEF_INLINE
 UCHAR

@@ -25,12 +25,79 @@
 #include "wtsapi32.h"
 #include "wine/debug.h"
 #include "wine/heap.h"
+#include <reactos/session/sessioncontrol.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(wtsapi);
 
 #ifdef __REACTOS__ /* FIXME: Inspect */
 #define GetCurrentProcessToken() ((HANDLE)~(ULONG_PTR)3)
 #endif
+
+static BOOL query_local_sessions(RC95_SESSION_SNAPSHOT *snapshot)
+{
+    NTSTATUS status;
+    ULONG returned = 0;
+    status = NtQuerySystemInformation((SYSTEM_INFORMATION_CLASS)RC95_SYSTEM_SESSION_SNAPSHOT,
+                                      snapshot, sizeof(*snapshot), &returned);
+    if (status != STATUS_SUCCESS)
+    {
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+    if (returned != sizeof(*snapshot) || snapshot->Size != sizeof(*snapshot) ||
+        snapshot->Version != RC95_SESSION_VERSION || snapshot->Count > RC95_SESSION_LIMIT)
+    {
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WTS_CONNECTSTATE_CLASS local_session_state(DWORD state)
+{
+    return state == RC95_SESSION_ACTIVE ? WTSActive :
+           state == RC95_SESSION_TRANSITION ? WTSConnectQuery : WTSDisconnected;
+}
+
+static BOOL lookup_local_session(DWORD id, RC95_SESSION_ENTRY *entry)
+{
+    RC95_SESSION_SNAPSHOT snapshot;
+    DWORD i;
+    if (!query_local_sessions(&snapshot)) return FALSE;
+    for (i = 0; i < snapshot.Count; ++i)
+        if (snapshot.Entries[i].SessionId == id)
+        {
+            *entry = snapshot.Entries[i];
+            return TRUE;
+        }
+    SetLastError(ERROR_NOT_FOUND);
+    return FALSE;
+}
+
+static BOOL request_local_session(DWORD operation, DWORD source, DWORD target, BOOL wait)
+{
+    RC95_SESSION_CONTROL request = {0};
+    NTSTATUS status;
+    if (!wait)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    request.Size = sizeof(request);
+    request.Version = RC95_SESSION_VERSION;
+    request.Operation = operation;
+    request.Source = source;
+    request.Target = target;
+    request.Flags = 0;
+    status = NtSetSystemInformation((SYSTEM_INFORMATION_CLASS)RC95_SYSTEM_SESSION_CONTROL,
+                                    &request, sizeof(request));
+    if (status != STATUS_SUCCESS)
+    {
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+    return TRUE;
+}
 
 /************************************************************
  *                WTSCloseServer  (WTSAPI32.@)
@@ -45,8 +112,17 @@ void WINAPI WTSCloseServer(HANDLE hServer)
  */
 BOOL WINAPI WTSConnectSessionA(ULONG LogonId, ULONG TargetLogonId, PSTR pPassword, BOOL bWait)
 {
-   FIXME("Stub %d %d (%s) %d\n", LogonId, TargetLogonId, debugstr_a(pPassword), bWait);
-   return TRUE;
+    if (!pPassword)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (*pPassword)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    return WTSConnectSessionW(LogonId, TargetLogonId, L"", bWait);
 }
 
 /************************************************************
@@ -54,8 +130,23 @@ BOOL WINAPI WTSConnectSessionA(ULONG LogonId, ULONG TargetLogonId, PSTR pPasswor
  */
 BOOL WINAPI WTSConnectSessionW(ULONG LogonId, ULONG TargetLogonId, PWSTR pPassword, BOOL bWait)
 {
-   FIXME("Stub %d %d (%s) %d\n", LogonId, TargetLogonId, debugstr_w(pPassword), bWait);
-   return TRUE;
+    /* Password-based cross-account connection needs an authenticated
+     * Winlogon broker. This transport only accepts a trusted caller. */
+    if (!pPassword || (LogonId == WTS_CURRENT_SESSION && TargetLogonId == WTS_CURRENT_SESSION))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (*pPassword)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if (LogonId == WTS_CURRENT_SESSION) LogonId = NtCurrentTeb()->Peb->SessionId;
+    if (TargetLogonId == WTS_CURRENT_SESSION) TargetLogonId = NtCurrentTeb()->Peb->SessionId;
+    /* Microsoft WTS semantics: LogonId is the session to attach to the
+     * console currently owned by TargetLogonId. */
+    return request_local_session(RC95_SESSION_CONNECT, TargetLogonId, LogonId, bWait);
 }
 
 /************************************************************
@@ -63,8 +154,13 @@ BOOL WINAPI WTSConnectSessionW(ULONG LogonId, ULONG TargetLogonId, PWSTR pPasswo
  */
 BOOL WINAPI WTSDisconnectSession(HANDLE hServer, DWORD SessionId, BOOL bWait)
 {
-    FIXME("Stub %p 0x%08x %d\n", hServer, SessionId, bWait);
-    return TRUE;
+    if (hServer != WTS_CURRENT_SERVER_HANDLE)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if (SessionId == WTS_CURRENT_SESSION) SessionId = NtCurrentTeb()->Peb->SessionId;
+    return request_local_session(RC95_SESSION_DISCONNECT, SessionId, RC95_CONSOLE_NONE, bWait);
 }
 
 /************************************************************
@@ -73,7 +169,8 @@ BOOL WINAPI WTSDisconnectSession(HANDLE hServer, DWORD SessionId, BOOL bWait)
 BOOL WINAPI WTSEnableChildSessions(BOOL enable)
 {
     FIXME("Stub %d\n", enable);
-    return TRUE;
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
 
 
@@ -247,16 +344,46 @@ BOOL WINAPI WTSEnumerateSessionsExA(HANDLE server, DWORD *level, DWORD filter, W
 BOOL WINAPI WTSEnumerateSessionsA(HANDLE hServer, DWORD Reserved, DWORD Version,
     PWTS_SESSION_INFOA* ppSessionInfo, DWORD* pCount)
 {
-    static int once;
+    RC95_SESSION_SNAPSHOT snapshot;
+    DWORD i;
+    PWTS_SESSION_INFOA info;
+    char *names;
+    static const char name[] = "Console";
 
-    if (!once++) FIXME("Stub %p 0x%08x 0x%08x %p %p\n", hServer, Reserved, Version,
-          ppSessionInfo, pCount);
-
-    if (!ppSessionInfo || !pCount) return FALSE;
-
-    *pCount = 0;
+    if (!ppSessionInfo || !pCount)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     *ppSessionInfo = NULL;
-
+    *pCount = 0;
+    if (Reserved || Version != 1 || hServer != WTS_CURRENT_SERVER_HANDLE)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!query_local_sessions(&snapshot))
+        return FALSE;
+    if (!snapshot.Count)
+        return TRUE;
+    info = heap_alloc_zero(snapshot.Count * (sizeof(*info) + sizeof(name)));
+    if (!info)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    names = (char *)(info + snapshot.Count);
+    for (i = 0; i < snapshot.Count; ++i)
+    {
+        info[i].SessionId = snapshot.Entries[i].SessionId;
+        info[i].State = local_session_state(snapshot.Entries[i].State);
+        info[i].pWinStationName = names;
+        if (info[i].State == WTSActive)
+            memcpy(names, name, sizeof(name));
+        names += sizeof(name) / sizeof(*name);
+    }
+    *ppSessionInfo = info;
+    *pCount = snapshot.Count;
     return TRUE;
 }
 
@@ -266,14 +393,46 @@ BOOL WINAPI WTSEnumerateSessionsA(HANDLE hServer, DWORD Reserved, DWORD Version,
 BOOL WINAPI WTSEnumerateSessionsW(HANDLE hServer, DWORD Reserved, DWORD Version,
     PWTS_SESSION_INFOW* ppSessionInfo, DWORD* pCount)
 {
-    FIXME("Stub %p 0x%08x 0x%08x %p %p\n", hServer, Reserved, Version,
-          ppSessionInfo, pCount);
+    RC95_SESSION_SNAPSHOT snapshot;
+    DWORD i;
+    PWTS_SESSION_INFOW info;
+    WCHAR *names;
+    static const WCHAR name[] = L"Console";
 
-    if (!ppSessionInfo || !pCount) return FALSE;
-
-    *pCount = 0;
+    if (!ppSessionInfo || !pCount)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     *ppSessionInfo = NULL;
-
+    *pCount = 0;
+    if (Reserved || Version != 1 || hServer != WTS_CURRENT_SERVER_HANDLE)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!query_local_sessions(&snapshot))
+        return FALSE;
+    if (!snapshot.Count)
+        return TRUE;
+    info = heap_alloc_zero(snapshot.Count * (sizeof(*info) + sizeof(name)));
+    if (!info)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    names = (WCHAR *)(info + snapshot.Count);
+    for (i = 0; i < snapshot.Count; ++i)
+    {
+        info[i].SessionId = snapshot.Entries[i].SessionId;
+        info[i].State = local_session_state(snapshot.Entries[i].State);
+        info[i].pWinStationName = names;
+        if (info[i].State == WTSActive)
+            memcpy(names, name, sizeof(name));
+        names += sizeof(name) / sizeof(*name);
+    }
+    *ppSessionInfo = info;
+    *pCount = snapshot.Count;
     return TRUE;
 }
 
@@ -464,6 +623,27 @@ BOOL WINAPI WTSQuerySessionInformationW(
         return FALSE;
     }
 
+    *Buffer = NULL;
+    *BytesReturned = 0;
+    if (hServer != WTS_CURRENT_SERVER_HANDLE)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if (SessionId == WTS_CURRENT_SESSION) SessionId = NtCurrentTeb()->Peb->SessionId;
+    if (SessionId != NtCurrentTeb()->Peb->SessionId)
+    {
+        RC95_SESSION_ENTRY entry;
+        if (WTSInfoClass != WTSSessionId && WTSInfoClass != WTSConnectState &&
+            WTSInfoClass != WTSWinStationName && WTSInfoClass != WTSClientProtocolType)
+        {
+            SetLastError(ERROR_NOT_SUPPORTED);
+            return FALSE;
+        }
+        if (!lookup_local_session(SessionId, &entry))
+            return FALSE;
+    }
+
     switch (WTSInfoClass)
     {
         case WTSSessionId:
@@ -476,7 +656,7 @@ BOOL WINAPI WTSQuerySessionInformationW(
                 return FALSE;
             }
 
-            *output = NtCurrentTeb()->Peb->SessionId;
+            *output = SessionId;
             *Buffer = (LPWSTR)output;
             *BytesReturned = size;
             return TRUE;
@@ -497,24 +677,50 @@ BOOL WINAPI WTSQuerySessionInformationW(
                 return FALSE;
             }
 
-            GetUserNameW(username, &count);
+            if (!GetUserNameW(username, &count))
+            {
+                heap_free(username);
+                return FALSE;
+            }
             *Buffer = username;
             *BytesReturned = count * sizeof(WCHAR);
             return TRUE;
         }
 
+        case WTSWinStationName:
+        {
+            static const WCHAR name[] = L"Console";
+            RC95_SESSION_ENTRY entry;
+            DWORD size;
+            if (!lookup_local_session(SessionId, &entry))
+                return FALSE;
+            size = entry.State == RC95_SESSION_ACTIVE ? sizeof(name) : sizeof(WCHAR);
+            *Buffer = heap_alloc_zero(size);
+            if (!*Buffer)
+            {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            if (entry.State == RC95_SESSION_ACTIVE) memcpy(*Buffer, name, size);
+            *BytesReturned = size;
+            return TRUE;
+        }
+
         case WTSConnectState:
         {
-            const DWORD size = sizeof(DWORD);
-            WCHAR* output = heap_alloc_zero(size);
+            RC95_SESSION_ENTRY entry;
+            WTS_CONNECTSTATE_CLASS *output;
+            if (!lookup_local_session(SessionId, &entry))
+                return FALSE;
+            output = heap_alloc(sizeof(*output));
             if (!output)
             {
                 SetLastError(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }
-
-            *Buffer = output;
-            *BytesReturned = size;
+            *output = local_session_state(entry.State);
+            *Buffer = (LPWSTR)output;
+            *BytesReturned = sizeof(*output);
             return TRUE;
         }
 
@@ -587,17 +793,17 @@ BOOL WINAPI WTSQuerySessionInformationW(
  */
 BOOL WINAPI WTSQueryUserToken(ULONG session_id, PHANDLE token)
 {
-    FIXME("%u %p semi-stub!\n", session_id, token);
-
     if (!token)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-
-    return DuplicateHandle(GetCurrentProcess(), GetCurrentProcessToken(),
-                           GetCurrentProcess(), token,
-                           0, FALSE, DUPLICATE_SAME_ACCESS);
+    *token = NULL;
+    /* Returning the caller's token (possibly LocalSystem) as a different
+     * session's logged-on user is incorrect and unsafe. */
+    FIXME("User token broker unavailable for session %lu\n", session_id);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
 
 /************************************************************
@@ -627,7 +833,8 @@ BOOL WINAPI WTSQueryUserConfigW(LPWSTR pServerName, LPWSTR pUserName, WTS_CONFIG
 BOOL WINAPI WTSRegisterSessionNotification(HWND hWnd, DWORD dwFlags)
 {
     FIXME("Stub %p 0x%08x\n", hWnd, dwFlags);
-    return TRUE;
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
 
 /************************************************************

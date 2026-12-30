@@ -2706,7 +2706,7 @@ Return Value:
             //
             KeAcquireGuardedMutex(&PowerSettingNotificationMutex);
             if (PowerSettingNotificationHandle == NULL) {
-                PoRegisterPowerSettingCallback(DeviceObject,
+                PoRegisterPowerSettingCallback(NULL,
                                                 &GUID_DISK_IDLE_TIMEOUT,
                                                 &ClasspPowerSettingCallback,
                                                 NULL,

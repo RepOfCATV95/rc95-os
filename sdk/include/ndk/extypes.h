@@ -819,6 +819,9 @@ typedef struct _HANDLE_TABLE
     PHANDLE_TABLE_ENTRY LastFreeHandleEntry;
     LONG HandleCount;
     ULONG NextHandleNeedingPool;
+#ifdef __REACTOS__
+    ULONG Rc95LastFreeHandle;
+#endif
 #else
     ULONG FirstFree;
     ULONG LastFree;
@@ -831,6 +834,14 @@ typedef struct _HANDLE_TABLE
     };
 #endif
 } HANDLE_TABLE, *PHANDLE_TABLE;
+
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+#define RC95_HANDLE_FIRST_FREE(Table) (*(PULONG)&(Table)->FirstFreeHandle)
+#define RC95_HANDLE_LAST_FREE(Table) ((Table)->Rc95LastFreeHandle)
+#else
+#define RC95_HANDLE_FIRST_FREE(Table) ((Table)->FirstFree)
+#define RC95_HANDLE_LAST_FREE(Table) ((Table)->LastFree)
+#endif
 
 #endif
 

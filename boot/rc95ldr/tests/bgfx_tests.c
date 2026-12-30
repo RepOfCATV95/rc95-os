@@ -258,6 +258,25 @@ int main(void)
                Guarded[sizeof(Guarded)-16u+Item]!=0xA5u)
                 TEST_FAILURE(18);
     }
+    /* A low-height firmware mode must still show the selected row. */
+    {
+        const char *Items[] = {"One", "Two", "Three", "Four"};
+        static unsigned char SmallMenu[16u+320u*200u*4u+16u];
+        memset(SmallMenu,0xA5,sizeof(SmallMenu));
+        Framebuffer.Base=SmallMenu+16;
+        Framebuffer.Size=320u*200u*4u;
+        Framebuffer.Width=320;Framebuffer.Height=200;
+        Framebuffer.PixelsPerScanLine=320;
+        Framebuffer.PixelFormat=RC95LDR_BGFX_PIXEL_RGBX8888;
+        if(Rc95LdrBgfxShowBootMenu(&Framebuffer,"Small mode",Items,4,3)
+            !=Rc95LdrSuccess) TEST_FAILURE(35);
+        /* Fourth compact row starts at y=96, x=36. */
+        if(SmallMenu[16u+(96u*320u+36u)*4u]!=0x4Au)
+            TEST_FAILURE(36);
+        for(size_t i=0;i<16u;i++)
+            if(SmallMenu[i]!=0xA5u || SmallMenu[sizeof(SmallMenu)-1u-i]!=0xA5u)
+                TEST_FAILURE(37);
+    }
     Config.PreferredWidth=800;Config.PreferredHeight=600;
     if(Rc95LdrBgfxInitialize(&Platform,&Config,
        RC95LDR_BGFX_FIRMWARE_BIOS,&Framebuffer)!=Rc95LdrInvalidParameter)

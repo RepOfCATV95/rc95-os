@@ -5,6 +5,7 @@
  * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 (catv95republic@proton.me)
  */
 #include "rc95ldrwinload.h"
+#include "rc95ldrx86intrin.h"
 #include "rc95ldrbgfx.h"
 #include "rc95ldrpe.h"
 #include "rc95ldrprofile.h"
@@ -12,6 +13,7 @@
 #include "rc95ldrloaderblock.h"
 #include "rc95ldrpolicy.h"
 #include "rc95ldrrc95nativeprovider.h"
+#include <reactos/rc95ldr/bootcontract.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -29,6 +31,7 @@
 #define RC95LDR_LOAD_IMAGE_ALLOC       0x108u
 #define RC95LDR_LOAD_IMAGE_ADDRESS     0x109u
 #define RC95LDR_LOAD_PE_MAP            0x10Au
+#define RC95LDR_LOAD_KERNEL_CONTRACT   0x10Bu
 
 static const RC95LDR_TEXTUI *
 Rc95LdrGetTextUi(const RC95LDR_WINLOAD_PLATFORM *Platform)
@@ -265,6 +268,77 @@ WinloadImageVirtualBase(const RC95LDR_WINLOAD_PLATFORM *Platform,
     return Platform->KernelVirtualBias + Physical;
 }
 
+static uint32_t
+WinloadProductNtddi(void)
+{
+#ifdef REACTOS_TARGET_NTDDI
+    return REACTOS_TARGET_NTDDI;
+#else
+    return 0;
+#endif
+}
+
+static uint32_t
+WinloadPagingMode(uint16_t Machine)
+{
+    if (Machine == RC95LDR_PE_MACHINE_AMD64)
+        return RC95LDR_KERNEL_PAGING_AMD64;
+#ifdef _X86PAE_
+    return RC95LDR_KERNEL_PAGING_PAE;
+#else
+    return RC95LDR_KERNEL_PAGING_I386;
+#endif
+}
+
+int
+Rc95LdrWinloadRequiresBootContract(const RC95LDR_WINLOAD_PLATFORM *Platform)
+{
+    return WinloadProductNtddi() >= 0x06000000u && Platform &&
+        Platform->StructureSize >= offsetof(RC95LDR_WINLOAD_PLATFORM,
+            BuildNativePreparation) + sizeof(Platform->BuildNativePreparation) &&
+        Platform->BuildNativePreparation == Rc95LdrRc95NativeBuildPreparation;
+}
+
+static RC95LDR_STATUS
+WinloadCheckHalContract(const RC95LDR_WINLOAD_PLATFORM *Platform,
+    const void *Image, size_t ImageSize, uint64_t VirtualBase, uint16_t Machine)
+{
+    RC95LDR_STATUS Status = Rc95LdrPeCheckRc95HalContract(Image, ImageSize,
+        VirtualBase, Machine, WinloadProductNtddi(), WinloadPagingMode(Machine));
+    if (Status == Rc95LdrNotFound && !Rc95LdrWinloadRequiresBootContract(Platform))
+        return Rc95LdrSuccess;
+    return Status;
+}
+
+RC95LDR_STATUS
+Rc95LdrWinloadValidateResidentHal(const RC95LDR_WINLOAD_PLATFORM *Platform,
+    const RC95LDR_LOADED_MODULE *Module, uint16_t Machine)
+{
+    RC95LDR_STATUS Status;
+    if (!Platform || !Module || Module->Flags != RC95LDR_MODULE_HAL ||
+        !Module->ImageBase || !Module->PhysicalBase || !Module->ImageSize ||
+        Module->ImageSize > SIZE_MAX || Module->PhysicalBase > UINTPTR_MAX ||
+        Module->ImageSize - 1u > UINTPTR_MAX - Module->PhysicalBase ||
+        Module->PhysicalSize < Module->ImageSize ||
+        Platform->StructureSize < offsetof(RC95LDR_WINLOAD_PLATFORM,
+            ValidateAllocationExtent) + sizeof(Platform->ValidateAllocationExtent) ||
+        !Platform->ValidateAllocationExtent)
+        return Rc95LdrInvalidParameter;
+    Status = Platform->ValidateAllocationExtent(Platform->Context,
+        Module->ImageBase, Module->PhysicalBase, Module->ImageSize,
+        Module->PhysicalSize);
+    if (Status != Rc95LdrSuccess) return Status;
+    if (Rc95LdrWinloadRequiresBootContract(Platform)) {
+        Status = Rc95LdrPeCheckMappedNativeImage(
+            (const void *)(uintptr_t)Module->PhysicalBase,
+            (size_t)Module->ImageSize, Machine, WinloadProductNtddi());
+        if (Status != Rc95LdrSuccess) return Status;
+    }
+    return WinloadCheckHalContract(Platform,
+        (const void *)(uintptr_t)Module->PhysicalBase, (size_t)Module->ImageSize,
+        Module->ImageBase, Machine);
+}
+
 /*
  * Shared loader for platform HAL and boot-start driver adapters. PE section
  * metadata is stored after the page-rounded image in the same allocator-owned
@@ -320,11 +394,18 @@ WinloadLoadPeModuleInternal(
     }
     FileAllocationBytes=(File.FileSize+RC95LDR_PAGE_SIZE-1u) &
         ~(uint64_t)(RC95LDR_PAGE_SIZE-1u);
+    if (FileAllocationBytes > SIZE_MAX) {
+        Status=Rc95LdrOutOfBounds;
+        goto Cleanup;
+    }
     Status=Platform->AllocatePages(Platform->Context,FileAllocationBytes,
         RC95LDR_PAGE_SIZE,&FileAllocation);
-    if (Status!=Rc95LdrSuccess) goto Cleanup;
+    if (Status!=Rc95LdrSuccess) { FileAllocation=0; goto Cleanup; }
     if (!FileAllocation || (FileAllocation&(RC95LDR_PAGE_SIZE-1u)) ||
-        FileAllocation>UINTPTR_MAX) {
+        FileAllocation>UINTPTR_MAX ||
+        FileAllocationBytes-1u>UINTPTR_MAX-FileAllocation ||
+        Platform->ValidateAllocationExtent(Platform->Context, FileAllocation,
+            FileAllocation, FileAllocationBytes, FileAllocationBytes)!=Rc95LdrSuccess) {
         Status=Rc95LdrOutOfBounds;
         goto Cleanup;
     }
@@ -350,8 +431,7 @@ WinloadLoadPeModuleInternal(
             Status=Rc95LdrPeValidate(FileBuffer,(size_t)File.FileSize,ExpectedMachine,&Pe);
     }
     if (Status!=Rc95LdrSuccess) goto Cleanup;
-    if (!Pe.SectionCount || Pe.SectionCount>RC95LDR_PE_MAX_SECTIONS ||
-        Pe.SizeOfImage>UINT64_MAX-(RC95LDR_PAGE_SIZE-1u)) {
+    if (!Pe.SectionCount || Pe.SectionCount>RC95LDR_PE_MAX_SECTIONS) {
         Status=Rc95LdrInvalidImage;
         goto Cleanup;
     }
@@ -382,15 +462,19 @@ WinloadLoadPeModuleInternal(
     }
     Status=Platform->AllocatePages(Platform->Context,TotalBytes,
         Alignment,&ImageAllocation);
-    if (Status!=Rc95LdrSuccess) goto Cleanup;
+    if (Status!=Rc95LdrSuccess) { ImageAllocation=0; goto Cleanup; }
     if (!ImageAllocation || (ImageAllocation&(Alignment-1u)) ||
         ImageAllocation>UINTPTR_MAX ||
+        TotalBytes-1u>UINTPTR_MAX-ImageAllocation ||
         ImageAllocation>UINT64_MAX-TotalBytes) {
         Status=Rc95LdrOutOfBounds;
         goto Cleanup;
     }
     ImageVirtual=WinloadImageVirtualBase(Platform,ExpectedMachine,ImageAllocation,TotalBytes);
     if (!ImageVirtual) { Status=Rc95LdrOutOfBounds; goto Cleanup; }
+    Status=Platform->ValidateAllocationExtent(Platform->Context,
+        ImageVirtual,ImageAllocation,Pe.SizeOfImage,TotalBytes);
+    if (Status!=Rc95LdrSuccess) goto Cleanup;
     Image=(uint8_t *)(uintptr_t)ImageAllocation;
     memset(Image,0,(size_t)TotalBytes);
     if (DeferImports && ModuleFlags == RC95LDR_MODULE_DEPENDENCY &&
@@ -407,16 +491,22 @@ WinloadLoadPeModuleInternal(
         Status=Rc95LdrPeMapEx(FileBuffer,(size_t)File.FileSize,&Pe,Image,
             (size_t)ImageBytes,ImageVirtual,ImportResolver,ImportResolverContext);
     if (Status!=Rc95LdrSuccess) goto Cleanup;
+    if (Rc95LdrWinloadRequiresBootContract(Platform)) {
+        Status = Rc95LdrPeCheckMappedNativeImage(Image, Pe.SizeOfImage,
+            ExpectedMachine, WinloadProductNtddi());
+        if (Status != Rc95LdrSuccess) goto Cleanup;
+    }
+    if (ModuleFlags == RC95LDR_MODULE_HAL) {
+        Status = WinloadCheckHalContract(Platform, Image, Pe.SizeOfImage,
+            ImageVirtual, ExpectedMachine);
+        if (Status != Rc95LdrSuccess) goto Cleanup;
+    }
     Sections=(RC95LDR_PE_SECTION_INFO *)(void *)(Image+ImageBytes);
     memcpy(Sections,Pe.Sections,Pe.SectionCount*sizeof(Pe.Sections[0]));
     if (ImageAllocation>UINT64_MAX-Pe.EntryPointRva) {
         Status=Rc95LdrOutOfBounds;
         goto Cleanup;
     }
-    Status=Platform->ValidateAllocationExtent(Platform->Context,
-        ImageVirtual,ImageAllocation,Pe.SizeOfImage,TotalBytes);
-    if (Status!=Rc95LdrSuccess) goto Cleanup;
-
     Module->ImageBase=ImageVirtual;
     Module->ImageSize=Pe.SizeOfImage;
     Module->EntryPoint=Pe.EntryPointRva ? ImageVirtual+Pe.EntryPointRva : 0;
@@ -526,6 +616,41 @@ Rc95LdrBuildBootResourcePath(const uint16_t *SystemRoot,
     return 1;
 }
 
+typedef struct _RC95LDR_DRIVER_DB_CONTEXT
+{
+    const RC95LDR_WINLOAD_PLATFORM *Platform;
+    const uint16_t *SystemRoot;
+} RC95LDR_DRIVER_DB_CONTEXT;
+
+static RC95LDR_STATUS ReadNativeDriverDatabase(void *Opaque, void *Buffer,
+    size_t Capacity, size_t *BytesRead)
+{
+    RC95LDR_DRIVER_DB_CONTEXT *Context = Opaque;
+    static const char Suffix[] = "\\AppPatch\\drvmain.sdb";
+    RC95LDR_WINLOAD_FILE File;
+    RC95LDR_STATUS Status;
+    uint16_t Path[512];
+    size_t Length = 0, I;
+    if (!Context || !BytesRead || !Buffer || !Context->SystemRoot ||
+        Context->SystemRoot[0] != '\\') return Rc95LdrInvalidParameter;
+    *BytesRead = 0;
+    while (Length < 260u && Context->SystemRoot[Length]) ++Length;
+    if (!Length || Length == 260u || Length + sizeof(Suffix) > RC95LDR_ARRAY_COUNT(Path))
+        return Rc95LdrInvalidParameter;
+    memcpy(Path, Context->SystemRoot, Length * sizeof(uint16_t));
+    if (Path[Length - 1u] == '\\') --Length;
+    for (I = 0; I < sizeof(Suffix); ++I) Path[Length + I] = (uint8_t)Suffix[I];
+    Status = Rc95LdrWinloadFileOpen(Context->Platform, Path, &File);
+    if (Status != Rc95LdrSuccess) return Status;
+    if (!File.FileSize || File.FileSize > Capacity) Status = Rc95LdrOutOfBounds;
+    else {
+        Status = Rc95LdrWinloadFileReadAt(Context->Platform, &File, 0, Buffer, (size_t)File.FileSize);
+        if (Status == Rc95LdrSuccess) *BytesRead = (size_t)File.FileSize;
+    }
+    Rc95LdrWinloadFileClose(Context->Platform, &File);
+    return Status;
+}
+
 /*
  * Load the RC95-OS resource-only DLL as a mapped PE image. The file buffer is
  * temporary; only the mapped image is returned for the kernel loader list.
@@ -609,7 +734,7 @@ Rc95LdrLoadBootResource(const RC95LDR_WINLOAD_PLATFORM *Platform,
         Pe.SectionAlignment : RC95LDR_PAGE_SIZE;
     Status=Platform->AllocatePages(Platform->Context,TotalAllocationBytes,Alignment,
                                    &ImageAllocation);
-    if (Status!=Rc95LdrSuccess) goto Cleanup;
+    if (Status!=Rc95LdrSuccess) { ImageAllocation=0; goto Cleanup; }
     if (!ImageAllocation || (ImageAllocation & (Alignment-1u)) ||
         (ImageAllocation & (RC95LDR_PAGE_SIZE-1u)) ||
         ImageAllocation>UINTPTR_MAX ||
@@ -849,6 +974,24 @@ Rc95LdrWinloadLoadKernel(RC95LDR_BOOT_CONTEXT *BootContext,
                 (void *)(uintptr_t)ImageAddress,(size_t)ImageAllocationBytes,
                 ImageVirtual,importResolver,Platform->Context);
         }
+        if (Status==Rc95LdrSuccess && Request->OsFamily==Rc95LdrOsRc95) {
+            if (Rc95LdrWinloadRequiresBootContract(Platform))
+                Status = Rc95LdrPeCheckMappedNativeImage(
+                    (const void *)(uintptr_t)ImageAddress, Pe.SizeOfImage,
+                    ExpectedMachine, WinloadProductNtddi());
+            if (Status == Rc95LdrSuccess)
+                Status = Rc95LdrPeCheckRc95KernelContract(
+                (const void *)(uintptr_t)ImageAddress, &Pe, ImageVirtual,
+                WinloadProductNtddi(), WinloadPagingMode(ExpectedMachine));
+            if (Status == Rc95LdrNotFound &&
+                !Rc95LdrWinloadRequiresBootContract(Platform))
+                Status = Rc95LdrSuccess;
+            if (Status != Rc95LdrSuccess) {
+                Platform->FreePages(Platform->Context, ImageAddress, ImageAllocationBytes);
+                Status = Rc95LdrFail(BootContext, Status, RC95LDR_LOAD_KERNEL_CONTRACT);
+                goto CleanupBuffers;
+            }
+        }
         if (Status==Rc95LdrSuccess) Result->KernelImageBase=ImageVirtual;
     }
     if (Status!=Rc95LdrSuccess)
@@ -885,6 +1028,8 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
     RC95LDR_PE_INFO KernelPeInfo;
     RC95LDR_BGFX_FRAMEBUFFER InitialFramebuffer;
     int KernelImportsDeferred=0;
+    uint64_t StartMilliseconds = 0;
+    uint8_t BootIdentifier[16] = {0}, StartTimeValid = 0;
     if (!BootContext) return Rc95LdrInvalidParameter;
     /* A previous boot attempt or optional probe must not hide this failure. */
     memset(&BootContext->LastError,0,sizeof(BootContext->LastError));
@@ -911,6 +1056,19 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
 
     if (!Rc95LdrWinloadRequestValid(Platform,Request,Result))
         return Rc95LdrFail(BootContext,Rc95LdrInvalidParameter,1u);
+
+    if (Request->OsFamily == Rc95LdrOsRc95 &&
+        Request->ResumePolicy != Rc95LdrResumeInsideWinload) {
+        if (Platform->StructureSize >=
+            offsetof(RC95LDR_WINLOAD_PLATFORM, MonotonicClockContext) +
+            sizeof(Platform->MonotonicClockContext) && Platform->QueryMonotonicMilliseconds &&
+            Platform->QueryMonotonicMilliseconds(Platform->MonotonicClockContext,
+                &StartMilliseconds) == Rc95LdrSuccess)
+            StartTimeValid = 1;
+#if RC95LDR_BUILD_X86
+        (void)Rc95LdrGenerateBootIdentifier(BootIdentifier);
+#endif
+    }
 
     /* Never expose stale output addresses from a previous attempt when this
        invocation fails partway through validation, allocation, or handoff. */
@@ -1087,6 +1245,10 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
                 Title="Kernel executable is malformed";
                 Message="The kernel does not contain a structurally valid PE image. Its headers, section table, alignment, entry point, or data-directory bounds failed validation.";
                 Hint="Use the kernel that belongs to the selected Windows installation and architecture; do not rename an unrelated executable to ntoskrnl.exe.";
+            } else if (BootContext->LastError.Detail==RC95LDR_LOAD_KERNEL_CONTRACT) {
+                Title="RC95 kernel boot contract mismatch";
+                Message="The selected kernel has a missing, malformed, or incompatible RC95 boot contract. Boot was stopped before the native handoff.";
+                Hint="Use RC95LDR, the kernel, HAL and boot drivers from a matching NT target and paging configuration.";
             } else if (BootContext->LastError.Detail==RC95LDR_LOAD_PE_MAP &&
                        Status==Rc95LdrUnsupported) {
                 Title="Kernel imports are not yet supported";
@@ -1135,6 +1297,7 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
      */
     {
         RC95LDR_NATIVE_PREPARE_REQUEST prepareRequest;
+        RC95LDR_DRIVER_DB_CONTEXT DriverDbContext;
         RC95LDR_WINLOAD_REQUEST PrepareWinloadRequest;
         RC95LDR_NATIVE_LOADER_INPUT uefiBaseInput;
         void *nativePreparationContext = Platform->Context;
@@ -1279,10 +1442,10 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
             const char *Stage = NULL;
             switch (prepareRequest.ProviderFailureDetail) {
                 case RC95LDR_PREPARE_DETAIL_INPUT: Stage = "Validating native IA-32 boot inputs."; break;
-                case RC95LDR_PREPARE_DETAIL_HAL: Stage = "Loading or binding the selected IA-32 HAL."; break;
-                case RC95LDR_PREPARE_DETAIL_KERNEL: Stage = "Validating the IA-32 kernel mapping."; break;
-                case RC95LDR_PREPARE_DETAIL_KERNEL_DLLS: Stage = "Loading IA-32 kernel link libraries (bootvid/kdcom)."; break;
-                case RC95LDR_PREPARE_DETAIL_IMPORTS: Stage = "Binding IA-32 kernel imports."; break;
+                case RC95LDR_PREPARE_DETAIL_HAL: Stage = "Loading, validating or binding the selected HAL. Use a matching RC95 build."; break;
+                case RC95LDR_PREPARE_DETAIL_KERNEL: Stage = "Validating the native kernel mapping."; break;
+                case RC95LDR_PREPARE_DETAIL_KERNEL_DLLS: Stage = "Loading native kernel link libraries (bootvid/kdcom)."; break;
+                case RC95LDR_PREPARE_DETAIL_IMPORTS: Stage = "Binding native kernel imports."; break;
                 case RC95LDR_PREPARE_DETAIL_METADATA: Stage = "Acquiring SYSTEM hive and registry-selected NLS files."; break;
                 case RC95LDR_PREPARE_DETAIL_BOOT_DLLS: Stage = "Scanning boot-start images and loading their link libraries."; break;
                 case RC95LDR_PREPARE_DETAIL_STATE: Stage = "Building IA-32 loader metadata, CPU state and page tables."; break;
@@ -1401,7 +1564,10 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
             RamdiskAllocation=Pages*RC95LDR_PAGE_SIZE;
             Status=Platform->AllocatePages(Platform->Context,RamdiskAllocation,
                 RC95LDR_PAGE_SIZE,&RamdiskAddress);
-            if (Status!=Rc95LdrSuccess) goto NativePrepareCleanup;
+            if (Status!=Rc95LdrSuccess) {
+                RamdiskAddress=0; /* failed allocation did not transfer ownership */
+                goto NativePrepareCleanup;
+            }
             if (!RamdiskAddress || (RamdiskAddress&(RC95LDR_PAGE_SIZE-1u)) ||
                 RamdiskAddress>UINTPTR_MAX ||
                 RamdiskAllocation>UINTPTR_MAX-RamdiskAddress ||
@@ -1518,6 +1684,19 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
             }
             Animation.F=Current;
             if(GraphicsStatus==Rc95LdrSuccess) prepareRequest.BootFramebuffer=&Animation.F;
+        }
+        if (Request->OsFamily == Rc95LdrOsRc95) {
+            DriverDbContext.Platform = Platform;
+            DriverDbContext.SystemRoot = Request->SystemRoot;
+            prepareRequest.ReadDriverDatabase = ReadNativeDriverDatabase;
+            prepareRequest.DriverDatabaseContext = &DriverDbContext;
+            prepareRequest.StartMilliseconds = StartMilliseconds;
+            prepareRequest.StartTimeValid = StartTimeValid;
+            if (StartTimeValid) {
+                prepareRequest.QueryMonotonicMilliseconds = Platform->QueryMonotonicMilliseconds;
+                prepareRequest.MonotonicClockContext = Platform->MonotonicClockContext;
+            }
+            memcpy(prepareRequest.BootIdentifier, BootIdentifier, 16);
         }
         prepareRequest.BootGraphicsProgress=WinloadAnimationUpdate;
         prepareRequest.BootGraphicsProgressContext=&Animation;

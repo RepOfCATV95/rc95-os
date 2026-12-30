@@ -1,8 +1,14 @@
 #include "rc95ldrloaderblock.h"
+#include <reactos/rc95ldr/firmwaretables.h>
+#include <reactos/rc95ldr/vistaaux.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <limits.h>
+
+/* Keep the RC95 shared Vista payload in lockstep with the native builder. */
+typedef char RC95_NT6_BLOCK_SIZE_CHECK[sizeof(RC95LDR_RC95_NT6_LOADER_BLOCK)==sizeof(RC95LDR_NT_LOADER_BLOCK_V6)?1:-1];
+typedef char RC95_NT6_FIRMWARE_OFFSET_CHECK[offsetof(RC95LDR_RC95_NT6_LOADER_BLOCK,FirmwareInformation)==offsetof(RC95LDR_NT_LOADER_BLOCK_V6,FirmwareInformation)?1:-1];
 
 typedef struct _RC95LDR_BLOCK_LAYOUT {
     size_t Size, LoadList, MemoryList, DriverList, RegistryLength, RegistryBase;
@@ -203,12 +209,31 @@ static void SetRc95Unicode(RC95LDR_RC95_UNICODE_STRING*u,RC95LDR_RC95_PTR p,cons
 static RC95LDR_STATUS ValidateRc95(const RC95LDR_RC95_LOADER_INPUT*i,void*b,size_t cap,size_t*used)
 {
     uint32_t n,hasKernel=0,hasHal=0;
+    static const uint8_t ZeroId[16];
     if(!i||!b||!used||i->StructureSize<sizeof(*i)||i->Version!=RC95LDR_RC95_LOADER_INPUT_VERSION||
        !i->SystemHive||!i->RegistryLength||i->SystemHiveAllocationSize<i->RegistryLength||
        !i->Modules||!i->ModuleCount||
        i->ModuleCount>RC95LDR_MODULE_MAX||i->MemoryRangeCount>RC95LDR_MEMORY_MAX_RANGES||
        (i->MemoryRangeCount&&!i->MemoryRanges)||i->Architecture<Rc95LdrNtArchI386||
        i->Architecture>Rc95LdrNtArchArm)return Rc95LdrInvalidParameter;
+    if (i->PayloadVersion && i->PayloadVersion != Rc95LdrNtVersion5 &&
+        i->PayloadVersion != Rc95LdrNtVersion6) return Rc95LdrUnsupported;
+    if ((i->PayloadVersion == Rc95LdrNtVersion6 && ((uintptr_t)b & 7u)) ||
+        !!i->AcpiRoot != !!i->AcpiRootSize ||
+        !!i->SmbiosTable != !!i->SmbiosTableSize ||
+        i->AcpiRootSize > RC95LDR_NT6_ACPI_MAX ||
+        i->SmbiosTableSize > RC95LDR_NT6_SMBIOS_MAX ||
+        !!i->DriverDatabase != !!i->DriverDatabaseSize ||
+        i->DriverDatabaseSize > RC95LDR_NT6_DRIVER_DB_MAX ||
+        !Rc95BootIdentifierValid(i->BootIdentifier) ||
+        (i->Performance && !Rc95PerformanceValid(i->Performance)) ||
+        (i->Headless && (i->FirmwareIsUefi || !Rc95HeadlessValid(i->Headless))) ||
+        (i->DriverDatabase && !Rc95DriverDatabaseValid(i->DriverDatabase, i->DriverDatabaseSize)) ||
+        ((i->AcpiRootSize || i->SmbiosTableSize || i->DriverDatabaseSize ||
+          i->Performance || i->Headless ||
+          memcmp(i->BootIdentifier, ZeroId, 16)) &&
+         i->PayloadVersion != Rc95LdrNtVersion6))
+        return Rc95LdrInvalidParameter;
     if((i->Architecture==Rc95LdrNtArchI386||i->Architecture==Rc95LdrNtArchPowerPc)&&sizeof(void*)!=4)return Rc95LdrUnsupported;
     if(i->Architecture==Rc95LdrNtArchAmd64&&sizeof(void*)!=8)return Rc95LdrUnsupported;
     /* The shared kernel validator requires the exact COFF machine. Do
@@ -383,15 +408,18 @@ static RC95LDR_STATUS BuildRc95(const RC95LDR_RC95_LOADER_INPUT*i,void*buffer,si
     memset(&nativeInput,0,sizeof(nativeInput));
     nativeInput.StructureSize=sizeof(nativeInput);
     nativeInput.Version=RC95LDR_NATIVE_LOADER_INPUT_VERSION;
-    nativeInput.OsMajorVersion=5;
-    nativeInput.OsMinorVersion=2;
-    nativeInput.NtVersion=Rc95LdrNtVersion5;
+    nativeInput.NtVersion = i->PayloadVersion == Rc95LdrNtVersion6 ?
+        Rc95LdrNtVersion6 : Rc95LdrNtVersion5;
+    nativeInput.OsMajorVersion = nativeInput.NtVersion == Rc95LdrNtVersion6 ? 6 : 5;
+    nativeInput.OsMinorVersion = nativeInput.NtVersion == Rc95LdrNtVersion6 ? 0 : 2;
     nativeInput.Architecture=(RC95LDR_NT_TARGET_ARCH)i->Architecture;
     nativeInput.MachineType=i->MachineType;
     nativeInput.FirmwareIsUefi=i->FirmwareIsUefi;
     nativeInput.FirmwareVersion=i->FirmwareVersion;
     nativeInput.FirmwareSystemTable=i->FirmwareSystemTable;
-    nativeInput.VirtualEfiRuntimeServices=i->FirmwareServices;
+    /* FirmwareServices in the outer block is physical. Do not publish it
+       as a virtual runtime pointer before SetVirtualAddressMap succeeds. */
+    nativeInput.VirtualEfiRuntimeServices=0;
     nativeInput.FirmwareMapAddress=i->FirmwareMap;
     nativeInput.FirmwareMapSize=i->FirmwareMapSize;
     nativeInput.FirmwareMapDescriptorSize=i->FirmwareMapDescriptorSize;
@@ -409,8 +437,8 @@ static RC95LDR_STATUS BuildRc95(const RC95LDR_RC95_LOADER_INPUT*i,void*buffer,si
     nativeInput.ConfigurationRoot=(RC95LDR_NT_PTR)i->ConfigurationRoot;
     nativeInput.NlsData=(RC95LDR_NT_PTR)i->NlsData;
     nativeInput.ArcDiskInformation=(RC95LDR_NT_PTR)i->ArcDiskInformation;
-    if(total>SIZE_MAX-(sizeof(void*)-1u))return Rc95LdrIntegerOverflow;
-    nativeOffset=(total+sizeof(void*)-1u)&~(sizeof(void*)-1u);
+    if(total>SIZE_MAX-7u)return Rc95LdrIntegerOverflow;
+    nativeOffset=Rc95FirmwareAlign(total);
     if(nativeOffset>cap)return Rc95LdrBufferTooSmall;
     if(nativeOffset>RC95LDR_RC95_LOADER_BLOCK_MAX_SIZE)
         return Rc95LdrOutOfBounds;
@@ -420,6 +448,86 @@ static RC95LDR_STATUS BuildRc95(const RC95LDR_RC95_LOADER_INPUT*i,void*buffer,si
         cap-nativeOffset:(RC95LDR_RC95_LOADER_BLOCK_MAX_SIZE-nativeOffset),
         &nativeSize,1);
     if(s!=Rc95LdrSuccess)return s;
+    if (nativeInput.NtVersion == Rc95LdrNtVersion6) {
+        RC95LDR_RC95_NT6_LOADER_BLOCK *Vista = (void *)(b + nativeOffset);
+        RC95LDR_RC95_NT6_LOADER_EXTENSION *Ext;
+        size_t ExtOffset, End, DataOffset, AcpiSpan, SmbiosSpan, DbSpan, PerfSpan, HeadlessSpan;
+        if (nativeSize > SIZE_MAX - 7u)
+            return Rc95LdrIntegerOverflow;
+        ExtOffset = Rc95FirmwareAlign(nativeSize);
+        DataOffset = ExtOffset;
+        AcpiSpan = Rc95FirmwareAlign(i->AcpiRootSize);
+        SmbiosSpan = i->SmbiosTableSize ?
+            Rc95FirmwareAlign(RC95LDR_NT6_SMBIOS_TABLE_OFFSET + i->SmbiosTableSize) : 0;
+        DbSpan = Rc95FirmwareAlign(i->DriverDatabaseSize);
+        PerfSpan = i->Performance ? Rc95FirmwareAlign(sizeof(*i->Performance)) : 0;
+        HeadlessSpan = i->Headless ? Rc95FirmwareAlign(sizeof(*i->Headless)) : 0;
+        if (ExtOffset > SIZE_MAX - AcpiSpan - SmbiosSpan - DbSpan - PerfSpan - HeadlessSpan)
+            return Rc95LdrIntegerOverflow;
+        ExtOffset += AcpiSpan + SmbiosSpan + DbSpan + PerfSpan + HeadlessSpan;
+        if (ExtOffset > SIZE_MAX - sizeof(*Ext) ||
+            nativeOffset > SIZE_MAX - ExtOffset - sizeof(*Ext))
+            return Rc95LdrIntegerOverflow;
+        End = nativeOffset + ExtOffset + sizeof(*Ext);
+        if (End > RC95LDR_RC95_LOADER_BLOCK_MAX_SIZE) return Rc95LdrOutOfBounds;
+        if (End > cap) return Rc95LdrBufferTooSmall;
+        memset(b + nativeOffset + nativeSize, 0, ExtOffset - nativeSize + sizeof(*Ext));
+        Ext = (void *)(b + nativeOffset + ExtOffset);
+        if (i->AcpiRootSize) {
+            uint8_t *Root = b + nativeOffset + DataOffset;
+            memcpy(Root, i->AcpiRoot, i->AcpiRootSize);
+            if (!Rc95ValidAcpiRoot(Root, i->AcpiRootSize)) return Rc95LdrInvalidImage;
+            Ext->AcpiTable = (uintptr_t)Root;
+            Ext->AcpiTableSize = h->Nt6AcpiTableSize = i->AcpiRootSize;
+        }
+        if (i->SmbiosTableSize) {
+            uint8_t *Eps = b + nativeOffset + DataOffset + AcpiSpan;
+            uint8_t *Table = Eps + RC95LDR_NT6_SMBIOS_TABLE_OFFSET;
+            memcpy(Table, i->SmbiosTable, i->SmbiosTableSize);
+            if (!Rc95BuildSmbiosEps(Eps, Table, i->SmbiosTableSize,
+                    (uintptr_t)Table, i->SmbiosMajor, i->SmbiosMinor))
+                return Rc95LdrInvalidImage;
+            Ext->SMBiosEPSHeader = (uintptr_t)Eps;
+            h->Nt6SmbiosTableSize = i->SmbiosTableSize;
+        }
+        DataOffset += AcpiSpan + SmbiosSpan;
+        if (DbSpan) {
+            uint8_t *Db = b + nativeOffset + DataOffset;
+            memcpy(Db, i->DriverDatabase, i->DriverDatabaseSize);
+            if (!Rc95DriverDatabaseValid(Db, i->DriverDatabaseSize)) return Rc95LdrInvalidImage;
+            Ext->DrvDBImage = (uintptr_t)Db;
+            Ext->DrvDBSize = h->Nt6DriverDbSize = i->DriverDatabaseSize;
+            DataOffset += DbSpan;
+        }
+        if (PerfSpan) {
+            uint8_t *Perf = b + nativeOffset + DataOffset;
+            memcpy(Perf, i->Performance, sizeof(*i->Performance));
+            Ext->LoaderPerformanceData = (uintptr_t)Perf;
+            h->Nt6AuxFlags |= RC95LDR_NT6_AUX_PERFORMANCE;
+            DataOffset += PerfSpan;
+        }
+        if (HeadlessSpan) {
+            uint8_t *Headless = b + nativeOffset + DataOffset;
+            memcpy(Headless, i->Headless, sizeof(*i->Headless));
+            Ext->HeadlessLoaderBlock = (uintptr_t)Headless;
+            h->Nt6AuxFlags |= RC95LDR_NT6_AUX_HEADLESS;
+        }
+        memcpy(Ext->BootIdentifier, i->BootIdentifier, 16);
+        memcpy(h->Nt6BootIdentifier, i->BootIdentifier, 16);
+        Ext->Size = sizeof(*Ext);
+        Ext->MajorVersion = 6;
+        Ext->BootFlags = RC95LDR_RC95_NT6_BOOT_VIA_WINLOAD;
+        Ext->FirmwareDescriptorListHead.Flink = Ext->FirmwareDescriptorListHead.Blink =
+            (uintptr_t)&Ext->FirmwareDescriptorListHead;
+        Ext->BootApplicationPersistentData.Flink = Ext->BootApplicationPersistentData.Blink =
+            (uintptr_t)&Ext->BootApplicationPersistentData;
+        Vista->Prefix.Extension = (uintptr_t)Ext;
+        if (i->FirmwareIsUefi)
+            Vista->FirmwareInformation.Efi.SetVirtualAddressMapStatus =
+                RC95LDR_RC95_NT6_RUNTIME_UNAVAILABLE;
+        h->Flags |= RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD;
+        nativeSize = ExtOffset + sizeof(*Ext);
+    }
     if(nativeSize>UINT32_MAX-nativeOffset)return Rc95LdrIntegerOverflow;
     h->KernelLoaderBlock=(RC95LDR_RC95_PTR)(uintptr_t)(b+nativeOffset);
     h->KernelLoaderBlockSize=(uint32_t)nativeSize;

@@ -286,7 +286,7 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PointerPte = MiAddressToPde(PDE_BASE);
     PageFrameIndex = PFN_FROM_PTE(PointerPte) << PAGE_SHIFT;
 #endif
-    PsGetCurrentProcess()->Pcb.DirectoryTableBase[0] = PageFrameIndex;
+    RC95_PROCESS_DIRECTORY_BASE(&PsGetCurrentProcess()->Pcb) = PageFrameIndex;
 
     //
     // Blow away user-mode
@@ -558,7 +558,7 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 #else
     MI_WRITE_VALID_PTE(StartPde, TempPde);
 #endif
-    PsGetCurrentProcess()->Pcb.DirectoryTableBase[1] = PageFrameIndex << PAGE_SHIFT;
+    RC95_PROCESS_HYPERSPACE_BASE(&PsGetCurrentProcess()->Pcb) = PageFrameIndex << PAGE_SHIFT;
 
     /* Flush the TLB */
     KeFlushCurrentTb();
@@ -573,7 +573,7 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     RtlZeroMemory(PointerPte, PAGE_SIZE);
 #ifdef _X86PAE_
     TempPte = ValidKernelPteLocal;
-    TempPte.u.Hard.PageFrameNumber = PsGetCurrentProcess()->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT;
+    TempPte.u.Hard.PageFrameNumber = RC95_PROCESS_DIRECTORY_BASE(&PsGetCurrentProcess()->Pcb) >> PAGE_SHIFT;
     MI_WRITE_VALID_PTE(MiAddressToPte(MI_PAE_PDPT_VA), TempPte);
 #endif
 
@@ -604,7 +604,7 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Reset the ref/share count so that MmInitializeProcessAddressSpace works */
 #ifdef _X86PAE_
-    Pfn1 = MiGetPfnEntry(PsGetCurrentProcess()->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT);
+    Pfn1 = MiGetPfnEntry(RC95_PROCESS_DIRECTORY_BASE(&PsGetCurrentProcess()->Pcb) >> PAGE_SHIFT);
 #else
     Pfn1 = MiGetPfnEntry(PFN_FROM_PTE(MiAddressToPde(PDE_BASE)));
 #endif

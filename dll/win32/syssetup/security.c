@@ -1792,15 +1792,7 @@ SetAdministratorPassword(LPCWSTR Password)
                       OrigInfo->DomainName.Buffer,
                       OrigInfo->DomainName.Length);
 
-    AdminInfo.Password = RtlAllocateHeap(RtlGetProcessHeap(),
-                                         0,
-                                         (wcslen(Password) + 1) * sizeof(WCHAR));
-    if (AdminInfo.Password != NULL)
-        wcscpy(AdminInfo.Password, Password);
-
-    DPRINT("Administrator Name: %S\n", AdminInfo.Name);
-    DPRINT("Administrator Domain: %S\n", AdminInfo.Domain);
-    DPRINT("Administrator Password: %S\n", AdminInfo.Password);
+    /* Never retain or log the administrator password for automatic sign-in. */
 
 done:
     if (AccountNameInfo != NULL)
@@ -1830,57 +1822,21 @@ done:
 VOID
 SetAutoAdminLogon(VOID)
 {
-    WCHAR szAutoAdminLogon[2];
-    HKEY hKey = NULL;
-    DWORD dwType;
-    DWORD dwSize;
-    LONG lError;
+    HKEY Key;
+    LONG Error;
+    const WCHAR Disabled[] = L"0";
 
-    lError = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                           L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
-                           0,
-                           KEY_READ | KEY_WRITE,
-                           &hKey);
-    if (lError != ERROR_SUCCESS)
-        return;
-
-    dwSize = 2 * sizeof(WCHAR);
-    lError = RegQueryValueExW(hKey,
-                              L"AutoAdminLogon",
-                              NULL,
-                              &dwType,
-                              (LPBYTE)szAutoAdminLogon,
-                              &dwSize);
-    if (lError != ERROR_SUCCESS)
-        goto done;
-
-    if (wcscmp(szAutoAdminLogon, L"1") == 0)
+    /* Credential-provider logon does not consume registry plaintext passwords. */
+    Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                          L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+                          0, KEY_SET_VALUE, &Key);
+    if (Error == ERROR_SUCCESS)
     {
-        RegSetValueExW(hKey,
-                       L"DefaultDomainName",
-                       0,
-                       REG_SZ,
-                       (LPBYTE)AdminInfo.Domain,
-                       (wcslen(AdminInfo.Domain) + 1) * sizeof(WCHAR));
-
-        RegSetValueExW(hKey,
-                       L"DefaultUserName",
-                       0,
-                       REG_SZ,
-                       (LPBYTE)AdminInfo.Name,
-                       (wcslen(AdminInfo.Name) + 1) * sizeof(WCHAR));
-
-        RegSetValueExW(hKey,
-                       L"DefaultPassword",
-                       0,
-                       REG_SZ,
-                       (LPBYTE)AdminInfo.Password,
-                       (wcslen(AdminInfo.Password) + 1) * sizeof(WCHAR));
+        RegSetValueExW(Key, L"AutoAdminLogon", 0, REG_SZ,
+                       (const BYTE *)Disabled, sizeof(Disabled));
+        RegDeleteValueW(Key, L"DefaultPassword");
+        RegCloseKey(Key);
     }
-
-done:
-    if (hKey != NULL)
-        RegCloseKey(hKey);
 }
 
 

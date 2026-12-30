@@ -108,7 +108,7 @@ KiSystemService(IN PKTHREAD Thread,
     //
     // Get the descriptor table
     //
-    ServiceTable = (ULONG_PTR)Thread->ServiceTable;
+    ServiceTable = (ULONG_PTR)KiGetThreadServiceTable(Thread);
     Offset = ((Id >> SERVICE_TABLE_SHIFT) & SERVICE_TABLE_MASK);
     ServiceTable += Offset;
     DescriptorTable = (PVOID)ServiceTable;

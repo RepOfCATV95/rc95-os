@@ -279,7 +279,7 @@ MiReleaseSystemPtes(IN PMMPTE StartingPte,
     //
     // Zero PTEs
     //
-#ifdef _X86PAE_
+#if defined(_X86PAE_) || defined(_M_AMD64)
     {
         ULONG i;
         BOOLEAN WasValid = FALSE;

@@ -2,6 +2,9 @@
 @ stdcall LdrUnregisterDllNotification(ptr)
 
 @ stdcall NtGetCurrentProcessorNumberEx(ptr)
+
+@ stdcall NtQuerySystemInformationEx(long ptr long ptr long ptr)
+
 @ stdcall NtGetNlsSectionPtr(long long ptr ptr ptr)
 @ stdcall NtInitializeNlsFiles(ptr ptr ptr ptr)
 

@@ -15,6 +15,7 @@
 static ULONG AlignedFakeMapping[0x6000 / sizeof(ULONG)];
 #define FakeMapping ((PUCHAR)AlignedFakeMapping)
 static BOOLEAN FakeRgb565;
+BOOLEAN InbvBootDriverInstalled = FALSE;
 static ULONG FakeMapCalls, FakeUnmapCalls, FakeMappedSize;
 static PHYSICAL_ADDRESS FakeMappedAddress;
 static PVOID FakeUnmappedBase;
@@ -26,9 +27,14 @@ FindBootDisplay(
     PCM_FRAMEBUF_DEVICE_DATA VideoConfigData,
     PCM_MONITOR_DEVICE_DATA MonitorConfigData,
     PINTERFACE_TYPE Interface,
-    PULONG BusNumber)
+    PULONG BusNumber, PUCHAR Edid)
 {
     (void)MonitorConfigData;
+    if (Edid) {
+        memset(Edid,0,RC95_EDID_BYTES);
+        memset(Edid+1,0xff,6);
+        Edid[18]=1; Edid[127]=5;
+    }
     VideoRamAddress->QuadPart=FakeRgb565 ? 0x1002 : 0x1004;
     *VideoRamSize=0x4000;
     memset(VideoConfigData,0,sizeof(*VideoConfigData));
@@ -49,8 +55,8 @@ FindBootDisplay(
         VideoConfigData->PixelMasks.BlueMask=0x001F;
         VideoConfigData->PixelMasks.ReservedMask=0;
     }
-    *Interface=0;
-    *BusNumber=0;
+    if (Interface) *Interface=0;
+    if (BusNumber) *BusNumber=0;
     return STATUS_SUCCESS;
 }
 BOOLEAN
@@ -115,8 +121,11 @@ static void TestSurfaceDrawingAndBounds(void)
     assert(!BgfxBlitBitmap(3,2,2,1,source));
     assert(!BgfxBlitBitmap(0,0,2,1,NULL));
 
-    BgfxResetFramebuffer();
+    BgfxClearAndResetFramebuffer();
+    for (unsigned i=0;i<12;i++) assert(pixels[i]==0xFF000000u);
     assert(BgfxGetFramebufferWidth()==0 && BgfxGetFramebufferHeight()==0);
+    { UCHAR edid[RC95_EDID_BYTES]; assert(!BgfxGetEdid(edid)); }
+    BgfxClearAndResetFramebuffer();
 }
 static void TestMappedFramebufferOwnership(void)
 {
@@ -125,6 +134,7 @@ static void TestMappedFramebufferOwnership(void)
     FakeUnmappedBase=NULL;
     memset(FakeMapping,0,sizeof(AlignedFakeMapping));
     assert(BgfxInitializeFramebuffer()==STATUS_SUCCESS);
+    { UCHAR edid[RC95_EDID_BYTES]; assert(BgfxGetEdid(edid)); assert(Rc95EdidValid(edid)); }
     assert(FakeMapCalls==1 && FakeUnmapCalls==0);
     assert(FakeMappedAddress.QuadPart==0x1000);
     assert(FakeMappedSize==0x1000);
@@ -146,7 +156,43 @@ static void TestMappedFramebufferOwnership(void)
     assert(BgfxGetFramebufferWidth()==0 && BgfxGetFramebufferHeight()==0);
     BgfxResetFramebuffer();
     assert(FakeUnmapCalls==1);
+
+    /* A final clear must occur while the physical mapping is still owned. */
+    assert(BgfxInitializeFramebuffer()==STATUS_SUCCESS);
+    memset(FakeMapping,0x55,sizeof(AlignedFakeMapping));
+    BgfxClearAndResetFramebuffer();
+    for (unsigned i=0;i<4;i++) {
+        ULONG pixel;
+        memcpy(&pixel,FakeMapping+20+i*4,sizeof(pixel));
+        assert(pixel==0xFF000000u);
+    }
+    assert(FakeMapping[19]==0x55 && FakeMapping[36]==0x55);
+    assert(FakeUnmapCalls==2);
+    BgfxClearAndResetFramebuffer();
+    assert(FakeUnmapCalls==2);
 }
+static void TestValidReplacementReleasesMapping(void)
+{
+    CM_FRAMEBUF_DEVICE_DATA config;
+    BGFX_FRAMEBUFFER fb;
+    ULONG pixels[4];
+    memset(&config,0,sizeof(config));
+    config.ScreenWidth=2; config.ScreenHeight=2;
+    config.PixelsPerScanLine=2; config.BitsPerPixel=32;
+    config.PixelMasks.RedMask=0xFF0000;
+    config.PixelMasks.GreenMask=0xFF00;
+    config.PixelMasks.BlueMask=0xFF;
+    FakeMapCalls=FakeUnmapCalls=0;
+    assert(BgfxInitializeFramebuffer()==STATUS_SUCCESS);
+    assert(BgfxValidateFramebuffer(&config,sizeof(pixels),&fb)==STATUS_SUCCESS);
+    assert(BgfxSetFramebuffer(pixels,&fb)==STATUS_SUCCESS);
+    assert(FakeUnmapCalls==1);
+    assert(BgfxFillRectangle(0,0,1,1,0x123456));
+    assert(pixels[0]==0x123456);
+    BgfxResetFramebuffer();
+    assert(FakeUnmapCalls==1);
+}
+
 static void TestRgb565Surface(void)
 {
     CM_FRAMEBUF_DEVICE_DATA config;
@@ -207,6 +253,7 @@ int main(void)
 {
     TestSurfaceDrawingAndBounds();
     TestMappedFramebufferOwnership();
+    TestValidReplacementReleasesMapping();
     TestRgb565Surface();
     TestRgb565Text();
     puts("BGFX rendering and framebuffer ownership tests passed");

@@ -81,7 +81,7 @@ KiAttachProcess(IN PKTHREAD Thread,
 
             /* Remove it */
             RemoveEntryList(NextEntry);
-            CurrentThread->ProcessReadyQueue = FALSE;
+            KI_SET_THREAD_MISC_FLAG(CurrentThread, ProcessReadyQueue, 2, FALSE);
 
             /* Mark it ready */
             KiReadyThread(CurrentThread);
@@ -134,8 +134,11 @@ KeInitializeProcess(IN OUT PKPROCESS Process,
     Process->Affinity = Affinity;
     Process->BasePriority = (CHAR)Priority;
     Process->QuantumReset = 6;
-    Process->DirectoryTableBase[0] = DirectoryTableBase[0];
-    Process->DirectoryTableBase[1] = DirectoryTableBase[1];
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    Process->CycleTime = 0;
+#endif
+    RC95_PROCESS_DIRECTORY_BASE(Process) = DirectoryTableBase[0];
+    RC95_PROCESS_HYPERSPACE_BASE(Process) = DirectoryTableBase[1];
     Process->AutoAlignment = Enable;
 #if defined(_M_IX86)
     Process->IopmOffset = KiComputeIopmOffset(IO_ACCESS_MAP_NONE);
@@ -432,7 +435,7 @@ KeSetPriorityAndQuantumProcess(IN PKPROCESS Process,
 
                 /* Update priority and quantum */
                 Thread->BasePriority = (SCHAR)NewPriority;
-                Thread->Quantum = Thread->QuantumReset;
+                KiSetThreadQuantum(Thread, Thread->QuantumReset);
 
                 /* Disable decrements and update priority */
                 Thread->PriorityDecrement = 0;
@@ -494,7 +497,7 @@ KeSetPriorityAndQuantumProcess(IN PKPROCESS Process,
 
                 /* Update priority and quantum */
                 Thread->BasePriority = (SCHAR)NewPriority;
-                Thread->Quantum = Thread->QuantumReset;
+                KiSetThreadQuantum(Thread, Thread->QuantumReset);
 
                 /* Disable decrements and update priority */
                 Thread->PriorityDecrement = 0;
@@ -913,6 +916,10 @@ KeAddSystemServiceTable(IN PULONG_PTR Base,
 {
     PAGED_CODE();
 
+    /* Secondary images must publish their own table and callouts together. */
+    if (!PspIsLegacyWin32kContext() || !Base || !Number || !Limit)
+        return FALSE;
+
     /* Check if descriptor table entry is free */
     if ((Index > SSDT_MAX_ENTRIES - 1) ||
         (KeServiceDescriptorTable[Index].Base) ||
@@ -939,8 +946,11 @@ KeRemoveSystemServiceTable(IN ULONG Index)
 {
     PAGED_CODE();
 
-    /* Make sure the Index is valid */
-    if (Index > (SSDT_MAX_ENTRIES - 1)) return FALSE;
+    /* A registered GUI image must keep its table until session rundown.
+     * The primary NT service table is never removable. */
+    if (!PspIsLegacyWin32kContext() || Index == 0 ||
+        Index > (SSDT_MAX_ENTRIES - 1) || PspGetWin32kCallouts())
+        return FALSE;
 
     /* Is there a Normal Descriptor Table? */
     if (!KeServiceDescriptorTable[Index].Base)

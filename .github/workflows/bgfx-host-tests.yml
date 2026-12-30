@@ -28,3 +28,21 @@ jobs:
           cmake --build build/kernel-bgfx --target bgfx_framebuffer_tests bgfx_rendering_tests bgfx_bitmap_tests bgfx_animation_tests --parallel
           ctest --test-dir build/kernel-bgfx --output-on-failure -R "^bgfx_(framebuffer|rendering|bitmap|animation)_tests$"
 
+      - name: Validate repfb, HAL DMA and PAE geometry
+        env:
+          CC: ${{ matrix.compiler }}
+        run: |
+          mkdir -p build/lowlevel-host
+          "$CC" -Wall -Wextra -Werror -fsanitize=undefined hal/halx86/tests/dma_validate.c -o build/lowlevel-host/dma
+          build/lowlevel-host/dma
+          "$CC" -Wall -Wextra -Werror -fsanitize=undefined ntoskrnl/mm/i386/tests/pae_validate.c -o build/lowlevel-host/pae
+          build/lowlevel-host/pae
+          for mode in amd64 i386 pae; do
+            flags=()
+            case "$mode" in
+              i386) flags=(-D_M_IX86);;
+              pae) flags=(-D_M_IX86 -D_X86PAE_);;
+            esac
+            "$CC" -Wall -Wextra -Werror -fsanitize=undefined "${flags[@]}" -I sdk/include win32ss/drivers/miniport/repfb/tests/resource_test.c -o build/lowlevel-host/repfb
+            build/lowlevel-host/repfb
+          done

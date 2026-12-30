@@ -792,7 +792,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Muestra impresoras y faxes instalados y le ayuda a configurar nuevos."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Versión %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Versión %S"
 
     /* context menus */
     IDS_VIEW_LARGE "Iconos &grandes"

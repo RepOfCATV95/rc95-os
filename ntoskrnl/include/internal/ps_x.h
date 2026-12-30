@@ -27,6 +27,18 @@
 #define PspClearCrossThreadFlag(Thread, Flag)               \
     InterlockedAnd((PLONG)&Thread->CrossThreadFlags, ~Flag)
 
+/* DeadThread is not ThreadInserted: the latter is a Vista list-membership bit. */
+FORCEINLINE
+VOID
+PspMarkThreadDead(_Inout_ PETHREAD Thread)
+{
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    InterlockedExchange(&Thread->DeadThread, TRUE);
+#else
+    PspSetCrossThreadFlag(Thread, CT_DEAD_THREAD_BIT);
+#endif
+}
+
 //
 // Process flag routines
 //

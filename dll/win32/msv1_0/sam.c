@@ -111,8 +111,7 @@ MsvpCheckPassword(
     if (UserInfo->All.NtPasswordPresent == FALSE &&
         UserInfo->All.LmPasswordPresent == FALSE)
     {
-        TRACE("No password check!\n");
-        Status = STATUS_SUCCESS;
+        Status = UserPwdData->PlainPwd->Length == 0 ? STATUS_SUCCESS : STATUS_WRONG_PASSWORD;
         goto done;
     }
 
@@ -148,6 +147,9 @@ MsvpCheckPassword(
     }
 
 done:
+    RtlSecureZeroMemory(&UserNtPassword, sizeof(UserNtPassword));
+    RtlSecureZeroMemory(&UserLmPassword, sizeof(UserLmPassword));
+    RtlSecureZeroMemory(LmPwdBuffer, sizeof(LmPwdBuffer));
     return Status;
 }
 
@@ -330,15 +332,12 @@ SamValidateNormalUser(
 
     TRACE("UserName: %wZ\n", &UserInfo->All.UserName);
 
-    /* Check the password */
-    if ((UserInfo->All.UserAccountControl & USER_PASSWORD_NOT_REQUIRED) == 0)
+    /* A password-not-required account may still have a password. */
+    Status = MsvpCheckPassword(PwdData, UserInfo);
+    if (!NT_SUCCESS(Status))
     {
-        Status = MsvpCheckPassword(PwdData, UserInfo);
-        if (!NT_SUCCESS(Status))
-        {
-            ERR("MsvpCheckPassword failed (Status %08lx)\n", Status);
-            goto done;
-        }
+        ERR("MsvpCheckPassword failed (Status %08lx)\n", Status);
+        goto done;
     }
 
     /* Check account restrictions for non-administrator accounts */
@@ -372,7 +371,10 @@ SamValidateNormalUser(
         }
 
         /* Check if the password expired */
-        if (LogonTime.QuadPart >= *(UINT64*)&UserInfo->All.PasswordMustChange)
+        if ((UserInfo->All.UserAccountControl & USER_PASSWORD_EXPIRED) ||
+            (!(UserInfo->All.UserAccountControl & USER_DONT_EXPIRE_PASSWORD) &&
+             (*(UINT64*)&UserInfo->All.PasswordLastSet == 0 ||
+              LogonTime.QuadPart >= *(UINT64*)&UserInfo->All.PasswordMustChange)))
         {
             ERR("Password expired!\n");
             if (*(UINT64*)&UserInfo->All.PasswordLastSet == 0)

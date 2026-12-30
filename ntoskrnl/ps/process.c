@@ -559,7 +559,7 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
         if (!NT_SUCCESS(Status)) goto CleanupWithRef;
 
         /* Save the exception port */
-        Process->ExceptionPort = ExceptionPortObject;
+        RC95_PROCESS_EXCEPTION_PORT(Process) = ExceptionPortObject;
     }
 
     /* Save the pointer to the section object */
@@ -699,8 +699,8 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
 
 #if MI_TRACE_PFNS
     /* Copy the process name now that we have it */
-    memcpy(MiGetPfnEntry(Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT)->ProcessName, Process->ImageFileName, 16);
-    if (Process->Pcb.DirectoryTableBase[1]) memcpy(MiGetPfnEntry(Process->Pcb.DirectoryTableBase[1] >> PAGE_SHIFT)->ProcessName, Process->ImageFileName, 16);
+    memcpy(MiGetPfnEntry(RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) >> PAGE_SHIFT)->ProcessName, Process->ImageFileName, 16);
+    if (RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb)) memcpy(MiGetPfnEntry(RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) >> PAGE_SHIFT)->ProcessName, Process->ImageFileName, 16);
     if (Process->WorkingSetPage) memcpy(MiGetPfnEntry(Process->WorkingSetPage)->ProcessName, Process->ImageFileName, 16);
 #endif
 
@@ -909,6 +909,15 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
        Status = _SEH2_GetExceptionCode();
     }
     _SEH2_END;
+
+    /* A failed handle copyout is not a successful creation. Close the
+     * inserted handle so the unreachable process and session references
+     * can be reclaimed, and do not publish a create notification. */
+    if (!NT_SUCCESS(Status))
+    {
+        ObCloseHandle(hProcess, PreviousMode);
+        goto CleanupWithRef;
+    }
 
     /* Run the Notification Routines */
     PspRunCreateProcessNotifyRoutines(Process, TRUE);
@@ -1680,13 +1689,13 @@ PsQueryTotalCycleTimeProcess(
     CurrentCycleTime = KxQueryProcessorCycleTime();
 
     /* Get the process' cycle time */
-    TotalCycleTime = Process->CycleTime;
+    TotalCycleTime = KiReadProcessCycleTime(&Process->Pcb);
 
     /* Check if this is the current process */
     if (Process == PsGetCurrentProcess())
     {
         /* Add the additional cycle time from the current thread */
-        TotalCycleTime += CurrentCycleTime - KeGetCurrentPrcb()->StartCycles;
+        TotalCycleTime += KiElapsedCycles(CurrentCycleTime, KeGetCurrentPrcb()->StartCycles);
     }
 
     /* Lower IRQL */

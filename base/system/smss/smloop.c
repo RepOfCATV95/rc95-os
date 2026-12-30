@@ -9,6 +9,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "smss.h"
+#include <ndk/sefuncs.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -163,9 +164,11 @@ SmpLoadDeferedSubsystem(
     DeferedSubsystem.Buffer = SmLoadDefered->Buffer;
 
     /* Find a subsystem responsible for this session */
-    SmpGetProcessMuSessionId(ClientContext->ProcessHandle, &MuSessionId);
+    Status = SmpGetProcessMuSessionId(ClientContext->ProcessHandle, &MuSessionId);
+    if (!NT_SUCCESS(Status)) return Status;
     if (!SmpCheckDuplicateMuSessionId(MuSessionId))
     {
+        Status = STATUS_OBJECT_NAME_NOT_FOUND;
         DPRINT1("SMSS: Deferred subsystem load (%wZ) for MuSessionId %u, status=0x%x\n",
                 &DeferedSubsystem, MuSessionId, Status);
         return Status;
@@ -205,44 +208,44 @@ SmpStartCsr(IN PSM_API_MSG SmApiMsg,
             IN PSMP_CLIENT_CONTEXT ClientContext,
             IN HANDLE SmApiPort)
 {
-    PSM_START_CSR_MSG SmStartCsr = &SmApiMsg->u.StartCsr;
-    UNICODE_STRING InitialCommand;
-    HANDLE InitialCommandProcess, InitialCommandProcessId, WindowsSubSysProcessId;
+    PSM_START_CSR_MSG Request = &SmApiMsg->u.StartCsr;
+    HANDLE Token;
+    PRIVILEGE_SET Privileges;
+    BOOLEAN Allowed = FALSE;
     NTSTATUS Status;
 
-    Status = SmpLoadSubSystemsForMuSession(&SmStartCsr->MuSessionId,
-                                           &WindowsSubSysProcessId,
-                                           &InitialCommand);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("SMSS: SmpLoadSubSystemsForMuSession failed with status 0x%08x\n", Status);
-        return Status;
-    }
+    UNREFERENCED_PARAMETER(SmApiPort);
+    if (SmApiMsg->h.u1.s1.DataLength < sizeof(SM_START_CSR_MSG) + 2 * sizeof(ULONG))
+        return STATUS_INFO_LENGTH_MISMATCH;
+    Request->MuSessionId = MAXULONG;
+    Request->WindowsSubSysProcessId = NULL;
+    Request->SmpInitialCommandProcessId = NULL;
 
-    if (SmStartCsr->Length)
-    {
-        InitialCommand.Length = InitialCommand.MaximumLength = SmStartCsr->Length;
-        InitialCommand.Buffer = SmStartCsr->Buffer;
-    }
+    if (Request->Length > sizeof(Request->Buffer) ||
+        Request->Length % sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
 
-    Status = SmpExecuteInitialCommand(SmStartCsr->MuSessionId,
-                                      &InitialCommand,
-                                      &InitialCommandProcess,
-                                      &InitialCommandProcessId);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("SMSS: SmpExecuteInitialCommand failed with status 0x%08x\n", Status);
-        /* FIXME: undo effects of SmpLoadSubSystemsForMuSession */
-        ASSERT(FALSE);
-        return Status;
-    }
+    if (!ClientContext || !ClientContext->ProcessHandle)
+        return STATUS_ACCESS_DENIED;
 
-    NtClose(InitialCommandProcess);
+    Status = NtOpenProcessToken(ClientContext->ProcessHandle, TOKEN_QUERY, &Token);
+    if (!NT_SUCCESS(Status)) return Status;
+    Privileges.PrivilegeCount = 1;
+    Privileges.Control = PRIVILEGE_SET_ALL_NECESSARY;
+    Privileges.Privilege[0].Luid.LowPart = SE_TCB_PRIVILEGE;
+    Privileges.Privilege[0].Luid.HighPart = 0;
+    Privileges.Privilege[0].Attributes = SE_PRIVILEGE_ENABLED;
+    Status = NtPrivilegeCheck(Token, &Privileges, &Allowed);
+    NtClose(Token);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (!Allowed) return STATUS_PRIVILEGE_NOT_HELD;
 
-    SmStartCsr->WindowsSubSysProcessId = WindowsSubSysProcessId;
-    SmStartCsr->SmpInitialCommandProcessId = InitialCommandProcessId;
-
-    return STATUS_SUCCESS;
+    /* The command is fixed to the trusted system Winlogon image. */
+    if (Request->Length)
+        return STATUS_INVALID_PARAMETER;
+    return SmpStartInteractiveSession(&Request->MuSessionId,
+                                      &Request->WindowsSubSysProcessId,
+                                      &Request->SmpInitialCommandProcessId);
 }
 
 NTSTATUS
@@ -290,8 +293,9 @@ SmpHandleConnectionRequest(IN HANDLE SmApiPort,
     BOOLEAN Accept = TRUE;
     HANDLE PortHandle, ProcessHandle;
     ULONG SessionId;
-    UNICODE_STRING SubsystemPort;
-    PSMP_CLIENT_CONTEXT ClientContext;
+    UNICODE_STRING SubsystemPort, ExpectedPort;
+    WCHAR ExpectedPortBuffer[64];
+    PSMP_CLIENT_CONTEXT ClientContext = NULL;
     NTSTATUS Status;
     OBJECT_ATTRIBUTES ObjectAttributes;
     REMOTE_PORT_VIEW PortView;
@@ -318,20 +322,43 @@ SmpHandleConnectionRequest(IN HANDLE SmApiPort,
                                PROCESS_QUERY_INFORMATION,
                                &ObjectAttributes,
                                &SbApiMsg->h.ClientId);
-        if (!NT_SUCCESS(Status)) Accept = FALSE;
-
-        /* Get its session ID */
-        SmpGetProcessMuSessionId(ProcessHandle, &SessionId);
+        if (!NT_SUCCESS(Status))
+        {
+            Accept = FALSE;
+            ProcessHandle = NULL;
+            SessionId = MAXULONG;
+        }
+        else if (!NT_SUCCESS(SmpGetProcessMuSessionId(ProcessHandle, &SessionId)))
+            Accept = FALSE;
     }
 
     /* See if we already know about the caller's subsystem */
     CidSubsystem = SmpLocateKnownSubSysByCid(&SbApiMsg->h.ClientId);
     if ((CidSubsystem) && (Accept))
     {
+        if (CidSubsystem->MuSessionId != SessionId)
+            Accept = FALSE;
+
+        /* A Windows subsystem may only advertise its own session's port. */
+        if (Accept &&
+            (SbApiMsg->ConnectionInfo.SubsystemType == IMAGE_SUBSYSTEM_WINDOWS_GUI ||
+             SbApiMsg->ConnectionInfo.SubsystemType == IMAGE_SUBSYSTEM_WINDOWS_CUI))
+        {
+            if (SessionId)
+                _swprintf(ExpectedPortBuffer, L"\\Sessions\\%lu\\Windows\\SbApiPort", SessionId);
+            else
+                _swprintf(ExpectedPortBuffer, L"\\Windows\\SbApiPort");
+            RtlInitUnicodeString(&ExpectedPort, ExpectedPortBuffer);
+            SbApiMsg->ConnectionInfo.SbApiPortName[119] = UNICODE_NULL;
+            RtlInitUnicodeString(&SubsystemPort, SbApiMsg->ConnectionInfo.SbApiPortName);
+            if (!RtlEqualUnicodeString(&SubsystemPort, &ExpectedPort, TRUE))
+                Accept = FALSE;
+        }
+
         /* Check if we already have a subsystem for this kind of image */
         TypeSubsystem = SmpLocateKnownSubSysByType(SessionId,
                                                    SbApiMsg->ConnectionInfo.SubsystemType);
-        if (TypeSubsystem == CidSubsystem)
+        if (!Accept || TypeSubsystem != NULL)
         {
             /* Someone is trying to take control of an existing subsystem, fail */
             Accept = FALSE;
@@ -385,9 +412,18 @@ SmpHandleConnectionRequest(IN HANDLE SmApiPort,
     {
         /* Close the process handle, reference the subsystem, and exit */
         DPRINT1("Accept failed or rejected: %lx\n", Status);
-        if (ClientContext != (PVOID)SbApiMsg) RtlFreeHeap(SmpHeap, 0, ClientContext);
+        if (ClientContext && ClientContext != (PVOID)SbApiMsg)
+            RtlFreeHeap(SmpHeap, 0, ClientContext);
         if (ProcessHandle) NtClose(ProcessHandle);
-        if (CidSubsystem) SmpDereferenceSubsystem(CidSubsystem);
+        if (CidSubsystem)
+        {
+            if (CidSubsystem->ConnectionStatus == STATUS_PENDING)
+            {
+                CidSubsystem->ConnectionStatus = NT_SUCCESS(Status) ? STATUS_ACCESS_DENIED : Status;
+                NtSetEvent(CidSubsystem->Event, NULL);
+            }
+            SmpDereferenceSubsystem(CidSubsystem);
+        }
         return Status;
     }
 
@@ -401,8 +437,8 @@ SmpHandleConnectionRequest(IN HANDLE SmApiPort,
     {
         /* This was an actual subsystem, so connect back to it */
         SbApiMsg->ConnectionInfo.SbApiPortName[119] = UNICODE_NULL;
-        RtlCreateUnicodeString(&SubsystemPort,
-                               SbApiMsg->ConnectionInfo.SbApiPortName);
+        RtlInitUnicodeString(&SubsystemPort,
+                             SbApiMsg->ConnectionInfo.SbApiPortName);
         Status = NtConnectPort(&CidSubsystem->SbApiPort,
                                &SubsystemPort,
                                &SecurityQos,
@@ -415,9 +451,8 @@ SmpHandleConnectionRequest(IN HANDLE SmApiPort,
         {
             DPRINT1("SMSS: Connect back to Sb %wZ failed %lx\n", &SubsystemPort, Status);
         }
-        RtlFreeUnicodeString(&SubsystemPort);
-
-        /* Now that we're connected, signal the event handle */
+        /* Publish the actual result before releasing the startup waiter. */
+        CidSubsystem->ConnectionStatus = Status;
         NtSetEvent(CidSubsystem->Event, NULL);
     }
     else if (CidSubsystem)
@@ -425,6 +460,8 @@ SmpHandleConnectionRequest(IN HANDLE SmApiPort,
         /* We failed to complete the connection, so clear the port handle */
         DPRINT1("Completing the connection failed: %lx\n", Status);
         CidSubsystem->PortHandle = NULL;
+        CidSubsystem->ConnectionStatus = Status;
+        NtSetEvent(CidSubsystem->Event, NULL);
     }
 
     /* Dereference the subsystem and return the result */

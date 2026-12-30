@@ -2088,19 +2088,15 @@ ExAllocatePoolWithTag(IN POOL_TYPE PoolType,
         //
         // Try popping it from the per-CPU lookaside list
         //
-        LookasideList = (PoolType == PagedPool) ?
-                         Prcb->PPPagedLookasideList[i - 1].P :
-                         Prcb->PPNPagedLookasideList[i - 1].P;
+        LookasideList = ExpGetPoolLookaside(Prcb, PoolType, i - 1, FALSE);
         LookasideList->TotalAllocates++;
         Entry = (PPOOL_HEADER)InterlockedPopEntrySList(&LookasideList->ListHead);
-        if (!Entry)
+        if (!Entry && LookasideList != ExpGetPoolLookaside(Prcb, PoolType, i - 1, TRUE))
         {
             //
             // We failed, try popping it from the global list
             //
-            LookasideList = (PoolType == PagedPool) ?
-                             Prcb->PPPagedLookasideList[i - 1].L :
-                             Prcb->PPNPagedLookasideList[i - 1].L;
+            LookasideList = ExpGetPoolLookaside(Prcb, PoolType, i - 1, TRUE);
             LookasideList->TotalAllocates++;
             Entry = (PPOOL_HEADER)InterlockedPopEntrySList(&LookasideList->ListHead);
         }
@@ -2733,9 +2729,7 @@ ExFreePoolWithTag(IN PVOID P,
         //
         // Try pushing it into the per-CPU lookaside list
         //
-        LookasideList = (PoolType == PagedPool) ?
-                         Prcb->PPPagedLookasideList[BlockSize - 1].P :
-                         Prcb->PPNPagedLookasideList[BlockSize - 1].P;
+        LookasideList = ExpGetPoolLookaside(Prcb, PoolType, BlockSize - 1, FALSE);
         LookasideList->TotalFrees++;
         if (ExQueryDepthSList(&LookasideList->ListHead) < LookasideList->Depth)
         {
@@ -2747,15 +2741,16 @@ ExFreePoolWithTag(IN PVOID P,
         //
         // We failed, try to push it into the global lookaside list
         //
-        LookasideList = (PoolType == PagedPool) ?
-                         Prcb->PPPagedLookasideList[BlockSize - 1].L :
-                         Prcb->PPNPagedLookasideList[BlockSize - 1].L;
-        LookasideList->TotalFrees++;
-        if (ExQueryDepthSList(&LookasideList->ListHead) < LookasideList->Depth)
+        if (LookasideList != ExpGetPoolLookaside(Prcb, PoolType, BlockSize - 1, TRUE))
         {
-            LookasideList->FreeHits++;
-            InterlockedPushEntrySList(&LookasideList->ListHead, P);
-            return;
+            LookasideList = ExpGetPoolLookaside(Prcb, PoolType, BlockSize - 1, TRUE);
+            LookasideList->TotalFrees++;
+            if (ExQueryDepthSList(&LookasideList->ListHead) < LookasideList->Depth)
+            {
+                LookasideList->FreeHits++;
+                InterlockedPushEntrySList(&LookasideList->ListHead, P);
+                return;
+            }
         }
     }
 

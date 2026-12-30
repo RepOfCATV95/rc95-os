@@ -107,5 +107,44 @@ Both paths pass validated metadata to the existing ARC boot-display inventory;
 NTOSKRNL maps that physical resource rather than calling firmware. A mode
 change or failed re-query stops the loader animation instead of using its old
 surface. BCD `graphicsmodedisabled` still prevents WINLOAD framebuffer access.
-The existing native AMD64 BIOS VGA/trace policy in the kernel is unchanged.
+The native AMD64 BIOS VGA/trace path remains available when no linear framebuffer is handed off.
 
+
+
+## EDID and final screen ownership
+
+While firmware services are live, BIOS uses VBE/DDC INT 10h AX=4F15h:
+BL=0 requests DDC capabilities for controller 0, BL=1 reads EDID block 0
+into the checked low-memory scratch buffer. This works independently of the
+VBE 2.x or 3.x mode-info layout. UEFI tries EDID Active, then EDID Discovered,
+on the handle owning the selected GOP (including a GOP-handle enumeration
+fallback). Missing, unsupported or invalid EDID never prevents graphics boot.
+
+The transport is an optional RC95-specific suffix following the existing
+44-byte ARC framebuffer data: four-byte signature RCED, version byte 1, three
+zero reserved bytes and one 128-byte EDID base block. Both the EDID fixed
+header and checksum are checked before adding the suffix and again by BGK
+and repfb. The original resource header and geometry remain unchanged, and
+legacy records without EDID remain valid. Only the base block is carried;
+extension blocks and multiple monitor topology are not represented yet.
+BGK copies the bytes into its transient surface and repfb copies them from
+the same ARC resource or hardware-description registry snapshot, publishing
+a monitor descriptor through VideoPort when the base block is valid.
+
+The native loader resolves the kernel's bootvid.dll import to LFBBVID.DLL
+on UEFI and on BIOS with an active VBE linear framebuffer. BIOS text/VGA
+continues to load BOOTVID.DLL. Changing a live VBE mode to planar VGA would
+invalidate the aperture subsequently used by repfb, so graphical BIOS
+keeps the linear backend under the bootvid import name. Both linear
+boot-video and BGFX use the same conservative UC mapping policy when INBV
+is installed. LFBBVID supports RGB565 and both canonical 32-bit byte orders.
+
+At the end of executive phase one, before launching SMSS, BGFX stops accepting
+text, cancels and drains animation work, fills the entire visible surface
+black and drops its mapping. A validated, privileged NtDisplayMessage call
+instead selects the existing INBV AUTOCHK presentation, once, and sends the
+text to the boot-video console. AUTOCHK uses that service explicitly.
+NtDrawText remains the BGFX text path while graphics is active. VideoPort
+ownership loss is serialized against passive-level BGFX transitions and
+cleans up the boot console before Win32k takes the screen. Neither BGFX nor
+NtDisplayMessage reacquires a display already handed to the graphics stack.

@@ -6,6 +6,7 @@
  */
 
 #include "repfb.h"
+#include <reactos/rc95ldr/bootedid.h>
 
 static BOOLEAN
 REPFbMultiplyUlong(ULONG A, ULONG B, PULONG Result)
@@ -71,8 +72,12 @@ REPFbValidateConfiguration(
         PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor =
             &ResourceList->PartialDescriptors[Index];
 
-        if ((Descriptor->Type == CmResourceTypeMemory) && !MemoryDescriptor)
+        if (Descriptor->Type == CmResourceTypeMemory)
+        {
+            if (MemoryDescriptor)
+                return FALSE; /* The framebuffer aperture must be unambiguous. */
             MemoryDescriptor = Descriptor;
+        }
 
         if (Descriptor->Type == CmResourceTypeDeviceSpecific)
         {
@@ -140,9 +145,13 @@ REPFbValidateConfiguration(
     if (!PhysicalBase || PhysicalBase > 0x7FFFFFFFFFFFFFFFULL ||
         MemoryDescriptor->u.Memory.Length - 1 > 0x7FFFFFFFFFFFFFFFULL - PhysicalBase)
         return FALSE;
-#if defined(_M_IX86)
-    /* The IA-32 boot framebuffer contract requires a below-4GB aperture. */
+#if defined(_M_IX86) && !defined(_X86PAE_)
+    /* Non-PAE IA-32 cannot map above 4GB. */
     if (PhysicalBase + MemoryDescriptor->u.Memory.Length - 1 > MAXULONG)
+        return FALSE;
+#elif defined(_X86PAE_)
+    /* The PAE kernel enforces the actual CPUID physical address limit. */
+    if (PhysicalBase + MemoryDescriptor->u.Memory.Length - 1 >= (1ULL << 38))
         return FALSE;
 #endif
 
@@ -187,6 +196,13 @@ REPFbValidateConfiguration(
     DeviceExtension->GreenMask = FrameBufferData->PixelMasks.GreenMask;
     DeviceExtension->BlueMask = FrameBufferData->PixelMasks.BlueMask;
     DeviceExtension->ReservedMask = FrameBufferData->PixelMasks.ReservedMask;
+    {
+        const UCHAR *Block = Rc95EdidSuffix((const UCHAR *)(FrameBufferData + 1),
+            DeviceSpecificDescriptor->u.DeviceSpecificData.DataSize - sizeof(*FrameBufferData));
+        unsigned int i;
+        for (i = 0; i < RC95_EDID_BYTES; ++i)
+            DeviceExtension->Edid[i] = Block ? Block[i] : 0;
+    }
 
     return TRUE;
 }

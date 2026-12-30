@@ -281,6 +281,12 @@ RC95LDR_STATUS Rc95LdrResumeFromHibernation(
  * preparation has finished. HAL boot-driver aliases must copy the record,
  * not load or free the image a second time.
  */
+/* Production Vista-target native boot requires matching kernel and HAL
+ * contracts. Resident HALs must be allocation-attested before inspection. */
+int Rc95LdrWinloadRequiresBootContract(const RC95LDR_WINLOAD_PLATFORM *Platform);
+RC95LDR_STATUS Rc95LdrWinloadValidateResidentHal(
+    const RC95LDR_WINLOAD_PLATFORM *Platform,
+    const struct _RC95LDR_LOADED_MODULE *Module, uint16_t Machine);
 RC95LDR_STATUS Rc95LdrWinloadLoadPeModule(
     const RC95LDR_WINLOAD_PLATFORM *Platform,
     const uint16_t *FilePath,

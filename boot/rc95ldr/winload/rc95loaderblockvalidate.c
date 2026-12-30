@@ -5,6 +5,8 @@
  * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 #include <reactos/rc95ldr/loaderblock.h>
+#include <reactos/rc95ldr/firmwaretables.h>
+#include <reactos/rc95ldr/vistaaux.h>
 #include <reactos/rc95ldr/efiruntime.h>
 #include <limits.h>
 #include <string.h>
@@ -440,6 +442,144 @@ Rc95ValidateModule(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
     return ImageEnd > Module->PhysicalBase;
 }
 
+/* The outer block retains physical firmware addresses; the Vista tail
+ * exposes a virtual runtime pointer only when the runtime flag is set.
+ * The caller has already validated the firmware-map ownership and extent. */
+static int
+Rc95ExpectedNt6Firmware(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
+                       RC95LDR_RC95_NT6_FIRMWARE_INFORMATION *Info)
+{
+    uint64_t Runtime;
+    memset(Info, 0, sizeof(*Info));
+    if (!Block->FirmwareIsUefi) return 1;
+    Info->FirmwareFlags = 1;
+    Info->Efi.FirmwareVersion = Block->FirmwareVersion;
+    Info->Efi.SetVirtualAddressMapStatus = RC95LDR_RC95_NT6_RUNTIME_UNAVAILABLE;
+    if (!(Block->Flags & (RC95LDR_RC95_LOADER_BLOCK_I386_EFI_RUNTIME |
+                          RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME)))
+        return 1;
+    if (!Block->FirmwareMap || !Rc95EfiMapSizeValid(Block->FirmwareMapSize,
+                                                  Block->FirmwareMapDescriptorSize))
+        return 0;
+    Runtime = Rc95EfiResolveRuntimeEx((const void *)(uintptr_t)
+        (Block->FirmwareMap + ((Block->Flags & RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF) ?
+            Rc95BootBias() : 0)), Block->FirmwareMapSize, Block->FirmwareMapDescriptorSize,
+        Block->FirmwareServices, Block->Architecture == 2u ?
+        RC95_EFI_AMD64_RUNTIME_MIN_SIZE : RC95_EFI_RUNTIME_MIN_SIZE,
+        0, 0, Block->Architecture == 2u);
+    if (!Runtime || Runtime > UINTPTR_MAX) return 0;
+    Info->Efi.VirtualEfiRuntimeServices = (uintptr_t)Runtime;
+    Info->Efi.SetVirtualAddressMapStatus = 0;
+    return 1;
+}
+
+int
+Rc95LdrRc95UpdateNt6Firmware(RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
+                             size_t AvailableSize)
+{
+    RC95LDR_RC95_NT6_LOADER_BLOCK *Vista;
+    RC95LDR_RC95_NT6_FIRMWARE_INFORMATION Info;
+    if (!Block || AvailableSize < sizeof(*Block) ||
+        Block->Signature != RC95LDR_RC95_LOADER_BLOCK_SIGNATURE ||
+        Block->AbiVersion != RC95LDR_RC95_LOADER_BLOCK_VERSION ||
+        Block->Size > AvailableSize || Block->Size < sizeof(*Block) ||
+        (Block->Flags & RC95LDR_RC95_LOADER_BLOCK_HIGH_HALF))
+        return 0;
+    if (!(Block->Flags & RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD)) return 1;
+    if (Block->KernelLoaderBlockSize < sizeof(*Vista) ||
+        !Rc95RangeContains((uintptr_t)Block, Block->Size, Block->KernelLoaderBlock,
+                          Block->KernelLoaderBlockSize) ||
+        !Rc95ExpectedNt6Firmware(Block, &Info))
+        return 0;
+    Vista = (void *)(uintptr_t)Block->KernelLoaderBlock;
+    memcpy(&Vista->FirmwareInformation, &Info, sizeof(Info));
+    return 1;
+}
+
+static int
+Rc95ValidateNt6Payload(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
+                       uintptr_t Base, size_t *Size)
+{
+    const RC95LDR_RC95_NT6_LOADER_BLOCK *Vista = (const void *)Base;
+    RC95LDR_RC95_NT6_LOADER_EXTENSION Expected;
+    RC95LDR_RC95_NT6_FIRMWARE_INFORMATION Firmware;
+    uintptr_t Extension, Data;
+    size_t AcpiSpan, SmbiosSpan, DbSpan, PerfSpan, HeadlessSpan;
+    uintptr_t Aux;
+    if (*Size < sizeof(*Vista) + sizeof(Expected)) return 0;
+    Extension = Base + *Size - sizeof(Expected);
+    if ((Extension & 7u) ||
+        Vista->Prefix.Extension != Extension ||
+        Extension < Base + sizeof(*Vista) ||
+        !Rc95ExpectedNt6Firmware(Block, &Firmware) ||
+        memcmp(&Vista->FirmwareInformation, &Firmware, sizeof(Firmware)))
+        return 0;
+    if (Block->Nt6AcpiTableSize > RC95LDR_NT6_ACPI_MAX ||
+        Block->Nt6SmbiosTableSize > RC95LDR_NT6_SMBIOS_MAX ||
+        Block->Nt6DriverDbSize > RC95LDR_NT6_DRIVER_DB_MAX ||
+        (Block->Nt6AuxFlags & ~(RC95LDR_NT6_AUX_PERFORMANCE | RC95LDR_NT6_AUX_HEADLESS)) ||
+        !Rc95BootIdentifierValid(Block->Nt6BootIdentifier))
+        return 0;
+    AcpiSpan = Rc95FirmwareAlign(Block->Nt6AcpiTableSize);
+    SmbiosSpan = Block->Nt6SmbiosTableSize ?
+        Rc95FirmwareAlign(RC95LDR_NT6_SMBIOS_TABLE_OFFSET + Block->Nt6SmbiosTableSize) : 0;
+    DbSpan = Rc95FirmwareAlign(Block->Nt6DriverDbSize);
+    PerfSpan = (Block->Nt6AuxFlags & RC95LDR_NT6_AUX_PERFORMANCE) ?
+        Rc95FirmwareAlign(sizeof(RC95LDR_NT6_PERFORMANCE)) : 0;
+    HeadlessSpan = (Block->Nt6AuxFlags & RC95LDR_NT6_AUX_HEADLESS) ?
+        Rc95FirmwareAlign(sizeof(RC95LDR_NT6_HEADLESS)) : 0;
+    if (AcpiSpan + SmbiosSpan + DbSpan + PerfSpan + HeadlessSpan >
+        Extension - Base - sizeof(*Vista)) return 0;
+    Data = Extension - AcpiSpan - SmbiosSpan - DbSpan - PerfSpan - HeadlessSpan;
+    memset(&Expected, 0, sizeof(Expected));
+    if (AcpiSpan) {
+        if (!Rc95ValidAcpiRoot((const void *)Data, Block->Nt6AcpiTableSize)) return 0;
+        Expected.AcpiTable = Data;
+        Expected.AcpiTableSize = Block->Nt6AcpiTableSize;
+    }
+    if (SmbiosSpan) {
+        const uint8_t *Eps = (const void *)(Data + AcpiSpan);
+        const uint8_t *Table = Eps + RC95LDR_NT6_SMBIOS_TABLE_OFFSET;
+        uint8_t Canonical[RC95LDR_NT6_SMBIOS_TABLE_OFFSET];
+        if (!Rc95BuildSmbiosEps(Canonical, Table, Block->Nt6SmbiosTableSize,
+                Rc95BlockPhysical(Block, (uintptr_t)Table), Eps[6], Eps[7]) ||
+            memcmp(Eps, Canonical, sizeof(Canonical))) return 0;
+        Expected.SMBiosEPSHeader = (uintptr_t)Eps;
+    }
+    Aux = Data + AcpiSpan + SmbiosSpan;
+    if (DbSpan) {
+        if (!Rc95DriverDatabaseValid((const void *)Aux, Block->Nt6DriverDbSize)) return 0;
+        Expected.DrvDBImage = Aux;
+        Expected.DrvDBSize = Block->Nt6DriverDbSize;
+        Aux += DbSpan;
+    }
+    if (PerfSpan) {
+        RC95LDR_NT6_PERFORMANCE Perf;
+        memcpy(&Perf, (const void *)Aux, sizeof(Perf));
+        if (!Rc95PerformanceValid(&Perf)) return 0;
+        Expected.LoaderPerformanceData = Aux;
+        Aux += PerfSpan;
+    }
+    if (HeadlessSpan) {
+        RC95LDR_NT6_HEADLESS Headless;
+        memcpy(&Headless, (const void *)Aux, sizeof(Headless));
+        if (Block->FirmwareIsUefi || !Rc95HeadlessValid(&Headless)) return 0;
+        Expected.HeadlessLoaderBlock = Aux;
+    }
+    memcpy(Expected.BootIdentifier, Block->Nt6BootIdentifier, 16);
+    Expected.Size = sizeof(Expected);
+    Expected.MajorVersion = 6;
+    Expected.BootFlags = RC95LDR_RC95_NT6_BOOT_VIA_WINLOAD;
+    Expected.FirmwareDescriptorListHead.Flink = Expected.FirmwareDescriptorListHead.Blink =
+        Extension + offsetof(RC95LDR_RC95_NT6_LOADER_EXTENSION, FirmwareDescriptorListHead);
+    Expected.BootApplicationPersistentData.Flink = Expected.BootApplicationPersistentData.Blink =
+        Extension + offsetof(RC95LDR_RC95_NT6_LOADER_EXTENSION, BootApplicationPersistentData);
+    if (memcmp((const void *)Extension, &Expected, sizeof(Expected))) return 0;
+    /* List/string validation must not allow nodes within the extension. */
+    *Size = Data - Base;
+    return 1;
+}
+
 static int
 Rc95ValidateKernelPayload(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
                           const uintptr_t *Modules,
@@ -450,6 +590,7 @@ Rc95ValidateKernelPayload(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
     size_t Size = Block->KernelLoaderBlockSize;
     const RC95LDR_RC95_KERNEL_LOADER_BLOCK *KernelBlock;
     uint32_t i;
+    static const uint8_t ZeroId[16];
 
     if (!Size || Size > Block->Size ||
         !Rc95RangeContains((uintptr_t)Block, Block->Size, Base, Size) ||
@@ -461,7 +602,11 @@ Rc95ValidateKernelPayload(const RC95LDR_RC95_NATIVE_LOADER_BLOCK *Block,
         KernelBlock->ConfigurationRoot != Block->ConfigurationRoot ||
         KernelBlock->NlsData != Block->NlsData ||
         KernelBlock->ArcDiskInformation != Block->ArcDiskInformation ||
-        KernelBlock->Extension ||
+        ((Block->Flags & RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD) ?
+         !Rc95ValidateNt6Payload(Block, Base, &Size) :
+         (KernelBlock->Extension != 0 || Block->Nt6AcpiTableSize || Block->Nt6SmbiosTableSize ||
+          Block->Nt6AuxFlags || Block->Nt6DriverDbSize ||
+          memcmp(Block->Nt6BootIdentifier, ZeroId, 16))) ||
         !Rc95AnsiStringValid(Base, Size, KernelBlock->ArcBootDeviceName) ||
         !Rc95AnsiStringValid(Base, Size, KernelBlock->ArcHalDeviceName) ||
         !Rc95AnsiStringValid(Base, Size, KernelBlock->NtBootPathName) ||
@@ -574,7 +719,8 @@ Rc95LdrValidateRc95NativeLoaderBlockDetail(const void *Buffer,
                           RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE |
                           RC95LDR_RC95_LOADER_BLOCK_I386_PAE |
                           RC95LDR_RC95_LOADER_BLOCK_I386_EFI_RUNTIME |
-                          RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME)) ||
+                          RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME |
+                          RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD)) ||
         ((Block->Flags & RC95LDR_RC95_LOADER_BLOCK_I386_EFI_RUNTIME) &&
          (Block->Architecture != 1u || !Block->FirmwareIsUefi)) ||
         ((Block->Flags & RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME) &&
@@ -880,7 +1026,8 @@ Rc95TranslateNativeLoaderBlock(void *Buffer, size_t AvailableSize,
         (Block->Flags & ~(RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE |
                           RC95LDR_RC95_LOADER_BLOCK_I386_PAE |
                           RC95LDR_RC95_LOADER_BLOCK_I386_EFI_RUNTIME |
-                          RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME)) ||
+                          RC95LDR_RC95_LOADER_BLOCK_AMD64_EFI_RUNTIME |
+                          RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD)) ||
         Block->Architecture != Architecture ||
         !Rc95LowExtent(Block->SystemHive, Block->SystemHiveAllocationSize) ||
         !Rc95LowExtent(Block->ConfigurationRootBase, Block->ConfigurationRootSize) ||
@@ -892,7 +1039,7 @@ Rc95TranslateNativeLoaderBlock(void *Buffer, size_t AvailableSize,
     /* Preflight the extra NT fields that are zero or self-linked in the
        native builder. All failures precede the first mutation. */
     if (Kernel->KernelStack || Kernel->Prcb || Kernel->Process || Kernel->Thread ||
-        Kernel->OemFontFile || Kernel->SetupLdrBlock || Kernel->Extension ||
+        Kernel->OemFontFile || Kernel->SetupLdrBlock ||
         Kernel->I386.CommonDataArea)
         return 0;
     for (i = 0; i < Block->ModuleCount; ++i) {
@@ -968,6 +1115,16 @@ Rc95TranslateNativeLoaderBlock(void *Buffer, size_t AvailableSize,
     HIGH(Kernel->ArcBootDeviceName); HIGH(Kernel->ArcHalDeviceName);
     HIGH(Kernel->NtBootPathName); HIGH(Kernel->NtHalPathName);
     HIGH(Kernel->LoadOptions); HIGH(Kernel->NlsData); HIGH(Kernel->ArcDiskInformation);
+    if (Block->Flags & RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD) {
+        RC95LDR_RC95_NT6_LOADER_EXTENSION *Ext = (void *)(uintptr_t)Kernel->Extension;
+        Rc95HighList(&Ext->FirmwareDescriptorListHead);
+        Rc95HighList(&Ext->BootApplicationPersistentData);
+        HIGH(Ext->AcpiTable); HIGH(Ext->SMBiosEPSHeader);
+        HIGH(Ext->DrvDBImage); HIGH(Ext->LoaderPerformanceData); HIGH(Ext->HeadlessLoaderBlock);
+        /* Headless.PortAddress is an I/O port, not a kernel virtual address. */
+        HIGH(Kernel->Extension);
+        /* The EFI runtime pointer already belongs to its separate aperture. */
+    }
 
     Rc95HighList(&Block->LoadOrderListHead);
     Rc95HighList(&Block->MemoryDescriptorListHead);

@@ -58,6 +58,7 @@ VOID
 NTAPI
 ExInitPoolLookasidePointers(VOID)
 {
+#if !defined(_M_AMD64) && !defined(_M_ARM)
     ULONG i;
     PKPRCB Prcb = KeGetCurrentPrcb();
     PGENERAL_LOOKASIDE Entry;
@@ -67,7 +68,6 @@ ExInitPoolLookasidePointers(VOID)
     {
         /* Initialize the non-paged list */
         Entry = &ExpSmallNPagedPoolLookasideLists[i];
-        InitializeSListHead(&Entry->ListHead);
 
         /* Bind to PRCB */
         Prcb->PPNPagedLookasideList[i].P = Entry;
@@ -75,12 +75,12 @@ ExInitPoolLookasidePointers(VOID)
 
         /* Initialize the paged list */
         Entry = &ExpSmallPagedPoolLookasideLists[i];
-        InitializeSListHead(&Entry->ListHead);
 
         /* Bind to PRCB */
         Prcb->PPPagedLookasideList[i].P = Entry;
         Prcb->PPPagedLookasideList[i].L = Entry;
     }
+#endif
 }
 
 CODE_SEG("INIT")

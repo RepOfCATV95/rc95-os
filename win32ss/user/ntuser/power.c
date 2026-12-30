@@ -8,6 +8,7 @@
 /* INCLUDES ******************************************************************/
 
 #include <win32k.h>
+#include <reactos/rc95power.h>
 DBG_DEFAULT_CHANNEL(UserPowerManager);
 
 /* GLOBALS *******************************************************************/
@@ -16,6 +17,206 @@ LIST_ENTRY gPowerCalloutsQueueList;
 PFAST_MUTEX gpPowerCalloutMutexLock;
 PKEVENT gpPowerRequestCalloutEvent;
 PKTHREAD gpPowerCalloutMutexOwnerThread;
+
+/* Each session-local Win32k image owns its list. PO holds only executive
+ * event references; it never dereferences a session-local window or callback. */
+typedef struct _USER_POWER_REGISTRATION
+{
+    LIST_ENTRY Link;
+    PWND Window;
+    GUID Guid;
+    GUID SourceGuid;
+    PVOID KernelHandle;
+    ULONG_PTR Cookie;
+    ULONG Value;
+    ULONGLONG Generation;
+    BOOLEAN SessionLocal;
+    BOOLEAN Delivered;
+} USER_POWER_REGISTRATION, *PUSER_POWER_REGISTRATION;
+
+static LIST_ENTRY gPowerSettings;
+static ULONG_PTR gPowerCookie;
+static ULONG gPowerRegistrationCount;
+static BOOLEAN gPowerSettingsInitialized;
+static const GUID ConsoleDisplay = {0x6fe69556, 0x704a, 0x47a0,
+                                     {0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
+static const GUID SessionDisplay = {0x73a5e93a, 0x5bb1, 0x4f93,
+                                     {0x89,0x5b,0xdb,0xd0,0xda,0x85,0x59,0x67}};
+
+static VOID
+IntFreePowerRegistration(PUSER_POWER_REGISTRATION Registration)
+{
+    RemoveEntryList(&Registration->Link);
+    --gPowerRegistrationCount;
+    MsqCancelPowerSetting(Registration->Window, Registration->Cookie);
+    Rc95PoUnregisterPowerSettingEvent(Registration->KernelHandle);
+    UserDereferenceObject(Registration->Window);
+    ExFreePoolWithTag(Registration, USERTAG_POWER);
+}
+
+ULONG_PTR
+IntRegisterPowerSettingWindow(HWND Hwnd, LPCGUID UserGuid)
+{
+    PWND Window;
+    GUID Guid;
+    PUSER_POWER_REGISTRATION Registration;
+    NTSTATUS Status;
+
+    if (!gPowerSettingsInitialized || !gpPowerRequestCalloutEvent)
+    {
+        EngSetLastError(ERROR_NOT_READY);
+        return 0;
+    }
+    Window = UserGetWindowObject(Hwnd);
+    if (!Window)
+        return 0;
+    if (PsGetThreadProcess(Window->head.pti->pEThread) != PsGetCurrentProcess() ||
+        Window->head.pti->TIF_flags & TIF_INCLEANUP ||
+        Window->state & WNDS_DESTROYED || Window->state2 & WNDS2_INDESTROY)
+    {
+        EngSetLastError(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    if (!UserGuid || gPowerCookie == (ULONG_PTR)-1 || gPowerRegistrationCount >= 4096)
+    {
+        EngSetLastError(UserGuid ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    _SEH2_TRY
+    {
+        ProbeForRead(UserGuid, sizeof(Guid), sizeof(ULONG));
+        Guid = *UserGuid;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        SetLastNtError(_SEH2_GetExceptionCode());
+        _SEH2_YIELD(return 0);
+    }
+    _SEH2_END;
+
+    Registration = ExAllocatePoolZero(PagedPool, sizeof(*Registration), USERTAG_POWER);
+    if (!Registration)
+    {
+        EngSetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    Registration->Window = Window;
+    Registration->Guid = Guid;
+    Registration->SessionLocal = RtlCompareMemory(&Guid, &SessionDisplay, sizeof(Guid)) == sizeof(Guid);
+    Registration->SourceGuid = Registration->SessionLocal ? ConsoleDisplay : Guid;
+    Status = Rc95PoRegisterPowerSettingEvent(&Registration->SourceGuid,
+                                            gpPowerRequestCalloutEvent,
+                                            &Registration->KernelHandle);
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(Registration, USERTAG_POWER);
+        SetLastNtError(Status);
+        return 0;
+    }
+
+    UserReferenceObject(Window);
+    Registration->Cookie = ++gPowerCookie;
+    InsertTailList(&gPowerSettings, &Registration->Link);
+    ++gPowerRegistrationCount;
+    KeSetEvent(gpPowerRequestCalloutEvent, IO_NO_INCREMENT, FALSE);
+    return Registration->Cookie;
+}
+
+BOOL
+IntUnregisterPowerSettingWindow(ULONG_PTR Cookie)
+{
+    PLIST_ENTRY Entry;
+    PUSER_POWER_REGISTRATION Registration;
+
+    if (gPowerSettingsInitialized)
+    {
+        for (Entry = gPowerSettings.Flink; Entry != &gPowerSettings; Entry = Entry->Flink)
+        {
+            Registration = CONTAINING_RECORD(Entry, USER_POWER_REGISTRATION, Link);
+            if (Registration->Cookie != Cookie)
+                continue;
+            if (PsGetThreadProcess(Registration->Window->head.pti->pEThread) != PsGetCurrentProcess())
+            {
+                EngSetLastError(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+            IntFreePowerRegistration(Registration);
+            return TRUE;
+        }
+    }
+    EngSetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+VOID
+IntRemovePowerSettingWindow(PWND Window)
+{
+    PLIST_ENTRY Entry;
+    PUSER_POWER_REGISTRATION Registration;
+
+    if (!gPowerSettingsInitialized)
+        return;
+    Entry = gPowerSettings.Flink;
+    while (Entry != &gPowerSettings)
+    {
+        Registration = CONTAINING_RECORD(Entry, USER_POWER_REGISTRATION, Link);
+        Entry = Entry->Flink;
+        if (Registration->Window == Window)
+            IntFreePowerRegistration(Registration);
+    }
+}
+
+/* USER lock is held, and queuing never calls a window procedure inline.
+ * Session-local display notifications use the physical console state only
+ * for the active console session; disconnected local sessions have no
+ * physical display attached. This is not a remote-display implementation. */
+VOID
+IntDispatchPowerNotifications(VOID)
+{
+    PLIST_ENTRY Entry;
+    PUSER_POWER_REGISTRATION Registration;
+    ULONG Value, ActiveConsole;
+    ULONGLONG Generation;
+    NTSTATUS Status;
+
+    if (!gPowerSettingsInitialized)
+        return;
+    ActiveConsole = SharedUserData->ActiveConsoleId;
+    for (Entry = gPowerSettings.Flink; Entry != &gPowerSettings; Entry = Entry->Flink)
+    {
+        Registration = CONTAINING_RECORD(Entry, USER_POWER_REGISTRATION, Link);
+        if (Registration->SessionLocal && ActiveConsole == MAXULONG)
+        {
+            Registration->Delivered = FALSE;
+            continue;
+        }
+        if (Registration->SessionLocal && ActiveConsole != PsGetCurrentProcessSessionId())
+        {
+            Value = 0;
+            Generation = 0;
+            Status = STATUS_SUCCESS;
+        }
+        else
+        {
+            Status = Rc95PoQueryPowerSetting(&Registration->SourceGuid, &Value, &Generation);
+        }
+        if (!NT_SUCCESS(Status))
+        {
+            Registration->Delivered = FALSE;
+            continue;
+        }
+        if (Registration->Delivered && Registration->Value == Value &&
+            (Registration->SessionLocal || Registration->Generation == Generation))
+            continue;
+        if (MsqQueuePowerSetting(Registration->Window, Registration->Cookie,
+                                 &Registration->Guid, Value))
+        {
+            Registration->Delivered = TRUE;
+            Registration->Value = Value;
+            Registration->Generation = Generation;
+        }
+    }
+}
 
 /* PRIVATE FUNCTIONS *********************************************************/
 
@@ -326,52 +527,36 @@ IntHandlePowerStateWorker(
  * Deploys all pending power callouts to appropriate power
  * callout workers.
  */
-static
 VOID
 IntDeployPowerCallout(VOID)
 {
-    PWIN32POWERCALLOUT pWin32PwrCallout;
+    PWIN32POWERCALLOUT Callout;
 
-    /* Lock the entire USER subsystem down as we do particular stuff */
     UserEnterExclusive();
-
-    /*
-     * FIXME: While we did indeed lock the USER subsystem, there is a risk
-     * of the current calling thread might die or hang, so we should probably
-     * lock the thread while we deploy our power callout. The thread info
-     * provides a thread lock field for this purpose (see the ptl member from
-     * the _THREADINFO structure) but ReactOS lacks implementation to handle
-     * this. Suppose a thread happens to get into this fate, the power callout
-     * would never get signaled...
-     */
-
-    /* Deploy all the pending power callouts to the appropriate callout workers */
-    IntAcquirePowerCalloutLock();
-    for (pWin32PwrCallout = IntGetNextPowerCallout(NULL);
-         pWin32PwrCallout != NULL;
-         pWin32PwrCallout = IntGetNextPowerCallout(NULL))
+    if (gpPowerCalloutMutexLock)
     {
-        if (pWin32PwrCallout->Type == POWER_CALLOUT_EVENT)
+        for (;;)
         {
-            IntHandlePowerEventWorker(&pWin32PwrCallout->Params);
-        }
-        else // POWER_CALLOUT_STATE
-        {
-            pWin32PwrCallout->Status =
-                IntHandlePowerStateWorker(&pWin32PwrCallout->StateParams);
-            KeSetEvent(&pWin32PwrCallout->CompletionEvent,
-                       IO_NO_INCREMENT,
-                       FALSE);
-        }
+            IntAcquirePowerCalloutLock();
+            Callout = IntGetNextPowerCallout(NULL);
+            IntReleasePowerCalloutLock();
+            if (!Callout)
+                break;
 
-        if (pWin32PwrCallout->Type == POWER_CALLOUT_EVENT)
-        {
-            ExFreePoolWithTag(pWin32PwrCallout, USERTAG_POWER);
+            if (Callout->Type == POWER_CALLOUT_EVENT)
+            {
+                IntHandlePowerEventWorker(&Callout->Params);
+                ExFreePoolWithTag(Callout, USERTAG_POWER);
+            }
+            else
+            {
+                Callout->Status = IntHandlePowerStateWorker(&Callout->StateParams);
+                /* The waiting caller can free Callout immediately. */
+                KeSetEvent(&Callout->CompletionEvent, IO_NO_INCREMENT, FALSE);
+            }
         }
+        IntDispatchPowerNotifications();
     }
-
-    /* Release what we locked */
-    IntReleasePowerCalloutLock();
     UserLeave();
 }
 
@@ -476,9 +661,12 @@ IntInitWin32PowerManagement(
     {
         ERR("Failed to reference the power callout event handle (Status 0x%08lx)\n", Status);
         ExFreePoolWithTag(gpPowerCalloutMutexLock, USERTAG_POWER);
+        gpPowerCalloutMutexLock = NULL;
         return Status;
     }
 
+    InitializeListHead(&gPowerSettings);
+    gPowerSettingsInitialized = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -493,7 +681,19 @@ IntWin32PowerManagementCleanup(VOID)
 {
     PWIN32POWERCALLOUT pWin32PwrCallout;
 
-    /* Dereference the power request event */
+    UserEnterExclusive();
+    if (gPowerSettingsInitialized)
+    {
+        while (!IsListEmpty(&gPowerSettings))
+            IntFreePowerRegistration(CONTAINING_RECORD(gPowerSettings.Flink, USER_POWER_REGISTRATION, Link));
+        gPowerSettingsInitialized = FALSE;
+    }
+    /* Dereference the power request event. Keep USER serialized against RIT. */
+    if (!gpPowerCalloutMutexLock)
+    {
+        UserLeave();
+        return STATUS_SUCCESS;
+    }
     ObDereferenceObject(gpPowerRequestCalloutEvent);
     gpPowerRequestCalloutEvent = NULL;
 
@@ -525,6 +725,7 @@ IntWin32PowerManagementCleanup(VOID)
     /* Tear apart the power callout lock mutex */
     ExFreePoolWithTag(gpPowerCalloutMutexLock, USERTAG_POWER);
     gpPowerCalloutMutexLock = NULL;
+    UserLeave();
     return STATUS_SUCCESS;
 }
 

@@ -97,7 +97,7 @@ KeReleaseSemaphore(IN PKSEMAPHORE Semaphore,
     {
         /* Set a wait */
         CurrentThread = KeGetCurrentThread();
-        CurrentThread->WaitNext = TRUE;
+        KI_SET_THREAD_MISC_FLAG(CurrentThread, WaitNext, 3, TRUE);
         CurrentThread->WaitIrql = OldIrql;
     }
 

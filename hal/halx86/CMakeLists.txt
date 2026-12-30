@@ -1,7 +1,6 @@
 
-add_definitions(
-    -D_NTHALDLL_
-    -D_NTHAL_)
+# Inherit the same native kernel ABI as NTOSKRNL and asm generation.
+add_definitions(-D_NTHALDLL_ -D_NTHAL_)
 
 include_directories(
     include
@@ -19,6 +18,7 @@ function(add_hal _halname)
     endforeach()
     add_library(${_halname} MODULE
         ${_haldata_SOURCES}
+        bootcontract.c
         ${CMAKE_CURRENT_BINARY_DIR}/hal.def)
     #add_pch(${_halname} include/hal.h)
 

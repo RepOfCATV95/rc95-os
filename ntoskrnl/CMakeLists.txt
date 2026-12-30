@@ -1,5 +1,6 @@
 
 PROJECT(NTOS)
+rc95_use_kernel_headers()
 
 if (CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
     # Enable this again. CORE-17637
@@ -21,6 +22,9 @@ set(NTOSKRNL_DEF ntoskrnl)
 if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
     spec2def(ntkrnlpa.exe ntoskrnl.spec)
     set(NTOSKRNL_DEF ntkrnlpa)
+elseif(ARCH STREQUAL "amd64" AND RC95_AMD64_LA57)
+    spec2def(ntkrla57.exe ntoskrnl.spec)
+    set(NTOSKRNL_DEF ntkrla57)
 endif()
 
 # Link GCC stack protector lib
@@ -79,7 +83,8 @@ add_dependencies(ntoskrnl psdk asm)
 # under its conventional name, but preserve the canonical kernel name
 # used by driver imports, CATV 95 Setup and older BCD stores.
 function(rc95_register_kernel_image _kernel _pae_image)
-    if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
+    if((ARCH STREQUAL "i386" AND RC95_I386_PAE) OR
+       (ARCH STREQUAL "amd64" AND RC95_AMD64_LA57))
         set_target_properties(${_kernel} PROPERTIES OUTPUT_NAME "${_pae_image}")
         add_custom_command(TARGET ${_kernel} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -91,7 +96,11 @@ function(rc95_register_kernel_image _kernel _pae_image)
         DESTINATION reactos/system32 NO_CAB FOR all)
 endfunction()
 
-rc95_register_kernel_image(ntoskrnl ntkrnlpa)
+if(ARCH STREQUAL "amd64" AND RC95_AMD64_LA57)
+    rc95_register_kernel_image(ntoskrnl ntkrla57)
+else()
+    rc95_register_kernel_image(ntoskrnl ntkrnlpa)
+endif()
 add_subdirectory(ntkrnlmp)
 
 if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
@@ -113,6 +122,25 @@ if(ARCH STREQUAL "i386" AND RC95_I386_PAE)
 
     add_subdirectory(ntkrnlpa)
     add_subdirectory(ntkrlpamp)
+elseif(ARCH STREQUAL "amd64" AND RC95_AMD64_LA57)
+    function(rc95_add_la57_kernel_image _target _kernel)
+        # Explicit LA57 targets also restore a missing canonical copy without
+        # requiring a relink. The primary PE is built by the kernel target.
+        add_custom_target(${_target} ALL
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:${_kernel}>"
+                "$<TARGET_FILE_DIR:${_kernel}>/${_kernel}.exe"
+            VERBATIM)
+        add_dependencies(${_target} ${_kernel})
+
+        add_cd_file(TARGET ${_target}
+            FILE "$<TARGET_FILE:${_kernel}>"
+            NAME_ON_CD "${_target}.exe"
+            DESTINATION reactos/system32 NO_CAB FOR all)
+    endfunction()
+
+    add_subdirectory(ntkrla57)
+    add_subdirectory(ntkrla57mp)
 endif()
 
 add_asm_files(ntdllsys_asm ntdll.S)

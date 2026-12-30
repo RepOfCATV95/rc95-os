@@ -15,6 +15,73 @@
 #define MODULE_INVOLVED_IN_ARM3
 #include <mm/ARM3/miarm.h>
 
+/* Vista address-creation locks are push locks. Preserve the previous
+ * all-APC-disabled contract and owner checks needed by the RC95 VM paths. */
+VOID
+MiInitializeAddressCreationLock(PEPROCESS Process)
+{
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    ExInitializePushLock(&Process->AddressCreationLock);
+    Process->Rc95AddressCreationOwner = NULL;
+#else
+    KeInitializeGuardedMutex(&Process->AddressCreationLock);
+#endif
+}
+
+PKTHREAD
+MiAddressCreationOwner(PEPROCESS Process)
+{
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    return Process->Rc95AddressCreationOwner;
+#else
+    return Process->AddressCreationLock.Owner;
+#endif
+}
+
+VOID
+MiAcquireAddressCreationLock(PEPROCESS Process)
+{
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    KeEnterGuardedRegion();
+    ASSERT(MiAddressCreationOwner(Process) != KeGetCurrentThread());
+    ExAcquirePushLockExclusive(&Process->AddressCreationLock);
+    Process->Rc95AddressCreationOwner = KeGetCurrentThread();
+#else
+    KeAcquireGuardedMutex(&Process->AddressCreationLock);
+#endif
+}
+
+BOOLEAN
+MiTryAddressCreationLock(PEPROCESS Process)
+{
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    KeEnterGuardedRegion();
+    if (!ExTryToAcquirePushLockExclusive(&Process->AddressCreationLock))
+    {
+        KeLeaveGuardedRegion();
+        return FALSE;
+    }
+    Process->Rc95AddressCreationOwner = KeGetCurrentThread();
+    return TRUE;
+#else
+    return KeTryToAcquireGuardedMutex(&Process->AddressCreationLock);
+#endif
+}
+
+VOID
+MiReleaseAddressCreationLock(PEPROCESS Process)
+{
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    ASSERT(MiAddressCreationOwner(Process) == KeGetCurrentThread());
+    Process->Rc95AddressCreationOwner = NULL;
+    ExReleasePushLockExclusive(&Process->AddressCreationLock);
+    KeLeaveGuardedRegion();
+#else
+    KeReleaseGuardedMutex(&Process->AddressCreationLock);
+#endif
+}
+
+
 /* GLOBALS ********************************************************************/
 
 ULONG MmProcessColorSeed = 0x12345678;
@@ -191,7 +258,7 @@ MmDeleteTeb(IN PEPROCESS Process,
     KeAttachProcess(&Process->Pcb);
 
     /* Lock the process address space */
-    KeAcquireGuardedMutex(&Process->AddressCreationLock);
+    MiAcquireAddressCreationLock(Process);
 
     /* Find the VAD, make sure it's a TEB VAD */
     Vad = MiLocateAddress(Teb);
@@ -232,7 +299,7 @@ MmDeleteTeb(IN PEPROCESS Process,
     }
 
     /* Release the address space lock */
-    KeReleaseGuardedMutex(&Process->AddressCreationLock);
+    MiReleaseAddressCreationLock(Process);
 
     /* Detach */
     KeDetachProcess();
@@ -1016,7 +1083,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
 #endif
 
     /* We should have a PDE */
-    ASSERT(Process->Pcb.DirectoryTableBase[0] != 0);
+    ASSERT(RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) != 0);
     ASSERT(Process->PdeUpdateNeeded == FALSE);
 
     /* Attach to the process */
@@ -1027,7 +1094,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     Process->AddressSpaceInitialized = 2;
 
     /* Initialize the Addresss Space lock */
-    KeInitializeGuardedMutex(&Process->AddressCreationLock);
+    MiInitializeAddressCreationLock(Process);
     Process->Vm.WorkingSetExpansionLinks.Flink = NULL;
 
     /* Initialize AVL tree */
@@ -1061,7 +1128,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     PointerPte = MiAddressToPte(PDE_BASE);
 #endif
     PageFrameNumber = PFN_FROM_PTE(PointerPte);
-    ASSERT(Process->Pcb.DirectoryTableBase[0] == PageFrameNumber * PAGE_SIZE);
+    ASSERT(RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) == PageFrameNumber * PAGE_SIZE);
     MiInitializePfn(PageFrameNumber, PointerPte, TRUE);
 #endif /* _X86PAE_ */
 
@@ -1070,7 +1137,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     PageFrameNumber = PFN_FROM_PTE(PointerPde);
     MiInitializePfn(PageFrameNumber, (PMMPTE)PointerPde, TRUE);
 #if (_MI_PAGING_LEVELS == 2)
-    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
+    ASSERT(RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) == PageFrameNumber * PAGE_SIZE);
 #endif
 
 #if (_MI_PAGING_LEVELS >= 3)
@@ -1078,14 +1145,14 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     PageFrameNumber = PFN_FROM_PTE(PointerPpe);
     MiInitializePfn(PageFrameNumber, PointerPpe, TRUE);
 #if (_MI_PAGING_LEVELS == 3)
-    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
+    ASSERT(RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) == PageFrameNumber * PAGE_SIZE);
 #endif
 #endif
 #if (_MI_PAGING_LEVELS == 4)
     PointerPxe = MiAddressToPxe((PVOID)HYPER_SPACE);
     PageFrameNumber = PFN_FROM_PTE(PointerPxe);
     MiInitializePfn(PageFrameNumber, PointerPxe, TRUE);
-    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
+    ASSERT(RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) == PageFrameNumber * PAGE_SIZE);
 #endif
 
 #ifdef _X86PAE_
@@ -1094,7 +1161,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
        convention (PteFrame is self) used by process rundown. */
     PointerPte = MiAddressToPte(MI_PAE_PDPT_VA);
     PageFrameNumber = PFN_FROM_PTE(PointerPte);
-    ASSERT(Process->Pcb.DirectoryTableBase[0] == PageFrameNumber * PAGE_SIZE);
+    ASSERT(RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) == PageFrameNumber * PAGE_SIZE);
     MiInitializePfn(PageFrameNumber, PointerPte, TRUE);
     Pfn = MiGetPfnEntry(PageFrameNumber);
     Pfn->u4.PteFrame = PageFrameNumber;
@@ -1117,7 +1184,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     MiInitializeWorkingSetList(&Process->Vm);
 
     /* The rule is that the owner process is always in the FLINK of the PDE's PFN entry */
-    Pfn = MiGetPfnEntry(Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT);
+    Pfn = MiGetPfnEntry(RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) >> PAGE_SHIFT);
     ASSERT(Pfn->u4.PteFrame == MiGetPfnEntryIndex(Pfn));
     ASSERT(Pfn->u1.WsIndex == 0);
     Pfn->u1.Event = (PKEVENT)Process;
@@ -1214,11 +1281,11 @@ MmInitializeHandBuiltProcess(IN PEPROCESS Process,
                              IN PULONG_PTR DirectoryTableBase)
 {
     /* Share the directory base with the idle process */
-    DirectoryTableBase[0] = PsGetCurrentProcess()->Pcb.DirectoryTableBase[0];
-    DirectoryTableBase[1] = PsGetCurrentProcess()->Pcb.DirectoryTableBase[1];
+    DirectoryTableBase[0] = RC95_PROCESS_DIRECTORY_BASE(&PsGetCurrentProcess()->Pcb);
+    DirectoryTableBase[1] = RC95_PROCESS_HYPERSPACE_BASE(&PsGetCurrentProcess()->Pcb);
 
     /* Initialize the Addresss Space */
-    KeInitializeGuardedMutex(&Process->AddressCreationLock);
+    MiInitializeAddressCreationLock(Process);
     KeInitializeSpinLock(&Process->HyperSpaceLock);
     Process->Vm.WorkingSetExpansionLinks.Flink = NULL;
     ASSERT(Process->VadRoot.NumberGenericTableElements == 0);
@@ -1253,12 +1320,12 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
     ULONG Color;
 
     /* Make sure we don't already have a page directory setup */
-    ASSERT(Process->Pcb.DirectoryTableBase[0] == 0);
-    ASSERT(Process->Pcb.DirectoryTableBase[1] == 0);
+    ASSERT(RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) == 0);
+    ASSERT(RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) == 0);
     ASSERT(Process->WorkingSetPage == 0);
 
     /* Choose a process color */
-    Process->NextPageColor = (USHORT)RtlRandom(&MmProcessColorSeed);
+    RC95_PROCESS_PAGE_COLOR(Process) = (USHORT)RtlRandom(&MmProcessColorSeed);
 
     /* Setup the hyperspace lock */
     KeInitializeSpinLock(&Process->HyperSpaceLock);
@@ -1360,6 +1427,9 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
     DirectoryTableBase[0] = TableBaseIndex << PAGE_SHIFT;
     DirectoryTableBase[1] = HyperIndex << PAGE_SHIFT;
 
+    /* Hold the current session mapping stable until the new process pins it. */
+    KeAcquireGuardedMutex(&MiSessionImagePreparationMutex);
+
     /* Perform the arch-specific parts */
     if (!MiArchCreateProcessAddressSpace(Process, DirectoryTableBase))
     {
@@ -1371,6 +1441,7 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
         Process->WorkingSetPage = 0;
         DirectoryTableBase[0] = 0;
         DirectoryTableBase[1] = 0;
+        KeReleaseGuardedMutex(&MiSessionImagePreparationMutex);
         return FALSE;
     }
 
@@ -1380,6 +1451,7 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
 
     /* Add the process to the session */
     MiSessionAddProcess(Process);
+    KeReleaseGuardedMutex(&MiSessionImagePreparationMutex);
     return TRUE;
 }
 
@@ -1492,10 +1564,10 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
     ASSERT(Process != PsGetCurrentProcess());
     /* Failed phase-zero process creation never published any address space
        or process-list entry; do not map PFN zero or remove a nonexistent link. */
-    if (!Process->Pcb.DirectoryTableBase[0])
+    if (!RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb))
         return;
     Pdpt = MiMapPageInHyperSpace(PsGetCurrentProcess(),
-        Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT, &OldIrql);
+        RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) >> PAGE_SHIFT, &OldIrql);
     for (Directory = 0; Directory < PD_COUNT; ++Directory)
     {
         ULONGLONG Entry = Pdpt[Directory];
@@ -1504,7 +1576,7 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
             KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940,
                          Directory, (ULONG_PTR)Entry, (ULONG_PTR)(Entry >> 32));
         Directories[Directory] = (PFN_NUMBER)((Entry & 0x0000003ffffff000ULL) >> PAGE_SHIFT);
-        if (!Directories[Directory] || Directories[Directory] == (Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT) ||
+        if (!Directories[Directory] || Directories[Directory] == (RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) >> PAGE_SHIFT) ||
             !MiGetPfnEntry(Directories[Directory]))
             KeBugCheckEx(MEMORY_MANAGEMENT, 0x61940, Directory, Directories[Directory], 0);
         for (Previous = 0; Previous < Directory; ++Previous)
@@ -1546,11 +1618,11 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
 
 #ifdef _X86PAE_
         /* Drop the private PDPT mapping before releasing hyperspace. */
-        PageFrameIndex = Process->Pcb.DirectoryTableBase[1] >> PAGE_SHIFT;
+        PageFrameIndex = RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) >> PAGE_SHIFT;
         MiDecrementShareCount(MiGetPfnEntry(PageFrameIndex), PageFrameIndex);
 #endif
         /* Now map hyperspace and its page table */
-        PageFrameIndex = Process->Pcb.DirectoryTableBase[1] >> PAGE_SHIFT;
+        PageFrameIndex = RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) >> PAGE_SHIFT;
         Pfn1 = MiGetPfnEntry(PageFrameIndex);
         Pfn2 = MiGetPfnEntry(Pfn1->u4.PteFrame);
 
@@ -1576,7 +1648,7 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
         MiDecrementShareCount(Pfn1, Directories[3]);
 #endif
         /* Finally, nuke the PDE itself */
-        PageFrameIndex = Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT;
+        PageFrameIndex = RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) >> PAGE_SHIFT;
         Pfn1 = MiGetPfnEntry(PageFrameIndex);
         MI_SET_PFN_DELETED(Pfn1);
         MiDecrementShareCount(Pfn1, PageFrameIndex);
@@ -1592,8 +1664,8 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
         for (Directory = 0; Directory < PD_COUNT; ++Directory)
             MiInsertPageInFreeList(Directories[Directory]);
         MiInsertPageInFreeList(Process->WorkingSetPage);
-        MiInsertPageInFreeList(Process->Pcb.DirectoryTableBase[1] >> PAGE_SHIFT);
-        MiInsertPageInFreeList(Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT);
+        MiInsertPageInFreeList(RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) >> PAGE_SHIFT);
+        MiInsertPageInFreeList(RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) >> PAGE_SHIFT);
 #else
         DPRINT1("Deleting partially initialized address space of Process %p. Might leak resources.\n",
                 Process);
@@ -1607,8 +1679,8 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
     if (Process->Session) MiReleaseProcessReferenceToSessionDataPage(Process->Session);
 
     /* Clear out the PDE pages */
-    Process->Pcb.DirectoryTableBase[0] = 0;
-    Process->Pcb.DirectoryTableBase[1] = 0;
+    RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) = 0;
+    RC95_PROCESS_HYPERSPACE_BASE(&Process->Pcb) = 0;
 }
 
 

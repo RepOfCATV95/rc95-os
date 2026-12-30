@@ -3064,7 +3064,8 @@ NtGdiGetFontUnicodeRanges(
     _Out_ _Post_bytecount_(return) LPGLYPHSET pgs);
 
 #ifdef LANGPACK
-#if (_WIN32_WINNT >= _WIN32_WINNT_WIN7)
+/* RC95 win32k currently dispatches the three-argument Vista service. */
+#if (_WIN32_WINNT >= _WIN32_WINNT_WIN7) && !defined(__REACTOS__)
 __kernel_entry
 W32KAPI
 BOOL

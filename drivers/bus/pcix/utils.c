@@ -976,7 +976,9 @@ PciReadDeviceCapability(IN PPCI_PDO_EXTENSION DeviceExtension,
     while (Offset)
     {
         /* Make sure the pointer is spec-aligned and spec-sized */
-        ASSERT((Offset >= PCI_COMMON_HDR_LENGTH) && ((Offset & 0x3) == 0));
+        if (Offset < PCI_COMMON_HDR_LENGTH || (Offset & 0x3) != 0 ||
+            Offset > sizeof(PCI_COMMON_CONFIG) - sizeof(PCI_CAPABILITIES_HEADER))
+            return 0;
 
         /* Read the capability header */
         PciReadDeviceConfig(DeviceExtension,
@@ -991,7 +993,8 @@ PciReadDeviceCapability(IN PPCI_PDO_EXTENSION DeviceExtension,
             if ((Offset) && (Length > sizeof(PCI_CAPABILITIES_HEADER)))
             {
                 /* Sanity check */
-                ASSERT(Length <= (sizeof(PCI_COMMON_CONFIG) - Offset));
+                if (Length > sizeof(PCI_COMMON_CONFIG) - Offset)
+                    return 0;
 
                 /* Now read the whole capability data into the buffer */
                 PciReadDeviceConfig(DeviceExtension,

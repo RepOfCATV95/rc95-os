@@ -12,7 +12,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define RC95LDR_NATIVE_PREPARE_VERSION 26u
+#define RC95LDR_NATIVE_PREPARE_VERSION 27u
 /* IA-32 provider failure details (reported only when BuildNativePreparation fails). */
 #define RC95LDR_PREPARE_DETAIL_INPUT       0x230u
 #define RC95LDR_PREPARE_DETAIL_HAL         0x231u
@@ -127,6 +127,14 @@ struct _RC95LDR_NATIVE_PREPARE_REQUEST {
        Required when the provider returns deferred driver images. */
     RC95LDR_STATUS (*BindBootDriverImports)(void *Context,
         char *FailurePath, size_t FailurePathCapacity);
+    /* Optional synchronous, bounded read of the selected installation's
+       driver shim database. No allocation or pointer survives this callback. */
+    RC95LDR_STATUS (*ReadDriverDatabase)(void *, void *, size_t, size_t *);
+    void *DriverDatabaseContext;
+    RC95LDR_STATUS (*QueryMonotonicMilliseconds)(void *, uint64_t *);
+    void *MonotonicClockContext;
+    uint64_t StartMilliseconds;
+    uint8_t StartTimeValid, BootIdentifier[16];
 };
 /* Core admission record, not a substitute for allocator attestation.
  * AllocationId is unique within TransactionId; zero is invalid. */
@@ -154,6 +162,7 @@ typedef struct _RC95LDR_NATIVE_PREPARE_RESULT {
     uint64_t TransactionId;
     uint32_t OwnershipCount;
     RC95LDR_PREPARE_OWNERSHIP Ownership[RC95LDR_MODULE_MAX];
+    uint8_t DriverDatabaseScratch[RC95LDR_NT6_DRIVER_DB_MAX];
 } RC95LDR_NATIVE_PREPARE_RESULT;
 /* ReactOS delegates to rosload.exe through LaunchRosLoad. Other profiles
  * parse SYSTEM, resolve Select\\Current, load Start=0 kernel/filesystem

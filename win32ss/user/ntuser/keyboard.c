@@ -12,6 +12,16 @@ DBG_DEFAULT_CHANNEL(UserKbd);
 
 BYTE gafAsyncKeyState[256 * 2 / 8]; // 2 bits per key
 static BYTE gafAsyncKeyStateRecentDown[256 / 8]; // 1 bit per key
+
+VOID NTAPI
+IntResetPhysicalKeyState(VOID)
+{
+    ULONG Key;
+    /* Keep lock toggles but clear all pressed/recent-down bits. */
+    for (Key = 0; Key < 256; ++Key)
+        SET_KEY_DOWN(gafAsyncKeyState, Key, FALSE);
+    RtlZeroMemory(gafAsyncKeyStateRecentDown, sizeof(gafAsyncKeyStateRecentDown));
+}
 static PKEYBOARD_INDICATOR_TRANSLATION gpKeyboardIndicatorTrans = NULL;
 KEYBOARD_INDICATOR_PARAMETERS gIndicators = {0, 0};
 KEYBOARD_ATTRIBUTES gKeyboardInfo;
@@ -146,7 +156,6 @@ IntKeyboardGetIndicatorTrans(HANDLE hKeyboardDevice,
 {
     NTSTATUS Status;
     DWORD dwSize = 0;
-    IO_STATUS_BLOCK Block;
     PKEYBOARD_INDICATOR_TRANSLATION pRet;
 
     dwSize = sizeof(KEYBOARD_INDICATOR_TRANSLATION);
@@ -157,11 +166,7 @@ IntKeyboardGetIndicatorTrans(HANDLE hKeyboardDevice,
 
     while (pRet)
     {
-        Status = ZwDeviceIoControlFile(hKeyboardDevice,
-                                       NULL,
-                                       NULL,
-                                       NULL,
-                                       &Block,
+        Status = IntInputDeviceIoControl(hKeyboardDevice,
                                        IOCTL_KEYBOARD_QUERY_INDICATOR_TRANSLATION,
                                        NULL, 0,
                                        pRet, dwSize);
@@ -242,7 +247,9 @@ IntKeyboardUpdateLeds(
 VOID NTAPI
 UserInitKeyboard(HANDLE hKeyboardDevice)
 {
-    IntKeyboardGetIndicatorTrans(hKeyboardDevice, &gpKeyboardIndicatorTrans);
+    /* Retain the initial mapping across reopens; readers may use it under USER lock. */
+    if (!gpKeyboardIndicatorTrans)
+        IntKeyboardGetIndicatorTrans(hKeyboardDevice, &gpKeyboardIndicatorTrans);
 
     SET_KEY_LOCKED(gafAsyncKeyState, VK_CAPITAL,
                    gIndicators.LedFlags & KEYBOARD_CAPS_LOCK_ON);

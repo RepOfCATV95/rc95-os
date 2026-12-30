@@ -33,7 +33,7 @@ C_ASSERT(sizeof(RAWINPUTHEADER) + sizeof(RAWKEYBOARD) <= sizeof(RAWINPUT));
 
 #define MAX_RAWINPUT_PER_QUEUE 256
 
-static PAGED_LOOKASIDE_LIST gRawInputLookasideList;
+static PPAGED_LOOKASIDE_LIST gRawInputLookasideList;
 PRAWINPUTDEVICE global_pRawInputDevices = NULL;
 BOOLEAN RawInputEnabled = FALSE;
 
@@ -300,7 +300,7 @@ RawInputFreeEntry(
     ASSERT(MessageQueue->cRawInput > 0);
     RemoveEntryList(&RawEntry->ListEntry);
     MessageQueue->cRawInput--;
-    ExFreeToPagedLookasideList(&gRawInputLookasideList, RawEntry);
+    ExFreeToPagedLookasideList(gRawInputLookasideList, RawEntry);
 }
 
 CODE_SEG("INIT")
@@ -308,7 +308,9 @@ NTSTATUS
 NTAPI
 InitRawInputImpl(VOID)
 {
-    ExInitializePagedLookasideList(&gRawInputLookasideList,
+    gRawInputLookasideList = ExAllocatePoolWithTag(NonPagedPool, sizeof(*gRawInputLookasideList), 'iwar');
+    if (!gRawInputLookasideList) return STATUS_INSUFFICIENT_RESOURCES;
+    ExInitializePagedLookasideList(gRawInputLookasideList,
                                    NULL,
                                    NULL,
                                    0,
@@ -316,6 +318,17 @@ InitRawInputImpl(VOID)
                                    'iwar',
                                    256);
     return STATUS_SUCCESS;
+}
+
+VOID
+CleanupRawInputImpl(VOID)
+{
+    if (gRawInputLookasideList)
+    {
+        ExDeletePagedLookasideList(gRawInputLookasideList);
+        ExFreePoolWithTag(gRawInputLookasideList, 'iwar');
+        gRawInputLookasideList = NULL;
+    }
 }
 
 HRAWINPUT
@@ -343,7 +356,7 @@ UserCreateRawInput(
         return NULL;
     }
 
-    RawEntry = ExAllocateFromPagedLookasideList(&gRawInputLookasideList);
+    RawEntry = ExAllocateFromPagedLookasideList(gRawInputLookasideList);
     if (!RawEntry)
         return NULL;
 

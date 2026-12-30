@@ -66,6 +66,13 @@ static void TestUnsupportedPixelFormats(void)
     InitValid(&data);
     data.PixelMasks.ReservedMask=0x000000FFu; /* overlaps blue */
     assert(BgfxValidateFramebuffer(&data,640u*480u*4u,&fb)==STATUS_NOT_SUPPORTED);
+    InitValid(&data);
+    data.PixelMasks.RedMask=0xff000000u;
+    data.PixelMasks.ReservedMask=0;
+    assert(BgfxValidateFramebuffer(&data,640u*480u*4u,&fb)==STATUS_NOT_SUPPORTED);
+    InitValid(&data);
+    data.PixelMasks.ReservedMask=0x80000000u;
+    assert(BgfxValidateFramebuffer(&data,640u*480u*4u,&fb)==STATUS_NOT_SUPPORTED);
 }
 static void TestGeometryAndOverflow(void)
 {

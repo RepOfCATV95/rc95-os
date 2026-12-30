@@ -10,6 +10,8 @@
 /* INCLUDES *******************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/session/win32kdispatch.h>
+#include <reactos/session/sessionimage.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -93,6 +95,264 @@ MiCacheImageSymbols(IN PVOID BaseAddress)
     return DebugDirectory;
 }
 
+/*
+ * Map an unpublished, private PE image into the current session image range.
+ * This is backing-store preparation only: no imports, relocations, executable
+ * service table registration or driver initialization take place here.
+ * The native session leader owns staging, and session teardown owns release.
+ */
+#if defined(_M_IX86) || defined(_M_AMD64)
+/* Bounds checks for private native PE mappings. All arithmetic is relative to
+ * the image, not a possibly overflowing absolute virtual address. */
+static NTSTATUS
+MiGetSessionImageHeaders(PVOID Base, SIZE_T Size, PIMAGE_NT_HEADERS *Header)
+{
+    PIMAGE_NT_HEADERS Nt;
+    NTSTATUS Status;
+    ULONG_PTR Offset, SectionOffset;
+    ULONG Index;
+    uint32_t PreviousEnd;
+    int EntryExecutable = 0;
+    PIMAGE_SECTION_HEADER Section;
+
+    Status = RtlImageNtHeaderEx(0, Base, Size, &Nt);
+    if (!NT_SUCCESS(Status)) return Status;
+    Offset = (PUCHAR)Nt - (PUCHAR)Base;
+    if (!Rc95ImageRange(Size, Offset, sizeof(*Nt)) ||
+#ifdef _M_AMD64
+        Nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        Nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+#else
+        Nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+        Nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
+#endif
+        Nt->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER) ||
+        !Nt->FileHeader.NumberOfSections ||
+        Nt->FileHeader.NumberOfSections > 96 ||
+        Nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_NUMBEROF_DIRECTORY_ENTRIES ||
+        Nt->OptionalHeader.SectionAlignment < PAGE_SIZE ||
+        (Nt->OptionalHeader.SectionAlignment & (Nt->OptionalHeader.SectionAlignment - 1)) ||
+        !Nt->OptionalHeader.SizeOfImage ||
+        Nt->OptionalHeader.SizeOfImage > Size ||
+        !Rc95ImageRange(Nt->OptionalHeader.SizeOfImage, 0, Nt->OptionalHeader.SizeOfHeaders))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    Section = IMAGE_FIRST_SECTION(Nt);
+    SectionOffset = (PUCHAR)Section - (PUCHAR)Base;
+    if (!Rc95ImageRange(Nt->OptionalHeader.SizeOfHeaders, SectionOffset,
+                            Nt->FileHeader.NumberOfSections * sizeof(*Section)))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    PreviousEnd = Nt->OptionalHeader.SizeOfHeaders;
+    for (Index = 0; Index < Nt->FileHeader.NumberOfSections; ++Index, ++Section)
+    {
+        ULONG Extent = max(Section->Misc.VirtualSize, Section->SizeOfRawData);
+        if (!Rc95ImageSectionLayout(Nt->OptionalHeader.SizeOfImage,
+                                    Nt->OptionalHeader.SectionAlignment,
+                                    Section->VirtualAddress, Extent,
+                                    Section->Characteristics,
+                                    Nt->OptionalHeader.AddressOfEntryPoint,
+                                    &PreviousEnd, &EntryExecutable))
+            return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    if (Nt->OptionalHeader.AddressOfEntryPoint && !EntryExecutable)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    *Header = Nt;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+MiStagePrivateSessionImage(PSECTION Section, BOOLEAN FontImage, PVOID *ImageBase)
+{
+    PEPROCESS Process = PsGetCurrentProcess();
+    PMM_SESSION_SPACE Session;
+    PVOID Source = NULL, Base;
+    SIZE_T ViewSize = 0, Size = 0, Pages, Index, Offset;
+    LARGE_INTEGER SectionOffset = {{0, 0}};
+    NTSTATUS Status;
+    PMMPTE Pte;
+    KIRQL Irql;
+    MMPTE LocalPte = ValidKernelPteLocal;
+    PFN_NUMBER Frame;
+    PIMAGE_NT_HEADERS Nt;
+    PIMAGE_SECTION_HEADER PeSection;
+
+    PAGED_CODE();
+    *ImageBase = NULL;
+    if (!Process->ProcessInSession || !Process->Vm.Flags.SessionLeader ||
+        !MmIsAddressValid(MmSessionSpace))
+        return STATUS_INVALID_DEVICE_STATE;
+
+    Session = MmSessionSpace->GlobalVirtualAddress;
+    Status = MmMapViewOfSection(Section, Process, &Source, 0, 0, &SectionOffset,
+                                &ViewSize, ViewUnmap, 0, PAGE_EXECUTE);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    KeAcquireGuardedMutex(Session->Session.SystemSpaceViewLockPointer);
+    if (Session->u.Flags.DeletePending ||
+        (FontImage ? !Session->StagedImageBase || Session->StagedFontImageBase != NULL :
+                     Session->StagedImageBase != NULL))
+    {
+        Status = STATUS_ALREADY_COMMITTED;
+        goto Done;
+    }
+
+    _SEH2_TRY
+    {
+        Status = MiGetSessionImageHeaders(Source, ViewSize, &Nt);
+        if (NT_SUCCESS(Status)) Size = Nt->OptionalHeader.SizeOfImage;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+    if (!NT_SUCCESS(Status)) goto Done;
+
+    if (Size > MmSessionImageSize || Size > MAXULONG - (PAGE_SIZE - 1))
+    {
+        Status = STATUS_INVALID_IMAGE_FORMAT;
+        goto Done;
+    }
+    Size = ROUND_TO_PAGES(Size);
+    Offset = FontImage ? Session->StagedImageSize : 0;
+    if (!Rc95ImageRange(MmSessionImageSize, Offset, Size))
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Done;
+    }
+    Base = (PUCHAR)MiSessionImageStart + Offset;
+    Pages = BYTES_TO_PAGES(Size);
+
+    Status = MiSessionCommitPageTables(Base, (PUCHAR)Base + Size);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Pte = MiAddressToPte(Base);
+    for (Index = 0; Index < Pages; ++Index)
+    {
+        if (Pte[Index].u.Long)
+        {
+            Status = STATUS_CONFLICTING_ADDRESSES;
+            goto Done;
+        }
+    }
+
+    Irql = MiAcquirePfnLock();
+    if (MmAvailablePages < Pages + 32 ||
+        MmZeroedPageListHead.Total + MmFreePageListHead.Total < Pages)
+    {
+        MiReleasePfnLock(Irql);
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Done;
+    }
+
+    ASSERT(!LocalPte.u.Hard.Global);
+#if _MI_HAS_NO_EXECUTE
+    /* Staged images are data, never executable until explicit publication. */
+    LocalPte.u.Hard.NoExecute = 1;
+#endif
+    for (Index = 0; Index < Pages; ++Index)
+    {
+        MI_SET_USAGE(MI_USAGE_DRIVER_PAGE);
+        Frame = MiRemoveZeroPage(MI_GET_NEXT_COLOR());
+        LocalPte.u.Hard.PageFrameNumber = Frame;
+        MiInitializePfnAndMakePteValid(Frame, Pte + Index, LocalPte);
+    }
+    MiReleasePfnLock(Irql);
+
+    _SEH2_TRY
+    {
+        /* Copy only mapped headers and section contents. Gaps and BSS
+         * remain zero instead of faulting through a whole-image memcpy. */
+        RtlCopyMemory(Base, Source, Nt->OptionalHeader.SizeOfHeaders);
+        PeSection = IMAGE_FIRST_SECTION(Nt);
+        for (Index = 0; Index < Nt->FileHeader.NumberOfSections; ++Index, ++PeSection)
+        {
+            if (PeSection->SizeOfRawData)
+                RtlCopyMemory((PUCHAR)Base + PeSection->VirtualAddress,
+                              (PUCHAR)Source + PeSection->VirtualAddress,
+                              PeSection->SizeOfRawData);
+        }
+        Status = STATUS_SUCCESS;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+    if (!NT_SUCCESS(Status))
+    {
+        MiDeleteSystemPageableVm(Pte, Pages, 0, NULL);
+        goto Done;
+    }
+
+    InterlockedExchangeAddSizeT(&Session->NonPageablePages, Pages);
+    InterlockedExchangeAddSizeT(&Session->CommittedPages, Pages);
+    if (FontImage)
+    {
+        Session->StagedFontImageSize = Size;
+        Session->StagedFontImageBase = Base;
+    }
+    else
+    {
+        Session->StagedImageSize = Size;
+        Session->StagedImageBase = Base;
+    }
+    *ImageBase = Base;
+
+Done:
+    KeReleaseGuardedMutex(Session->Session.SystemSpaceViewLockPointer);
+    MmUnmapViewOfSection(Process, Source);
+    return Status;
+}
+
+static VOID
+MiReleasePrivateSessionImage(PMM_SESSION_SPACE Session, PVOID *Base, PSIZE_T Size)
+{
+    PFN_NUMBER Pages;
+    if (!*Base) return;
+
+    if (!NT_SUCCESS(MiSessionCommitPageTables(*Base, (PUCHAR)*Base + *Size)))
+        return;
+
+    Pages = BYTES_TO_PAGES(*Size);
+    MiDeleteSystemPageableVm(MiAddressToPte(*Base), Pages, 0, NULL);
+    InterlockedExchangeAddSizeT(&Session->NonPageablePages, (SIZE_T)(-(SSIZE_T)Pages));
+    InterlockedExchangeAddSizeT(&Session->CommittedPages, (SIZE_T)(-(SSIZE_T)Pages));
+    *Base = NULL;
+    *Size = 0;
+}
+#endif
+
+NTSTATUS
+MiStageSessionImage(IN PSECTION Section, OUT PVOID *ImageBase)
+{
+#if defined(_M_IX86)
+    return MiStagePrivateSessionImage(Section, FALSE, ImageBase);
+#else
+    /* AMD64 staging must use MmPrepareSessionWin32kImage, which holds
+     * the membership mutex before taking the system-image load lock. */
+    *ImageBase = NULL;
+    UNREFERENCED_PARAMETER(Section);
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
+VOID
+MiReleaseStagedSessionImage(VOID)
+{
+#if defined(_M_IX86) || defined(_M_AMD64)
+    PMM_SESSION_SPACE Session = MmSessionSpace->GlobalVirtualAddress;
+    KeAcquireGuardedMutex(Session->Session.SystemSpaceViewLockPointer);
+    Session->StagedImagesLinked = FALSE;
+    MiReleasePrivateSessionImage(Session, &Session->StagedFontImageBase,
+                                 &Session->StagedFontImageSize);
+    MiReleasePrivateSessionImage(Session, &Session->StagedImageBase,
+                                 &Session->StagedImageSize);
+    KeReleaseGuardedMutex(Session->Session.SystemSpaceViewLockPointer);
+#endif
+}
+
 NTSTATUS
 NTAPI
 MiLoadImageSection(_Inout_ PSECTION *SectionPtr,
@@ -120,9 +380,8 @@ MiLoadImageSection(_Inout_ PSECTION *SectionPtr,
     /* Detect session load */
     if (SessionLoad)
     {
-        /* Fail */
-        UNIMPLEMENTED_DBGBREAK("Session loading not yet supported!\n");
-        return STATUS_NOT_IMPLEMENTED;
+        /* Only stage backing pages, never publish an executable module. */
+        return MiStageSessionImage(Section, ImageBase);
     }
 
     /* Not session load, shouldn't have an entry */
@@ -177,6 +436,7 @@ MiLoadImageSection(_Inout_ PSECTION *SectionPtr,
     if (!PointerPte)
     {
         DPRINT1("MiReserveSystemPtes failed\n");
+        MmUnmapViewOfSection(Process, Base);
         KeUnstackDetachProcess(&ApcState);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1164,6 +1424,8 @@ MiResolveImageReferences(IN PVOID ImageBase,
         LoadedImports = ExAllocatePoolWithTag(PagedPool,
                                               LoadedImportsSize,
                                               TAG_LDR_IMPORTS);
+        if (!LoadedImports)
+            return STATUS_INSUFFICIENT_RESOURCES;
         if (LoadedImports)
         {
             /* Zero it */
@@ -1352,8 +1614,7 @@ CheckDllState:
             if (!NT_SUCCESS(Status))
             {
                 /* Fill out the information for the error */
-                *MissingDriver = DllName.Buffer;
-                *(PULONG)MissingDriver |= 1;
+                *MissingDriver = (PWCHAR)((ULONG_PTR)DllName.Buffer | 1);
                 *MissingApi = NULL;
 
                 DPRINT1("Failed to load dependency: %wZ\n", &DllName);
@@ -3052,6 +3313,526 @@ LdrpInitSecurityCookie(PLDR_DATA_TABLE_ENTRY LdrEntry)
     return Cookie;
 }
 
+#if defined(_M_IX86) || defined(_M_AMD64)
+/* Seal write permissions after relocations, imports and security cookies
+ * have been initialized. Executability remains disabled on NX-capable
+ * architectures until a separate lifecycle-safe publication step. */
+static NTSTATUS
+MiSealPrivateSessionImage(PVOID Base, SIZE_T Size, BOOLEAN Activate)
+{
+    PIMAGE_NT_HEADERS Nt;
+    PIMAGE_SECTION_HEADER Sections;
+    PMMPTE Pte = MiAddressToPte(Base);
+    ULONG SectionIndex = 0;
+    SIZE_T Page, Pages = BYTES_TO_PAGES(Size);
+    NTSTATUS Status = MiGetSessionImageHeaders(Base, Size, &Nt);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    for (Page = 0; Page < Pages; ++Page)
+        if (!Pte[Page].u.Hard.Valid || Pte[Page].u.Hard.Global ||
+            Pte[Page].u.Hard.Owner)
+            return STATUS_INVALID_DEVICE_STATE;
+
+    Sections = IMAGE_FIRST_SECTION(Nt);
+    for (Page = 0; Page < Pages; ++Page)
+    {
+        SIZE_T Rva = Page * PAGE_SIZE;
+        MMPTE Local = Pte[Page];
+        BOOLEAN Writable = FALSE;
+        BOOLEAN Executable = FALSE;
+
+        while (SectionIndex < Nt->FileHeader.NumberOfSections)
+        {
+            PIMAGE_SECTION_HEADER Section = &Sections[SectionIndex];
+            SIZE_T End = (SIZE_T)Section->VirtualAddress +
+                        max(Section->Misc.VirtualSize, Section->SizeOfRawData);
+            if (Rva < Section->VirtualAddress)
+                break;
+            if (Rva < End)
+            {
+                Writable = BooleanFlagOn(Section->Characteristics, IMAGE_SCN_MEM_WRITE);
+                Executable = BooleanFlagOn(Section->Characteristics, IMAGE_SCN_MEM_EXECUTE);
+                break;
+            }
+            ++SectionIndex;
+        }
+        Local.u.Hard.Write = Writable;
+#if _MI_HAS_NO_EXECUTE
+        Local.u.Hard.NoExecute = !(Activate && Executable);
+#else
+        UNREFERENCED_PARAMETER(Executable);
+        UNREFERENCED_PARAMETER(Activate);
+#endif
+        MI_UPDATE_VALID_PTE(Pte + Page, Local);
+    }
+    KeFlushEntireTb(TRUE, TRUE);
+    return STATUS_SUCCESS;
+}
+
+/* Only the explicitly staged Win32k/font pair and resident NT kernel/HAL
+ * are eligible. Never bind an import to a globally mapped Win32k or ftfd. */
+typedef struct _MI_SESSION_MODULE
+{
+    PCSTR Name;
+    PVOID Base;
+    SIZE_T Size;
+} MI_SESSION_MODULE;
+
+static PCHAR
+MiSessionImageString(PVOID Base, SIZE_T Size, ULONG Rva)
+{
+    SIZE_T Offset;
+    if (!Rc95ImageRange(Size, Rva, 1)) return NULL;
+    for (Offset = Rva; Offset < Size; ++Offset)
+        if (!((PCHAR)Base)[Offset]) return (PCHAR)Base + Rva;
+    return NULL;
+}
+
+static NTSTATUS
+MiRelocatePrivateSessionImage(PVOID Base, SIZE_T Size)
+{
+    PIMAGE_NT_HEADERS Nt = RtlImageNtHeader(Base);
+    PIMAGE_DATA_DIRECTORY Directory;
+    ULONG_PTR Delta;
+
+    if (!Nt || Size > MAXULONG || Nt->OptionalHeader.SizeOfImage > Size)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    Size = Nt->OptionalHeader.SizeOfImage;
+    Delta = (ULONG_PTR)Base - (ULONG_PTR)Nt->OptionalHeader.ImageBase;
+    if (!Delta) return STATUS_SUCCESS;
+    if (Nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BASERELOC ||
+        (Nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED))
+        return STATUS_CONFLICTING_ADDRESSES;
+
+    Directory = &Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+#ifdef _M_AMD64
+    return Rc95SessionRelocate64(Base, (ULONG)Size, Nt->OptionalHeader.SizeOfHeaders,
+                                  Directory->VirtualAddress, Directory->Size, Delta) ?
+           STATUS_SUCCESS : STATUS_INVALID_IMAGE_FORMAT;
+#else
+    return Rc95SessionRelocate32(Base, (ULONG)Size, Nt->OptionalHeader.SizeOfHeaders,
+                                  Directory->VirtualAddress, Directory->Size, Delta) ?
+           STATUS_SUCCESS : STATUS_INVALID_IMAGE_FORMAT;
+#endif
+}
+
+static NTSTATUS
+MiLookupPrivateSessionExport(const MI_SESSION_MODULE *Module,
+                             PCSTR Name, ULONG Ordinal, PULONG_PTR Address)
+{
+    PIMAGE_NT_HEADERS Nt;
+    PIMAGE_DATA_DIRECTORY Dir;
+    PIMAGE_EXPORT_DIRECTORY Exp;
+    PULONG Functions, Names;
+    PUSHORT Ordinals;
+    ULONG Index, Rva;
+    SIZE_T Size = Module->Size;
+
+    Nt = RtlImageNtHeader(Module->Base);
+    if (!Nt || Nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    Dir = &Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (Dir->Size < sizeof(*Exp) ||
+        !Rc95ImageRange(Size, Dir->VirtualAddress, Dir->Size))
+        return STATUS_INVALID_IMAGE_FORMAT;
+    Exp = (PIMAGE_EXPORT_DIRECTORY)((PUCHAR)Module->Base + Dir->VirtualAddress);
+    if (Exp->NumberOfFunctions > Size / sizeof(ULONG) ||
+        !Rc95ImageRange(Size, Exp->AddressOfFunctions,
+                             Exp->NumberOfFunctions * sizeof(ULONG)))
+        return STATUS_INVALID_IMAGE_FORMAT;
+    Functions = (PULONG)((PUCHAR)Module->Base + Exp->AddressOfFunctions);
+
+    if (Name)
+    {
+        if (Exp->NumberOfNames > Size / sizeof(ULONG) ||
+            !Rc95ImageRange(Size, Exp->AddressOfNames, Exp->NumberOfNames * sizeof(ULONG)) ||
+            !Rc95ImageRange(Size, Exp->AddressOfNameOrdinals, Exp->NumberOfNames * sizeof(USHORT)))
+            return STATUS_INVALID_IMAGE_FORMAT;
+        Names = (PULONG)((PUCHAR)Module->Base + Exp->AddressOfNames);
+        Ordinals = (PUSHORT)((PUCHAR)Module->Base + Exp->AddressOfNameOrdinals);
+        for (Index = 0; Index < Exp->NumberOfNames; ++Index)
+        {
+            PCHAR Candidate = MiSessionImageString(Module->Base, Size, Names[Index]);
+            if (!Candidate) return STATUS_INVALID_IMAGE_FORMAT;
+            if (!strcmp(Candidate, Name)) break;
+        }
+        if (Index == Exp->NumberOfNames) return STATUS_DRIVER_ENTRYPOINT_NOT_FOUND;
+        Index = Ordinals[Index];
+    }
+    else
+    {
+        if (Ordinal < Exp->Base) return STATUS_DRIVER_ORDINAL_NOT_FOUND;
+        Index = Ordinal - Exp->Base;
+    }
+
+    if (Index >= Exp->NumberOfFunctions) return STATUS_DRIVER_ORDINAL_NOT_FOUND;
+    Rva = Functions[Index];
+    if (!Rva || !Rc95ImageRange(Size, Rva, 1)) return STATUS_DRIVER_ENTRYPOINT_NOT_FOUND;
+    /* A forwarder must not be implicitly resolved through the global LDR
+     * list. Until bounded private forwarder support is available, fail. */
+    if (Rva >= Dir->VirtualAddress && Rva - Dir->VirtualAddress < Dir->Size)
+        return STATUS_NOT_SUPPORTED;
+
+    *Address = (ULONG_PTR)Module->Base + Rva;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+MiBindPrivateSessionImports(const MI_SESSION_MODULE *Module,
+                            const MI_SESSION_MODULE *Modules, ULONG Count)
+{
+    PIMAGE_NT_HEADERS Nt = RtlImageNtHeader(Module->Base);
+    PIMAGE_DATA_DIRECTORY Dir;
+    PIMAGE_IMPORT_DESCRIPTOR Import;
+    PIMAGE_THUNK_DATA Lookup, Iat;
+    ULONG Offset, Index;
+    ULONG_PTR Address;
+    SIZE_T LookupOffset, IatOffset;
+    PCSTR Dll, Name;
+    NTSTATUS Status;
+    SIZE_T Size = Module->Size;
+
+    if (!Nt || Nt->OptionalHeader.SizeOfImage > Size)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    Size = Nt->OptionalHeader.SizeOfImage;
+    if (Nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
+        return STATUS_SUCCESS;
+    Dir = &Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!Dir->VirtualAddress && !Dir->Size) return STATUS_SUCCESS;
+    if (!Rc95ImageRange(Size, Dir->VirtualAddress, Dir->Size))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    for (Offset = 0; Rc95ImageRange(Dir->Size, Offset, sizeof(*Import));
+         Offset += sizeof(*Import))
+    {
+        Import = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)Module->Base + Dir->VirtualAddress + Offset);
+        if (!Import->Name && !Import->FirstThunk && !Import->OriginalFirstThunk)
+            return STATUS_SUCCESS;
+        if (!Import->Name || !Import->FirstThunk ||
+            (Import->FirstThunk & (sizeof(*Iat) - 1)) ||
+            (Import->OriginalFirstThunk & (sizeof(*Lookup) - 1)))
+            return STATUS_INVALID_IMAGE_FORMAT;
+        Dll = MiSessionImageString(Module->Base, Size, Import->Name);
+        if (!Dll) return STATUS_INVALID_IMAGE_FORMAT;
+        for (Index = 0; Index < Count; ++Index)
+            if (!_stricmp(Dll, Modules[Index].Name)) break;
+        if (Index == Count)
+            return STATUS_PROCEDURE_NOT_FOUND;
+
+        LookupOffset = Import->OriginalFirstThunk ? Import->OriginalFirstThunk : Import->FirstThunk;
+        IatOffset = Import->FirstThunk;
+        for (;; LookupOffset += sizeof(*Lookup), IatOffset += sizeof(*Iat))
+        {
+            if (!Rc95ImageRange(Size, LookupOffset, sizeof(*Lookup)) ||
+                !Rc95ImageRange(Size, IatOffset, sizeof(*Iat)) ||
+                IatOffset < Nt->OptionalHeader.SizeOfHeaders ||
+                (IatOffset < (SIZE_T)Dir->VirtualAddress + Dir->Size &&
+                 IatOffset + sizeof(*Iat) > Dir->VirtualAddress))
+                return STATUS_INVALID_IMAGE_FORMAT;
+            Lookup = (PIMAGE_THUNK_DATA)((PUCHAR)Module->Base + LookupOffset);
+            Iat = (PIMAGE_THUNK_DATA)((PUCHAR)Module->Base + IatOffset);
+            if (!Lookup->u1.AddressOfData) break;
+
+            Name = NULL;
+            if (!IMAGE_SNAP_BY_ORDINAL(Lookup->u1.Ordinal))
+            {
+                if (Lookup->u1.AddressOfData > MAXULONG -
+                    FIELD_OFFSET(IMAGE_IMPORT_BY_NAME, Name) ||
+                    !Rc95ImageRange(Size, (SIZE_T)Lookup->u1.AddressOfData,
+                                         FIELD_OFFSET(IMAGE_IMPORT_BY_NAME, Name) + 1))
+                    return STATUS_INVALID_IMAGE_FORMAT;
+                Name = MiSessionImageString(Module->Base, Size,
+                        (ULONG)Lookup->u1.AddressOfData + FIELD_OFFSET(IMAGE_IMPORT_BY_NAME, Name));
+                if (!Name) return STATUS_INVALID_IMAGE_FORMAT;
+            }
+            else if (Lookup->u1.Ordinal & ~((ULONG_PTR)IMAGE_ORDINAL_FLAG | 0xffff))
+                return STATUS_INVALID_IMAGE_FORMAT;
+            Status = MiLookupPrivateSessionExport(&Modules[Index], Name,
+                         (ULONG)IMAGE_ORDINAL(Lookup->u1.Ordinal), &Address);
+            if (!NT_SUCCESS(Status)) return Status;
+            Iat->u1.Function = Address;
+        }
+    }
+    return STATUS_INVALID_IMAGE_FORMAT;
+}
+
+static NTSTATUS
+MiOpenAndStageSessionModule(PCWSTR Path, BOOLEAN FontImage, PVOID *Base)
+{
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK IoStatus;
+    NTSTATUS Status;
+    HANDLE File, Section;
+    PSECTION SectionObject = NULL;
+
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = ZwOpenFile(&File, FILE_EXECUTE | FILE_READ_DATA, &Attributes, &IoStatus,
+                        FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = MmCheckSystemImage(File);
+    if (NT_SUCCESS(Status))
+    {
+        InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        Status = ZwCreateSection(&Section, SECTION_MAP_READ | SECTION_MAP_EXECUTE,
+                                 &Attributes, NULL, PAGE_EXECUTE, SEC_IMAGE, File);
+        if (NT_SUCCESS(Status))
+        {
+            Status = ObReferenceObjectByHandle(Section, SECTION_MAP_EXECUTE,
+                                               MmSectionObjectType, KernelMode,
+                                               (PVOID *)&SectionObject, NULL);
+            ZwClose(Section);
+            if (NT_SUCCESS(Status))
+            {
+                Status = MiStagePrivateSessionImage(SectionObject, FontImage, Base);
+                ObDereferenceObject(SectionObject);
+            }
+        }
+    }
+    ZwClose(File);
+    return Status;
+}
+#endif
+
+/* Explicit preparation request, not an executable load. Both images stay
+ * private and unpublished. The only global imports permitted are NT/HAL.
+ * No driver entry point is invoked by this routine. */
+NTSTATUS
+MmPrepareSessionWin32kImage(ULONG SessionId)
+{
+#if defined(_M_IX86) || defined(_M_AMD64)
+    PMM_SESSION_SPACE Session;
+    MI_SESSION_MODULE Modules[4] =
+    {
+        { "win32k.sys", NULL, 0 },
+        { "ftfd.dll", NULL, 0 },
+        { "ntoskrnl.exe", NULL, 0 },
+        { "hal.dll", NULL, 0 }
+    };
+    const UNICODE_STRING KernelName = RTL_CONSTANT_STRING(L"ntoskrnl.exe");
+    const UNICODE_STRING HalName = RTL_CONSTANT_STRING(L"hal.dll");
+    PLIST_ENTRY Link;
+    NTSTATUS Status;
+    ULONG Index;
+    LDR_DATA_TABLE_ENTRY CookieEntry;
+
+    PAGED_CODE();
+    if (!SessionId || !PsGetCurrentProcess()->Vm.Flags.SessionLeader)
+        return STATUS_ACCESS_DENIED;
+
+    KeAcquireGuardedMutex(&MiSessionImagePreparationMutex);
+    KeEnterCriticalRegion();
+    KeWaitForSingleObject(&MmSystemLoadLock, WrVirtualMemory, KernelMode, FALSE, NULL);
+    if (!PsGetCurrentProcess()->ProcessInSession ||
+        !MmIsAddressValid(MmSessionSpace) ||
+        MmSessionSpace->SessionId != SessionId)
+    {
+        Status = STATUS_INVALID_DEVICE_STATE;
+        goto Done;
+    }
+
+    Session = MmSessionSpace->GlobalVirtualAddress;
+    if (Session->StagedImagesLinked)
+    {
+        Status = STATUS_SUCCESS;
+        goto Done;
+    }
+    if (Session->StagedImageBase || Session->StagedFontImageBase)
+    {
+        Status = STATUS_ALREADY_COMMITTED;
+        goto Done;
+    }
+
+    /* Collect only the permanent resident kernel and HAL. */
+    for (Link = PsLoadedModuleList.Flink; Link != &PsLoadedModuleList; Link = Link->Flink)
+    {
+        PLDR_DATA_TABLE_ENTRY Entry = CONTAINING_RECORD(Link, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+        if (RtlEqualUnicodeString(&Entry->BaseDllName, &KernelName, TRUE))
+            Index = 2;
+        else if (RtlEqualUnicodeString(&Entry->BaseDllName, &HalName, TRUE))
+            Index = 3;
+        else
+            continue;
+        Modules[Index].Base = Entry->DllBase;
+        Modules[Index].Size = Entry->SizeOfImage;
+    }
+    if (!Modules[2].Base || !Modules[3].Base)
+    {
+        Status = STATUS_PROCEDURE_NOT_FOUND;
+        goto Done;
+    }
+
+    Status = MiOpenAndStageSessionModule(L"\\SystemRoot\\System32\\win32k.sys", FALSE, &Modules[0].Base);
+    if (!NT_SUCCESS(Status)) goto Abort;
+    Modules[0].Size = Session->StagedImageSize;
+    Status = MiOpenAndStageSessionModule(L"\\SystemRoot\\System32\\ftfd.dll", TRUE, &Modules[1].Base);
+    if (!NT_SUCCESS(Status)) goto Abort;
+    Modules[1].Size = Session->StagedFontImageSize;
+
+    for (Index = 0; Index < 2; ++Index)
+    {
+        Status = MiRelocatePrivateSessionImage(Modules[Index].Base, Modules[Index].Size);
+        if (!NT_SUCCESS(Status)) goto Abort;
+    }
+    for (Index = 0; Index < 2; ++Index)
+    {
+        Status = MiBindPrivateSessionImports(&Modules[Index], Modules, RTL_NUMBER_OF(Modules));
+        if (!NT_SUCCESS(Status)) goto Abort;
+        {
+            PIMAGE_NT_HEADERS Nt = RtlImageNtHeader(Modules[Index].Base);
+            if (Nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+            {
+                PIMAGE_DATA_DIRECTORY Dir = &Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+                if (Dir->Size && !Rc95ImageRange(Modules[Index].Size,
+                                                      Dir->VirtualAddress, Dir->Size))
+                {
+                    Status = STATUS_INVALID_IMAGE_FORMAT;
+                    goto Abort;
+                }
+            }
+        }
+        RtlZeroMemory(&CookieEntry, sizeof(CookieEntry));
+        CookieEntry.DllBase = Modules[Index].Base;
+        CookieEntry.SizeOfImage = (ULONG)Modules[Index].Size;
+        LdrpInitSecurityCookie(&CookieEntry);
+    }
+    if (!RtlImageNtHeader(Modules[0].Base)->OptionalHeader.AddressOfEntryPoint)
+    {
+        Status = STATUS_INVALID_IMAGE_FORMAT;
+        goto Abort;
+    }
+    for (Index = 0; Index < 2; ++Index)
+    {
+        Status = MiSealPrivateSessionImage(Modules[Index].Base, Modules[Index].Size, FALSE);
+        if (!NT_SUCCESS(Status)) goto Abort;
+    }
+    Session->StagedImagesLinked = TRUE;
+    Status = STATUS_SUCCESS;
+    goto Done;
+
+Abort:
+    MiReleaseStagedSessionImage();
+Done:
+    KeReleaseMutant(&MmSystemLoadLock, MUTANT_INCREMENT, FALSE, FALSE);
+    KeLeaveCriticalRegion();
+    KeReleaseGuardedMutex(&MiSessionImagePreparationMutex);
+    return Status;
+#else
+    UNREFERENCED_PARAMETER(SessionId);
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
+/* Only the native session leader can initialize the image it has staged.
+ * Keep the mapping pinned by excluding detach until the entry returns.
+ * Never hold the guarded mutex across DriverEntry or its registration call. */
+NTSTATUS
+MmInitializeSessionWin32kImage(ULONG SessionId)
+{
+#if defined(_M_IX86) || defined(_M_AMD64)
+    PMM_SESSION_SPACE Session;
+    PDRIVER_OBJECT Driver;
+    PIMAGE_NT_HEADERS Nt;
+    NTSTATUS Status;
+    UNICODE_STRING RegistryPath = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Win32k");
+
+    PAGED_CODE();
+    if (!SessionId || !PsGetCurrentProcess()->Vm.Flags.SessionLeader ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_ACCESS_DENIED;
+
+    KeAcquireGuardedMutex(&MiSessionImagePreparationMutex);
+    if (!PsGetCurrentProcess()->ProcessInSession ||
+        !MmIsAddressValid(MmSessionSpace) || MmSessionSpace->SessionId != SessionId)
+    {
+        Status = STATUS_INVALID_DEVICE_STATE;
+        goto Exit;
+    }
+    Session = MmSessionSpace->GlobalVirtualAddress;
+    if (Session->Win32kImageState == RC95_WIN32K_IMAGE_READY)
+    {
+        Status = STATUS_SUCCESS;
+        goto Exit;
+    }
+    if (!Session->StagedImagesLinked || Session->Win32kImageState ||
+        MiSessionImageInitializer || Session->u.Flags.DeletePending)
+    {
+        Status = STATUS_INVALID_DEVICE_STATE;
+        goto Exit;
+    }
+    Status = MiGetSessionImageHeaders(Session->StagedImageBase,
+                                      Session->StagedImageSize, &Nt);
+    if (!NT_SUCCESS(Status)) goto Exit;
+    if (!Nt->OptionalHeader.AddressOfEntryPoint)
+    {
+        Status = STATUS_INVALID_IMAGE_FORMAT;
+        goto Exit;
+    }
+    Status = MiSealPrivateSessionImage(Session->StagedImageBase,
+                                       Session->StagedImageSize, TRUE);
+    if (!NT_SUCCESS(Status)) goto Exit;
+    Status = MiSealPrivateSessionImage(Session->StagedFontImageBase,
+                                       Session->StagedFontImageSize, TRUE);
+    if (!NT_SUCCESS(Status)) goto Exit;
+    Driver = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Driver), 'dWcR');
+    if (!Driver)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
+    RtlZeroMemory(Driver, sizeof(*Driver));
+    Driver->Type = IO_TYPE_DRIVER;
+    Driver->Size = sizeof(*Driver);
+    Driver->DriverStart = Session->StagedImageBase;
+    Driver->DriverSize = (ULONG)Session->StagedImageSize;
+    Driver->DriverInit = (PDRIVER_INITIALIZE)((PUCHAR)Driver->DriverStart +
+                                             Nt->OptionalHeader.AddressOfEntryPoint);
+    Session->SessionWin32kDriver = Driver;
+    Session->PublishedWin32kBase = Driver->DriverStart;
+    Session->PublishedWin32kSize = Driver->DriverSize;
+    MiSessionImageInitializer = PsGetCurrentThread();
+    InterlockedExchange(&Session->Win32kImageState, RC95_WIN32K_IMAGE_INITIALIZING);
+    KeReleaseGuardedMutex(&MiSessionImagePreparationMutex);
+
+    _SEH2_TRY
+    {
+        Status = Driver->DriverInit(Driver, &RegistryPath);
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+
+    KeAcquireGuardedMutex(&MiSessionImagePreparationMutex);
+    if (NT_SUCCESS(Status) && Session->Win32kDispatchReady && MmIsSessionWin32kCode((PVOID)Driver->DriverUnload))
+    {
+        Session->Win32KDriverUnload = Driver->DriverUnload;
+        InterlockedExchange(&Session->Win32kImageState, RC95_WIN32K_IMAGE_READY);
+    }
+    else
+    {
+        if (NT_SUCCESS(Status)) Status = STATUS_INVALID_DEVICE_STATE;
+        InterlockedExchange(&Session->Win32kDispatchReady, 0);
+        Session->PublishedWin32kBase = NULL;
+        Session->PublishedWin32kSize = 0;
+        InterlockedExchange(&Session->Win32kImageState, RC95_WIN32K_IMAGE_FAILED);
+        MiSealPrivateSessionImage(Session->StagedImageBase, Session->StagedImageSize, FALSE);
+        MiSealPrivateSessionImage(Session->StagedFontImageBase, Session->StagedFontImageSize, FALSE);
+    }
+    MiSessionImageInitializer = NULL;
+Exit:
+    KeReleaseGuardedMutex(&MiSessionImagePreparationMutex);
+    return Status;
+#else
+    UNREFERENCED_PARAMETER(SessionId);
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
 NTSTATUS
 NTAPI
 MmLoadSystemImage(IN PUNICODE_STRING FileName,
@@ -3082,16 +3863,13 @@ MmLoadSystemImage(IN PUNICODE_STRING FileName,
 
     PAGED_CODE();
 
-    /* Detect session-load */
+    /* Never report a global image as a session-local instance. Until the
+     * session image relocation, imports and rundown path is ready, refuse
+     * the load before opening the file or consulting the global LDR list. */
+    *ModuleObject = NULL;
+    *ImageBaseAddress = NULL;
     if (Flags)
-    {
-        /* Sanity checks */
-        ASSERT(NamePrefix == NULL);
-        ASSERT(LoadedName == NULL);
-
-        /* Make sure the process is in session too */
-        if (!PsGetCurrentProcess()->ProcessInSession) return STATUS_NO_MEMORY;
-    }
+        return STATUS_NOT_SUPPORTED;
 
     /* Allocate a buffer we'll use for names */
     Buffer = ExAllocatePoolWithTag(NonPagedPool,
@@ -3234,20 +4012,9 @@ LoaderScan:
             Section = NULL;
         }
 
-        /* Check if this was supposed to be a session load */
-        if (!Flags)
-        {
-            /* It wasn't, so just return the data */
-            *ModuleObject = LdrEntry;
-            *ImageBaseAddress = LdrEntry->DllBase;
-            Status = STATUS_IMAGE_ALREADY_LOADED;
-        }
-        else
-        {
-            /* We don't support session loading yet */
-            UNIMPLEMENTED_DBGBREAK("Unsupported Session-Load!\n");
-            Status = STATUS_NOT_IMPLEMENTED;
-        }
+        *ModuleObject = LdrEntry;
+        *ImageBaseAddress = LdrEntry->DllBase;
+        Status = STATUS_IMAGE_ALREADY_LOADED;
 
         /* Do cleanup */
         goto Quickie;
@@ -3341,14 +4108,6 @@ LoaderScan:
                                            NULL);
         ZwClose(SectionHandle);
         if (!NT_SUCCESS(Status)) goto Quickie;
-
-        /* Check if this was supposed to be a session-load */
-        if (Flags)
-        {
-            /* We don't support session loading yet */
-            UNIMPLEMENTED_DBGBREAK("Unsupported Session-Load!\n");
-            goto Quickie;
-        }
 
         /* Check the loader list again, we should end up in the path below */
         goto LoaderScan;
@@ -3635,6 +4394,9 @@ Quickie:
         LockOwned = FALSE;
     }
 
+    /* Release any image section not consumed by MiLoadImageSection. */
+    if (Section) ObDereferenceObject(Section);
+
     /* If we have a file handle, close it */
     if (FileHandle) ZwClose(FileHandle);
 
@@ -3693,6 +4455,11 @@ MmPageEntireDriver(IN PVOID AddressWithinSection)
     PMMPTE StartPte, EndPte;
     PLDR_DATA_TABLE_ENTRY LdrEntry;
     PAGED_CODE();
+
+    /* A private image is not on the global loader list and its
+     * non-global backing must not be made pageable by the legacy path. */
+    if (MI_IS_SESSION_IMAGE_ADDRESS(AddressWithinSection))
+        return MmGetPublishedSessionWin32kBase(AddressWithinSection);
 
     /* Get the loader entry */
     LdrEntry = MiLookupDataTableEntry(AddressWithinSection);

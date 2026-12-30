@@ -65,9 +65,6 @@ StartTaskManager(
     LPVOID lpEnvironment;
     BOOL ret;
 
-    if (!Session->Gina.Functions.WlxStartApplication)
-        return FALSE;
-
     if (!CreateEnvironmentBlock(
         &lpEnvironment,
         Session->UserToken,
@@ -76,11 +73,10 @@ StartTaskManager(
         return FALSE;
     }
 
-    ret = Session->Gina.Functions.WlxStartApplication(
-        Session->Gina.Context,
-        L"Default",
-        lpEnvironment,
-        L"taskmgr.exe");
+    {
+        WCHAR Command[] = L"taskmgr.exe";
+        ret = WlStartUserProcess(Session, Command, lpEnvironment);
+    }
 
     DestroyEnvironmentBlock(lpEnvironment);
     return ret;
@@ -101,16 +97,13 @@ StartUserShell(
         return FALSE;
     }
 
-    /* Get privilege */
-    /* FIXME: who should do it? winlogon or gina? */
-    /* FIXME: reverting to lower privileges after creating user shell? */
-    RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, TRUE, FALSE, &Old);
-
-    ret = Session->Gina.Functions.WlxActivateUserShell(
-                Session->Gina.Context,
-                L"Default",
-                NULL, /* FIXME */
-                lpEnvironment);
+    if (!NT_SUCCESS(RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, TRUE, FALSE, &Old)))
+    {
+        DestroyEnvironmentBlock(lpEnvironment);
+        return FALSE;
+    }
+    ret = WlStartUserinit(Session, lpEnvironment);
+    RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, Old, FALSE, &Old);
 
     DestroyEnvironmentBlock(lpEnvironment);
     return ret;
@@ -503,71 +496,6 @@ CloseAllConnections(
     RevertToSelf();
 }
 
-/**
- * @brief
- * Frees the Profile information structure (WLX_PROFILE_V1_0
- * or WLX_PROFILE_V2_0) allocated by the GINA.
- **/
-static VOID
-FreeWlxProfileInfo(
-    _Inout_ PVOID Profile)
-{
-    PWLX_PROFILE_V2_0 pProfile = (PWLX_PROFILE_V2_0)Profile;
-
-    if (pProfile->dwType != WLX_PROFILE_TYPE_V1_0
-     && pProfile->dwType != WLX_PROFILE_TYPE_V2_0)
-    {
-        ERR("WL: Wrong profile info\n");
-        return;
-    }
-
-    if (pProfile->pszProfile)
-        LocalFree(pProfile->pszProfile);
-    if (pProfile->dwType >= WLX_PROFILE_TYPE_V2_0)
-    {
-        if (pProfile->pszPolicy)
-            LocalFree(pProfile->pszPolicy);
-        if (pProfile->pszNetworkDefaultUserProfile)
-            LocalFree(pProfile->pszNetworkDefaultUserProfile);
-        if (pProfile->pszServerName)
-            LocalFree(pProfile->pszServerName);
-        if (pProfile->pszEnvironment)
-            LocalFree(pProfile->pszEnvironment);
-    }
-}
-
-/**
- * @brief
- * Frees the MPR information structure allocated by the GINA.
- *
- * @note
- * Currently used only in HandleLogon(), but will also be used
- * by WlxChangePasswordNotify(Ex) once implemented.
- **/
-static VOID
-FreeWlxMprInfo(
-    _Inout_ PWLX_MPR_NOTIFY_INFO MprNotifyInfo)
-{
-    if (MprNotifyInfo->pszUserName)
-        LocalFree(MprNotifyInfo->pszUserName);
-    if (MprNotifyInfo->pszDomain)
-        LocalFree(MprNotifyInfo->pszDomain);
-    if (MprNotifyInfo->pszPassword)
-    {
-        /* Zero out the password buffer before freeing it */
-        SIZE_T pwdLen = (wcslen(MprNotifyInfo->pszPassword) + 1) * sizeof(WCHAR);
-        SecureZeroMemory(MprNotifyInfo->pszPassword, pwdLen);
-        LocalFree(MprNotifyInfo->pszPassword);
-    }
-    if (MprNotifyInfo->pszOldPassword)
-    {
-        /* Zero out the password buffer before freeing it */
-        SIZE_T pwdLen = (wcslen(MprNotifyInfo->pszOldPassword) + 1) * sizeof(WCHAR);
-        SecureZeroMemory(MprNotifyInfo->pszOldPassword, pwdLen);
-        LocalFree(MprNotifyInfo->pszOldPassword);
-    }
-}
-
 static
 BOOL
 HandleLogon(
@@ -575,24 +503,15 @@ HandleLogon(
 {
     BOOL ret = FALSE;
 
-    /* Loading personal settings */
-    DisplayStatusMessage(Session, Session->WinlogonDesktop, IDS_LOADINGYOURPERSONALSETTINGS);
+    /* The welcome screen remains visible while loading the profile. */
+    WlShowStatus(Session, L"Welcome");
 
     Session->hProfileInfo = NULL;
-    if (!(Session->Options & WLX_LOGON_OPT_NO_PROFILE))
     {
         HKEY hKey;
         LONG lError;
         BOOL bNoPopups = FALSE;
         PROFILEINFOW ProfileInfo;
-
-        if (Session->Profile == NULL
-         || (Session->Profile->dwType != WLX_PROFILE_TYPE_V1_0
-          && Session->Profile->dwType != WLX_PROFILE_TYPE_V2_0))
-        {
-            ERR("WL: Wrong profile\n");
-            goto cleanup;
-        }
 
         /* Check whether error messages may be displayed when loading the user profile */
         lError = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
@@ -616,14 +535,7 @@ HandleLogon(
         ProfileInfo.dwSize = sizeof(ProfileInfo);
         if (bNoPopups)
             ProfileInfo.dwFlags |= PI_NOUI;
-        ProfileInfo.lpUserName = Session->MprNotifyInfo.pszUserName;
-        ProfileInfo.lpProfilePath = Session->Profile->pszProfile;
-        if (Session->Profile->dwType >= WLX_PROFILE_TYPE_V2_0)
-        {
-            ProfileInfo.lpDefaultPath = Session->Profile->pszNetworkDefaultUserProfile;
-            ProfileInfo.lpServerName = Session->Profile->pszServerName;
-            ProfileInfo.lpPolicyPath = Session->Profile->pszPolicy;
-        }
+        ProfileInfo.lpUserName = Session->UserName;
 
         if (!LoadUserProfileW(Session->UserToken, &ProfileInfo))
         {
@@ -632,10 +544,6 @@ HandleLogon(
         }
         Session->hProfileInfo = ProfileInfo.hProfile;
     }
-
-    /* Cache the username and domain */
-    Session->UserName = WlStrDup(Session->MprNotifyInfo.pszUserName);
-    Session->Domain = WlStrDup(Session->MprNotifyInfo.pszDomain);
 
     /* Create environment block for the user */
     if (!CreateUserEnvironment(Session))
@@ -672,7 +580,7 @@ HandleLogon(
     if (!StartUserShell(Session))
     {
         //WCHAR StatusMsg[256];
-        WARN("WL: WlxActivateUserShell() failed\n");
+        WARN("WL: Userinit launch failed\n");
         //LoadStringW(hAppInstance, IDS_FAILEDACTIVATEUSERSHELL, StatusMsg, ARRAYSIZE(StatusMsg));
         //MessageBoxW(0, StatusMsg, NULL, MB_ICONERROR);
         goto cleanup;
@@ -691,15 +599,6 @@ HandleLogon(
     ret = TRUE;
 
 cleanup:
-    if (Session->Profile)
-    {
-        FreeWlxProfileInfo(Session->Profile);
-        LocalFree(Session->Profile);
-        Session->Profile = NULL;
-    }
-    FreeWlxMprInfo(&Session->MprNotifyInfo);
-    ZeroMemory(&Session->MprNotifyInfo, sizeof(Session->MprNotifyInfo));
-
     RemoveStatusMessage(Session);
 
     if (!ret)
@@ -1044,12 +943,12 @@ HandleLogoff(
 
     /* Invoke Logoff notifications on the application desktop */
     SwitchDesktop(Session->ApplicationDesktop);
-    DisplayStatusMessage(Session, Session->ApplicationDesktop, IDS_LOGGINGOFF);
     CallNotificationDlls(Session, LogoffHandler);
     RemoveStatusMessage(Session);
 
     /* The remaining Logoff steps run on the Winlogon desktop */
     SwitchDesktop(Session->WinlogonDesktop);
+    DisplayStatusMessage(Session, Session->WinlogonDesktop, IDS_LOGGINGOFF);
 
     PlayLogoffShutdownSound(Session, WLX_SHUTTINGDOWN(wlxAction));
 
@@ -1162,12 +1061,13 @@ HandleShutdown(
     else
         uMsgId = IDS_REACTOSISSHUTTINGDOWN;
 
-    // SwitchDesktop(Session->WinlogonDesktop);
+    WlCancelLogonUI(Session);
+    WlClearPasswordChange(Session);
+    SwitchDesktop(Session->WinlogonDesktop);
     DisplayStatusMessage(Session, Session->WinlogonDesktop, uMsgId);
 
-    /* Invoke Shutdown notifications and notify GINA */
+    /* Invoke shutdown notifications. */
     CallNotificationDlls(Session, ShutdownHandler);
-    Session->Gina.Functions.WlxShutdown(Session->Gina.Context, wlxAction);
 
     /* Run the shutdown thread. *IGNORE* all failures as we want to force shutting down! */
     Status = RunLogoffShutdownThread(Session, NULL, wlxAction);
@@ -1311,7 +1211,7 @@ DoGenericAction(
                 if (!HandleLogon(Session))
                 {
                     Session->LogonState = STATE_LOGGED_OFF;
-                    Session->Gina.Functions.WlxDisplaySASNotice(Session->Gina.Context);
+                    WlShowNotice(Session, FALSE);
                 }
             }
             break;
@@ -1319,32 +1219,29 @@ DoGenericAction(
             if (Session->LogonState == STATE_LOGGED_OFF_SAS)
             {
                 Session->LogonState = STATE_LOGGED_OFF;
-                Session->Gina.Functions.WlxDisplaySASNotice(Session->Gina.Context);
+                WlShowNotice(Session, FALSE);
             }
             else if (Session->LogonState == STATE_LOGGED_ON_SAS)
             {
                 Session->LogonState = STATE_LOGGED_ON;
+                SwitchDesktop(Session->ApplicationDesktop);
             }
             else if (Session->LogonState == STATE_LOCKED_SAS)
             {
                 Session->LogonState = STATE_LOCKED;
-                Session->Gina.Functions.WlxDisplayLockedNotice(Session->Gina.Context);
+                WlShowNotice(Session, TRUE);
             }
             break;
         case WLX_SAS_ACTION_LOCK_WKSTA: /* 0x03 */
             if ((Session->LogonState == STATE_LOGGED_ON) ||
                 (Session->LogonState == STATE_LOGGED_ON_SAS))
             {
-                if (Session->Gina.Functions.WlxIsLockOk(Session->Gina.Context))
-                {
-                    Session->LogonState = STATE_LOCKED;
-                    SwitchDesktop(Session->WinlogonDesktop);
-                    /* We may be on the Logged-On SAS dialog, in which case
-                     * we need to close it if the lock action came via Win-L */
-                    CloseAllDialogWindows();
-                    CallNotificationDlls(Session, LockHandler);
-                    Session->Gina.Functions.WlxDisplayLockedNotice(Session->Gina.Context);
-                }
+                Session->LogonState = STATE_LOCKED;
+                SwitchDesktop(Session->WinlogonDesktop);
+                WlCancelLogonUI(Session);
+                WlClearPasswordChange(Session);
+                CallNotificationDlls(Session, LockHandler);
+                WlShowNotice(Session, TRUE);
             }
             break;
         case WLX_SAS_ACTION_LOGOFF: /* 0x04 */
@@ -1362,14 +1259,23 @@ DoGenericAction(
                        (Session->LogonState == STATE_LOCKED) ||
                        (Session->LogonState == STATE_LOCKED_SAS));
 
-                if (!Session->Gina.Functions.WlxIsLogoffOk(Session->Gina.Context))
-                    break;
+                WlCancelLogonUI(Session);
+                WlClearPasswordChange(Session);
                 if (!NT_SUCCESS(HandleLogoff(Session, wlxAction)))
                 {
                     RemoveStatusMessage(Session);
+                    if (Session->LogonState == STATE_LOGGED_ON_SAS)
+                    {
+                        Session->LogonState = STATE_LOGGED_ON;
+                        SwitchDesktop(Session->ApplicationDesktop);
+                    }
+                    else if (Session->LogonState == STATE_LOCKED_SAS)
+                    {
+                        Session->LogonState = STATE_LOCKED;
+                        WlShowNotice(Session, TRUE);
+                    }
                     break;
                 }
-                Session->Gina.Functions.WlxLogoff(Session->Gina.Context);
             }
             if (WLX_SHUTTINGDOWN(wlxAction))
             {
@@ -1377,14 +1283,14 @@ DoGenericAction(
                 {
                     RemoveStatusMessage(Session);
                     Session->LogonState = STATE_LOGGED_OFF;
-                    Session->Gina.Functions.WlxDisplaySASNotice(Session->Gina.Context);
+                    WlShowNotice(Session, FALSE);
                 }
             }
             else
             {
                 RemoveStatusMessage(Session);
                 Session->LogonState = STATE_LOGGED_OFF;
-                Session->Gina.Functions.WlxDisplaySASNotice(Session->Gina.Context);
+                WlShowNotice(Session, FALSE);
             }
             break;
         case WLX_SAS_ACTION_TASKLIST: /* 0x07 */
@@ -1401,6 +1307,7 @@ DoGenericAction(
             if ((Session->LogonState == STATE_LOCKED) ||
                 (Session->LogonState == STATE_LOCKED_SAS))
             {
+                WlHideStatus(Session);
                 CallNotificationDlls(Session, UnlockHandler);
                 SwitchDesktop(Session->ApplicationDesktop);
                 Session->LogonState = STATE_LOGGED_ON;
@@ -1418,7 +1325,6 @@ DispatchSAS(
     IN DWORD dwSasType)
 {
     DWORD wlxAction = WLX_SAS_ACTION_NONE;
-    PSID LogonSid = NULL; /* FIXME */
     BOOL bSecure = TRUE;
 
     switch (dwSasType)
@@ -1428,26 +1334,19 @@ DispatchSAS(
             {
                 case STATE_INIT:
                     Session->LogonState = STATE_LOGGED_OFF;
-                    Session->Gina.Functions.WlxDisplaySASNotice(Session->Gina.Context);
+                    WlShowNotice(Session, FALSE);
                     return;
 
                 case STATE_LOGGED_OFF:
                     Session->LogonState = STATE_LOGGED_OFF_SAS;
 
-                    CloseAllDialogWindows();
+                    WlCancelLogonUI(Session);
 
-                    Session->Options = 0;
-
-                    wlxAction = (DWORD)Session->Gina.Functions.WlxLoggedOutSAS(
-                        Session->Gina.Context,
-                        Session->SASAction,
-                        &Session->LogonId,
-                        LogonSid,
-                        &Session->Options,
-                        &Session->UserToken,
-                        &Session->MprNotifyInfo,
-                        (PVOID*)&Session->Profile);
-                    break;
+                    if (WlStartLogonUI(Session, Rc95CpLogon, FALSE))
+                        return;
+                    Session->LogonState = STATE_LOGGED_OFF;
+                    WlShowStatus(Session, L"Unable to start sign-in. Press Ctrl+Alt+Delete to retry.");
+                    return;
 
                 case STATE_LOGGED_OFF_SAS:
                     /* Ignore SAS if we are already in an SAS state */
@@ -1456,25 +1355,9 @@ DispatchSAS(
                 case STATE_LOGGED_ON:
                     Session->LogonState = STATE_LOGGED_ON_SAS;
                     SwitchDesktop(Session->WinlogonDesktop);
-                    wlxAction = (DWORD)Session->Gina.Functions.WlxLoggedOnSAS(Session->Gina.Context, dwSasType, NULL);
-                    if ((wlxAction == WLX_SAS_ACTION_NONE) ||
-                        (wlxAction == WLX_SAS_ACTION_TASKLIST))
-                    {
-                        /*
-                         * If the user canceled (WLX_SAS_ACTION_NONE) the
-                         * Logged-On SAS dialog, or clicked on the Task-Manager
-                         * button (WLX_SAS_ACTION_TASKLIST), switch back to
-                         * the application desktop and return to log-on state.
-                         * In the latter case, the Task-Manager is launched
-                         * by DoGenericAction(WLX_SAS_ACTION_TASKLIST), which
-                         * doesn't automatically do the switch back, because
-                         * the user may have also pressed on Ctrl-Shift-Esc
-                         * to start it while being on the Logged-On SAS dialog
-                         * and wanting to stay there.
-                         */
-                        SwitchDesktop(Session->ApplicationDesktop);
-                        Session->LogonState = STATE_LOGGED_ON;
-                    }
+                    if (WlStartLogonUI(Session, Rc95CpSecurity, FALSE))
+                        return;
+                    SwitchDesktop(Session->ApplicationDesktop);
                     break;
 
                 case STATE_LOGGED_ON_SAS:
@@ -1484,10 +1367,13 @@ DispatchSAS(
                 case STATE_LOCKED:
                     Session->LogonState = STATE_LOCKED_SAS;
 
-                    CloseAllDialogWindows();
+                    WlCancelLogonUI(Session);
 
-                    wlxAction = (DWORD)Session->Gina.Functions.WlxWkstaLockedSAS(Session->Gina.Context, dwSasType);
-                    break;
+                    if (WlStartLogonUI(Session, Rc95CpUnlock, FALSE))
+                        return;
+                    Session->LogonState = STATE_LOCKED;
+                    WlShowStatus(Session, L"Unable to start unlock. Press Ctrl+Alt+Delete to retry.");
+                    return;
 
                 case STATE_LOCKED_SAS:
                     /* Ignore SAS if we are already in an SAS state */
@@ -1502,13 +1388,15 @@ DispatchSAS(
             return;
 
         case WLX_SAS_TYPE_SCRNSVR_TIMEOUT:
-            if (!Session->Gina.Functions.WlxScreenSaverNotify(Session->Gina.Context, &bSecure))
+            if (Session->LogonState != STATE_LOGGED_ON)
             {
                 /* Skip start of screen saver */
-                SetEvent(Session->hEndOfScreenSaver);
+                if (Session->hEndOfScreenSaver)
+                    SetEvent(Session->hEndOfScreenSaver);
             }
             else
             {
+                bSecure = WlSecureScreenSaver(Session);
                 StartScreenSaver(Session);
                 if (bSecure)
                 {
@@ -1524,6 +1412,202 @@ DispatchSAS(
     }
 
     DoGenericAction(Session, wlxAction);
+}
+
+#define WL_CONSOLE_TIMER 3
+
+/* Observe real console publication, not WTS disconnect return values alone.
+ * The device handoff must activate the destination's secure desktop before it
+ * commits ownership. This monitor never authenticates or restores an unlocked
+ * desktop merely because a console ID changed. */
+static BOOL
+MonitorConsole(PWLSESSION Session)
+{
+    if (!WlIsConsoleAttached())
+    {
+        if (!Session->ConsoleDetached)
+        {
+            Session->ConsoleDetached = TRUE;
+            WlCancelLogonUI(Session);
+            WlHideStatus(Session);
+            WlClearPasswordChange(Session);
+            if (Session->UserToken)
+            {
+                if (Session->LogonState != STATE_LOCKED &&
+                    Session->LogonState != STATE_LOCKED_SAS)
+                    CallNotificationDlls(Session, LockHandler);
+                Session->LogonState = STATE_LOCKED;
+                CallNotificationDlls(Session, DisconnectHandler);
+            }
+            else
+                Session->LogonState = STATE_LOGGED_OFF;
+        }
+        return FALSE;
+    }
+    if (Session->ConsoleDetached)
+    {
+        if (!SwitchDesktop(Session->WinlogonDesktop))
+            return FALSE;
+        Session->ConsoleDetached = FALSE;
+        Session->LogonState = Session->UserToken ? STATE_LOCKED : STATE_LOGGED_OFF;
+        if (Session->UserToken)
+            CallNotificationDlls(Session, ReconnectHandler);
+        WlShowNotice(Session, Session->UserToken != NULL);
+    }
+    return TRUE;
+}
+
+static VOID
+CompleteLogonUI(PWLSESSION Session)
+{
+    RC95_CP_PACKET Packet;
+    DWORD Scenario, Action, Origin, Result;
+    DWORD SasAction = WLX_SAS_ACTION_NONE;
+    if (!MonitorConsole(Session) || !WlPollLogonUI(Session, &Packet))
+        return;
+
+    Scenario = Packet.Scenario;
+    Action = Packet.Action;
+    Origin = Rc95CpPasswordChange(Scenario) ? Session->PasswordChangeOrigin : Scenario;
+    if ((Origin == Rc95CpLogon && Session->LogonState != STATE_LOGGED_OFF_SAS) ||
+        (Origin == Rc95CpUnlock && Session->LogonState != STATE_LOCKED_SAS) ||
+        (Origin == Rc95CpSecurity && Session->LogonState != STATE_LOGGED_ON_SAS) ||
+        (Origin != Rc95CpLogon && Origin != Rc95CpUnlock && Origin != Rc95CpSecurity))
+    {
+        WlClearPasswordChange(Session);
+        goto Cleanup;
+    }
+
+    if (Action == Rc95CpConnectSession)
+    {
+        if (WlSwitchUser(Session, &Packet))
+        {
+            if (WlIsConsoleAttached())
+            {
+                /* A successful but immediately reversed handoff must not
+                 * return an authenticated source to the application desktop. */
+                if (Session->UserToken && Session->LogonState != STATE_LOCKED_SAS)
+                    CallNotificationDlls(Session, LockHandler);
+                Session->LogonState = Session->UserToken ? STATE_LOCKED : STATE_LOGGED_OFF;
+                WlShowNotice(Session, Session->UserToken != NULL);
+            }
+            else
+                MonitorConsole(Session);
+            goto Cleanup;
+        }
+        if (!WlIsConsoleAttached())
+        {
+            MonitorConsole(Session);
+            goto Cleanup;
+        }
+        if (WlStartLogonUI(Session, Scenario, TRUE))
+            goto Cleanup;
+        /* If the secure UI cannot be restarted, remain logged off/locked. */
+        if (Session->UserToken && Session->LogonState != STATE_LOCKED_SAS)
+            CallNotificationDlls(Session, LockHandler);
+        Session->LogonState = Session->UserToken ? STATE_LOCKED : STATE_LOGGED_OFF;
+        WlShowNotice(Session, Session->UserToken != NULL);
+        goto Cleanup;
+    }
+
+    if (Action == Rc95CpSubmit)
+    {
+        WlClearPasswordChange(Session);
+        Result = WlAuthenticate(Session, &Packet, Scenario == Rc95CpUnlock);
+        if (Result == ERROR_SUCCESS)
+            SasAction = Scenario == Rc95CpLogon ? WLX_SAS_ACTION_LOGON : WLX_SAS_ACTION_UNLOCK_WKSTA;
+        else if ((Result == ERROR_PASSWORD_EXPIRED || Result == ERROR_PASSWORD_MUST_CHANGE) &&
+                 Session->PasswordChangeOrigin &&
+                 WlStartLogonUI(Session, Rc95CpExpiredPassword, FALSE))
+            goto Cleanup;
+        else
+        {
+            WlClearPasswordChange(Session);
+            if (WlStartLogonUI(Session, Scenario, TRUE))
+                goto Cleanup;
+        }
+    }
+    else if (Rc95CpPasswordChange(Scenario))
+    {
+        if (Action == Rc95CpChangeSubmit)
+        {
+            Result = WlChangePassword(Session, &Packet);
+            if (Result == ERROR_SUCCESS)
+            {
+                if (Origin != Rc95CpSecurity)
+                    SasAction = Origin == Rc95CpLogon ? WLX_SAS_ACTION_LOGON : WLX_SAS_ACTION_UNLOCK_WKSTA;
+                else
+                {
+                    WlClearPasswordChange(Session);
+                    if (WlStartLogonUI(Session, Rc95CpSecurity, WL_UI_PASSWORD_CHANGED))
+                        goto Cleanup;
+                }
+            }
+            else if (Result == ERROR_RETRY && Origin != Rc95CpSecurity)
+            {
+                WlClearPasswordChange(Session);
+                if (WlStartLogonUI(Session, Origin, FALSE))
+                    goto Cleanup;
+            }
+            else if (WlStartLogonUI(Session, Scenario, TRUE))
+                goto Cleanup;
+        }
+        WlClearPasswordChange(Session);
+    }
+    else if (Scenario == Rc95CpSecurity)
+    {
+        switch (Action)
+        {
+            case Rc95CpLock: SasAction = WLX_SAS_ACTION_LOCK_WKSTA; break;
+            case Rc95CpLogoff: SasAction = WLX_SAS_ACTION_LOGOFF; break;
+            case Rc95CpTaskManager: SasAction = WLX_SAS_ACTION_TASKLIST; break;
+            case Rc95CpShutdown: SasAction = WLX_SAS_ACTION_SHUTDOWN_POWER_OFF; break;
+            case Rc95CpRestart: SasAction = WLX_SAS_ACTION_SHUTDOWN_REBOOT; break;
+            case Rc95CpRequestPasswordChange:
+                if (WlPreparePasswordChange(Session) && WlStartLogonUI(Session, Rc95CpChangePassword, FALSE))
+                    goto Cleanup;
+                WlClearPasswordChange(Session);
+                break;
+            case Rc95CpSwitchUser:
+                /* Disconnect only via a functioning session transport. Do not
+                 * log off or replace the current token on failure. */
+                if (WlSwitchUser(Session, NULL))
+                {
+                    /* Do not resurrect a credential UI until the console
+                     * is actually reattached. */
+                    if (WlIsConsoleAttached())
+                    {
+                        Session->LogonState = STATE_LOCKED;
+                        CallNotificationDlls(Session, LockHandler);
+                        WlShowNotice(Session, TRUE);
+                    }
+                    else
+                        MonitorConsole(Session);
+                    goto Cleanup;
+                }
+                if (WlStartLogonUI(Session, Rc95CpSecurity, TRUE))
+                    goto Cleanup;
+                break;
+        }
+    }
+
+    if (SasAction == WLX_SAS_ACTION_NONE && Origin != Rc95CpSecurity)
+    {
+        Session->LogonState = Origin == Rc95CpUnlock ? STATE_LOCKED : STATE_LOGGED_OFF;
+        WlShowStatus(Session, L"Press Ctrl+Alt+Delete to continue.");
+    }
+    else
+    {
+        if (Origin == Rc95CpSecurity &&
+            (SasAction == WLX_SAS_ACTION_NONE || SasAction == WLX_SAS_ACTION_TASKLIST))
+        {
+            SwitchDesktop(Session->ApplicationDesktop);
+            Session->LogonState = STATE_LOGGED_ON;
+        }
+        DoGenericAction(Session, SasAction);
+    }
+Cleanup:
+    SecureZeroMemory(&Packet, sizeof(Packet));
 }
 
 static
@@ -1629,13 +1713,12 @@ SASWindowProc(
     {
         case WM_HOTKEY:
         {
+            if (!Session || !MonitorConsole(Session)) return TRUE;
             switch (wParam)
             {
                 case IDHK_CTRL_ALT_DEL:
                 {
                     TRACE("SAS: CONTROL+ALT+DELETE\n");
-                    if (!Session->Gina.UseCtrlAltDelete)
-                        break;
                     PostMessageW(Session->SASWindow, WLX_WM_SAS, WLX_SAS_TYPE_CTRL_ALT_DEL, 0);
                     return TRUE;
                 }
@@ -1673,6 +1756,7 @@ SASWindowProc(
         }
         case WM_DESTROY:
         {
+            KillTimer(hwndDlg, WL_CONSOLE_TIMER);
             if (!GetSetupType())
                 UnregisterHotKeys(Session, hwndDlg);
             PostQuitMessage(0);
@@ -1813,6 +1897,16 @@ SASWindowProc(
         }
         case WM_TIMER:
         {
+            if (wParam == WL_CONSOLE_TIMER)
+            {
+                MonitorConsole(Session);
+                return TRUE;
+            }
+            if (wParam == 2)
+            {
+                CompleteLogonUI(Session);
+                return TRUE;
+            }
             if (wParam == 1)
             {
                 KillTimer(hwndDlg, 1);
@@ -1822,6 +1916,7 @@ SASWindowProc(
         }
         case WLX_WM_SAS:
         {
+            if (!MonitorConsole(Session)) return TRUE;
             DispatchSAS(Session, (DWORD)wParam);
             return TRUE;
         }
@@ -1883,8 +1978,8 @@ InitializeSAS(
         goto cleanup;
     }
 
-    if (!SetDefaultLanguage(NULL))
-        return FALSE;
+    if (!SetDefaultLanguage(NULL) || !SetTimer(Session->SASWindow, WL_CONSOLE_TIMER, 250, NULL))
+        goto cleanup;
 
     ret = TRUE;
 

@@ -15,45 +15,40 @@
 
 /* GLOBALS ****************************************************************/
 
-/*
- * FIXME: this is WRONG! The global atom table should live in the WinSta struct
- * and accessed through a win32k callout (received in PsEstablishWin32Callouts)
- * NOTE: There is a session/win32k global atom table also, but its private to
- * win32k. Its used for RegisterWindowMessage() and for window classes.
- * -Gunnar
- */
-PRTL_ATOM_TABLE GlobalAtomTable;
+/* Compatibility fallback for session zero and kernel bootstrap. */
+static PRTL_ATOM_TABLE GlobalAtomTable;
 
-/* PRIVATE FUNCTIONS *********************************************************/
+/* Concurrent first users must not publish different tables or leak the
+ * losing allocation. Atom tables remain alive until session rundown. */
+PRTL_ATOM_TABLE
+ExpGetOrCreateAtomTable(PRTL_ATOM_TABLE volatile *Table)
+{
+    PRTL_ATOM_TABLE Existing, NewTable = NULL;
 
-/*++
- * @name ExpGetGlobalAtomTable
- *
- * Gets pointer to a global atom table, creates it if not already created
- *
- * @return Pointer to the RTL_ATOM_TABLE, or NULL if it's impossible
- *         to create atom table
- *
- * @remarks Internal function
- *
- *--*/
+    Existing = InterlockedCompareExchangePointer((PVOID volatile *)Table, NULL, NULL);
+    if (Existing)
+        return Existing;
+
+    if (!NT_SUCCESS(RtlCreateAtomTable(37, &NewTable)))
+        return InterlockedCompareExchangePointer((PVOID volatile *)Table, NULL, NULL);
+    Existing = InterlockedCompareExchangePointer((PVOID volatile *)Table, NewTable, NULL);
+    if (Existing)
+    {
+        RtlDestroyAtomTable(NewTable);
+        return Existing;
+    }
+    return NewTable;
+}
+
+/* The per-session executive fallback is deliberately not an implementation
+ * of the separate window-station atom-table semantics in USER. */
 PRTL_ATOM_TABLE
 NTAPI
 ExpGetGlobalAtomTable(VOID)
 {
-    NTSTATUS Status;
-
-    /* Return it if we have one */
-    if (GlobalAtomTable) return GlobalAtomTable;
-
-    /* Create it */
-    Status = RtlCreateAtomTable(37, &GlobalAtomTable);
-
-    /* If we couldn't create it, return NULL */
-    if (!NT_SUCCESS(Status)) return NULL;
-
-    /* Return the newly created one */
-    return GlobalAtomTable;
+    if (PspIsLegacyWin32kContext())
+        return ExpGetOrCreateAtomTable(&GlobalAtomTable);
+    return MmGetSessionGlobalAtomTable();
 }
 
 /* FUNCTIONS ****************************************************************/

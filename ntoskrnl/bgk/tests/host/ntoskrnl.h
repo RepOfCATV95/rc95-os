@@ -69,6 +69,7 @@ typedef PHYSICAL_ADDRESS *PPHYSICAL_ADDRESS;
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBu)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009Au)
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) < 0x80000000u)
+#define RtlCopyMemory(Destination, Source, Length) memcpy((Destination), (Source), (Length))
 #define RtlZeroMemory(Destination, Length) memset((Destination), 0, (Length))
 #define ExAllocatePoolWithTag(Pool, Bytes, Tag) malloc((size_t)(Bytes))
 #define ExFreePoolWithTag(Address, Tag) free((Address))

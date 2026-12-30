@@ -1366,7 +1366,7 @@ OnPaint(HWND hWnd, WPARAM wParam, LPARAM lParam)
 
     /* Draw version information */
     StringCchCopy(szVersion, ARRAYSIZE(szVersion),
-                  TEXT("Republic of CATV 95 ") TEXT(KERNEL_VERSION_STR));
+                  TEXT("Republic of CATV 95 ") TEXT(RC95_VERSION_STR));
 
     /*
      * Compute the original rect (position & size) of the version info,

@@ -96,7 +96,7 @@ static const unsigned int message_pointer_flags[] =
     /* 0x1e0 - 0x1ff */
     0,
     /* 0x200 - 0x21f */
-    SET(WM_NEXTMENU) | SET(WM_SIZING) | SET(WM_MOVING) | SET(WM_DEVICECHANGE),
+    SET(WM_NEXTMENU) | SET(WM_SIZING) | SET(WM_MOVING) | SET(WM_DEVICECHANGE) | SET(WM_POWERBROADCAST),
     /* 0x220 - 0x23f */
     SET(WM_MDICREATE) | SET(WM_MDIGETACTIVE) | SET(WM_DROPOBJECT) |
     SET(WM_QUERYDROPOBJECT) | SET(WM_DRAGLOOP) | SET(WM_DRAGSELECT) | SET(WM_DRAGMOVE),
@@ -121,6 +121,7 @@ static inline int is_pointer_message( UINT message, WPARAM wparam )
 {
     if (message >= 8*sizeof(message_pointer_flags)) return FALSE;
     if (message == WM_DEVICECHANGE && !(wparam & 0x8000)) return FALSE;
+    if (message == WM_POWERBROADCAST && wparam != PBT_POWERSETTINGCHANGE) return FALSE;
     return (message_pointer_flags[message / 32] & SET(message)) != 0;
 }
 #undef SET
@@ -162,6 +163,7 @@ static MSGMEMORY g_MsgMemory[] =
     { WM_HELP, sizeof(HELPINFO), MMS_FLAG_READWRITE },
     { WM_NEXTMENU, sizeof(MDINEXTMENU), MMS_FLAG_READWRITE },
     { WM_DEVICECHANGE, MMS_SIZE_SPECIAL, MMS_FLAG_READ },
+    { WM_POWERBROADCAST, MMS_SIZE_SPECIAL, MMS_FLAG_READ },
 };
 
 static PMSGMEMORY FASTCALL
@@ -240,6 +242,15 @@ MsgMemorySize(PMSGMEMORY MsgMemoryEntry, WPARAM wParam, LPARAM lParam)
                 {
                 COPYDATASTRUCT *cds = (COPYDATASTRUCT *)lParam;
                 Size = sizeof(COPYDATASTRUCT) + cds->cbData;
+                }
+                break;
+
+            case WM_POWERBROADCAST:
+                if (wParam == PBT_POWERSETTINGCHANGE && lParam)
+                {
+                    PPOWERBROADCAST_SETTING Setting = (PPOWERBROADCAST_SETTING)lParam;
+                    if (Setting->DataLength <= 65536)
+                        Size = FIELD_OFFSET(POWERBROADCAST_SETTING, Data) + Setting->DataLength;
                 }
                 break;
 
@@ -458,14 +469,20 @@ CopyMsgToKernelMem(MSG *KernelModeMsg, MSG *UserModeMsg, PMSGMEMORY MsgMemoryEnt
     *KernelModeMsg = *UserModeMsg;
 
     /* See if this message type is present in the table */
-    if (NULL == MsgMemoryEntry)
+    if (NULL == MsgMemoryEntry ||
+        (UserModeMsg->message == WM_POWERBROADCAST &&
+         UserModeMsg->wParam != PBT_POWERSETTINGCHANGE))
     {
-        /* Not present, no copying needed */
+        /* Not present or legacy scalar broadcast, no copying needed */
         return STATUS_SUCCESS;
     }
 
     /* Determine required size */
     Size = MsgMemorySize(MsgMemoryEntry, UserModeMsg->wParam, UserModeMsg->lParam);
+
+    if (!Size && UserModeMsg->message == WM_POWERBROADCAST &&
+        UserModeMsg->wParam == PBT_POWERSETTINGCHANGE)
+        return STATUS_INVALID_PARAMETER;
 
     if (0 != Size)
     {
@@ -516,6 +533,14 @@ CopyMsgToKernelMem(MSG *KernelModeMsg, MSG *UserModeMsg, PMSGMEMORY MsgMemoryEnt
                 ERR("Failed to copy message to kernel: invalid usermode lParam buffer\n");
                 ExFreePoolWithTag(KernelMem, TAG_MSG);
                 return Status;
+            }
+            if (UserModeMsg->message == WM_POWERBROADCAST &&
+                UserModeMsg->wParam == PBT_POWERSETTINGCHANGE &&
+                ((PPOWERBROADCAST_SETTING)KernelMem)->DataLength !=
+                Size - FIELD_OFFSET(POWERBROADCAST_SETTING, Data))
+            {
+                ExFreePoolWithTag(KernelMem, TAG_MSG);
+                return STATUS_INVALID_PARAMETER;
             }
         }
         else
@@ -1282,7 +1307,8 @@ co_IntGetPeekMessage( PMSG pMsg,
                                      bGMSG );
         if (Present)
         {
-           if ( pMsg->message != WM_DEVICECHANGE || (pMsg->wParam & 0x8000) )
+           if ((pMsg->message != WM_DEVICECHANGE || (pMsg->wParam & 0x8000)) &&
+               (pMsg->message != WM_POWERBROADCAST || pMsg->wParam == PBT_POWERSETTINGCHANGE))
            {
                /* GetMessage or PostMessage must never get messages that contain pointers */
                ASSERT(FindMsgMemory(pMsg->message) == NULL);

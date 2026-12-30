@@ -35,8 +35,11 @@ _HalpAPEntry16:
     data32 lgdt fword ptr cs:[ZERO_OFFSET(Gdtr)]
     data32 lidt fword ptr cs:[ZERO_OFFSET(Idtr)]
 #else
-    data32 lgdt cs:[ZERO_OFFSET(Gdtr)]
-    data32 lidt cs:[ZERO_OFFSET(Idtr)]
+    /* CS override, operand-size override, LGDT/LIDT disp16. */
+    .byte HEX(2e), HEX(66), HEX(0f), HEX(01), HEX(16)
+    .short ZERO_OFFSET(Gdtr)
+    .byte HEX(2e), HEX(66), HEX(0f), HEX(01), HEX(1e)
+    .short ZERO_OFFSET(Idtr)
 #endif
 
 #ifdef _X86PAE_
@@ -69,9 +72,21 @@ PaeApReady:
 
     /* Install the required paging controls before loading the temporary
        CR3. PAE interprets CR3 as a PDPT, not a page directory. */
+#ifdef _USE_ML
     mov eax, cs:[ZERO_OFFSET(BootstrapCr4)]
+#else
+    /* MOV EAX, moffs16, with CS and operand-size overrides. */
+    .byte HEX(2e), HEX(66), HEX(a1)
+    .short ZERO_OFFSET(BootstrapCr4)
+#endif
     mov cr4, eax
+#ifdef _USE_ML
     mov eax, cs:[ZERO_OFFSET(PageTableRoot)]
+#else
+    /* MOV EAX, moffs16, with CS and operand-size overrides. */
+    .byte HEX(2e), HEX(66), HEX(a1)
+    .short ZERO_OFFSET(PageTableRoot)
+#endif
     mov cr3, eax
 
     mov eax, cr0
@@ -118,7 +133,13 @@ _HalpAPEntry32:
     mov gs, ax
 
     /* Load ProcessorState pointer */
+#ifdef _USE_ML
     mov esi, [ebp + ZERO_OFFSET(ProcessorState)]
+#else
+    /* MOV ESI, [EBP + disp32]. */
+    .byte HEX(8b), HEX(b5)
+    .long ZERO_OFFSET(ProcessorState)
+#endif
 
     mov eax, [esi + PsContextFrame + CsSegDs]
     mov ds, eax

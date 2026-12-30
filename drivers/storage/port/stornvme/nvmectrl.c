@@ -35,6 +35,9 @@ NvmpWaitForReady(
         Status.AsUlong = StorPortReadRegisterUlong(Adapter,
                                                    &Adapter->Registers->CSTS.AsUlong);
 
+        if (Status.AsUlong == MAXULONG)
+            return FALSE;
+
         /* Clearing EN is how CFS gets recovered, so only enabling gives up on it */
         if (Ready && Status.CFS)
         {
@@ -69,8 +72,10 @@ NvmpDisableController(
                                                &Adapter->Registers->CSTS.AsUlong);
 
     /* Clearing EN while CSTS.RDY is still 0 is undefined, give it CAP.TO first */
-    if (Config.EN && !Status.RDY)
-        NvmpWaitForReady(Adapter, TRUE);
+    if (Config.AsUlong == MAXULONG || Status.AsUlong == MAXULONG)
+        return FALSE;
+    if (Config.EN && !Status.RDY && !NvmpWaitForReady(Adapter, TRUE))
+        return FALSE;
 
     Config.EN = 0;
     StorPortWriteRegisterUlong(Adapter,
@@ -132,6 +137,8 @@ NvmpShutdownController(
     for (Attempts = 0; Attempts <= Limit; Attempts++)
     {
         Status.AsUlong = StorPortReadRegisterUlong(Adapter, &Adapter->Registers->CSTS.AsUlong);
+        if (Status.AsUlong == MAXULONG || Status.CFS)
+            return FALSE;
         if (Status.SHST == NVME_CSTS_SHST_SHUTDOWN_COMPLETED)
             return TRUE;
 
@@ -171,6 +178,7 @@ NvmpProgramAdminQueues(
     PNVME_QUEUE_PAIR Queue = &Adapter->AdminQueue;
     NVME_ADMIN_QUEUE_ATTRIBUTES Attributes;
 
+    Adapter->AdminTimedOut = FALSE;
     Queue->SubmissionTail = 0;
     Queue->CompletionHead = 0;
     Queue->Phase = 1;
@@ -237,6 +245,9 @@ NvmpCreateAdminQueues(
 
     Offset = (PAGE_SIZE - (Adapter->QueueMemoryAddress.LowPart & (PAGE_SIZE - 1))) &
              (PAGE_SIZE - 1);
+    if (Length < Adapter->QueueMemorySize - PAGE_SIZE + Offset)
+        return FALSE;
+
     Adapter->QueueMemory = (PUCHAR)Adapter->QueueMemory + Offset;
     Adapter->QueueMemoryAddress.QuadPart += Offset;
 
@@ -301,26 +312,21 @@ NvmpResetController(
 
     Disabled = NvmpDisableController(Adapter);
 
-    /* Requests are only completed once the controller can no longer DMA into them */
-    NvmpFailOutstandingRequests(Adapter, SRB_STATUS_BUS_RESET);
-
-    IoQueue->SubmissionTail = 0;
-    IoQueue->CompletionHead = 0;
-    IoQueue->Phase = 1;
-
-    RtlZeroMemory(IoQueue->CompletionQueue,
-                  IoQueue->Depth * sizeof(*IoQueue->CompletionQueue));
-
-    /* AQA may only change while disabled */
-    if (Disabled)
-        NvmpProgramAdminQueues(Adapter);
-
+    /* Do not release PRP pages or buffers while DMA may still be active. */
     if (!Disabled)
     {
         DPRINT1("Controller would not go idle\n");
         Adapter->State = NvmeAdapterFailed;
         return FALSE;
     }
+
+    NvmpFailOutstandingRequests(Adapter, SRB_STATUS_BUS_RESET);
+    IoQueue->SubmissionTail = 0;
+    IoQueue->CompletionHead = 0;
+    IoQueue->Phase = 1;
+    RtlZeroMemory(IoQueue->CompletionQueue,
+                  IoQueue->Depth * sizeof(*IoQueue->CompletionQueue));
+    NvmpProgramAdminQueues(Adapter);
 
     if (!NvmpEnableController(Adapter))
     {
@@ -331,6 +337,7 @@ NvmpResetController(
 
     if (!NvmpCreateIoQueues(Adapter))
     {
+        NvmpDisableController(Adapter);
         Adapter->State = NvmeAdapterFailed;
         return FALSE;
     }
@@ -364,21 +371,25 @@ NvmpStartController(
     if (!NvmpEnableController(Adapter))
     {
         DPRINT1("Controller would not come ready\n");
-        return FALSE;
+        goto Failed;
     }
 
     if (!NvmpIdentifyController(Adapter))
-        return FALSE;
+        goto Failed;
 
     /* A controller with no active namespace still starts, with no LUNs */
     NvmpEnumerateNamespaces(Adapter);
 
-    if (!NvmpCreateIoQueues(Adapter))
-        return FALSE;
+    if (Adapter->AdminTimedOut || !NvmpCreateIoQueues(Adapter))
+        goto Failed;
 
     NvmpInitializeCommandIds(Adapter);
 
     DPRINT1("Controller is ready\n");
 
     return TRUE;
+
+Failed:
+    NvmpDisableController(Adapter);
+    return FALSE;
 }

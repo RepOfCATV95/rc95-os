@@ -1,4 +1,5 @@
 
+rc95_use_kernel_headers()
 add_library(genincdata MODULE genincdata.c)
 
 set_entrypoint(genincdata 0)

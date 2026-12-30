@@ -482,7 +482,7 @@ KiTrap02Handler(VOID)
     Process = Thread->ApcState.Process;
 
     /* Save data usually not present in the TSS */
-    Tss->CR3 = Process->DirectoryTableBase[0];
+    Tss->CR3 = RC95_PROCESS_DIRECTORY_BASE(Process);
     Tss->IoMapBase = Process->IopmOffset;
     Tss->LDT = Process->LdtDescriptor.LimitLow ? KGDT_LDT : 0;
 
@@ -844,7 +844,7 @@ KiTrap08Handler(VOID)
     Process = Thread->ApcState.Process;
 
     /* Save data usually not present in the TSS */
-    Tss->CR3 = Process->DirectoryTableBase[0];
+    Tss->CR3 = RC95_PROCESS_DIRECTORY_BASE(Process);
     Tss->IoMapBase = Process->IopmOffset;
     Tss->LDT = Process->LdtDescriptor.LimitLow ? KGDT_LDT : 0;
 
@@ -1700,7 +1700,8 @@ VOID
 KiDbgPreServiceHook(ULONG SystemCallNumber, PULONG_PTR Arguments)
 {
 #if DBG && !defined(_WINKD_)
-    if (SystemCallNumber >= 0x1000 && KeWin32PreServiceHook)
+    if (SystemCallNumber >= 0x1000 && KeWin32PreServiceHook &&
+        PspIsLegacyWin32kContext())
         KeWin32PreServiceHook(SystemCallNumber, Arguments);
 #endif
 }
@@ -1710,7 +1711,8 @@ ULONG_PTR
 KiDbgPostServiceHook(ULONG SystemCallNumber, ULONG_PTR Result)
 {
 #if DBG && !defined(_WINKD_)
-    if (SystemCallNumber >= 0x1000 && KeWin32PostServiceHook)
+    if (SystemCallNumber >= 0x1000 && KeWin32PostServiceHook &&
+        PspIsLegacyWin32kContext())
         return KeWin32PostServiceHook(SystemCallNumber, Result);
 #endif
     return Result;
@@ -1724,7 +1726,7 @@ KiSystemServiceHandler(IN PKTRAP_FRAME TrapFrame,
 {
     PKTHREAD Thread;
     PKSERVICE_TABLE_DESCRIPTOR DescriptorTable;
-    ULONG Id, Offset, StackBytes;
+    ULONG Id, Offset, StackBytes, GdiBatchCount;
     NTSTATUS Status;
     PVOID Handler;
     ULONG SystemCallNumber = TrapFrame->Eax;
@@ -1774,7 +1776,7 @@ KiSystemServiceHandler(IN PKTRAP_FRAME TrapFrame,
     Id = SystemCallNumber & SERVICE_NUMBER_MASK;
 
     /* Get descriptor table */
-    DescriptorTable = (PVOID)((ULONG_PTR)Thread->ServiceTable + Offset);
+    DescriptorTable = (PVOID)((ULONG_PTR)KiGetThreadServiceTable(Thread) + Offset);
 
     /* Validate the system call number */
     if (__builtin_expect(Id >= DescriptorTable->Limit, 0))
@@ -1787,12 +1789,20 @@ KiSystemServiceHandler(IN PKTRAP_FRAME TrapFrame,
             goto ExitCall;
         }
 
+        /* An already converted thread may be attached to a different
+         * process, or the syscall number may simply be out of range. */
+        if (KiGetThreadServiceTable(Thread) != KeServiceDescriptorTable)
+        {
+            Status = STATUS_INVALID_SYSTEM_SERVICE;
+            goto ExitCall;
+        }
+
         /* Convert us to a GUI thread -- must wrap in ASM to get new EBP */
         Status = KiConvertToGuiThread();
 
         /* Reload trap frame and descriptor table pointer from new stack */
         TrapFrame = *(volatile PVOID*)&Thread->TrapFrame;
-        DescriptorTable = (PVOID)(*(volatile ULONG_PTR*)&Thread->ServiceTable + Offset);
+        DescriptorTable = (PVOID)((ULONG_PTR)KiGetThreadServiceTable(Thread) + Offset);
 
         if (!NT_SUCCESS(Status))
         {
@@ -1812,8 +1822,27 @@ KiSystemServiceHandler(IN PKTRAP_FRAME TrapFrame,
     /* Check if this is a GUI call */
     if (__builtin_expect(Offset & SERVICE_TABLE_TEST, 0))
     {
-        /* Get the batch count and flush if necessary */
-        if (NtCurrentTeb()->GdiBatchCount) KeGdiFlushUserBatch();
+        /* A service descriptor from another session must never be used
+         * while the thread is attached to a different address space. */
+        if (!PspCanDispatchWin32k(Thread))
+        {
+            Status = STATUS_INVALID_SYSTEM_SERVICE;
+            goto ExitCall;
+        }
+
+        /* TEB access can fault; the caller controls the batch count. */
+        _SEH2_TRY
+        {
+            GdiBatchCount = NtCurrentTeb() ? NtCurrentTeb()->GdiBatchCount : 0;
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            Status = _SEH2_GetExceptionCode();
+            _SEH2_YIELD(goto ExitCall);
+        }
+        _SEH2_END;
+        if (GdiBatchCount)
+            PspFlushWin32kBatch();
     }
 
     /* Increase system call count */
@@ -1821,6 +1850,14 @@ KiSystemServiceHandler(IN PKTRAP_FRAME TrapFrame,
 
     /* FIXME: Increase individual counts on debug systems */
     //KiIncreaseSystemCallCount(DescriptorTable, Id);
+
+    /* Reject unregistered entries and invalid service addresses. */
+    if (!DescriptorTable->Base || !DescriptorTable->Number ||
+        !DescriptorTable->Base[Id])
+    {
+        Status = STATUS_INVALID_SYSTEM_SERVICE;
+        goto ExitCall;
+    }
 
     /* Get stack bytes */
     StackBytes = DescriptorTable->Number[Id];

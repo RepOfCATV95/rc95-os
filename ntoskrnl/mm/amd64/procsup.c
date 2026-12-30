@@ -65,7 +65,13 @@ MiArchCreateProcessAddressSpace(
     /* Get a PTE to map the page directory */
     SystemPte = MiReserveSystemPtes(1, SystemPteSpace);
     if (!SystemPte)
+    {
+        OldIrql = MiAcquirePfnLock();
+        MiInsertPageInFreeList(HyperPdPfn);
+        MiInsertPageInFreeList(HyperPtPfn);
+        MiReleasePfnLock(OldIrql);
         return FALSE;
+    }
 
     /* Get its address */
     PageTablePointer = MiPteToAddress(SystemPte);
@@ -80,6 +86,11 @@ MiArchCreateProcessAddressSpace(
     RtlCopyMemory(PageTablePointer + TableIndex,
                   MiAddressToPxe(0) + TableIndex,
                   PAGE_SIZE - TableIndex * sizeof(MMPTE));
+
+    /* A nonmember must not inherit a session PML4 entry. Session members
+     * share the owning session root until their address spaces are detached. */
+    if (!PsGetCurrentProcess()->ProcessInSession)
+        PageTablePointer[MiAddressToPxi(MmSessionBase)].u.Long = 0;
 
     /* Sanity check */
     ASSERT(MiAddressToPxi(MmHyperSpaceEnd) >= TableIndex);

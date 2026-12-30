@@ -61,6 +61,7 @@ Author:
 #include <iotypes.h>        // Input/Output Manager Types
 #include <ldrtypes.h>       // Loader Types
 #include <lpctypes.h>       // Local Procedure Call Types
+#include <alpctypes.h>      // Advanced Local Procedure Call Types
 #include <mmtypes.h>        // Memory Manager Types
 #include <obtypes.h>        // Object Manager Types
 #include <potypes.h>        // Power Manager Types
@@ -82,6 +83,7 @@ Author:
 #include <inbvfuncs.h>      // Initialization Boot Video Functions
 #include <ldrfuncs.h>       // Loader Functions
 #include <lpcfuncs.h>       // Local Procedure Call Functions
+#include <alpcfuncs.h>      // Advanced Local Procedure Call Functions
 #include <mmfuncs.h>        // Memory Manager Functions
 #include <obfuncs.h>        // Object Manager Functions
 #include <pofuncs.h>        // Power Manager Functions

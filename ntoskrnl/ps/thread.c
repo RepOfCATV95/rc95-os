@@ -346,11 +346,18 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
 
     /* Initialize the LPC Reply Semaphore */
     KeInitializeSemaphore(&Thread->LpcReplySemaphore, 0, 1);
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    /* Native keyed/ALPC wait storage is separate from the legacy LPC wait. */
+    KeInitializeSemaphore(&Thread->KeyedWaitSemaphore, 0, 1);
+    InitializeListHead(&Thread->AlpcWaitListEntry);
+#endif
 
     /* Initialize the list heads and locks */
     InitializeListHead(&Thread->LpcReplyChain);
     InitializeListHead(&Thread->IrpList);
+#if !RC95_VISTA_SP2_THREAD_LAYOUT
     InitializeListHead(&Thread->PostBlockList);
+#endif
     InitializeListHead(&Thread->ActiveTimerListHead);
     KeInitializeSpinLock(&Thread->ActiveTimerListLock);
 
@@ -451,6 +458,9 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
      * ps/kill.c!PspExitThread.
      */
     InsertTailList(&Process->ThreadListHead, &Thread->ThreadListEntry);
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    PspSetCrossThreadFlag(Thread, CT_THREAD_INSERTED_BIT);
+#endif
     Process->ActiveThreads++;
 
     /* Start the thread */
@@ -490,7 +500,7 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
     if (!NT_SUCCESS(Status))
     {
         /* Access state failed, thread is dead */
-        PspSetCrossThreadFlag(Thread, CT_DEAD_THREAD_BIT);
+        PspMarkThreadDead(Thread);
 
         /* If we were suspended, wake it up */
         if (CreateSuspended) KeResumeThread(&Thread->Tcb);
@@ -527,7 +537,7 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
             /* Thread insertion failed, thread is dead */
-            PspSetCrossThreadFlag(Thread, CT_DEAD_THREAD_BIT);
+            PspMarkThreadDead(Thread);
 
             /* If we were suspended, wake it up */
             if (CreateSuspended) KeResumeThread(&Thread->Tcb);
@@ -549,7 +559,7 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
     else
     {
         /* Thread insertion failed, thread is dead */
-        PspSetCrossThreadFlag(Thread, CT_DEAD_THREAD_BIT);
+        PspMarkThreadDead(Thread);
 
         /* If we were suspended, wake it up */
         if (CreateSuspended) KeResumeThread(&Thread->Tcb);
@@ -569,7 +579,7 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
         if (!NT_SUCCESS(Status))
         {
             /* Thread insertion failed, thread is dead */
-            PspSetCrossThreadFlag(Thread, CT_DEAD_THREAD_BIT);
+            PspMarkThreadDead(Thread);
 
             /* If we were suspended, wake it up */
             if (CreateSuspended) KeResumeThread(&Thread->Tcb);

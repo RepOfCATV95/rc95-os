@@ -6,6 +6,7 @@
  */
 
 #include <ntoskrnl.h>
+#include <reactos/rc95ldr/vistaaux.h>
 
 /* Win32 types used by the apphelp shim database reader */
 typedef int BOOL;
@@ -32,9 +33,6 @@ TAGID WINAPI SdbFindFirstTag(PDB pdb, TAGID parent, TAG tag);
 TAGID WINAPI SdbFindNextTag(PDB pdb, TAGID parent, TAGID prev_child);
 DWORD WINAPI SdbReadDWORDTag(PDB pdb, TAGID tagid, DWORD ret);
 LPWSTR WINAPI SdbGetStringTagPtr(PDB pdb, TAGID tagid);
-
-#define SDB_HEADER_SIZE     12
-#define SDB_HEADER_MAGIC    'fbds'
 
 static DB KseDriverDatabase;
 static TAGID KseDatabaseRoot;
@@ -96,7 +94,7 @@ KseDbInitialize(
     PULONG Header = DatabaseImage;
     PUCHAR Data;
 
-    if (!DatabaseImage || DatabaseSize <= SDB_HEADER_SIZE || Header[2] != SDB_HEADER_MAGIC)
+    if (!Rc95DriverDatabaseValid(DatabaseImage, DatabaseSize))
         return STATUS_INVALID_IMAGE_FORMAT;
 
     /* The loader block is freed after boot, so keep a copy */

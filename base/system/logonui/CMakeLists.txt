@@ -1,4 +1,5 @@
 add_executable(logonui logonui.c logonui_render.c logonui.rc)
 set_module_type(logonui win32gui UNICODE)
-add_importlibs(logonui gdi32 user32 msimg32 shell32 msvcrt kernel32)
+target_link_libraries(logonui uuid)
+add_importlibs(logonui gdi32 user32 msimg32 shell32 ole32 advapi32 msvcrt kernel32 ntdll)
 add_cd_file(TARGET logonui DESTINATION reactos/system32 FOR all)

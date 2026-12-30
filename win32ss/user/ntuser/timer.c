@@ -28,7 +28,7 @@ static RTL_BITMAP     WindowLessTimersBitMap;
 static PVOID          WindowLessTimersBitMapBuffer;
 static ULONG          HintIndex = HINTINDEX_BEGIN_VALUE;
 
-ERESOURCE TimerLock;
+static PERESOURCE TimerLock;
 
 #define IntLockWindowlessTimerBitmap() \
   ExEnterCriticalRegionAndAcquireFastMutexUnsafe(Mutex)
@@ -39,12 +39,12 @@ ERESOURCE TimerLock;
 #define TimerEnterExclusive() \
 { \
   KeEnterCriticalRegion(); \
-  ExAcquireResourceExclusiveLite(&TimerLock, TRUE); \
+  ExAcquireResourceExclusiveLite(TimerLock, TRUE); \
 }
 
 #define TimerLeave() \
 { \
-  ExReleaseResourceLite(&TimerLock); \
+  ExReleaseResourceLite(TimerLock); \
   KeLeaveCriticalRegion(); \
 }
 
@@ -387,7 +387,7 @@ SystemTimerSet( PWND Window,
                 UINT uElapse,
                 TIMERPROC lpTimerFunc)
 {
-  if (Window && Window->head.pti->pEThread->ThreadsProcess != PsGetCurrentProcess())
+  if (Window && PsGetThreadProcess(Window->head.pti->pEThread) != PsGetCurrentProcess())
   {
      EngSetLastError(ERROR_ACCESS_DENIED);
      TRACE("SysemTimerSet: Access Denied!\n");
@@ -624,10 +624,38 @@ InitTimerImpl(VOID)
    /* Yes we need this, since ExAllocatePoolWithTag isn't supposed to zero out allocated memory */
    RtlClearAllBits(&WindowLessTimersBitMap);
 
-   ExInitializeResourceLite(&TimerLock);
+   TimerLock = ExAllocatePoolWithTag(NonPagedPool, sizeof(*TimerLock), TAG_INTERNAL_SYNC);
+   if (!TimerLock) return STATUS_INSUFFICIENT_RESOURCES;
+   if (!NT_SUCCESS(ExInitializeResourceLite(TimerLock)))
+   {
+       ExFreePoolWithTag(TimerLock, TAG_INTERNAL_SYNC);
+       TimerLock = NULL;
+       return STATUS_INSUFFICIENT_RESOURCES;
+   }
    InitializeListHead(&TimersListHead);
 
    return STATUS_SUCCESS;
+}
+
+VOID
+CleanupTimerImpl(VOID)
+{
+    if (TimerLock)
+    {
+        ExDeleteResourceLite(TimerLock);
+        ExFreePoolWithTag(TimerLock, TAG_INTERNAL_SYNC);
+        TimerLock = NULL;
+    }
+    if (WindowLessTimersBitMapBuffer)
+    {
+        ExFreePoolWithTag(WindowLessTimersBitMapBuffer, TAG_TIMERBMP);
+        WindowLessTimersBitMapBuffer = NULL;
+    }
+    if (Mutex)
+    {
+        ExFreePoolWithTag(Mutex, TAG_INTERNAL_SYNC);
+        Mutex = NULL;
+    }
 }
 
 UINT_PTR

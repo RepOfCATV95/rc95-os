@@ -18,13 +18,15 @@
 #define NDEBUG
 #include <debug.h>
 
+extern BOOLEAN InbvBootDriverInstalled;
+
 static BGFX_FRAMEBUFFER BgfxFrameBuffer;
 static BOOLEAN BgfxFrameBufferReady;
 static PVOID BgfxMappedFrameBuffer;
 static ULONG BgfxMappedFrameBufferSize;
 
 /* Implemented by the shared ARC boot-display discovery helper. */
-NTSTATUS FindBootDisplay(PPHYSICAL_ADDRESS VideoRamAddress, PULONG VideoRamSize, PCM_FRAMEBUF_DEVICE_DATA VideoConfigData, PCM_MONITOR_DEVICE_DATA MonitorConfigData, PINTERFACE_TYPE Interface, PULONG BusNumber);
+NTSTATUS FindBootDisplay(PPHYSICAL_ADDRESS VideoRamAddress, PULONG VideoRamSize, PCM_FRAMEBUF_DEVICE_DATA VideoConfigData, PCM_MONITOR_DEVICE_DATA MonitorConfigData, PINTERFACE_TYPE Interface, PULONG BusNumber, PUCHAR Edid);
 BOOLEAN NTAPI BootTranslateBusAddress(INTERFACE_TYPE InterfaceType, ULONG BusNumber, PHYSICAL_ADDRESS BusAddress, PULONG AddressSpace, PPHYSICAL_ADDRESS TranslatedAddress);
 
 static
@@ -90,6 +92,19 @@ BgfxSetFramebuffer(
         ((Base + Checked.FrameBufferOffset) & (Checked.BytesPerPixel - 1)))
         goto Invalid;
 
+    /* A valid replacement must not orphan an old MMIO mapping. If it is
+       another surface within that very mapping, retain ownership instead. */
+    if (BgfxMappedFrameBuffer)
+    {
+        ULONG_PTR OldBase = (ULONG_PTR)BgfxMappedFrameBuffer;
+        if (Base >= OldBase && Base - OldBase < BgfxMappedFrameBufferSize)
+        {
+            if (ApertureSize > BgfxMappedFrameBufferSize - (Base - OldBase))
+                goto Invalid;
+        }
+        else
+            BgfxResetFramebuffer();
+    }
     BgfxFrameBuffer = *Validated;
     BgfxFrameBuffer.Base =
         (PUCHAR)MappedFrameBuffer + Validated->FrameBufferOffset;
@@ -113,6 +128,16 @@ BgfxResetFramebuffer(VOID)
         BgfxMappedFrameBuffer = NULL;
         BgfxMappedFrameBufferSize = 0;
     }
+}
+
+/* Return only a verified copy; never retain a loader-block pointer. */
+BOOLEAN NTAPI
+BgfxGetEdid(_Out_ PUCHAR Edid)
+{
+    if (!Edid || !BgfxFrameBufferReady || !Rc95EdidValid(BgfxFrameBuffer.Edid))
+        return FALSE;
+    RtlCopyMemory(Edid, BgfxFrameBuffer.Edid, RC95_EDID_BYTES);
+    return TRUE;
 }
 
 BOOLEAN
@@ -163,6 +188,15 @@ BgfxFillRectangle(
 }
 
 
+VOID NTAPI
+BgfxClearAndResetFramebuffer(VOID)
+{
+    if (BgfxFrameBufferReady)
+        BgfxFillRectangle(0, 0, BgfxFrameBuffer.Width, BgfxFrameBuffer.Height, 0);
+    BgfxResetFramebuffer();
+}
+
+
 ULONG
 NTAPI
 BgfxGetFramebufferWidth(VOID)
@@ -188,6 +222,7 @@ BgfxBlitBitmap(
 {
     ULONG X, Y;
     if (!BgfxFrameBufferReady || !Pixels || !Width || !Height ||
+        (ULONGLONG)Width * Height > (SIZE_T)-1 / sizeof(*Pixels) ||
         Left >= BgfxFrameBuffer.Width || Top >= BgfxFrameBuffer.Height ||
         Width > BgfxFrameBuffer.Width - Left ||
         Height > BgfxFrameBuffer.Height - Top)
@@ -312,6 +347,17 @@ BgfxSelectMmioCachePolicy(PHYSICAL_ADDRESS Address, ULONG Size)
 #endif
 }
 
+BOOLEAN NTAPI
+BgfxHasBootFramebuffer(VOID)
+{
+    PHYSICAL_ADDRESS Address;
+    ULONG Size;
+    CM_FRAMEBUF_DEVICE_DATA Data;
+    BGFX_FRAMEBUFFER Validated;
+    return NT_SUCCESS(FindBootDisplay(&Address, &Size, &Data, NULL, NULL, NULL, NULL)) &&
+           NT_SUCCESS(BgfxValidateFramebuffer(&Data, Size, &Validated));
+}
+
 /*
  * Discover the same ARC boot display data consumed by the generic framebuffer
  * BOOTVID driver, validate it, translate its bus address, and map video RAM.
@@ -329,6 +375,7 @@ BgfxInitializeFramebuffer(VOID)
     PVOID Mapping;
     MEMORY_CACHING_TYPE CachePolicy;
     BGFX_FRAMEBUFFER Validated;
+    UCHAR Edid[RC95_EDID_BYTES];
     NTSTATUS Status;
 
     BgfxResetFramebuffer();
@@ -338,13 +385,15 @@ BgfxInitializeFramebuffer(VOID)
                              &VideoData,
                              NULL,
                              &InterfaceType,
-                             &BusNumber);
+                             &BusNumber, Edid);
     if (!NT_SUCCESS(Status))
         return Status;
 
     Status = BgfxValidateFramebuffer(&VideoData, VideoRamSize, &Validated);
     if (!NT_SUCCESS(Status))
         return Status;
+
+    RtlCopyMemory(Validated.Edid, Edid, sizeof(Edid));
 
     /* Internal ARC bus resources already contain system physical addresses.
        For other buses, require a contiguous translation of the aperture. */
@@ -373,12 +422,13 @@ BgfxInitializeFramebuffer(VOID)
     if (!NT_SUCCESS(Status))
         return Status;
 
-    /* Current ARM3 non-AMD64 mapper cannot represent high physical addresses. */
-#if !defined(_M_AMD64)
+    /* PAE uses the MM mapper's CPUID- and PFN-width-aware physical limit. */
+#if !defined(_M_AMD64) && !defined(_X86PAE_)
     if ((ULONGLONG)AlignedAddress.QuadPart + MapSize > 0x100000000ULL)
         return STATUS_NOT_SUPPORTED;
 #endif
-    CachePolicy = BgfxSelectMmioCachePolicy(AlignedAddress, MapSize);
+    CachePolicy = InbvBootDriverInstalled ? MmNonCached :
+        BgfxSelectMmioCachePolicy(AlignedAddress, MapSize);
     Mapping = MmMapIoSpace(AlignedAddress, MapSize, CachePolicy);
     if (!Mapping && CachePolicy == MmWriteCombined)
         Mapping = MmMapIoSpace(AlignedAddress, MapSize, MmNonCached);

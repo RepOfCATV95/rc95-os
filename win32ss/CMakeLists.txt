@@ -20,6 +20,8 @@ add_subdirectory(user/user32_vista)
 add_subdirectory(user/winsrv)
 add_subdirectory(win32u)
 
+# Only the kernel-side Win32k targets consume the native ABI.
+rc95_use_kernel_headers()
 spec2def(win32k.sys win32k.spec ADD_IMPORTLIB)
 
 # Link GCC stack protector lib

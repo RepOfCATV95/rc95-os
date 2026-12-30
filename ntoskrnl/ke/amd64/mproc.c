@@ -62,12 +62,22 @@ KeStartAllProcessors(VOID)
     ULONG ProcessorNumber;
     ULONG MaximumProcessors;
     ULONG StartedProcessors;
+    ULONG64 BootCr4;
 
     if (KeLoaderBlock == NULL)
     {
         DPRINT1("KeStartAllProcessors: loader block is not initialized\n");
         return;
     }
+
+    BootCr4 = __readcr4();
+#if defined(_AMD64_LA57_)
+    if ((BootCr4 & (1ULL << 12)) == 0)
+    {
+        DPRINT1("KeStartAllProcessors: ntkrla57 requires active CR4.LA57\n");
+        return;
+    }
+#endif
 
     /* Preserve the boot processor's loader data. The HAL startup interface
      * passes this shared loader block to KiSystemStartup on each AP.
@@ -163,13 +173,13 @@ KeStartAllProcessors(VOID)
         ProcessorState = &APInfo->Pcr.Prcb.ProcessorState;
         RtlZeroMemory(ProcessorState, sizeof(*ProcessorState));
 
-        /* Start the AP with the current paging environment and the private
-         * descriptor tables prepared above.
+        /* Start the AP with the current paging environment (4-level or LA57)
+         * and the private descriptor tables prepared above.
          */
         ProcessorState->SpecialRegisters.Cr0 = __readcr0();
         ProcessorState->SpecialRegisters.Cr2 = __readcr2();
         ProcessorState->SpecialRegisters.Cr3 = __readcr3();
-        ProcessorState->SpecialRegisters.Cr4 = __readcr4();
+        ProcessorState->SpecialRegisters.Cr4 = BootCr4;
         ProcessorState->SpecialRegisters.Cr8 = 0;
         ProcessorState->SpecialRegisters.MxCsr = INITIAL_MXCSR;
         ProcessorState->SpecialRegisters.Gdtr.Base = APInfo->Gdt;
@@ -204,9 +214,12 @@ KeStartAllProcessors(VOID)
         KeLoaderBlock->KernelStack = (ULONG_PTR)KernelStack;
         KeLoaderBlock->Thread = (ULONG_PTR)&APInfo->Thread.Tcb;
         KeLoaderBlock->Process = (ULONG_PTR)BootProcess;
+        KeMemoryBarrier();
         KeLoaderBlock->Prcb = (ULONG_PTR)&APInfo->Pcr.Prcb;
+        KeMemoryBarrier();
 
-        DPRINT("KeStartAllProcessors: starting AMD64 processor %lu\n",
+        DPRINT("KeStartAllProcessors: starting AMD64%s processor %lu\n",
+               (BootCr4 & (1ULL << 12)) ? " LA57" : "",
                ProcessorNumber);
 
         if (!HalStartNextProcessor(KeLoaderBlock, ProcessorState))

@@ -105,7 +105,7 @@ KePulseEvent(IN PKEVENT Event,
     {
         /* Return Locked and with a Wait */
         Thread = KeGetCurrentThread();
-        Thread->WaitNext = TRUE;
+        KI_SET_THREAD_MISC_FLAG(Thread, WaitNext, 3, TRUE);
         Thread->WaitIrql = OldIrql;
     }
 
@@ -214,7 +214,7 @@ KeSetEvent(IN PKEVENT Event,
     {
         /* Return Locked and with a Wait */
         Thread = KeGetCurrentThread();
-        Thread->WaitNext = TRUE;
+        KI_SET_THREAD_MISC_FLAG(Thread, WaitNext, 3, TRUE);
         Thread->WaitIrql = OldIrql;
     }
 

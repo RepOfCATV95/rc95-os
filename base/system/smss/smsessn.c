@@ -184,10 +184,10 @@ SmpGetProcessMuSessionId(IN HANDLE ProcessHandle,
     }
     else
     {
-        /* Failure -- assume session zero */
+        /* A failed query must not impersonate session zero. */
         DPRINT1("SMSS: GetProcessMuSessionId, Process=%p, Status=%x\n",
                 ProcessHandle, Status);
-        *SessionId = 0;
+        *SessionId = MAXULONG;
     }
 
     /* Return result */

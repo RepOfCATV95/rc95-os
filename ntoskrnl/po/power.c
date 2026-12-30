@@ -11,6 +11,7 @@
 /* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/rc95power.h>
 #include <acpiioct.h>
 #if defined(_M_IX86)
 #include <reactos/drivers/apm/ntapmif.h>
@@ -45,7 +46,8 @@ static BOOLEAN PopPnpNotificationsInitialized;
 typedef enum _POP_POWER_POLICY_REGISTRATION_TYPE
 {
     PopPolicyRegistrationSystemState,
-    PopPolicyRegistrationPowerSetting
+    PopPolicyRegistrationPowerSetting,
+    PopPolicyRegistrationDevicePower
 } POP_POWER_POLICY_REGISTRATION_TYPE;
 
 typedef struct _POP_POWER_POLICY_REGISTRATION
@@ -61,6 +63,16 @@ typedef struct _POP_POWER_POLICY_REGISTRATION
             GUID SettingGuid;
             PPOWER_SETTING_CALLBACK Callback;
             PVOID Context;
+            PKEVENT Event;
+            PRC95_PO_DEVICE_POWER_CALLBACK DeviceCallback;
+            POWER_STATE_TYPE DeviceType;
+            ULONG DeviceValue;
+            ULONGLONG DeviceGeneration;
+            BOOLEAN DeviceValueValid;
+            EX_RUNDOWN_REF Rundown;
+            PKTHREAD CallbackThread;
+            ULONGLONG DeliveredGeneration;
+            BOOLEAN DeferredFree;
         } PowerSetting;
     } u;
 } POP_POWER_POLICY_REGISTRATION, *PPOP_POWER_POLICY_REGISTRATION;
@@ -70,6 +82,59 @@ static LIST_ENTRY PopPowerPolicyList;
 static KSPIN_LOCK PopDeviceIdleLock;
 static LIST_ENTRY PopDeviceIdleList;
 static BOOLEAN PopPhase0Initialized;
+
+/* Values are cached only after a real producer has reported them. */
+typedef struct _POP_SETTING_VALUE
+{
+    GUID Guid;
+    ULONG Value;
+    ULONGLONG Generation;
+    BOOLEAN Valid;
+} POP_SETTING_VALUE;
+
+static POP_SETTING_VALUE PopSettingValues[] =
+{
+    /* Keep these in sync with sdk/include/xdk/potypes.h. */
+    {{0x5d3e9a59, 0xe9d5, 0x4b00, {0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48}}, 0, 0, FALSE},
+    {{0xa7ad8041, 0xb45a, 0x4cae, {0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1}}, 0, 0, FALSE},
+    {{0xba3e0f4d, 0xb817, 0x4094, {0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0, 0xf3}}, 0, 0, FALSE},
+    {{0x02731015, 0x4510, 0x4526, {0x99, 0xe6, 0xe5, 0xa1, 0x7e, 0xbd, 0x1a, 0xea}}, 0, 0, FALSE},
+    {{0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}}, 0, 0, FALSE}
+};
+static WORK_QUEUE_ITEM PopPolicyWorkItem;
+static BOOLEAN PopPolicyWorkQueued;
+static BOOLEAN PopPolicySampleRequested;
+static BOOLEAN PopPolicySampling;
+static ULONG PopPolicyPauseCount;
+static KEVENT PopBatterySampleComplete;
+static KTIMER PopBatteryPollTimer;
+static KDPC PopBatteryPollDpc;
+static VOID NTAPI PopBatteryPoll(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2);
+static VOID PopQueuePowerSettingWorker(VOID);
+
+static NTSTATUS PopQueryBatteryState(PSYSTEM_BATTERY_STATE BatteryState);
+static NTSTATUS PopRefreshBatteryPresence(VOID);
+static VOID PopPublishBatteryState(PSYSTEM_BATTERY_STATE State);
+static VOID NTAPI PopPowerSettingWorker(PVOID Context);
+static VOID PopRemovePowerSettingRegistrations(PDEVICE_OBJECT DeviceObject);
+
+/* Pending wait/wake requests are tracked only while the IRP is alive. */
+typedef struct _POP_WAIT_WAKE_REQUEST
+{
+    LIST_ENTRY ListEntry;
+    PIRP Irp;
+    PDEVICE_OBJECT DeviceObject;
+    PREQUEST_POWER_COMPLETE CompletionRoutine;
+} POP_WAIT_WAKE_REQUEST, *PPOP_WAIT_WAKE_REQUEST;
+
+static LIST_ENTRY PopWaitWakeRequests;
+static PDEVICE_OBJECT PopLastWakeDevice;
+
+/* Reserved RC95 IRP flag, reset by IoInitializeIrp/IoReuseIrp. */
+#define IRP_RC95_SYSTEM_WAKE 0x00010000UL
+
+VOID NTAPI PoSetSystemWake(_Inout_ PIRP Irp);
+BOOLEAN NTAPI PoGetSystemWake(_In_ PIRP Irp);
 
 #if defined(_M_IX86)
 static BOOLEAN PopLegacyApmFirmwareAllowed;
@@ -510,7 +575,17 @@ PopRequestPowerIrpCompletion(
     CompletionRoutine = Context;
 
     if ((UCHAR)(ULONG_PTR)Stack->Parameters.Others.Argument2 == IRP_MN_WAIT_WAKE)
+    {
+        PPOP_WAIT_WAKE_REQUEST Request = Context;
+        KIRQL OldIrql;
+
         PowerState.SystemState = (ULONG_PTR)Stack->Parameters.Others.Argument3;
+        KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+        RemoveEntryList(&Request->ListEntry);
+        KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+        CompletionRoutine = Request->CompletionRoutine;
+        ExFreePoolWithTag(Request, 'wPoP');
+    }
     else
         PowerState.DeviceState = (ULONG_PTR)Stack->Parameters.Others.Argument3;
 
@@ -1190,6 +1265,7 @@ PoInitSystem(_In_ ULONG BootPhase)
     if (BootPhase == 1)
     {
         NTSTATUS Status;
+        LARGE_INTEGER DueTime;
 
         /* Phase 1 depends on all phase-0 locks, lists and hibernation state. */
         if (!PopPhase0Initialized)
@@ -1292,6 +1368,10 @@ PoInitSystem(_In_ ULONG BootPhase)
             }
 
             PopPnpNotificationsInitialized = TRUE;
+            /* DPC only schedules work; all battery I/O occurs at PASSIVE_LEVEL. */
+            DueTime.QuadPart = -50000000LL;
+            KeSetTimerEx(&PopBatteryPollTimer, DueTime, 5000, &PopBatteryPollDpc);
+            PopRequestBatteryRefresh();
         }
 
         /*
@@ -1332,11 +1412,11 @@ PoInitSystem(_In_ ULONG BootPhase)
         }
     }
 
-    /* Native RC95LDR preserves the firmware type outside the NT5 LPB.
+    /* Native RC95LDR preserves a validated firmware type.
      * UEFI always uses ACPI; /NOACPI must not select a legacy BIOS path. */
     if (KeLoaderBlock && !KiRc95QueryBootFirmware(KeLoaderBlock, &IsUefi))
     {
-#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+#if (RC95_ARC_LOADER_NTDDI >= NTDDI_LONGHORN)
         IsUefi = !!KeLoaderBlock->FirmwareInformation.FirmwareTypeEfi;
 #endif
     }
@@ -1367,6 +1447,11 @@ PoInitSystem(_In_ ULONG BootPhase)
      */
     KeInitializeSpinLock(&PopPowerPolicyLock);
     InitializeListHead(&PopPowerPolicyList);
+    ExInitializeWorkItem(&PopPolicyWorkItem, PopPowerSettingWorker, NULL);
+    KeInitializeEvent(&PopBatterySampleComplete, NotificationEvent, TRUE);
+    KeInitializeTimerEx(&PopBatteryPollTimer, SynchronizationTimer);
+    KeInitializeDpc(&PopBatteryPollDpc, PopBatteryPoll, NULL);
+    InitializeListHead(&PopWaitWakeRequests);
 
     /* Initialize volume support */
     InitializeListHead(&PopVolumeDevices);
@@ -1438,6 +1523,84 @@ PoInitializePrcb(_In_ PKPRCB Prcb)
 
 /* PUBLIC FUNCTIONS **********************************************************/
 
+/* The mark belongs to the IRP itself, not its address in a side table.
+ * It remains visible to upper completion routines until the IRP is reused. */
+VOID
+NTAPI
+PoSetSystemWake(_Inout_ PIRP Irp)
+{
+    ASSERT_IRQL_LESS_OR_EQUAL(DISPATCH_LEVEL);
+    if (Irp)
+        InterlockedOr((PLONG)&Irp->Flags, IRP_RC95_SYSTEM_WAKE);
+}
+
+BOOLEAN
+NTAPI
+PoGetSystemWake(_In_ PIRP Irp)
+{
+    ASSERT_IRQL_LESS_OR_EQUAL(DISPATCH_LEVEL);
+    return Irp && BooleanFlagOn(Irp->Flags, IRP_RC95_SYSTEM_WAKE);
+}
+
+/* The existing USB hub caller provides this ABI. Record the last reported
+ * wake source even if its wait/wake IRP already completed. Mark any still
+ * pending manager-created wait/wake IRPs for that exact device object. */
+VOID
+NTAPI
+PoSetSystemWakeDevice(_In_opt_ PDEVICE_OBJECT DeviceObject)
+{
+    KIRQL OldIrql;
+    PDEVICE_OBJECT Previous;
+    PLIST_ENTRY Entry;
+    PPOP_WAIT_WAKE_REQUEST Request;
+
+    ASSERT_IRQL_LESS_OR_EQUAL(DISPATCH_LEVEL);
+    if (!PopPhase0Initialized)
+        return;
+
+    if (DeviceObject)
+        ObReferenceObject(DeviceObject);
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    if (DeviceObject && (IoGetDevObjExtension(DeviceObject)->ExtensionFlags & DOE_DELETE_PENDING))
+    {
+        KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+        ObDereferenceObject(DeviceObject);
+        return;
+    }
+
+    Previous = PopLastWakeDevice;
+    PopLastWakeDevice = DeviceObject;
+    for (Entry = PopWaitWakeRequests.Flink; DeviceObject && Entry != &PopWaitWakeRequests; Entry = Entry->Flink)
+    {
+        Request = CONTAINING_RECORD(Entry, POP_WAIT_WAKE_REQUEST, ListEntry);
+        if (Request->DeviceObject == DeviceObject)
+            PoSetSystemWake(Request->Irp);
+    }
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+    if (Previous)
+        ObDereferenceObject(Previous);
+}
+
+/* RC95 extension: caller must dereference the returned wake-source object. */
+PDEVICE_OBJECT
+NTAPI
+Rc95PoReferenceWakeDevice(VOID)
+{
+    KIRQL OldIrql;
+    PDEVICE_OBJECT DeviceObject;
+
+    if (!PopPhase0Initialized)
+        return NULL;
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    DeviceObject = PopLastWakeDevice;
+    if (DeviceObject)
+        ObReferenceObject(DeviceObject);
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+    return DeviceObject;
+}
+
 /*
  * @unimplemented
  */
@@ -1453,6 +1616,8 @@ PoCancelDeviceNotify(_In_ PVOID NotifyBlock)
 /*
  * The parameter ABI and callback contract are undocumented. Keep this
  * unimplemented until the callers and dispatch semantics are established.
+ * RC95 drivers can use Rc95PoRegisterDevicePowerNotify and
+ * Rc95PoCancelDevicePowerNotify instead; do not alias incompatible ABIs.
  *
  * @unimplemented
  */
@@ -1652,6 +1817,7 @@ PoRemoveDevice(_In_ PDEVICE_OBJECT DeviceObject)
 {
     PPOP_DEVICE_IDLE_REGISTRATION Registration = NULL;
     PEXTENDED_DEVOBJ_EXTENSION DeviceExtension;
+    PDEVICE_OBJECT WakeDevice = NULL;
     PLIST_ENTRY Entry;
     KIRQL OldIrql;
 
@@ -1669,7 +1835,14 @@ PoRemoveDevice(_In_ PDEVICE_OBJECT DeviceObject)
 
     KeAcquireSpinLock(&PopDeviceIdleLock, &OldIrql);
 
+    KeAcquireSpinLockAtDpcLevel(&PopPowerPolicyLock);
     DeviceExtension->ExtensionFlags |= DOE_DELETE_PENDING;
+    if (PopLastWakeDevice == DeviceObject)
+    {
+        WakeDevice = PopLastWakeDevice;
+        PopLastWakeDevice = NULL;
+    }
+    KeReleaseSpinLockFromDpcLevel(&PopPowerPolicyLock);
 
     for (Entry = PopDeviceIdleList.Flink;
          Entry != &PopDeviceIdleList;
@@ -1688,6 +1861,10 @@ PoRemoveDevice(_In_ PDEVICE_OBJECT DeviceObject)
 
     KeReleaseSpinLock(&PopDeviceIdleLock, OldIrql);
 
+    if (WakeDevice)
+        ObDereferenceObject(WakeDevice);
+    PopRemovePowerSettingRegistrations(DeviceObject);
+
     if (Registration == NULL)
         return;
 
@@ -1703,25 +1880,224 @@ PoRemoveDevice(_In_ PDEVICE_OBJECT DeviceObject)
     ExFreePoolWithTag(Registration, 'iPoP');
 }
 
-/*
- * @implemented
- */
-NTSTATUS
-NTAPI
-PopRegisterPowerSettingPolicy(
+/* The lock protects registration and value generations. Driver code is
+ * invoked by the PASSIVE_LEVEL worker, never under the registry spin lock. */
+static POP_SETTING_VALUE *
+PopFindSettingValue(LPCGUID Guid)
+{
+    ULONG Index;
+    for (Index = 0; Index < RTL_NUMBER_OF(PopSettingValues); ++Index)
+    {
+        if (RtlCompareMemory(Guid, &PopSettingValues[Index].Guid, sizeof(GUID)) == sizeof(GUID))
+            return &PopSettingValues[Index];
+    }
+    return NULL;
+}
+
+static VOID
+PopQueuePowerSettingWorker(VOID)
+{
+    /* Caller holds PopPowerPolicyLock. The work item has been dequeued before
+     * the worker clears this flag, and is not touched again on that path. */
+    if (!PopPolicyWorkQueued)
+    {
+        PopPolicyWorkQueued = TRUE;
+        ExQueueWorkItem(&PopPolicyWorkItem, DelayedWorkQueue);
+    }
+}
+
+static VOID
+PopFreePowerSettingRegistration(PPOP_POWER_POLICY_REGISTRATION Registration)
+{
+    if (Registration->u.PowerSetting.DeviceObject)
+        ObDereferenceObject(Registration->u.PowerSetting.DeviceObject);
+    if (Registration->u.PowerSetting.Event)
+        ObDereferenceObject(Registration->u.PowerSetting.Event);
+    ExFreePoolWithTag(Registration, 'sPoP');
+}
+
+static VOID NTAPI
+PopPowerSettingWorker(PVOID Context)
+{
+    KIRQL OldIrql;
+    PLIST_ENTRY Entry;
+    PPOP_POWER_POLICY_REGISTRATION Registration, Selected;
+    POP_SETTING_VALUE *Setting;
+    GUID Guid = {0};
+    ULONG Value;
+    BOOLEAN DeferredFree;
+
+    UNREFERENCED_PARAMETER(Context);
+    PAGED_CODE();
+
+    for (;;)
+    {
+        Selected = NULL;
+        KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+        if (PopPolicySampleRequested && !PopPolicyPauseCount)
+        {
+            SYSTEM_BATTERY_STATE State;
+            NTSTATUS Status;
+            PopPolicySampleRequested = FALSE;
+            PopPolicySampling = TRUE;
+            KeClearEvent(&PopBatterySampleComplete);
+            KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+
+            /* Match SystemBatteryState's conservative non-battery default.
+             * Do not synthesize AC power when a real battery query fails. */
+            Status = PopRefreshBatteryPresence();
+            if (NT_SUCCESS(Status) && PopCapabilities.SystemBatteriesPresent)
+                Status = PopQueryBatteryState(&State);
+            else if (NT_SUCCESS(Status))
+            {
+                RtlZeroMemory(&State, sizeof(State));
+                State.AcOnLine = TRUE;
+                Status = STATUS_SUCCESS;
+            }
+            if (NT_SUCCESS(Status))
+                PopPublishBatteryState(&State);
+            KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+            PopPolicySampling = FALSE;
+            KeSetEvent(&PopBatterySampleComplete, IO_NO_INCREMENT, FALSE);
+            if (!NT_SUCCESS(Status))
+            {
+                /* Do not replay an old AC or capacity observation to a
+                 * subscriber after the hardware has become unavailable. */
+                PopSettingValues[0].Valid = FALSE;
+                PopSettingValues[1].Valid = FALSE;
+            }
+            KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+            continue;
+        }
+        for (Entry = PopPowerPolicyList.Flink; Entry != &PopPowerPolicyList; Entry = Entry->Flink)
+        {
+            Registration = CONTAINING_RECORD(Entry, POP_POWER_POLICY_REGISTRATION, ListEntry);
+            if (Registration->Type == PopPolicyRegistrationDevicePower)
+            {
+                if (!Registration->u.PowerSetting.DeviceValueValid ||
+                    Registration->u.PowerSetting.DeviceGeneration == Registration->u.PowerSetting.DeliveredGeneration)
+                    continue;
+                if (!ExAcquireRundownProtection(&Registration->u.PowerSetting.Rundown))
+                    continue;
+                Value = Registration->u.PowerSetting.DeviceValue;
+                Registration->u.PowerSetting.DeliveredGeneration = Registration->u.PowerSetting.DeviceGeneration;
+            }
+            else
+            {
+                if (Registration->Type != PopPolicyRegistrationPowerSetting)
+                    continue;
+                Setting = PopFindSettingValue(&Registration->u.PowerSetting.SettingGuid);
+                if (!Setting || !Setting->Valid ||
+                    Setting->Generation == Registration->u.PowerSetting.DeliveredGeneration)
+                    continue;
+                if (!ExAcquireRundownProtection(&Registration->u.PowerSetting.Rundown))
+                    continue;
+                Registration->u.PowerSetting.DeliveredGeneration = Setting->Generation;
+                Guid = Setting->Guid;
+                Value = Setting->Value;
+            }
+            Registration->u.PowerSetting.CallbackThread = KeGetCurrentThread();
+            Selected = Registration;
+            break;
+        }
+
+        if (!Selected)
+        {
+            PopPolicyWorkQueued = FALSE;
+            KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+            return;
+        }
+        KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+
+        if (Selected->Type == PopPolicyRegistrationDevicePower)
+        {
+            POWER_STATE State;
+            if (Selected->u.PowerSetting.DeviceType == SystemPowerState)
+                State.SystemState = (SYSTEM_POWER_STATE)Value;
+            else
+                State.DeviceState = (DEVICE_POWER_STATE)Value;
+            Selected->u.PowerSetting.DeviceCallback(Selected->u.PowerSetting.DeviceObject,
+                                                     Selected->u.PowerSetting.DeviceType,
+                                                     State, Selected->u.PowerSetting.Context);
+        }
+        else if (Selected->u.PowerSetting.Event)
+            KeSetEvent(Selected->u.PowerSetting.Event, IO_NO_INCREMENT, FALSE);
+        else
+            Selected->u.PowerSetting.Callback(&Guid, &Value, sizeof(Value),
+                                             Selected->u.PowerSetting.Context);
+
+        KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+        Selected->u.PowerSetting.CallbackThread = NULL;
+        DeferredFree = Selected->u.PowerSetting.DeferredFree;
+        KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+        ExReleaseRundownProtection(&Selected->u.PowerSetting.Rundown);
+        /* Normal unregister waits for rundown and frees the record itself.
+         * Self-deletion via IoDeleteDevice instead leaves reclamation here. */
+        if (DeferredFree)
+            PopFreePowerSettingRegistration(Selected);
+    }
+}
+
+static VOID
+PopPublishSettingValue(POP_SETTING_VALUE *Setting, ULONG Value)
+{
+    if (!Setting->Valid || Setting->Value != Value)
+    {
+        Setting->Value = Value;
+        Setting->Valid = TRUE;
+        if (++Setting->Generation == 0)
+            ++Setting->Generation;
+        PopQueuePowerSettingWorker();
+    }
+}
+
+static VOID
+PopPublishBatteryState(PSYSTEM_BATTERY_STATE State)
+{
+    KIRQL OldIrql;
+    ULONG Percent;
+
+    if (!PopPhase0Initialized)
+        return;
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    /* SYSTEM_POWER_CONDITION values: AC = 0, DC = 1. */
+    PopPublishSettingValue(&PopSettingValues[0], State->AcOnLine ? 0 : 1);
+
+    if (State->BatteryPresent && State->MaxCapacity &&
+        State->MaxCapacity != BATTERY_UNKNOWN_CAPACITY &&
+        State->RemainingCapacity != BATTERY_UNKNOWN_CAPACITY)
+    {
+        Percent = (ULONG)min(100ULL,
+                            ((ULONGLONG)State->RemainingCapacity * 100) / State->MaxCapacity);
+        PopPublishSettingValue(&PopSettingValues[1], Percent);
+    }
+    else
+    {
+        /* Keep generations monotonic across invalidation and rediscovery. */
+        PopSettingValues[1].Valid = FALSE;
+    }
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+}
+
+static NTSTATUS
+PopRegisterPowerSetting(
     _In_opt_ PDEVICE_OBJECT DeviceObject,
     _In_ LPCGUID SettingGuid,
-    _In_ PPOWER_SETTING_CALLBACK Callback,
+    _In_opt_ PPOWER_SETTING_CALLBACK Callback,
     _In_opt_ PVOID Context,
+    _In_opt_ PKEVENT Event,
     _Out_ PVOID *Handle)
 {
     PPOP_POWER_POLICY_REGISTRATION Registration;
     KIRQL OldIrql;
 
     PAGED_CODE();
-    if (Handle == NULL || SettingGuid == NULL || Callback == NULL)
+    if (Handle == NULL)
         return STATUS_INVALID_PARAMETER;
     *Handle = NULL;
+    if (SettingGuid == NULL || (!Callback && !Event) || (Callback && Event))
+        return STATUS_INVALID_PARAMETER;
     if (!PopPhase0Initialized)
         return STATUS_DEVICE_NOT_READY;
 
@@ -1734,17 +2110,95 @@ PopRegisterPowerSettingPolicy(
     Registration->u.PowerSetting.SettingGuid = *SettingGuid;
     Registration->u.PowerSetting.Callback = Callback;
     Registration->u.PowerSetting.Context = Context;
+    Registration->u.PowerSetting.Event = Event;
+    ExInitializeRundownProtection(&Registration->u.PowerSetting.Rundown);
+
+    if (DeviceObject)
+        ObReferenceObject(DeviceObject);
+    if (Event)
+        ObReferenceObject(Event);
 
     KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    if (DeviceObject && (IoGetDevObjExtension(DeviceObject)->ExtensionFlags & DOE_DELETE_PENDING))
+    {
+        KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+        PopFreePowerSettingRegistration(Registration);
+        return STATUS_DELETE_PENDING;
+    }
     InsertTailList(&PopPowerPolicyList, &Registration->ListEntry);
-    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
     *Handle = Registration;
+    /* Obtain an initial value asynchronously for the battery-backed GUIDs.
+     * The callback is never invoked inside the registration API. */
+    if (PopFindSettingValue(SettingGuid))
+    {
+        POP_SETTING_VALUE *Setting = PopFindSettingValue(SettingGuid);
+        if (PopPnpNotificationsInitialized &&
+            (Setting == &PopSettingValues[0] || Setting == &PopSettingValues[1]) &&
+            !PopPolicySampling)
+            PopPolicySampleRequested = TRUE;
+        PopQueuePowerSettingWorker();
+    }
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS
 NTAPI
-PopUnregisterPowerSettingPolicy(_In_ PVOID Handle)
+PopRegisterPowerSettingPolicy(
+    _In_opt_ PDEVICE_OBJECT DeviceObject,
+    _In_ LPCGUID SettingGuid,
+    _In_ PPOWER_SETTING_CALLBACK Callback,
+    _In_opt_ PVOID Context,
+    _Out_ PVOID *Handle)
+{
+    return PopRegisterPowerSetting(DeviceObject, SettingGuid, Callback, Context, NULL, Handle);
+}
+
+/* The event object is global, even when its consumer lives in a session-local
+ * Win32k image. No session code or session-space pointer crosses into PO. */
+NTSTATUS
+NTAPI
+Rc95PoRegisterPowerSettingEvent(_In_ LPCGUID Guid, _In_ PKEVENT Event, _Out_ PVOID *Handle)
+{
+    if (!Handle)
+        return STATUS_INVALID_PARAMETER;
+    *Handle = NULL;
+    if (!Guid || !Event || !PopFindSettingValue(Guid))
+        return STATUS_NOT_SUPPORTED;
+    return PopRegisterPowerSetting(NULL, Guid, NULL, NULL, Event, Handle);
+}
+
+NTSTATUS
+NTAPI
+Rc95PoQueryPowerSetting(_In_ LPCGUID Guid, _Out_ PULONG Value, _Out_ PULONGLONG Generation)
+{
+    POP_SETTING_VALUE *Setting;
+    KIRQL OldIrql;
+    NTSTATUS Status = STATUS_DEVICE_NOT_READY;
+
+    if (!Guid || !Value || !Generation)
+        return STATUS_INVALID_PARAMETER;
+    *Value = 0;
+    *Generation = 0;
+    if (!PopPhase0Initialized)
+        return Status;
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    Setting = PopFindSettingValue(Guid);
+    if (!Setting)
+        Status = STATUS_NOT_SUPPORTED;
+    else if (Setting->Valid)
+    {
+        *Value = Setting->Value;
+        *Generation = Setting->Generation;
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+    return Status;
+}
+
+static NTSTATUS
+PopUnregisterPolicyType(_In_ PVOID Handle, POP_POWER_POLICY_REGISTRATION_TYPE Type)
 {
     PLIST_ENTRY Entry;
     PPOP_POWER_POLICY_REGISTRATION Registration;
@@ -1762,18 +2216,264 @@ PopUnregisterPowerSettingPolicy(_In_ PVOID Handle)
          Entry = Entry->Flink)
     {
         Registration = CONTAINING_RECORD(Entry, POP_POWER_POLICY_REGISTRATION, ListEntry);
-        if ((PVOID)Registration == Handle &&
-            Registration->Type == PopPolicyRegistrationPowerSetting)
+        if ((PVOID)Registration == Handle && Registration->Type == Type)
         {
+            /* A callback must not synchronously wait for itself. */
+            if (Registration->u.PowerSetting.CallbackThread == KeGetCurrentThread())
+            {
+                KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+                return STATUS_DEVICE_BUSY;
+            }
             RemoveEntryList(Entry);
             KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
-            ExFreePoolWithTag(Registration, 'sPoP');
+            ExWaitForRundownProtectionRelease(&Registration->u.PowerSetting.Rundown);
+            PopFreePowerSettingRegistration(Registration);
             return STATUS_SUCCESS;
         }
     }
     KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
-    DPRINT1("PopUnregisterPowerSettingPolicy: invalid handle %p\n", Handle);
     return STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS
+NTAPI
+PopUnregisterPowerSettingPolicy(_In_ PVOID Handle)
+{
+    return PopUnregisterPolicyType(Handle, PopPolicyRegistrationPowerSetting);
+}
+
+NTSTATUS
+NTAPI
+Rc95PoCancelDevicePowerNotify(_In_ PVOID Handle)
+{
+    return PopUnregisterPolicyType(Handle, PopPolicyRegistrationDevicePower);
+}
+
+static VOID
+PopRemovePowerSettingRegistrations(PDEVICE_OBJECT DeviceObject)
+{
+    PPOP_POWER_POLICY_REGISTRATION Registration, Selected;
+    KIRQL OldIrql;
+    PLIST_ENTRY Entry;
+    BOOLEAN Deferred;
+
+    for (;;)
+    {
+        Selected = NULL;
+        Deferred = FALSE;
+        KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+        for (Entry = PopPowerPolicyList.Flink; Entry != &PopPowerPolicyList; Entry = Entry->Flink)
+        {
+            Registration = CONTAINING_RECORD(Entry, POP_POWER_POLICY_REGISTRATION, ListEntry);
+            if ((Registration->Type != PopPolicyRegistrationPowerSetting &&
+                 Registration->Type != PopPolicyRegistrationDevicePower) ||
+                Registration->u.PowerSetting.DeviceObject != DeviceObject)
+                continue;
+            Selected = Registration;
+            RemoveEntryList(Entry);
+            if (Registration->u.PowerSetting.CallbackThread == KeGetCurrentThread())
+            {
+                Registration->u.PowerSetting.DeferredFree = TRUE;
+                Deferred = TRUE;
+            }
+            break;
+        }
+        KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+        if (!Selected)
+            return;
+        if (!Deferred)
+        {
+            ExWaitForRundownProtectionRelease(&Selected->u.PowerSetting.Rundown);
+            PopFreePowerSettingRegistration(Selected);
+        }
+    }
+}
+
+NTSTATUS
+NTAPI
+PoRegisterPowerSettingCallback(
+    _In_opt_ PDEVICE_OBJECT DeviceObject,
+    _In_ LPCGUID SettingGuid,
+    _In_ PPOWER_SETTING_CALLBACK Callback,
+    _In_opt_ PVOID Context,
+    _Outptr_opt_ PVOID *Handle)
+{
+    PVOID LocalHandle;
+
+    /* A device-scoped registration can be automatically removed at delete
+     * time even when the driver does not request an explicit handle. */
+    if (!Handle && !DeviceObject)
+        return STATUS_INVALID_PARAMETER;
+    return PopRegisterPowerSettingPolicy(DeviceObject, SettingGuid, Callback, Context,
+                                         Handle ? Handle : &LocalHandle);
+}
+
+NTSTATUS
+NTAPI
+PoUnregisterPowerSettingCallback(_Inout_ PVOID Handle)
+{
+    return PopUnregisterPowerSettingPolicy(Handle);
+}
+
+NTSTATUS
+NTAPI
+Rc95PoUnregisterPowerSettingEvent(_In_ PVOID Handle)
+{
+    return PopUnregisterPowerSettingPolicy(Handle);
+}
+
+/* Ask for a fresh value on battery-interface arrival/removal or resume.
+ * Safe at DISPATCH_LEVEL; the worker performs the actual device I/O. */
+VOID
+NTAPI
+PopRequestBatteryRefresh(VOID)
+{
+    KIRQL OldIrql;
+
+    if (!PopPhase0Initialized || !PopPnpNotificationsInitialized)
+        return;
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    PopPolicySampleRequested = TRUE;
+    if (!PopPolicyPauseCount)
+        PopQueuePowerSettingWorker();
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+}
+
+static VOID NTAPI
+PopBatteryPoll(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    KIRQL OldIrql;
+    PLIST_ENTRY Entry;
+    PPOP_POWER_POLICY_REGISTRATION Registration;
+    POP_SETTING_VALUE *Setting;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    if (!PopPolicyPauseCount && !PopPolicySampling && !PopPolicySampleRequested)
+    {
+        for (Entry = PopPowerPolicyList.Flink; Entry != &PopPowerPolicyList; Entry = Entry->Flink)
+        {
+            Registration = CONTAINING_RECORD(Entry, POP_POWER_POLICY_REGISTRATION, ListEntry);
+            if (Registration->Type != PopPolicyRegistrationPowerSetting)
+                continue;
+            Setting = PopFindSettingValue(&Registration->u.PowerSetting.SettingGuid);
+            if (Setting == &PopSettingValues[0] || Setting == &PopSettingValues[1])
+            {
+                PopPolicySampleRequested = TRUE;
+                PopQueuePowerSettingWorker();
+                break;
+            }
+        }
+    }
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+}
+
+/* RC95-owned producer ABI. These are observed hardware states, not policy
+ * requests. MAXULONG invalidates a cached observation without delivering a
+ * fabricated notification. Session-local display state is intentionally
+ * excluded from this global registry. */
+NTSTATUS
+NTAPI
+Rc95PoReportPowerSetting(_In_ LPCGUID Guid, _In_ ULONG Value)
+{
+    KIRQL OldIrql;
+    POP_SETTING_VALUE *Setting;
+
+    if (!Guid)
+        return STATUS_INVALID_PARAMETER;
+    if (!PopPhase0Initialized)
+        return STATUS_DEVICE_NOT_READY;
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    Setting = PopFindSettingValue(Guid);
+    if (!Setting || Setting == &PopSettingValues[0] || Setting == &PopSettingValues[1] ||
+        (Value != MAXULONG && Value > (Setting == &PopSettingValues[4] ? 2UL : 1UL)))
+    {
+        KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Value == MAXULONG)
+        Setting->Valid = FALSE;
+    else
+        PopPublishSettingValue(Setting, Value);
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+    return STATUS_SUCCESS;
+}
+
+/* Device state observations share the callback worker and rundown domain.
+ * Lock order: DOPE state lock, then power-policy registry lock. */
+static VOID
+PopPublishDevicePowerLocked(PPOP_POWER_POLICY_REGISTRATION Registration, ULONG Value)
+{
+    if (!Value)
+    {
+        Registration->u.PowerSetting.DeviceValueValid = FALSE;
+        return;
+    }
+    if (!Registration->u.PowerSetting.DeviceValueValid ||
+        Registration->u.PowerSetting.DeviceValue != Value)
+    {
+        Registration->u.PowerSetting.DeviceValue = Value;
+        Registration->u.PowerSetting.DeviceValueValid = TRUE;
+        if (++Registration->u.PowerSetting.DeviceGeneration == 0)
+            ++Registration->u.PowerSetting.DeviceGeneration;
+        PopQueuePowerSettingWorker();
+    }
+}
+
+NTSTATUS
+NTAPI
+Rc95PoRegisterDevicePowerNotify(_In_ PDEVICE_OBJECT Device, _In_ POWER_STATE_TYPE Type,
+                                _In_ PRC95_PO_DEVICE_POWER_CALLBACK Callback,
+                                _In_opt_ PVOID Context, _Out_ PVOID *Handle)
+{
+    KIRQL OldIrql;
+    ULONG Flags, Value;
+    PPOP_POWER_POLICY_REGISTRATION Registration;
+
+    PAGED_CODE();
+    if (!Handle)
+        return STATUS_INVALID_PARAMETER;
+    *Handle = NULL;
+    if (!Device || !Callback || (Type != SystemPowerState && Type != DevicePowerState))
+        return STATUS_INVALID_PARAMETER;
+    if (!PopPhase0Initialized)
+        return STATUS_DEVICE_NOT_READY;
+    Registration = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Registration), 'sPoP');
+    if (!Registration)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(Registration, sizeof(*Registration));
+    Registration->Type = PopPolicyRegistrationDevicePower;
+    Registration->u.PowerSetting.DeviceObject = Device;
+    Registration->u.PowerSetting.DeviceType = Type;
+    Registration->u.PowerSetting.DeviceCallback = Callback;
+    Registration->u.PowerSetting.Context = Context;
+    ExInitializeRundownProtection(&Registration->u.PowerSetting.Rundown);
+    ObReferenceObject(Device);
+
+    KeAcquireSpinLock(&PopDopeGlobalLock, &OldIrql);
+    KeAcquireSpinLockAtDpcLevel(&PopPowerPolicyLock);
+    if (IoGetDevObjExtension(Device)->ExtensionFlags & DOE_DELETE_PENDING)
+    {
+        KeReleaseSpinLockFromDpcLevel(&PopPowerPolicyLock);
+        KeReleaseSpinLock(&PopDopeGlobalLock, OldIrql);
+        PopFreePowerSettingRegistration(Registration);
+        return STATUS_DELETE_PENDING;
+    }
+    Flags = Device->DeviceObjectExtension->PowerFlags;
+    Value = Type == SystemPowerState ? (Flags & 0x0f) : ((Flags >> 4) & 0x0f);
+    InsertTailList(&PopPowerPolicyList, &Registration->ListEntry);
+    *Handle = Registration;
+    if (Value < (Type == SystemPowerState ? (ULONG)PowerSystemMaximum : (ULONG)PowerDeviceMaximum))
+        PopPublishDevicePowerLocked(Registration, Value);
+    KeReleaseSpinLockFromDpcLevel(&PopPowerPolicyLock);
+    KeReleaseSpinLock(&PopDopeGlobalLock, OldIrql);
+    return STATUS_SUCCESS;
 }
 
 /*
@@ -1845,6 +2545,9 @@ PoRequestPowerIrp(
     PDEVICE_OBJECT TopDeviceObject;
     PIO_STACK_LOCATION Stack;
     PIRP Irp;
+    PPOP_WAIT_WAKE_REQUEST WakeRequest = NULL;
+    PVOID CompletionContext = CompletionFunction;
+    KIRQL OldIrql;
 
     if (pIrp != NULL)
         *pIrp = NULL;
@@ -1913,6 +2616,30 @@ PoRequestPowerIrp(
     if (MinorFunction == IRP_MN_WAIT_WAKE)
     {
         Stack->Parameters.WaitWake.PowerState = PowerState.SystemState;
+        WakeRequest = ExAllocatePoolWithTag(NonPagedPool, sizeof(*WakeRequest), 'wPoP');
+        if (!WakeRequest)
+        {
+            IoFreeIrp(Irp);
+            ObDereferenceObject(TopDeviceObject);
+            ObDereferenceObject(DeviceObject);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        WakeRequest->Irp = Irp;
+        WakeRequest->DeviceObject = DeviceObject;
+        WakeRequest->CompletionRoutine = CompletionFunction;
+        CompletionContext = WakeRequest;
+        KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+        if (IoGetDevObjExtension(DeviceObject)->ExtensionFlags & DOE_DELETE_PENDING)
+        {
+            KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+            ExFreePoolWithTag(WakeRequest, 'wPoP');
+            IoFreeIrp(Irp);
+            ObDereferenceObject(TopDeviceObject);
+            ObDereferenceObject(DeviceObject);
+            return STATUS_DELETE_PENDING;
+        }
+        InsertTailList(&PopWaitWakeRequests, &WakeRequest->ListEntry);
+        KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
     }
     else
     {
@@ -1923,7 +2650,7 @@ PoRequestPowerIrp(
     if (pIrp != NULL)
         *pIrp = Irp;
 
-    IoSetCompletionRoutine(Irp, PopRequestPowerIrpCompletion, CompletionFunction, TRUE, TRUE, TRUE);
+    IoSetCompletionRoutine(Irp, PopRequestPowerIrpCompletion, CompletionContext, TRUE, TRUE, TRUE);
     PoCallDriver(TopDeviceObject, Irp);
 
     /* Always return STATUS_PENDING. The completion routine
@@ -1969,7 +2696,7 @@ PoSetPowerState(_In_ PDEVICE_OBJECT DeviceObject,
     switch (Type)
     {
         case SystemPowerState:
-            if (State.SystemState < PowerSystemMaximum)
+            if (State.SystemState >= PowerSystemUnspecified && State.SystemState < PowerSystemMaximum)
             {
                 PowerFlags = (PowerFlags & ~0x0FUL) |
                              ((ULONG)State.SystemState & 0x0FUL);
@@ -1977,7 +2704,7 @@ PoSetPowerState(_In_ PDEVICE_OBJECT DeviceObject,
             break;
 
         case DevicePowerState:
-            if (State.DeviceState < PowerDeviceMaximum)
+            if (State.DeviceState >= PowerDeviceUnspecified && State.DeviceState < PowerDeviceMaximum)
             {
                 PowerFlags = (PowerFlags & ~0xF0UL) |
                              (((ULONG)State.DeviceState & 0x0FUL) << 4);
@@ -1989,6 +2716,25 @@ PoSetPowerState(_In_ PDEVICE_OBJECT DeviceObject,
     }
 
     DeviceObject->DeviceObjectExtension->PowerFlags = PowerFlags;
+    if (PopPhase0Initialized &&
+        ((Type == SystemPowerState && State.SystemState >= PowerSystemUnspecified && State.SystemState < PowerSystemMaximum) ||
+         (Type == DevicePowerState && State.DeviceState >= PowerDeviceUnspecified && State.DeviceState < PowerDeviceMaximum)))
+    {
+        PLIST_ENTRY Entry;
+        PPOP_POWER_POLICY_REGISTRATION Registration;
+        ULONG Value = Type == SystemPowerState ? (ULONG)State.SystemState : (ULONG)State.DeviceState;
+
+        KeAcquireSpinLockAtDpcLevel(&PopPowerPolicyLock);
+        for (Entry = PopPowerPolicyList.Flink; Entry != &PopPowerPolicyList; Entry = Entry->Flink)
+        {
+            Registration = CONTAINING_RECORD(Entry, POP_POWER_POLICY_REGISTRATION, ListEntry);
+            if (Registration->Type == PopPolicyRegistrationDevicePower &&
+                Registration->u.PowerSetting.DeviceObject == DeviceObject &&
+                Registration->u.PowerSetting.DeviceType == Type)
+                PopPublishDevicePowerLocked(Registration, Value);
+        }
+        KeReleaseSpinLockFromDpcLevel(&PopPowerPolicyLock);
+    }
     KeReleaseSpinLock(&PopDopeGlobalLock, OldIrql);
 
     return PreviousState;
@@ -2005,13 +2751,13 @@ PoSetSystemState(_In_ EXECUTION_STATE Flags)
 }
 
 /*
- * @unimplemented
+ * NT 6.0 does not require drivers to start the next power IRP explicitly.
  */
 VOID
 NTAPI
 PoStartNextPowerIrp(_In_ PIRP Irp)
 {
-    UNIMPLEMENTED_ONCE;
+    UNREFERENCED_PARAMETER(Irp);
 }
 
 /*
@@ -2062,6 +2808,52 @@ NtInitiatePowerAction(_In_ POWER_ACTION SystemAction,
     return NtSetSystemPowerState(SystemAction, MinSystemState, Flags);
 }
 
+/* Drain an in-flight query before drivers enter low power. Keep requests
+ * pending while suspended; the eventual resume queues a new observation. */
+static VOID
+PopPauseBatterySampling(VOID)
+{
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    ++PopPolicyPauseCount;
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+    KeWaitForSingleObject(&PopBatterySampleComplete, Executive, KernelMode,
+                          FALSE, NULL);
+}
+
+static VOID
+PopResumeBatterySampling(VOID)
+{
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&PopPowerPolicyLock, &OldIrql);
+    ASSERT(PopPolicyPauseCount > 0);
+    if (--PopPolicyPauseCount == 0 && PopPnpNotificationsInitialized)
+    {
+        PopPolicySampleRequested = TRUE;
+        PopQueuePowerSettingWorker();
+    }
+    KeReleaseSpinLock(&PopPowerPolicyLock, OldIrql);
+}
+
+static NTSTATUS
+PopRefreshBatteryPresence(VOID)
+{
+    PWSTR Interfaces = NULL;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    Status = IoGetDeviceInterfaces(&GUID_DEVICE_BATTERY, NULL, 0, &Interfaces);
+    if (NT_SUCCESS(Status))
+    {
+        PopCapabilities.SystemBatteriesPresent = Interfaces && *Interfaces != UNICODE_NULL;
+        if (Interfaces)
+            ExFreePool(Interfaces);
+    }
+    return Status;
+}
+
 static
 NTSTATUS
 PopQueryBatteryState(
@@ -2075,7 +2867,7 @@ PopQueryBatteryState(
     IO_STATUS_BLOCK IoStatusBlock;
     BATTERY_QUERY_INFORMATION BatteryQueryInfo = {0};
     BATTERY_INFORMATION BatteryInfo = { 0 };
-    BATTERY_STATUS BatteryStatus;
+    BATTERY_STATUS BatteryStatus = {0};
     NTSTATUS Status;
 
     /* Open the CompositeBattery device */
@@ -2108,6 +2900,12 @@ PopQueryBatteryState(
         DPRINT1("Failed to query battery tag: Status: 0x%08lX\n", Status);
         goto Exit;
     }
+    if (IoStatusBlock.Information != sizeof(BatteryQueryInfo.BatteryTag) ||
+        BatteryQueryInfo.BatteryTag == 0)
+    {
+        Status = STATUS_DEVICE_DATA_ERROR;
+        goto Exit;
+    }
 
     /* Query the battery information */
     BatteryQueryInfo.InformationLevel = BatteryInformation;
@@ -2124,6 +2922,12 @@ PopQueryBatteryState(
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Failed to query battery information: Status: 0x%08lX\n", Status);
+        goto Exit;
+    }
+    if (IoStatusBlock.Information != sizeof(BatteryInfo))
+    {
+        Status = STATUS_DEVICE_DATA_ERROR;
+        goto Exit;
     }
 
     /* Query the battery status */
@@ -2146,6 +2950,11 @@ PopQueryBatteryState(
         DPRINT1("Failed to query battery status: Status: 0x%08lX\n", Status);
         goto Exit;
     }
+    if (IoStatusBlock.Information != sizeof(BatteryStatus))
+    {
+        Status = STATUS_DEVICE_DATA_ERROR;
+        goto Exit;
+    }
 
     RtlZeroMemory(BatteryState, sizeof(*BatteryState));
     BatteryState->BatteryPresent = TRUE;
@@ -2155,10 +2964,13 @@ PopQueryBatteryState(
     BatteryState->MaxCapacity = BatteryInfo.FullChargedCapacity;
     BatteryState->RemainingCapacity = BatteryStatus.Capacity;
     BatteryState->Rate = BatteryStatus.Rate;
-    if (BatteryState->Discharging && BatteryStatus.Rate < 0)
+    if (BatteryState->Discharging && BatteryStatus.Rate < 0 &&
+        BatteryStatus.Rate != (LONG)BATTERY_UNKNOWN_RATE &&
+        BatteryState->RemainingCapacity != BATTERY_UNKNOWN_CAPACITY)
     {
-        BatteryState->EstimatedTime =
-            3600 * BatteryInfo.FullChargedCapacity / -BatteryStatus.Rate;
+        ULONGLONG Seconds = (3600ULL * BatteryState->RemainingCapacity) /
+                            (ULONGLONG)(-(LONGLONG)BatteryStatus.Rate);
+        BatteryState->EstimatedTime = (ULONG)min(Seconds, (ULONGLONG)MAXULONG);
     }
     else
     {
@@ -2234,6 +3046,8 @@ NtPowerInformation(_In_ POWER_INFORMATION_LEVEL PowerInformationLevel,
                 RtlZeroMemory(&BatteryState, sizeof(BatteryState));
                 BatteryState.AcOnLine = TRUE;
             }
+
+            PopPublishBatteryState(&BatteryState);
 
             _SEH2_TRY
             {
@@ -2471,6 +3285,7 @@ PopResyncSystemTimeAfterResume(VOID)
         !RtlTimeFieldsToTime(&TimeFields, &LocalTime))
     {
         DPRINT1("Could not read the RTC after resume\n");
+        PopRequestBatteryRefresh();
         return;
     }
 
@@ -2482,6 +3297,7 @@ PopResyncSystemTimeAfterResume(VOID)
         ExLocalTimeToSystemTime(&LocalTime, &SystemTime);
     KeSetSystemTime(&SystemTime, &OldTime, FALSE, NULL);
     PoNotifySystemTimeSet();
+    PopRequestBatteryRefresh();
 }
 
 static
@@ -2607,6 +3423,11 @@ PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
             return Status;
         }
     }
+
+    if (SystemAction == PowerActionSleep || SystemAction == PowerActionHibernate)
+        PoSetSystemWakeDevice(NULL);
+
+    PopPauseBatterySampling();
 
     /* Read policy settings (partial shutdown vs. full shutdown) */
     if (SystemAction == PowerActionShutdown) PopReadShutdownPolicy();
@@ -2923,6 +3744,8 @@ Exit:
         /* Sleeping or hibernating temporarily disables lazy registry flushing. */
         CmSetLazyFlushState(TRUE);
     }
+
+    PopResumeBatterySampling();
 
     /* We're done, return */
     return Status;

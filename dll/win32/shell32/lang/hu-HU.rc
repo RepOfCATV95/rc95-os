@@ -782,7 +782,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Telepített nyomtatók és faxok megtekintése és újak hozzáadása."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Verzió %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Verzió %S"
 
     /* context menus */
     IDS_VIEW_LARGE "Nagy képek"

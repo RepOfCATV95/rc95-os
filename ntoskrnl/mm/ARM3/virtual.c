@@ -287,6 +287,52 @@ MiDeleteSystemPageableVm(IN PMMPTE PointerPte,
     /* Lock the system working set */
     MiLockWorkingSet(CurrentThread, &MmSystemCacheWs);
 
+#ifdef _M_AMD64
+    /* Invalidate a bounded batch, wait for every CPU, THEN release PFNs.
+     * Keeping the PFN lock across the shootdown prevents physical reuse. */
+    while (PageCount)
+    {
+        MMPTE Removed[32];
+        ULONG Index, Count = (ULONG)min(PageCount, RTL_NUMBER_OF(Removed));
+        BOOLEAN Valid = FALSE;
+
+        OldIrql = MiAcquirePfnLock();
+        for (Index = 0; Index < Count; ++Index)
+        {
+            Removed[Index].u.Long = InterlockedExchangePte(PointerPte + Index, 0);
+            if (Removed[Index].u.Hard.Valid)
+                Valid = TRUE;
+            else
+            {
+                ASSERT(!Removed[Index].u.Soft.Prototype &&
+                       !Removed[Index].u.Soft.Transition &&
+                       !Removed[Index].u.Soft.PageFileHigh);
+            }
+        }
+        if (Valid)
+            KeFlushEntireTb(TRUE, TRUE);
+        for (Index = 0; Index < Count; ++Index)
+        {
+            if (Removed[Index].u.Hard.Valid)
+            {
+                PageFrameIndex = PFN_FROM_PTE(&Removed[Index]);
+                Pfn1 = MiGetPfnEntry(PageFrameIndex);
+                ASSERT(Pfn1->u1.WsIndex == 0);
+                if (ValidPages) (*ValidPages)++;
+                PageTableIndex = Pfn1->u4.PteFrame;
+                Pfn2 = MiGetPfnEntry(PageTableIndex);
+                MI_SET_PFN_DELETED(Pfn1);
+                MiDecrementShareCount(Pfn1, PageFrameIndex);
+                MiDecrementShareCount(Pfn2, PageTableIndex);
+            }
+            if (Removed[Index].u.Long)
+                ActualPages++;
+        }
+        MiReleasePfnLock(OldIrql);
+        PointerPte += Count;
+        PageCount -= Count;
+    }
+#else
     /* Loop all pages */
     while (PageCount)
     {
@@ -354,11 +400,15 @@ MiDeleteSystemPageableVm(IN PMMPTE PointerPte,
         PageCount--;
     }
 
+#endif
+
     /* Release the working set */
     MiUnlockWorkingSet(CurrentThread, &MmSystemCacheWs);
 
+#ifndef _M_AMD64
     /* Flush the entire TLB */
     KeFlushEntireTb(TRUE, TRUE);
+#endif
 
     /* Done */
     return ActualPages;
@@ -5704,8 +5754,17 @@ MmGetPhysicalAddress(PVOID Address)
         if (TempPde.u.Hard.LargePage)
         {
             /* Physical address is base page + large page offset */
-            PhysicalAddress.QuadPart = (ULONG64)TempPde.u.Hard.PageFrameNumber << PAGE_SHIFT;
+#ifdef _X86PAE_
+            PhysicalAddress.QuadPart = MiPaeLargePagePhysical(
+                TempPde.u.Hard.PageFrameNumber, (ULONG_PTR)Address);
+#else
+            /* On x86 large mappings bit 12 is PAT, not part of the
+               physical base. Remove all low large-page offset bits. */
+            PhysicalAddress.QuadPart =
+                ((ULONG64)TempPde.u.Hard.PageFrameNumber << PAGE_SHIFT) &
+                ~((ULONG64)PAGE_SIZE * PTE_PER_PAGE - 1);
             PhysicalAddress.QuadPart += ((ULONG_PTR)Address & (PAGE_SIZE * PTE_PER_PAGE - 1));
+#endif
             return PhysicalAddress;
         }
 

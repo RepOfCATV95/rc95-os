@@ -790,7 +790,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "स्थापित प्रिंटर और फ़ैक्स प्रिंटर दिखाता है और आपको नए ऐड करने में मदद करता है।"
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "वर्ज़न %S (%S)"
+    IDS_ABOUT_VERSION_STRING "वर्ज़न %S"
 
     /* context menus */
     IDS_VIEW_LARGE "&बड़े आइकन"

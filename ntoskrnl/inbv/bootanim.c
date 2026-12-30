@@ -534,11 +534,7 @@ VOID
 NTAPI
 FinalizeBootLogo(VOID)
 {
-    if (BGFXGraphicsActive)
-    {
-        KillBGFXEngine();
-        return;
-    }
+    InbvFinishBootGraphics();
 }
 
 VOID

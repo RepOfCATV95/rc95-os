@@ -1,0 +1,13 @@
+/*
+ * PROJECT:    RC95-OS
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Shared release identity for version-resource string tables
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95
+ */
+
+/* Include inside each StringFileInfo language/codepage block.
+ * The generated reactos/version.h must already be included.
+ * Do not replace component or NT compatibility version fields here.
+ */
+VALUE "RC95Version",       RC95_VERSION_RC
+VALUE "RC95VersionNumber", RC95_VERSION_NUMBER_RC

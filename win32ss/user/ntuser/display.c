@@ -961,6 +961,10 @@ NtUserChangeDisplaySettings(
     DEVMODEW dmLocal;
     LONG lRet;
 
+    if (!PsGetCurrentProcessSessionId() ||
+        SharedUserData->ActiveConsoleId != PsGetCurrentProcessSessionId())
+        return DISP_CHANGE_FAILED;
+
     /* Check arguments */
     if ((dwflags != CDS_VIDEOPARAMETERS) && (lParam != NULL))
     {

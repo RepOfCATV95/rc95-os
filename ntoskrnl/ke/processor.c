@@ -16,7 +16,11 @@
 KAFFINITY KeActiveProcessors = 0;
 
 /* Number of processors */
+#if (NTDDI_VERSION >= NTDDI_VISTA)
+volatile CCHAR KeNumberProcessors = 0;
+#else
 CCHAR KeNumberProcessors = 0;
+#endif
 
 #ifdef CONFIG_SMP
 
@@ -41,6 +45,31 @@ NTAPI
 KeQueryActiveProcessors(VOID)
 {
     return KeActiveProcessors;
+}
+
+/*
+ * Count the active processors using the same affinity snapshot returned to
+ * the caller. KAFFINITY is pointer-sized on both x86 and x64.
+ */
+ULONG
+NTAPI
+KeQueryActiveProcessorCount(
+    _Out_opt_ PKAFFINITY ActiveProcessors)
+{
+    KAFFINITY ActiveMap = KeQueryActiveProcessors();
+    KAFFINITY Remaining = ActiveMap;
+    ULONG Count = 0;
+
+    if (ActiveProcessors != NULL)
+        *ActiveProcessors = ActiveMap;
+
+    while (Remaining != 0)
+    {
+        Remaining &= Remaining - 1;
+        ++Count;
+    }
+
+    return Count;
 }
 
 /**

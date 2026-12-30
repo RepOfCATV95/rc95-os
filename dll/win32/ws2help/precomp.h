@@ -12,7 +12,11 @@
 #define WIN32_NO_STATUS
 #define _INC_WINDOWS
 #define COM_NO_WINDOWS_H
-#define _WIN32_WINNT 0x502
+/* This helper implements the legacy Winsock provider interface. */
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0502
+#undef WINVER
+#define WINVER 0x0502
 #define NTOS_MODE_USER
 #define INCL_WINSOCK_API_TYPEDEFS 1
 

@@ -66,8 +66,7 @@ ULONG CmNtCSDReleaseType;
 UNICODE_STRING CmVersionString;
 UNICODE_STRING CmCSDVersionString;
 
-CHAR NtBuildLab[] = KERNEL_VERSION_BUILD_STR "."
-                    REACTOS_COMPILER_NAME "_" REACTOS_COMPILER_VERSION;
+CHAR NtBuildLab[] = RC95_VERSION_STR;
 
 /* Init flags and settings */
 ULONG ExpInitializationPhase;
@@ -610,6 +609,7 @@ ExpLoadInitialProcess(IN PINIT_BUFFER InitBuffer,
     PVOID EnvironmentPtr = NULL;
     PRTL_USER_PROCESS_INFORMATION ProcessInformation;
     PRTL_USER_PROCESS_PARAMETERS ProcessParams = NULL;
+    PEPROCESS InitialProcess;
 
     NullString.Length = sizeof(WCHAR);
 
@@ -788,6 +788,25 @@ ExpLoadInitialProcess(IN PINIT_BUFFER InitBuffer,
         ZwDisplayString(&DebugString);
 
         /* Bugcheck the system */
+        KeBugCheckEx(SESSION3_INITIALIZATION_FAILED, Status, 0, 0, 0);
+    }
+
+    /* Capture the initial Session Manager before it can run any boot commands.
+     * Keep an object reference, not a PID that could later be reused.
+     */
+    Status = ObReferenceObjectByHandle(ProcessInformation->ProcessHandle,
+                                       0,
+                                       PsProcessType,
+                                       KernelMode,
+                                       (PVOID*)&InitialProcess,
+                                       NULL);
+    if (NT_SUCCESS(Status))
+    {
+        FsRtlpSetVolumeStartupProcess(InitialProcess);
+    }
+    else
+    {
+        DPRINT1("INIT: Unable to reference initial session manager: 0x%lx\n", Status);
         KeBugCheckEx(SESSION3_INITIALIZATION_FAILED, Status, 0, 0, 0);
     }
 
@@ -1599,6 +1618,8 @@ ExpInitializeExecutive(IN ULONG Cpu,
     SharedUserData->TickCountMultiplier = ExpTickCountMultiplier;
 
     /* Set the OS Version */
+    /* No physical console is attached until Win32k activates its first desktop. */
+    SharedUserData->ActiveConsoleId = MAXULONG;
     SharedUserData->NtMajorVersion = NtMajorVersion;
     SharedUserData->NtMinorVersion = NtMinorVersion;
 
@@ -1686,7 +1707,7 @@ Phase1InitializationDiscard(IN PVOID Context)
     BOOLEAN BootVideoReady;
 #ifdef _M_AMD64
     BOOLEAN Rc95VideoTrace = FALSE;
-    BOOLEAN Rc95NativeBios = KiRc95IsNativeBiosBoot();
+    BOOLEAN Rc95NativeBios = KiRc95IsNativeBiosBoot() && !BgfxHasBootFramebuffer();
 #endif
 
     /* Allocate the initialization buffer */
@@ -2137,6 +2158,9 @@ Phase1InitializationDiscard(IN PVOID Context)
 
     /* Initialize LPC */
     if (!LpcInitSystem()) KeBugCheck(LPC_INITIALIZATION_FAILED);
+#if defined(REACTOS_TARGET_NTDDI) && (REACTOS_TARGET_NTDDI >= 0x06000000)
+    if (!AlpcInitSystem()) KeBugCheck(LPC_INITIALIZATION_FAILED);
+#endif
 
     /* Make sure we have a command line */
     if (CommandLine)

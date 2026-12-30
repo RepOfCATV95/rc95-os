@@ -57,149 +57,65 @@ SepCaptureSecurityQualityOfService(
     _Out_ PSECURITY_QUALITY_OF_SERVICE *CapturedSecurityQualityOfService,
     _Out_ PBOOLEAN Present)
 {
-    PSECURITY_QUALITY_OF_SERVICE CapturedQos;
+    PSECURITY_QUALITY_OF_SERVICE CapturedQos, SourceQos;
+    OBJECT_ATTRIBUTES SafeAttributes;
+    SECURITY_QUALITY_OF_SERVICE SafeQos;
     NTSTATUS Status = STATUS_SUCCESS;
 
     PAGED_CODE();
 
     ASSERT(CapturedSecurityQualityOfService);
     ASSERT(Present);
+    *CapturedSecurityQualityOfService = NULL;
+    *Present = FALSE;
 
-    if (ObjectAttributes != NULL)
+    if (!ObjectAttributes)
+        return STATUS_SUCCESS;
+
+    /* Read both user-controlled structures exactly once, after probing.
+     * Never validate one pointer and copy from a subsequently reread one. */
+    _SEH2_TRY
     {
         if (AccessMode != KernelMode)
+            ProbeForRead(ObjectAttributes, sizeof(SafeAttributes), sizeof(ULONG));
+        RtlCopyMemory(&SafeAttributes, ObjectAttributes, sizeof(SafeAttributes));
+        if (SafeAttributes.Length != sizeof(SafeAttributes))
+            Status = STATUS_INVALID_PARAMETER;
+        else if (SafeAttributes.SecurityQualityOfService)
         {
-            SECURITY_QUALITY_OF_SERVICE SafeQos;
-
-            _SEH2_TRY
-            {
-                ProbeForRead(ObjectAttributes,
-                             sizeof(OBJECT_ATTRIBUTES),
-                             sizeof(ULONG));
-                if (ObjectAttributes->Length == sizeof(OBJECT_ATTRIBUTES))
-                {
-                    if (ObjectAttributes->SecurityQualityOfService != NULL)
-                    {
-                        ProbeForRead(ObjectAttributes->SecurityQualityOfService,
-                                     sizeof(SECURITY_QUALITY_OF_SERVICE),
-                                     sizeof(ULONG));
-
-                        if (((PSECURITY_QUALITY_OF_SERVICE)ObjectAttributes->SecurityQualityOfService)->Length ==
-                            sizeof(SECURITY_QUALITY_OF_SERVICE))
-                        {
-                            /*
-                             * Don't allocate memory here because ExAllocate should bugcheck
-                             * the system if it's buggy, SEH would catch that! So make a local
-                             * copy of the qos structure.
-                             */
-                            RtlCopyMemory(&SafeQos,
-                                          ObjectAttributes->SecurityQualityOfService,
-                                          sizeof(SECURITY_QUALITY_OF_SERVICE));
-                            *Present = TRUE;
-                        }
-                        else
-                        {
-                            Status = STATUS_INVALID_PARAMETER;
-                        }
-                    }
-                    else
-                    {
-                        *CapturedSecurityQualityOfService = NULL;
-                        *Present = FALSE;
-                    }
-                }
-                else
-                {
-                    Status = STATUS_INVALID_PARAMETER;
-                }
-            }
-            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-            {
-                Status = _SEH2_GetExceptionCode();
-            }
-            _SEH2_END;
-
-            if (NT_SUCCESS(Status))
-            {
-                if (*Present)
-                {
-                    CapturedQos = ExAllocatePoolWithTag(PoolType,
-                                                        sizeof(SECURITY_QUALITY_OF_SERVICE),
-                                                        TAG_QOS);
-                    if (CapturedQos != NULL)
-                    {
-                        RtlCopyMemory(CapturedQos,
-                                      &SafeQos,
-                                      sizeof(SECURITY_QUALITY_OF_SERVICE));
-                        *CapturedSecurityQualityOfService = CapturedQos;
-                    }
-                    else
-                    {
-                        Status = STATUS_INSUFFICIENT_RESOURCES;
-                    }
-                }
-                else
-                {
-                    *CapturedSecurityQualityOfService = NULL;
-                }
-            }
-        }
-        else
-        {
-            if (ObjectAttributes->Length == sizeof(OBJECT_ATTRIBUTES))
-            {
-                if (CaptureIfKernel)
-                {
-                    if (ObjectAttributes->SecurityQualityOfService != NULL)
-                    {
-                        if (((PSECURITY_QUALITY_OF_SERVICE)ObjectAttributes->SecurityQualityOfService)->Length ==
-                            sizeof(SECURITY_QUALITY_OF_SERVICE))
-                        {
-                            CapturedQos = ExAllocatePoolWithTag(PoolType,
-                                                                sizeof(SECURITY_QUALITY_OF_SERVICE),
-                                                                TAG_QOS);
-                            if (CapturedQos != NULL)
-                            {
-                                RtlCopyMemory(CapturedQos,
-                                              ObjectAttributes->SecurityQualityOfService,
-                                              sizeof(SECURITY_QUALITY_OF_SERVICE));
-                                *CapturedSecurityQualityOfService = CapturedQos;
-                                *Present = TRUE;
-                            }
-                            else
-                            {
-                                Status = STATUS_INSUFFICIENT_RESOURCES;
-                            }
-                        }
-                        else
-                        {
-                            Status = STATUS_INVALID_PARAMETER;
-                        }
-                    }
-                    else
-                    {
-                        *CapturedSecurityQualityOfService = NULL;
-                        *Present = FALSE;
-                    }
-                }
-                else
-                {
-                    *CapturedSecurityQualityOfService = (PSECURITY_QUALITY_OF_SERVICE)ObjectAttributes->SecurityQualityOfService;
-                    *Present = (ObjectAttributes->SecurityQualityOfService != NULL);
-                }
-            }
-            else
-            {
+            SourceQos = SafeAttributes.SecurityQualityOfService;
+            if (AccessMode != KernelMode)
+                ProbeForRead(SourceQos, sizeof(SafeQos), sizeof(ULONG));
+            RtlCopyMemory(&SafeQos, SourceQos, sizeof(SafeQos));
+            if (SafeQos.Length != sizeof(SafeQos) ||
+                SafeQos.ImpersonationLevel < SecurityAnonymous ||
+                SafeQos.ImpersonationLevel > SecurityDelegation ||
+                (SafeQos.ContextTrackingMode != SECURITY_STATIC_TRACKING &&
+                 SafeQos.ContextTrackingMode != SECURITY_DYNAMIC_TRACKING))
                 Status = STATUS_INVALID_PARAMETER;
-            }
         }
     }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+
+    if (!NT_SUCCESS(Status) || !SafeAttributes.SecurityQualityOfService)
+        return Status;
+
+    if (AccessMode == KernelMode && !CaptureIfKernel)
+        CapturedQos = SafeAttributes.SecurityQualityOfService;
     else
     {
-        *CapturedSecurityQualityOfService = NULL;
-        *Present = FALSE;
+        CapturedQos = ExAllocatePoolWithTag(PoolType, sizeof(SafeQos), TAG_QOS);
+        if (!CapturedQos)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        RtlCopyMemory(CapturedQos, &SafeQos, sizeof(SafeQos));
     }
 
+    *CapturedSecurityQualityOfService = CapturedQos;
+    *Present = TRUE;
     return Status;
 }
 

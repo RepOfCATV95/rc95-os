@@ -9,6 +9,7 @@
 #include "include/rc95ldrrc95nativeprovider.h"
 #include "include/rc95ldrkernelswitches.h"
 #include "include/rc95ldri386boot.h"
+#include "rc95ldrbgfx.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -633,10 +634,16 @@ Rc95LdrPrepareRc95NativeInput(
         if (ProviderCheckAmd64Cpu(&Cpu) != Rc95LdrSuccess)
             return Rc95LdrUnsupported;
         /* CPUID describes the maximum supported virtual-address width,
-           not the active paging format. The native RC95 root is PML4,
-           including on CPUs capable of LA57. UEFI separately rejects
-           firmware that actually entered five-level paging. */
+           not the active paging format. When built for LA57 (ntkrla57.exe),
+           require and preserve 57-bit addressing; otherwise keep the
+           four-level PML4 width (48 bits). */
+#if defined(_AMD64_LA57_)
+        if (Cpu.VirtualAddressBits < 57u)
+            return Rc95LdrUnsupported;
+        Cpu.VirtualAddressBits = 57u;
+#else
         Cpu.VirtualAddressBits = 48u;
+#endif
     } else if (!(Cpu.FeatureFlags & RC95LDR_CPU_FEATURE_TSC)) {
         /* The native IA-32 kernel reads TSC at its first entry point. */
         return Rc95LdrUnsupported;
@@ -1374,8 +1381,7 @@ Rc95LdrRc95NativeBuildPreparation(
     HalLoadContext->WinloadPlatform = ProviderInput.WinloadPlatform;
     HalLoadContext->BootGraphicsProgress = ProviderInput.BootGraphicsProgress;
     HalLoadContext->BootGraphicsProgressContext = ProviderInput.BootGraphicsProgressContext;
-    if (BaseInput.Architecture == Rc95LdrNtArchI386)
-        PrepareRequest->ProviderFailureDetail = RC95LDR_PREPARE_DETAIL_HAL;
+    PrepareRequest->ProviderFailureDetail = RC95LDR_PREPARE_DETAIL_HAL;
     if (HalCount == 0u) {
         if (BaseInput.ModuleCount >= RC95LDR_MODULE_MAX)
             return Rc95LdrBufferTooSmall;
@@ -1391,10 +1397,19 @@ Rc95LdrRc95NativeBuildPreparation(
         BaseModules[BaseInput.ModuleCount++] = LoadedHal;
         BaseInput.Modules = BaseModules;
         HalLoadedHere = 1;
+    } else if (Rc95LdrWinloadRequiresBootContract(ProviderInput.WinloadPlatform)) {
+        /* A platform-provided HAL cannot bypass the production boot check. */
+        for (ModuleIndex = 0; ModuleIndex < BaseInput.ModuleCount; ++ModuleIndex) {
+            if (BaseModules[ModuleIndex].Flags & RC95LDR_MODULE_HAL) {
+                Status = Rc95LdrWinloadValidateResidentHal(
+                    ProviderInput.WinloadPlatform, &BaseModules[ModuleIndex],
+                    (uint16_t)BaseInput.MachineType);
+                if (Status != Rc95LdrSuccess) return Status;
+            }
+        }
     }
 
-    if (BaseInput.Architecture == Rc95LdrNtArchI386)
-        PrepareRequest->ProviderFailureDetail = RC95LDR_PREPARE_DETAIL_KERNEL;
+    PrepareRequest->ProviderFailureDetail = RC95LDR_PREPARE_DETAIL_KERNEL;
     if (WinloadRequest->KernelImportsDeferred) {
         /* Bind only after both images are mapped, before building page
            tables or handing any module to the operating system. */
@@ -1410,14 +1425,16 @@ Rc95LdrRc95NativeBuildPreparation(
                 Rc95LdrSuccess)
             Status = Rc95LdrInvalidImage;
         else {
-            if (BaseInput.Architecture == Rc95LdrNtArchI386)
-                PrepareRequest->ProviderFailureDetail = RC95LDR_PREPARE_DETAIL_KERNEL_DLLS;
+            RC95LDR_BGFX_FRAMEBUFFER BootDisplay;
+            int LinearBootVideo = BaseInput.FirmwareIsUefi ||
+                Rc95LdrWinloadAcquireFramebuffer(ProviderInput.WinloadPlatform,
+                    WinloadRequest, &BootDisplay) == Rc95LdrSuccess;
+            PrepareRequest->ProviderFailureDetail = RC95LDR_PREPARE_DETAIL_KERNEL_DLLS;
             Status = Rc95LdrRc95NativeLoadKernelSupport(HalLoadContext,
                 BaseModules, &BaseInput.ModuleCount, KernelPhysicalBase,
-                KernelImageSize);
+                KernelImageSize, LinearBootVideo);
             if (Status == Rc95LdrSuccess) {
-                if (BaseInput.Architecture == Rc95LdrNtArchI386)
-                    PrepareRequest->ProviderFailureDetail = RC95LDR_PREPARE_DETAIL_IMPORTS;
+                PrepareRequest->ProviderFailureDetail = RC95LDR_PREPARE_DETAIL_IMPORTS;
                 Status = Rc95LdrRc95NativeBindKernelImports(HalLoadContext,
                     KernelVirtualBase, KernelImageSize);
             }
@@ -1429,6 +1446,8 @@ Rc95LdrRc95NativeBuildPreparation(
             return Status;
         }
     }
+    if (BaseInput.Architecture != Rc95LdrNtArchI386)
+        PrepareRequest->ProviderFailureDetail = 0;
     if (WinloadRequest->BootGraphicsProgress)
         WinloadRequest->BootGraphicsProgress(WinloadRequest->BootGraphicsProgressContext);
     ProviderInput.BaseInput = &BaseInput;

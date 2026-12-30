@@ -38,6 +38,23 @@ typedef struct _KKINIT_FRAME
 
 /* FUNCTIONS *****************************************************************/
 
+/*
+ * The Vista SP2 KTHREAD has no StateSaveArea pointer. The per-thread
+ * XSAVE allocation starts at the aligned top of StackBase; callbacks
+ * can change InitialStack without moving that allocation.
+ */
+static
+XSAVE_FORMAT*
+KiGetThreadXStateArea(_In_ PKTHREAD Thread)
+{
+#if RC95_VISTA_SP2_THREAD_LAYOUT
+    return (XSAVE_FORMAT*)ALIGN_DOWN_POINTER_BY(
+        (PUCHAR)Thread->StackBase - KeXStateLength, 64);
+#else
+    return Thread->StateSaveArea;
+#endif
+}
+
 VOID
 NTAPI
 KiInitializeContextThread(IN PKTHREAD Thread,
@@ -59,16 +76,18 @@ KiInitializeContextThread(IN PKTHREAD Thread,
     Thread->InitialStack = InitialStack;
 
     /* Initialize the state save area */
+#if !RC95_VISTA_SP2_THREAD_LAYOUT
     Thread->StateSaveArea = InitialStack;
-    RtlZeroMemory(Thread->StateSaveArea, KeXStateLength);
-    Thread->StateSaveArea->MxCsr = INITIAL_MXCSR;
-    Thread->StateSaveArea->ControlWord = INITIAL_FPCSR;
+#endif
+    RtlZeroMemory(InitialStack, KeXStateLength);
+    ((XSAVE_FORMAT*)InitialStack)->MxCsr = INITIAL_MXCSR;
+    ((XSAVE_FORMAT*)InitialStack)->ControlWord = INITIAL_FPCSR;
 
     /* Check if we use XSAVE */
     if (KeFeatureBits & KF_XSTATE)
     {
         /* Enable the mask for legacy floating point state */
-        PXSAVE_AREA XSaveArea = (PXSAVE_AREA)Thread->StateSaveArea;
+        PXSAVE_AREA XSaveArea = (PXSAVE_AREA)InitialStack;
         XSaveArea->Header.Mask |= XSTATE_MASK_LEGACY_FLOATING_POINT;
 
         /* Special initialization for XSAVES */
@@ -217,13 +236,13 @@ KiSwapContextResume(
     /* Save old thread's extended state */
     if (OldThread->NpxState != 0)
     {
-        KiSaveXState(OldThread->StateSaveArea, OldThread->NpxState);
+        KiSaveXState(KiGetThreadXStateArea(OldThread), OldThread->NpxState);
     }
 
     /* Load new thread's extended state */
     if (NewThread->NpxState != 0)
     {
-        KiRestoreXState(NewThread->StateSaveArea, NewThread->NpxState);
+        KiRestoreXState(KiGetThreadXStateArea(NewThread), NewThread->NpxState);
     }
 
     /* Now we are the new thread. Check if it's in a new process */
@@ -232,7 +251,7 @@ KiSwapContextResume(
     if (OldProcess != NewProcess)
     {
         /* Switch address space and flush TLB */
-        __writecr3(NewProcess->DirectoryTableBase[0]);
+        __writecr3(RC95_PROCESS_DIRECTORY_BASE(NewProcess));
 
         /* Set new TSS fields */
         //Pcr->TssBase->IoMapBase = NewProcess->IopmOffset;
@@ -240,9 +259,9 @@ KiSwapContextResume(
 
     /* Update the old thread's cycle time */
     CurrentCycleTime = __rdtsc();
-    ElapsedCycles = CurrentCycleTime - Pcr->Prcb.StartCycles;
-    ((PETHREAD)OldThread)->CycleTime += ElapsedCycles;
-    InterlockedAdd64((PLONG64)&((PEPROCESS)OldProcess)->CycleTime, ElapsedCycles);
+    ElapsedCycles = KiElapsedCycles(CurrentCycleTime, Pcr->Prcb.StartCycles);
+    KiWriteThreadCycleTime(OldThread, KiReadThreadCycleTime(OldThread) + ElapsedCycles);
+    KiChargeProcessCycleTime(OldProcess, ElapsedCycles);
     Pcr->Prcb.StartCycles = CurrentCycleTime;
 
     /* Set TEB pointer and GS base */
@@ -288,7 +307,11 @@ KiSwapContextResume(
     }
 
     /* Old thread os no longer busy */
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+    OldThread->Running = FALSE;
+#else
     OldThread->SwapBusy = FALSE;
+#endif
 
     /* Kernel APCs may be pending */
     if (NewThread->ApcState.KernelApcPending)

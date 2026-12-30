@@ -1,5 +1,6 @@
 
-remove_definitions(-D_WIN32_WINNT=0x502)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
+add_definitions(-DWINVER=0x603)
 
 list(APPEND SOURCE
     bulkio.cpp

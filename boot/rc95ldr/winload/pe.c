@@ -1,4 +1,12 @@
+/*
+ * PROJECT:    RC95LDR
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    Portable PE image mapping and boot compatibility validation
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 #include "rc95ldrpe.h"
+#include <reactos/rc95ldr/bootcontract.h>
+#include <reactos/rc95ldr/loaderblock.h>
 #include <string.h>
 
 #define PE_DOS_MAGIC 0x5a4du
@@ -307,9 +315,11 @@ ResolveImageImports(uint8_t *Image, uint32_t ImageSize,
                 RC95LDR_STATUS status=Resolver(Context,module,symbol,ordinal,
                                                 byOrdinal,&resolved);
                 if (status!=Rc95LdrSuccess) return status;
+                /* Mode 1 is discovery; mode 2 resolves without IAT writes. */
+                if (ValidateOnly != 1 && (!resolved ||
+                    (pointerSize == 4u && resolved > UINT32_MAX)))
+                    return Rc95LdrOutOfBounds;
                 if (!ValidateOnly) {
-                    if (!resolved || (pointerSize==4u && resolved>UINT32_MAX))
-                        return Rc95LdrOutOfBounds;
                     if (pointerSize==8u) {
                         unsigned k;
                         for(k=0;k<8u;k++) Image[iatRva+k]=(uint8_t)(resolved>>(k*8u));
@@ -572,6 +582,45 @@ Rc95LdrPeVisitMappedImports(void *Image, size_t ImageSize,
 }
 
 RC95LDR_STATUS
+Rc95LdrPePreflightMappedImports(void *Image, size_t ImageSize,
+    RC95LDR_PE_IMPORT_RESOLVER Resolver, void *Context)
+{
+    RC95LDR_PE_INFO Info;
+    RC95LDR_STATUS Status;
+    if (!Resolver) return Rc95LdrInvalidParameter;
+    memset(&Info, 0, sizeof(Info));
+    Status = MappedDirectory(Image, ImageSize, RC95LDR_PE_DIRECTORY_IMPORT,
+        &Info.Format, &Info.ImportRva, &Info.ImportSize);
+    if (Status != Rc95LdrSuccess) return Status;
+    return ResolveImageImports(Image, (uint32_t)ImageSize, &Info, Resolver, Context, 2);
+}
+
+/* IMAGE_SUBSYSTEM_NATIVE and the COFF machine are public PE fields.
+ * Subsystem version is a compatibility floor, not a driver ABI proof. */
+RC95LDR_STATUS
+Rc95LdrPeCheckMappedNativeImage(const void *Image, size_t Size,
+    uint16_t Machine, uint32_t ProductNtddi)
+{
+    const uint8_t *Data = Image;
+    RC95LDR_PE_FORMAT Format;
+    uint32_t Rva, Bytes, Nt, Opt, Version;
+    RC95LDR_STATUS Status = MappedDirectory(Data, Size, 0, &Format, &Rva, &Bytes);
+    if (Status != Rc95LdrSuccess) return Status;
+    Nt = Rc95LdrReadU32(Data + 0x3c);
+    Opt = Nt + 24u;
+    if (Rc95LdrReadU16(Data + Nt + 4u) != Machine ||
+        Rc95LdrReadU16(Data + Opt + 68u) != 1u)
+        return Rc95LdrInvalidImage;
+    Version = ((uint32_t)Rc95LdrReadU16(Data + Opt + 48u) << 16) |
+        Rc95LdrReadU16(Data + Opt + 50u);
+    /* NTDDI encodes major/minor as bytes rather than PE's USHORTs. */
+    if (ProductNtddi && Version > (((ProductNtddi >> 24) << 16) |
+                                    ((ProductNtddi >> 16) & 0xffu)))
+        return Rc95LdrUnsupported;
+    return Rc95LdrSuccess;
+}
+
+RC95LDR_STATUS
 Rc95LdrPeFindMappedExportEx(const void *Image, size_t ImageSize,
     uint64_t VirtualBase, const char *Name, uint16_t Ordinal, int ByOrdinal,
     uint64_t *Address, const char **Forwarder)
@@ -639,6 +688,133 @@ Rc95LdrPeFindMappedExportEx(const void *Image, size_t ImageSize,
         return Rc95LdrOutOfBounds;
     }
     return Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+PeCheckRc95Contract(const void *Image, const RC95LDR_PE_INFO *Info,
+    uint64_t VirtualBase, uint32_t ExpectedProductNtddi, uint32_t ExpectedPagingMode,
+    const char *ExportName, uint32_t Signature)
+{
+    const uint8_t *Record;
+    const char *Forwarder = NULL;
+    uint64_t Address, Offset;
+    uint32_t I, Rva, Paging, Product;
+    RC95LDR_STATUS Status;
+
+    if (!Image || !Info || !Info->SectionCount ||
+        Info->SectionCount > RC95LDR_PE_MAX_SECTIONS || !Info->SizeOfImage)
+        return Rc95LdrInvalidParameter;
+    if ((Info->Machine == RC95LDR_PE_MACHINE_I386 &&
+         ExpectedPagingMode != RC95LDR_KERNEL_PAGING_I386 &&
+         ExpectedPagingMode != RC95LDR_KERNEL_PAGING_PAE) ||
+        (Info->Machine == RC95LDR_PE_MACHINE_AMD64 &&
+         ExpectedPagingMode != RC95LDR_KERNEL_PAGING_AMD64) ||
+        (Info->Machine != RC95LDR_PE_MACHINE_I386 &&
+         Info->Machine != RC95LDR_PE_MACHINE_AMD64))
+        return Rc95LdrInvalidParameter;
+    Status = Rc95LdrPeFindMappedExportEx(Image, Info->SizeOfImage, VirtualBase,
+        ExportName, 0, 0, &Address, &Forwarder);
+    if (Status != Rc95LdrSuccess) return Status;
+    if (Forwarder || Address < VirtualBase) return Rc95LdrInvalidImage;
+    Offset = Address - VirtualBase;
+    if (Offset > UINT32_MAX || (Offset & 3u) ||
+        !Range32(Info->SizeOfImage, (uint32_t)Offset, RC95LDR_KERNEL_CONTRACT_SIZE))
+        return Rc95LdrInvalidImage;
+    Rva = (uint32_t)Offset;
+    /* Reject header/gap/code exports and records split across sections.
+       The export is metadata, never a function or an import forwarder. */
+    for (I = 0; I < Info->SectionCount; ++I) {
+        const RC95LDR_PE_SECTION_INFO *Section = &Info->Sections[I];
+        if (Rva >= Section->VirtualAddress &&
+            Range32(Section->MappedSize, Rva - Section->VirtualAddress,
+                    RC95LDR_KERNEL_CONTRACT_SIZE)) {
+            if (!(Section->Characteristics & RC95LDR_PE_SCN_MEM_READ) ||
+                (Section->Characteristics & RC95LDR_PE_SCN_MEM_EXECUTE))
+                return Rc95LdrInvalidImage;
+            break;
+        }
+    }
+    if (I == Info->SectionCount) return Rc95LdrInvalidImage;
+    Record = (const uint8_t *)Image + Rva;
+    if (Rc95LdrReadU32(Record) != Signature ||
+        Rc95LdrReadU32(Record + 4) != RC95LDR_KERNEL_CONTRACT_SIZE ||
+        Rc95LdrReadU32(Record + 16) != Info->Machine)
+        return Rc95LdrInvalidImage;
+    Paging = Rc95LdrReadU32(Record + 20);
+    Product = Rc95LdrReadU32(Record + 24);
+    if (!Product ||
+        (Info->Machine == RC95LDR_PE_MACHINE_I386 &&
+         Paging != RC95LDR_KERNEL_PAGING_I386 && Paging != RC95LDR_KERNEL_PAGING_PAE) ||
+        (Info->Machine == RC95LDR_PE_MACHINE_AMD64 && Paging != RC95LDR_KERNEL_PAGING_AMD64))
+        return Rc95LdrInvalidImage;
+    if (Rc95LdrReadU32(Record + 8) != RC95LDR_KERNEL_CONTRACT_VERSION ||
+        Rc95LdrReadU32(Record + 12) != RC95LDR_RC95_LOADER_BLOCK_VERSION ||
+        Rc95LdrReadU32(Record + 28) != RC95LDR_KERNEL_ABI_FOR_PRODUCT(Product) ||
+        Paging != ExpectedPagingMode ||
+        (ExpectedProductNtddi && Product != ExpectedProductNtddi))
+        return Rc95LdrUnsupported;
+    return Rc95LdrSuccess;
+}
+
+RC95LDR_STATUS
+Rc95LdrPeCheckRc95KernelContract(const void *Image, const RC95LDR_PE_INFO *Info,
+    uint64_t VirtualBase, uint32_t ExpectedProductNtddi, uint32_t ExpectedPagingMode)
+{
+    return PeCheckRc95Contract(Image, Info, VirtualBase, ExpectedProductNtddi,
+        ExpectedPagingMode, RC95LDR_KERNEL_CONTRACT_EXPORT,
+        RC95LDR_KERNEL_CONTRACT_SIGNATURE);
+}
+
+/* Parse section metadata from the mapped headers, not caller-provided section
+ * pointers. This also permits checking a platform-provided resident HAL. */
+RC95LDR_STATUS
+Rc95LdrPeCheckRc95HalContract(const void *Image, size_t ImageSize,
+    uint64_t VirtualBase, uint16_t Machine, uint32_t ProductNtddi, uint32_t Paging)
+{
+    const uint8_t *Data = Image;
+    RC95LDR_PE_INFO Info;
+    RC95LDR_PE_FORMAT Format;
+    uint32_t Nt, Opt, Sections, Headers, Rva, Bytes, I;
+    RC95LDR_STATUS Status;
+
+    Status = MappedDirectory(Data, ImageSize, 0u, &Format, &Rva, &Bytes);
+    if (Status != Rc95LdrSuccess) return Status;
+    Nt = Rc95LdrReadU32(Data + 0x3cu);
+    Opt = Nt + 24u;
+    if (Rc95LdrReadU16(Data + Nt + 4u) != Machine)
+        return Rc95LdrInvalidImage;
+    memset(&Info, 0, sizeof(Info));
+    Info.Machine = Machine;
+    Info.SizeOfImage = (uint32_t)ImageSize;
+    Info.SectionCount = Rc95LdrReadU16(Data + Nt + 6u);
+    Headers = Rc95LdrReadU32(Data + Opt + 60u);
+    Sections = Opt + Rc95LdrReadU16(Data + Nt + 20u);
+    if (!Info.SectionCount || Info.SectionCount > RC95LDR_PE_MAX_SECTIONS ||
+        !Range32(Headers, Sections, (uint32_t)Info.SectionCount * 40u))
+        return Rc95LdrInvalidImage;
+    for (I = 0; I < Info.SectionCount; ++I) {
+        const uint8_t *S = Data + Sections + I * 40u;
+        RC95LDR_PE_SECTION_INFO *Out = &Info.Sections[I];
+        uint32_t RawSize = Rc95LdrReadU32(S + 16u);
+        uint32_t J;
+        Out->VirtualSize = Rc95LdrReadU32(S + 8u);
+        Out->VirtualAddress = Rc95LdrReadU32(S + 12u);
+        Out->MappedSize = RawSize > Out->VirtualSize ? RawSize : Out->VirtualSize;
+        Out->Characteristics = Rc95LdrReadU32(S + 36u);
+        if (!Out->MappedSize) continue;
+        if (Out->VirtualAddress < Headers ||
+            !Range32(Info.SizeOfImage, Out->VirtualAddress, Out->MappedSize))
+            return Rc95LdrInvalidImage;
+        for (J = 0; J < I; ++J) {
+            const RC95LDR_PE_SECTION_INFO *Prev = &Info.Sections[J];
+            if (Prev->MappedSize &&
+                Out->VirtualAddress < Prev->VirtualAddress + Prev->MappedSize &&
+                Prev->VirtualAddress < Out->VirtualAddress + Out->MappedSize)
+                return Rc95LdrInvalidImage;
+        }
+    }
+    return PeCheckRc95Contract(Image, &Info, VirtualBase, ProductNtddi,
+        Paging, RC95LDR_HAL_CONTRACT_EXPORT, RC95LDR_HAL_CONTRACT_SIGNATURE);
 }
 
 RC95LDR_STATUS

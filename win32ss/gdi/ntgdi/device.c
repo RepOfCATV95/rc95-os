@@ -39,7 +39,7 @@ IntEnumHDev(VOID)
 {
 // I guess we will soon have more than one primary surface.
 // This will do for now.
-    return gpmdev->ppdevGlobal;
+    return gpmdev ? gpmdev->ppdevGlobal : NULL;
 }
 
 

@@ -176,10 +176,10 @@ KeUpdateRunTime(IN PKTRAP_FRAME TrapFrame,
 
 #if DBG
             /* Update the DPC time */
-            Prcb->DebugDpcTime++;
+            KI_DPC_DEBUG_TIME(Prcb)++;
 
             /* Check if we have timed out */
-            if (Prcb->DebugDpcTime == KiDPCTimeout)
+            if (KI_DPC_DEBUG_TIME(Prcb) == KiDPCTimeout)
             {
                 /* We did! */
                 DbgPrint("*** DPC routine > 1 sec --- This is not a break in KeUpdateSystemTime\n");
@@ -188,7 +188,7 @@ KeUpdateRunTime(IN PKTRAP_FRAME TrapFrame,
                 if (KdDebuggerEnabled) DbgBreakPoint();
 
                 /* Clear state */
-                Prcb->DebugDpcTime = 0;
+                KI_DPC_DEBUG_TIME(Prcb) = 0;
             }
 #endif
         }
@@ -230,10 +230,9 @@ KeUpdateRunTime(IN PKTRAP_FRAME TrapFrame,
     }
 
     /* Decrement the thread quantum */
-    Thread->Quantum -= CLOCK_QUANTUM_DECREMENT;
-
-    /* Check if the time expired */
-    if ((Thread->Quantum <= 0) && (Thread != Prcb->IdleThread))
+    /* Charge and test in one operation; do not charge idle threads. */
+    if ((Thread != Prcb->IdleThread) &&
+        KiChargeThreadQuantum(Thread, CLOCK_QUANTUM_DECREMENT))
     {
         /* Schedule a quantum end */
         Prcb->QuantumEnd = 1;

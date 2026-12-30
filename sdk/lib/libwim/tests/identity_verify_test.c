@@ -166,6 +166,14 @@ static void Exercise(unsigned compression, int malformed)
         image[tableOffset+4]^=1;
         assert(WimReaderVerifyIntegrity(reader,scratch,61,&present)!=WIM_READER_OK);
         image[tableOffset+4]^=1;
+        /* Keep the table length/count consistent, but make the covered
+         * span require too many or too few entries. */
+        Put(image+tableOffset+8,1,4);
+        assert(WimReaderVerifyIntegrity(reader,scratch,61,&present)==WIM_READER_CORRUPT_DATA);
+        Put(image+tableOffset+8,UINT32_MAX,4);
+        assert(WimReaderVerifyIntegrity(reader,scratch,61,&present)==WIM_READER_CORRUPT_DATA);
+        Put(image+tableOffset+8,257,4);
+        assert(WimReaderVerifyIntegrity(reader,scratch,61,&present)==WIM_READER_OK && present);
         image[208]^=1;
         assert(WimReaderVerifyIntegrity(reader,scratch,61,&present)!=WIM_READER_OK);
         image[208]^=1;

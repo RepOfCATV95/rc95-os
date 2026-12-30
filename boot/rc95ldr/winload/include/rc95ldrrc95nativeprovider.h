@@ -323,7 +323,7 @@ RC95LDR_STATUS Rc95LdrRc95NativeBindKernelImports(
     uint64_t ImageBase, uint64_t ImageSize);
 RC95LDR_STATUS Rc95LdrRc95NativeLoadKernelSupport(
     RC95LDR_RC95_NATIVE_PROVIDER_RESULT *, RC95LDR_LOADED_MODULE *,
-    uint32_t *, uint64_t, uint64_t);
+    uint32_t *, uint64_t, uint64_t, int LinearBootVideo);
 RC95LDR_STATUS Rc95LdrRc95NativeBindBootDriverImports(void *Context,
     char *FailurePath, size_t FailurePathCapacity);
 RC95LDR_STATUS Rc95LdrRc95NativeLoadBootSupport(

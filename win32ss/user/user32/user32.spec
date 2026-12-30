@@ -589,7 +589,7 @@
 @ stdcall RegisterLogonProcess(long long)
 @ stdcall RegisterMessagePumpHook(ptr)
 @ stdcall -version=0x602+ RegisterPointerDeviceNotifications(long long)
-@ stdcall -version=0x600+ RegisterPowerSettingNotification(long ptr long)
+@ stdcall -version=0x600+ RegisterPowerSettingNotification(ptr ptr long)
 @ stdcall -import RegisterRawInputDevices(ptr long long) NtUserRegisterRawInputDevices
 @ stdcall RegisterServicesProcess(long)
 @ stdcall RegisterShellHookWindow(long)

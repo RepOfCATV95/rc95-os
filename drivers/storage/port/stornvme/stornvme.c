@@ -62,19 +62,36 @@ NvmpMapRegisters(
         return FALSE;
     }
 
-    Bar = ((ULONGLONG)Config.u.type0.BaseAddresses[1] << 32) |
-          (Config.u.type0.BaseAddresses[0] & NVME_MLBAR_ADDRESS_MASK);
+    if ((Config.HeaderType & 0x7f) != PCI_DEVICE_TYPE ||
+        (Config.u.type0.BaseAddresses[0] & PCI_ADDRESS_IO_SPACE) ||
+        ConfigInfo->AccessRanges == NULL)
+        return FALSE;
+
+    Bar = Config.u.type0.BaseAddresses[0] & PCI_ADDRESS_MEMORY_ADDRESS_MASK;
+    switch (Config.u.type0.BaseAddresses[0] & PCI_ADDRESS_MEMORY_TYPE_MASK)
+    {
+        case PCI_TYPE_64BIT:
+            Bar |= (ULONGLONG)Config.u.type0.BaseAddresses[1] << 32;
+            break;
+        case PCI_TYPE_32BIT:
+            break;
+        default:
+            return FALSE;
+    }
+    if (Bar == 0)
+        return FALSE;
 
     for (Index = 0; Index < ConfigInfo->NumberOfAccessRanges; Index++)
     {
-        if ((ULONGLONG)(*ConfigInfo->AccessRanges)[Index].RangeStart.QuadPart == Bar)
+        if ((*ConfigInfo->AccessRanges)[Index].RangeInMemory &&
+            (ULONGLONG)(*ConfigInfo->AccessRanges)[Index].RangeStart.QuadPart == Bar)
         {
             Range = &(*ConfigInfo->AccessRanges)[Index];
             break;
         }
     }
 
-    if (Range == NULL)
+    if (Range == NULL || Range->RangeLength < FIELD_OFFSET(NVME_CONTROLLER_REGISTERS, Doorbells) + sizeof(ULONG))
     {
         DPRINT1("No access range at BAR0 0x%I64x\n", Bar);
         return FALSE;
@@ -93,6 +110,7 @@ NvmpMapRegisters(
     }
 
     Adapter->Doorbells = Adapter->Registers->Doorbells;
+    Adapter->RegisterLength = Range->RangeLength;
 
     return TRUE;
 }
@@ -102,11 +120,11 @@ NvmpMapRegisters(
  * @brief Caches CAP and VS and derives the queue and page limits from them.
  */
 static
-VOID
+BOOLEAN
 NvmpReadCapabilities(
     _In_ PNVME_ADAPTER_EXTENSION Adapter)
 {
-    ULONG HostShift;
+    ULONG HostShift = PAGE_SHIFT;
 
     Adapter->Capabilities.AsUlonglong =
         NvmpReadRegister64(Adapter, &Adapter->Registers->CAP.AsUlonglong);
@@ -122,15 +140,19 @@ NvmpReadCapabilities(
 
     Adapter->ReadyTimeout = (ULONG)Adapter->Capabilities.TO * NVME_TIMEOUT_UNIT_MS;
 
-    /* Use 4K pages, clamped to what MPSMIN and MPSMAX allow */
-    HostShift = NVME_MIN_PAGE_SHIFT;
-    if (HostShift > NVME_MIN_PAGE_SHIFT + Adapter->Capabilities.MPSMAX)
-        HostShift = NVME_MIN_PAGE_SHIFT + Adapter->Capabilities.MPSMAX;
-    if (HostShift < NVME_MIN_PAGE_SHIFT + Adapter->Capabilities.MPSMIN)
-        HostShift = NVME_MIN_PAGE_SHIFT + Adapter->Capabilities.MPSMIN;
+    /* Queue and PRP storage use host pages; larger controller pages require
+     * a different DMA allocator and must not be silently selected. */
+    if (Adapter->Capabilities.AsUlonglong == ~(ULONGLONG)0 ||
+        Adapter->Version.AsUlong == MAXULONG ||
+        HostShift < NVME_MIN_PAGE_SHIFT + Adapter->Capabilities.MPSMIN ||
+        HostShift > NVME_MIN_PAGE_SHIFT + Adapter->Capabilities.MPSMAX ||
+        Adapter->RegisterLength < FIELD_OFFSET(NVME_CONTROLLER_REGISTERS, Doorbells) +
+                                  3 * Adapter->DoorbellStride + sizeof(ULONG))
+        return FALSE;
 
+    Adapter->ReadyTimeout = max(Adapter->ReadyTimeout, NVME_TIMEOUT_UNIT_MS);
     Adapter->PageShift = HostShift;
-    Adapter->PageSize = 1UL << HostShift;
+    Adapter->PageSize = PAGE_SIZE;
 
     /* MQES is 0 based */
     Adapter->AdminQueueDepth = NVME_ADMIN_QUEUE_DEPTH;
@@ -146,6 +168,7 @@ NvmpReadCapabilities(
         Adapter->AdminQueueDepth = min(Adapter->AdminQueueDepth, NVME_DUMP_QUEUE_DEPTH);
         Adapter->IoQueueDepth = min(Adapter->IoQueueDepth, NVME_DUMP_QUEUE_DEPTH);
     }
+    return Adapter->AdminQueueDepth >= 2 && Adapter->IoQueueDepth >= 2;
 }
 
 
@@ -178,9 +201,7 @@ StorNvmeFindAdapter(
         return SP_RETURN_ERROR;
     }
 
-    NvmpReadCapabilities(Adapter);
-
-    if (!Adapter->Capabilities.CSS_NVM)
+    if (!NvmpReadCapabilities(Adapter) || !Adapter->Capabilities.CSS_NVM)
     {
         DPRINT1("Controller does not support the NVM command set\n");
         Adapter->State = NvmeAdapterFailed;
@@ -193,6 +214,7 @@ StorNvmeFindAdapter(
 
     /* PRP entries must be dword aligned */
     ConfigInfo->AlignmentMask = sizeof(ULONG) - 1;
+    ConfigInfo->MaximumTransferLength = NVME_MAX_TRANSFER_LENGTH;
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->Master = TRUE;
     ConfigInfo->CachesData = TRUE;
@@ -210,8 +232,8 @@ StorNvmeFindAdapter(
     if (ConfigInfo->InterruptMode == Latched)
     {
         ConfigInfo->HwMSInterruptRoutine = StorNvmeMessageInterrupt;
-        ConfigInfo->InterruptSynchronizationMode = InterruptSynchronizePerMessage;
-        Adapter->MessageInterrupts = TRUE;
+        ConfigInfo->InterruptSynchronizationMode = InterruptSynchronizeAll;
+        /* Both queues use vector zero and a single interrupt lock. */
     }
     else
     {
@@ -233,7 +255,7 @@ StorNvmeFindAdapter(
         (Adapter->MaximumTransferLength / Adapter->PageSize) + 1;
 
     /* A queue is full with one slot still empty */
-    ConfigInfo->MaxNumberOfIO = Adapter->IoQueueDepth - 1;
+    ConfigInfo->MaxNumberOfIO = min(Adapter->IoQueueDepth - 1, 254);
     ConfigInfo->MaxIOsPerLun = ConfigInfo->MaxNumberOfIO;
     ConfigInfo->InitialLunQueueDepth = ConfigInfo->MaxNumberOfIO;
 
@@ -283,8 +305,11 @@ StorNvmeBuildIo(
     PNVME_ADAPTER_EXTENSION Adapter = DeviceExtension;
     PSRBEX_DATA_POWER Power;
     PSRBEX_DATA_PNP Pnp;
+    ULONG PowerFlags, PnpFlags;
+    STOR_PNP_ACTION PnpAction;
     ULONG Function;
-    UCHAR Lun;
+    UCHAR Lun = 0xff;
+    PNVME_REQUEST_CONTEXT Context;
 
     Function = SrbGetSrbFunction(Srb);
 
@@ -294,9 +319,21 @@ StorNvmeBuildIo(
             return NvmpBuildScsi(Adapter, Srb);
 
         case SRB_FUNCTION_FLUSH:
-            /* Data reaches the medium through SYNCHRONIZE CACHE */
-            NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_SUCCESS);
-            return FALSE;
+            /* Legacy class drivers may issue SRB_FUNCTION_FLUSH directly. */
+            if (Adapter->State != NvmeAdapterRunning)
+            {
+                NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_NO_DEVICE);
+                return FALSE;
+            }
+            Context = SrbGetMiniportContext(Srb);
+            if (Context == NULL)
+            {
+                NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_ERROR);
+                return FALSE;
+            }
+            RtlZeroMemory(Context, sizeof(*Context));
+            Context->Srb = Srb;
+            return NvmpBuildFlush(Adapter, Srb);
 
         case SRB_FUNCTION_SHUTDOWN:
             SrbGetPathTargetLun(Srb, NULL, NULL, &Lun);
@@ -308,16 +345,25 @@ StorNvmeBuildIo(
 
             /* The dump stack is about to cut power */
             if (Adapter->DumpMode && !NvmpShutdownController(Adapter))
-                DPRINT1("Controller did not finish shutting down\n");
+            {
+                NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_ERROR);
+                return FALSE;
+            }
 
             NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_SUCCESS);
             return FALSE;
 
         case SRB_FUNCTION_POWER:
             /* Only adapter power requests are accepted */
-            Power = (PSRBEX_DATA_POWER)SrbGetSrbExDataByType((PSTORAGE_REQUEST_BLOCK)Srb,
-                                                             SrbExDataTypePower);
-            if (Power != NULL && (Power->SrbPowerFlags & SRB_POWER_FLAGS_ADAPTER_REQUEST))
+            if (Srb->Function == SRB_FUNCTION_STORAGE_REQUEST_BLOCK)
+            {
+                Power = (PSRBEX_DATA_POWER)SrbGetSrbExDataByType((PSTORAGE_REQUEST_BLOCK)Srb,
+                                                              SrbExDataTypePower);
+                PowerFlags = Power ? Power->SrbPowerFlags : 0;
+            }
+            else
+                PowerFlags = ((PSCSI_POWER_REQUEST_BLOCK)Srb)->SrbPowerFlags;
+            if (PowerFlags & SRB_POWER_FLAGS_ADAPTER_REQUEST)
                 NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_SUCCESS);
             else
                 NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_INVALID_REQUEST);
@@ -325,12 +371,21 @@ StorNvmeBuildIo(
 
         case SRB_FUNCTION_PNP:
             /* Adapter stop and removal need no work here, nothing else is supported */
-            Pnp = (PSRBEX_DATA_PNP)SrbGetSrbExDataByType((PSTORAGE_REQUEST_BLOCK)Srb,
-                                                         SrbExDataTypePnP);
-            if (Pnp != NULL && (Pnp->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) &&
-                (Pnp->PnPAction == StorRemoveDevice ||
-                 Pnp->PnPAction == StorStopDevice ||
-                 Pnp->PnPAction == StorSurpriseRemoval))
+            if (Srb->Function == SRB_FUNCTION_STORAGE_REQUEST_BLOCK)
+            {
+                Pnp = (PSRBEX_DATA_PNP)SrbGetSrbExDataByType((PSTORAGE_REQUEST_BLOCK)Srb,
+                                                          SrbExDataTypePnP);
+                PnpFlags = Pnp ? Pnp->SrbPnPFlags : 0;
+                PnpAction = Pnp ? Pnp->PnPAction : StorQueryCapabilities;
+            }
+            else
+            {
+                PnpFlags = ((PSCSI_PNP_REQUEST_BLOCK)Srb)->SrbPnPFlags;
+                PnpAction = ((PSCSI_PNP_REQUEST_BLOCK)Srb)->PnPAction;
+            }
+            if ((PnpFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) &&
+                (PnpAction == StorRemoveDevice || PnpAction == StorStopDevice ||
+                 PnpAction == StorSurpriseRemoval))
             {
                 NvmpCompleteRequest(Adapter, Srb, SRB_STATUS_SUCCESS);
             }
@@ -394,6 +449,9 @@ StorNvmeInterrupt(
     PNVME_ADAPTER_EXTENSION Adapter = DeviceExtension;
     BOOLEAN Handled;
 
+    if (Adapter->State != NvmeAdapterRunning)
+        return FALSE;
+
     Handled = NvmpDrainQueue(Adapter, &Adapter->IoQueue);
     Handled |= NvmpDrainAdminQueue(Adapter);
 
@@ -410,9 +468,12 @@ StorNvmeMessageInterrupt(
     PNVME_ADAPTER_EXTENSION Adapter = DeviceExtension;
     BOOLEAN Handled;
 
-    UNREFERENCED_PARAMETER(MessageId);
+    /* Both queues are created on vector zero; ignore other MSI messages. */
+    if (MessageId != 0)
+        return FALSE;
+    if (Adapter->State != NvmeAdapterRunning)
+        return FALSE;
 
-    /* TODO: Drain the queue that owns MessageId once there are multiple IO queues */
     Handled = NvmpDrainQueue(Adapter, &Adapter->IoQueue);
     Handled |= NvmpDrainAdminQueue(Adapter);
 
@@ -436,7 +497,7 @@ StorNvmeResetBus(
 
     /* Reinitializing the controller in the middle of a dump does more harm than a timeout */
     if (Adapter->DumpMode)
-        return TRUE;
+        return FALSE;
 
     StorPortPause(Adapter, NVME_ADMIN_TIMEOUT_MS / 1000);
     NvmpAcquireQueueLock(Adapter, &Lock);
@@ -479,8 +540,12 @@ StorNvmeAdapterControl(
             if (!NvmpShutdownController(Adapter))
                 DPRINT1("Controller did not finish shutting down\n");
 
+            Adapter->State = NvmeAdapterStopped;
             if (!NvmpDisableController(Adapter))
-                DPRINT1("Controller would not go idle on stop\n");
+            {
+                Adapter->State = NvmeAdapterFailed;
+                return ScsiAdapterControlUnsuccessful;
+            }
 
             /* Only once the controller can no longer DMA into them */
             NvmpFailOutstandingRequests(Adapter, SRB_STATUS_BUS_RESET);
@@ -576,7 +641,7 @@ DriverEntry(
     InitData.MultipleRequestPerLu = TRUE;
     InitData.NeedPhysicalAddresses = TRUE;
 
-    InitData.SrbTypeFlags = SRB_TYPE_FLAG_STORAGE_REQUEST_BLOCK;
+    InitData.SrbTypeFlags = SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK;
     InitData.AddressTypeFlags = ADDRESS_TYPE_FLAG_BTL8;
 
     InitData.FeatureSupport = STOR_FEATURE_DEVICE_NAME_NO_SUFFIX;

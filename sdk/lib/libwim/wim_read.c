@@ -745,7 +745,12 @@ WIM_READER_STATUS WimReaderVerifyIntegrity(const WIM_READER *r,void *buffer,size
     if(!chunk || size!=table->OriginalSize || (uint64_t)entries*20+12!=size)
         return WIM_READER_CORRUPT_DATA;
     count=checkEnd-WIM_HEADER_MIN_SIZE;
-    if(count/chunk+(count%chunk!=0)!=entries) return WIM_READER_CORRUPT_DATA;
+    /* Check ceil(count / chunk) without a 64-bit division/remainder helper.
+     * Both factors are 32-bit, so their product always fits in uint64_t. */
+    if((!entries && count) ||
+       (entries && (count<=(uint64_t)(entries-1)*chunk ||
+                    count>(uint64_t)entries*chunk)))
+        return WIM_READER_CORRUPT_DATA;
     offset=WIM_HEADER_MIN_SIZE;
     for(i=0;i<entries;i++) {
         uint64_t remain=checkEnd-offset;

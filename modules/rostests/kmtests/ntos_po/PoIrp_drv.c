@@ -6,6 +6,7 @@
  */
 
 #include <kmt_test.h>
+#include <ndk/pofuncs.h>
 #include "PoIrp.h"
 
 static PDRIVER_OBJECT TestDriverObject;
@@ -251,6 +252,124 @@ TestPoRequestPowerIrp(VOID)
 }
 
 
+/* Exercise the exported Vista registration API without a static import
+ * on downlevel systems. The callback is delivered at PASSIVE_LEVEL. */
+typedef NTSTATUS (NTAPI *PPO_REGISTER_SETTING)(PDEVICE_OBJECT, LPCGUID,
+                                              PPOWER_SETTING_CALLBACK, PVOID, PVOID *);
+typedef NTSTATUS (NTAPI *PPO_UNREGISTER_SETTING)(PVOID);
+
+static KEVENT PowerSettingEvent;
+static const GUID AcDcSetting = {0x5d3e9a59, 0xe9d5, 0x4b00,
+                                {0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48}};
+
+static NTSTATUS NTAPI
+TestPowerSettingCallback(LPCGUID Guid, PVOID Value, ULONG ValueLength, PVOID Context)
+{
+    ok_irql(PASSIVE_LEVEL);
+    ok_eq_pointer(Context, &PowerSettingEvent);
+    ok(RtlCompareMemory(Guid, &AcDcSetting, sizeof(GUID)) == sizeof(GUID),
+       "Unexpected power setting GUID\n");
+    ok_eq_ulong(ValueLength, sizeof(ULONG));
+    if (ValueLength == sizeof(ULONG))
+        ok(*(PULONG)Value <= 2, "Unexpected AC/DC source %lu\n", *(PULONG)Value);
+    KeSetEvent(&PowerSettingEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+TestPowerSettingRegistration(VOID)
+{
+    PPO_REGISTER_SETTING Register;
+    PPO_UNREGISTER_SETTING Unregister;
+    PVOID Handle = NULL;
+    NTSTATUS Status;
+    SYSTEM_BATTERY_STATE State;
+    LARGE_INTEGER Timeout;
+
+    Register = KmtGetSystemRoutineAddress(L"PoRegisterPowerSettingCallback");
+    Unregister = KmtGetSystemRoutineAddress(L"PoUnregisterPowerSettingCallback");
+    if (skip(Register && Unregister, "Power-setting callback APIs unavailable\n"))
+        return;
+
+    KeInitializeEvent(&PowerSettingEvent, NotificationEvent, FALSE);
+    Status = Register(DeviceObject2, &AcDcSetting, TestPowerSettingCallback,
+                      &PowerSettingEvent, &Handle);
+    ok_eq_hex(Status, STATUS_SUCCESS);
+    if (skip(NT_SUCCESS(Status) && Handle, "No power-setting registration\n"))
+        return;
+
+    Status = ZwPowerInformation(SystemBatteryState, NULL, 0, &State, sizeof(State));
+    if (!skip(NT_SUCCESS(Status), "Battery-state query unavailable: %lx\n", Status))
+    {
+        Timeout.QuadPart = -50000000LL;
+        Status = KeWaitForSingleObject(&PowerSettingEvent, Executive, KernelMode,
+                                       FALSE, &Timeout);
+        ok_eq_hex(Status, STATUS_SUCCESS);
+    }
+    Status = Unregister(Handle);
+    ok_eq_hex(Status, STATUS_SUCCESS);
+}
+
+typedef VOID (NTAPI *PPO_SET_WAKE)(PIRP);
+typedef BOOLEAN (NTAPI *PPO_GET_WAKE)(PIRP);
+typedef VOID (NTAPI *PPO_SET_WAKE_DEVICE)(PDEVICE_OBJECT);
+typedef PDEVICE_OBJECT (NTAPI *PPO_REFERENCE_WAKE_DEVICE)(VOID);
+
+static VOID
+TestSystemWake(VOID)
+{
+    PPO_SET_WAKE SetWake;
+    PPO_GET_WAKE GetWake;
+    PPO_SET_WAKE_DEVICE SetWakeDevice;
+    PPO_REFERENCE_WAKE_DEVICE ReferenceWakeDevice;
+    PIRP Irp;
+    PDEVICE_OBJECT Previous, Observed, TestDevice;
+    NTSTATUS Status;
+
+    SetWake = KmtGetSystemRoutineAddress(L"PoSetSystemWake");
+    GetWake = KmtGetSystemRoutineAddress(L"PoGetSystemWake");
+    if (!skip(SetWake && GetWake, "System wake IRP APIs unavailable\n"))
+    {
+        Irp = IoAllocateIrp(1, FALSE);
+        if (!skip(Irp != NULL, "Unable to allocate test IRP\n"))
+        {
+            ok(!GetWake(Irp), "New IRP unexpectedly marked\n");
+            SetWake(Irp);
+            ok(GetWake(Irp), "System wake mark not retained\n");
+            IoReuseIrp(Irp, STATUS_SUCCESS);
+            ok(!GetWake(Irp), "Reused IRP inherited an old wake mark\n");
+            IoFreeIrp(Irp);
+        }
+    }
+
+    SetWakeDevice = KmtGetSystemRoutineAddress(L"PoSetSystemWakeDevice");
+    ReferenceWakeDevice = KmtGetSystemRoutineAddress(L"Rc95PoReferenceWakeDevice");
+    if (skip(SetWakeDevice && ReferenceWakeDevice, "Wake source APIs unavailable\n"))
+        return;
+
+    Status = IoCreateDevice(TestDriverObject, 0, NULL, FILE_DEVICE_UNKNOWN,
+                            0, FALSE, &TestDevice);
+    if (skip(NT_SUCCESS(Status), "Cannot create wake source device: %lx\n", Status))
+        return;
+    TestDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    Previous = ReferenceWakeDevice();
+    SetWakeDevice(TestDevice);
+    Observed = ReferenceWakeDevice();
+    ok_eq_pointer(Observed, TestDevice);
+    if (Observed)
+        ObDereferenceObject(Observed);
+
+    IoDeleteDevice(TestDevice);
+    Observed = ReferenceWakeDevice();
+    ok_eq_pointer(Observed, NULL);
+    if (Observed)
+        ObDereferenceObject(Observed);
+    SetWakeDevice(Previous);
+    if (Previous)
+        ObDereferenceObject(Previous);
+}
+
 //
 // Message handler
 //
@@ -277,6 +396,8 @@ TestMessageHandler(
                 return Status;
 
             TestPoRequestPowerIrp();
+            TestPowerSettingRegistration();
+            TestSystemWake();
 
             IoDetachDevice(DeviceObject2);
             IoDeleteDevice(DeviceObject3);
@@ -301,7 +422,12 @@ TestMessageHandler(
                     IoDeleteDevice(DeviceObject2);
                     ok(KeGetCurrentThread()->SystemAffinityActive,
                        "IoDeleteDevice must preserve system affinity\n");
+#if (NTDDI_VERSION >= NTDDI_WIN7)
+                    ok_eq_ulongptr(KeGetCurrentThread()->Affinity.Mask, 1);
+                    ok_eq_uint(KeGetCurrentThread()->Affinity.Group, 0);
+#else
                     ok_eq_ulongptr(KeGetCurrentThread()->Affinity, 1);
+#endif
                     KeRevertToUserAffinityThread();
                 }
                 else

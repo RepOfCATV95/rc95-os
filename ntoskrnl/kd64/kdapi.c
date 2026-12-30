@@ -2256,6 +2256,9 @@ KdSystemDebugControl(
         /* Register a debug callback */
         case 'CsoR':
         {
+            /* Global debug hooks cannot point into a session-local image. */
+            if (!PspIsLegacyWin32kContext())
+                return STATUS_NOT_SUPPORTED;
             switch (InputBufferLength)
             {
                 case ID_Win32PreServiceHook:

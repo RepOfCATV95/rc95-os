@@ -793,15 +793,26 @@ DWORD WINAPI PowerUnregisterSuspendResumeNotification(HPOWERNOTIFY handle)
 
 DWORD WINAPI PowerSettingRegisterNotification(const GUID *setting, DWORD flags, HANDLE recipient, PHPOWERNOTIFY handle)
 {
-    FIXME("(%s,0x%08lx,%p,%p) stub!\n", debugstr_guid(setting), flags, recipient, handle);
-    *handle = (PHPOWERNOTIFY)0xdeadbeef;
-    return ERROR_SUCCESS;
+    typedef HPOWERNOTIFY (WINAPI *REGISTER_SETTING)(HANDLE, const GUID *, DWORD);
+    REGISTER_SETTING Register = (REGISTER_SETTING)GetProcAddress(GetModuleHandleW(L"user32.dll"),
+                                                                 "RegisterPowerSettingNotification");
+    if (!handle)
+        return ERROR_INVALID_PARAMETER;
+    *handle = NULL;
+    if (!Register)
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    *handle = Register(recipient, setting, flags);
+    return *handle ? ERROR_SUCCESS : GetLastError();
 }
 
 DWORD WINAPI PowerSettingUnregisterNotification(HPOWERNOTIFY handle)
 {
-    FIXME("(%p) stub!\n", handle);
-    return ERROR_SUCCESS;
+    typedef BOOL (WINAPI *UNREGISTER_SETTING)(HPOWERNOTIFY);
+    UNREGISTER_SETTING Unregister = (UNREGISTER_SETTING)GetProcAddress(GetModuleHandleW(L"user32.dll"),
+                                                                      "UnregisterPowerSettingNotification");
+    if (!Unregister)
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    return Unregister(handle) ? ERROR_SUCCESS : GetLastError();
 }
 
 DWORD WINAPI PowerWriteACValueIndex(HKEY key, const GUID *scheme, const GUID *subgroup, const GUID *setting, DWORD index)

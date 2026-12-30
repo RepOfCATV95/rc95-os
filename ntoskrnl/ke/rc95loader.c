@@ -1,21 +1,49 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         GPL - See COPYING in the top level directory
- * FILE:            ntoskrnl/ke/rc95loader.c
- * PURPOSE:         Republic of CATV 95 OS Loader support
- * PROGRAMMERS:     Republic of CATV 95 (catv95republic@proton.me)
+ * PROJECT:    RC95-OS Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    Republic of CATV 95 OS Loader support
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #include <ntoskrnl.h>
 #include "internal/ke.h"
 #include <reactos/rc95ldr/loaderblock.h>
+#include <reactos/rc95ldr/bootcontract.h>
 
+/* Export data rather than executing untrusted kernel code during preflight.
+ * The UP/MP targets compile this same record with their real paging ABI. */
+C_ASSERT(sizeof(RC95LDR_KERNEL_BOOT_CONTRACT) == RC95LDR_KERNEL_CONTRACT_SIZE);
+C_ASSERT(NTDDI_VERSION == RC95_KERNEL_ABI_NTDDI);
+const RC95LDR_KERNEL_BOOT_CONTRACT Rc95LdrKernelBootContract =
+{
+    RC95LDR_KERNEL_CONTRACT_SIGNATURE,
+    RC95LDR_KERNEL_CONTRACT_SIZE,
+    RC95LDR_KERNEL_CONTRACT_VERSION,
+    RC95LDR_RC95_LOADER_BLOCK_VERSION,
+#ifdef _M_IX86
+    RC95LDR_KERNEL_MACHINE_I386,
+#ifdef _X86PAE_
+    RC95LDR_KERNEL_PAGING_PAE,
+#else
+    RC95LDR_KERNEL_PAGING_I386,
+#endif
+#else
+    RC95LDR_KERNEL_MACHINE_AMD64,
+    RC95LDR_KERNEL_PAGING_AMD64,
+#endif
+    REACTOS_TARGET_NTDDI,
+    NTDDI_VERSION
+};
+
+#if RC95_ARC_LOADER_NTDDI < NTDDI_LONGHORN
 static LOADER_PARAMETER_EXTENSION KiRc95LoaderExtension;
+#endif
 ULONG KiRc95LoaderValidationDetail;
 static PLOADER_PARAMETER_BLOCK KiRc95ConsumedBlock;
 static ULONG KiRc95NlsSizes[3];
 static BOOLEAN KiRc95ConsumedHighHalf;
 static BOOLEAN KiRc95ConsumedUefi;
+static GUID KiRc95BootIdentifier;
 
 BOOLEAN NTAPI
 KiRc95QueryBootFirmware(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
@@ -24,6 +52,15 @@ KiRc95QueryBootFirmware(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     if (!IsUefi || !KiRc95ConsumedBlock || LoaderBlock != KiRc95ConsumedBlock)
         return FALSE;
     *IsUefi = KiRc95ConsumedUefi;
+    return TRUE;
+}
+
+BOOLEAN NTAPI
+KiRc95QueryBootIdentifier(OUT PGUID Identifier)
+{
+    if (!Identifier || !KiRc95ConsumedBlock)
+        return FALSE;
+    *Identifier = KiRc95BootIdentifier;
     return TRUE;
 }
 
@@ -248,6 +285,19 @@ KiRc95ConsumeLoaderBlock(PVOID BootBlock)
         BootBlock, RC95LDR_RC95_LOADER_BLOCK_ALLOCATION_SIZE, &KernelBlock);
     if (KiRc95LoaderValidationDetail)
         return NULL;
+#if OSVER(RC95_ARC_LOADER_NTDDI) == NTDDI_LONGHORN
+    if (!(Rc95Block->Flags & RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD))
+    {
+        KiRc95LoaderValidationDetail = RC95LDR_RC95_VALIDATION_KERNEL_BLOCK;
+        return NULL;
+    }
+#else
+    if (Rc95Block->Flags & RC95LDR_RC95_LOADER_BLOCK_NT6_PAYLOAD)
+    {
+        KiRc95LoaderValidationDetail = RC95LDR_RC95_VALIDATION_KERNEL_BLOCK;
+        return NULL;
+    }
+#endif
 
 #ifdef _M_IX86
 #ifdef _X86PAE_
@@ -355,16 +405,40 @@ KiRc95ConsumeLoaderBlock(PVOID BootBlock)
     else
         BootPages = (KernelImageSize + PAGE_SIZE - 1u) >> PAGE_SHIFT;
 
+#if OSVER(RC95_ARC_LOADER_NTDDI) == NTDDI_LONGHORN
+    C_ASSERT(sizeof(LOADER_PARAMETER_BLOCK) == sizeof(RC95LDR_RC95_NT6_LOADER_BLOCK));
+    C_ASSERT(sizeof(LOADER_PARAMETER_EXTENSION) == sizeof(RC95LDR_RC95_NT6_LOADER_EXTENSION));
+    C_ASSERT(sizeof(HEADLESS_LOADER_BLOCK) == sizeof(RC95LDR_NT6_HEADLESS));
+    C_ASSERT(FIELD_OFFSET(HEADLESS_LOADER_BLOCK, PortAddress) ==
+             offsetof(RC95LDR_NT6_HEADLESS, PortAddress));
+    C_ASSERT(sizeof(LOADER_PERFORMANCE_DATA) == sizeof(RC95LDR_NT6_PERFORMANCE));
+    C_ASSERT(FIELD_OFFSET(LOADER_PARAMETER_BLOCK, FirmwareInformation) ==
+             offsetof(RC95LDR_RC95_NT6_LOADER_BLOCK, FirmwareInformation));
+    C_ASSERT(FIELD_OFFSET(LOADER_PARAMETER_EXTENSION, AcpiTable) ==
+             offsetof(RC95LDR_RC95_NT6_LOADER_EXTENSION, AcpiTable));
+    C_ASSERT(FIELD_OFFSET(LOADER_PARAMETER_EXTENSION, SMBiosEPSHeader) ==
+             offsetof(RC95LDR_RC95_NT6_LOADER_EXTENSION, SMBiosEPSHeader));
+
+    /* The shared validator established ownership, extent, and layout. */
+    LoaderBlock->Extension->LoaderPagesSpanned = (ULONG_PTR)BootPages;
+    /* The extension is loader-owned; retain the boot-session identity
+       before MmFreeLoaderBlock releases its pages. */
+    RtlCopyMemory(&KiRc95BootIdentifier, &LoaderBlock->Extension->BootIdentifier,
+                  sizeof(KiRc95BootIdentifier));
+#else
     RtlZeroMemory(&KiRc95LoaderExtension, sizeof(KiRc95LoaderExtension));
     KiRc95LoaderExtension.Size = sizeof(KiRc95LoaderExtension);
     KiRc95LoaderExtension.MajorVersion = 5;
     KiRc95LoaderExtension.MinorVersion = 2;
+    InitializeListHead(&KiRc95LoaderExtension.FirmwareDescriptorListHead);
+    InitializeListHead(&KiRc95LoaderExtension.BootApplicationPersistentData);
     KiRc95LoaderExtension.LoaderPagesSpanned = (ULONG_PTR)BootPages;
-#if defined(_M_IX86) && defined(__REACTOS__) && (NTDDI_VERSION < NTDDI_LONGHORN)
+#if defined(__REACTOS__) && (NTDDI_VERSION < NTDDI_LONGHORN)
     /* The NT 5.x HAL also consumes this existing loader-extension flag. */
     KiRc95LoaderExtension.BootViaEFI = (Rc95Block->FirmwareIsUefi != 0);
 #endif
     LoaderBlock->Extension = &KiRc95LoaderExtension;
+#endif
 
     /* The native graph validator has checked these exact file extents.
      * The executive needs them when moving NLS out of loader ownership. */

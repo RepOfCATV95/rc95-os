@@ -39,6 +39,7 @@ ULONG CsrMaxApiRequestThreads;
 ULONG CsrTotalPerProcessDataLength;
 ULONG SessionId;
 HANDLE BNOLinksDirectory;
+static HANDLE CsrSessionBnoLink;
 HANDLE SessionObjectDirectory;
 HANDLE DosDevicesDirectory;
 SYSTEM_BASIC_INFORMATION CsrNtSysInfo;
@@ -426,7 +427,6 @@ CsrCreateSessionObjectDirectory(IN ULONG Session)
     WCHAR SessionBuffer[512], BnoBuffer[512];
     UNICODE_STRING SessionString, BnoString;
     OBJECT_ATTRIBUTES ObjectAttributes;
-    HANDLE BnoHandle;
     SECURITY_DESCRIPTOR DosDevicesSd;
     NTSTATUS Status;
 
@@ -471,7 +471,7 @@ CsrCreateSessionObjectDirectory(IN ULONG Session)
                                OBJ_OPENIF | OBJ_CASE_INSENSITIVE,
                                BNOLinksDirectory,
                                NULL);
-    Status = NtCreateSymbolicLinkObject(&BnoHandle,
+    Status = NtCreateSymbolicLinkObject(&CsrSessionBnoLink,
                                         SYMBOLIC_LINK_ALL_ACCESS,
                                         &ObjectAttributes,
                                         &BnoString);
@@ -555,6 +555,8 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
     NTSTATUS Status;
     PCHAR ParameterName = NULL, ParameterValue = NULL, EntryPoint, ServerString;
     ULONG i, DllIndex;
+    PROCESS_SESSION_INFORMATION ActualSession;
+    WCHAR SessionPath[64];
     ANSI_STRING AnsiString;
     OBJECT_ATTRIBUTES ObjectAttributes;
 
@@ -568,16 +570,22 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
     CsrMaxApiRequestThreads = 16;
 
     /* Save our Session ID, and create a Directory for it */
-    SessionId = NtCurrentPeb()->SessionId;
+    Status = NtQueryInformationProcess(NtCurrentProcess(),
+                                       ProcessSessionInformation,
+                                       &ActualSession,
+                                       sizeof(ActualSession),
+                                       NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (ActualSession.SessionId != NtCurrentPeb()->SessionId)
+        return STATUS_INVALID_PARAMETER;
+    SessionId = ActualSession.SessionId;
     Status = CsrCreateSessionObjectDirectory(SessionId);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("CSRSS: CsrCreateSessionObjectDirectory failed (%lx)\n",
                 Status);
 
-        /* It's not fatal if the session ID isn't zero */
-        if (SessionId != 0) return Status;
-        ASSERT(NT_SUCCESS(Status));
+        return Status;
     }
 
     /* Loop through every argument */
@@ -597,25 +605,32 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
         /* Check for Object Directory */
         if (_stricmp(ParameterName, "ObjectDirectory") == 0)
         {
-            /* Check if a session ID is specified */
+            if (CsrObjectDirectory)
+                return STATUS_INVALID_PARAMETER;
+
+            /* Nonzero sessions must never publish their ports under the
+             * session-zero Windows directory, even with registry overrides. */
             if (SessionId != 0)
             {
-                DPRINT1("Sessions not yet implemented\n");
-                ASSERT(SessionId);
+                if (_stricmp(ParameterValue, "\\Windows") != 0)
+                    return STATUS_INVALID_PARAMETER;
+                _swprintf(SessionPath, L"\\Sessions\\%lu\\Windows", SessionId);
+                if (!RtlCreateUnicodeString(&CsrDirectoryName, SessionPath))
+                    return STATUS_NO_MEMORY;
             }
-
-            /* Initialize the directory name */
-            RtlInitAnsiString(&AnsiString, ParameterValue);
-            Status = RtlAnsiStringToUnicodeString(&CsrDirectoryName,
-                                                  &AnsiString,
-                                                  TRUE);
-            ASSERT(NT_SUCCESS(Status) || SessionId != 0);
-            if (!NT_SUCCESS(Status)) return Status;
+            else
+            {
+                RtlInitAnsiString(&AnsiString, ParameterValue);
+                Status = RtlAnsiStringToUnicodeString(&CsrDirectoryName,
+                                                      &AnsiString,
+                                                      TRUE);
+                if (!NT_SUCCESS(Status)) return Status;
+            }
 
             /* Create it */
             InitializeObjectAttributes(&ObjectAttributes,
                                        &CsrDirectoryName,
-                                       OBJ_OPENIF | OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
+                                       OBJ_CASE_INSENSITIVE | (SessionId == 0 ? OBJ_OPENIF | OBJ_PERMANENT : 0),
                                        NULL,
                                        NULL);
             Status = NtCreateDirectoryObject(&CsrObjectDirectory,

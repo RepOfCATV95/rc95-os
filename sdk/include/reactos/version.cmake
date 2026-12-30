@@ -1,65 +1,146 @@
-option(NO_REACTOS_BUILDNO "If true, disables the generation of buildno.h and version.h for each configure" OFF)
-
-if (NOT NO_REACTOS_BUILDNO)
-    string(TIMESTAMP KERNEL_VERSION_BUILD %Y%m%d UTC)
-else()
-    set(KERNEL_VERSION_BUILD "custom")
-endif()
-
-set(KERNEL_VERSION_MAJOR "0")
-set(KERNEL_VERSION_MINOR "4")
-set(KERNEL_VERSION_PATCH_LEVEL "19")
+# RC95-OS release identity is independent of the supported Windows NT ABI.
+set(RC95_VERSION_MAJOR 6)
+set(RC95_VERSION_MINOR 0)
+set(RC95_VERSION_BASE_BUILD 1100)
 set(COPYRIGHT_YEAR "2028")
 
-# KERNEL_VERSION_BUILD_TYPE is "dev" for Git builds
-# "catv95" for CATV 95 builds or "RC1", "RC2", "" for releases.
-set(KERNEL_VERSION_BUILD_TYPE "catv95")
+# The commit which introduced the RC95-OS 6.0.1100.0 release numbering.
+set(RC95_VERSION_BASE_COMMIT "74ad18f62ae65879c26ac04f396b8dd364b02bb4" CACHE STRING "Commit corresponding to RC95-OS 6.0.1100.0")
+set(RC95_VERSION_BRANCH "" CACHE STRING "Release branch name override (for detached/source builds)")
+set(RC95_VERSION_COMMIT_COUNT "" CACHE STRING "Commits since the version base (override for incomplete history)")
+set(RC95_VERSION_COMMIT "" CACHE STRING "Release commit hash override for source archives")
+set(RC95_VERSION_EPOCH "" CACHE STRING "UTC build epoch override for a coordinated build")
 
-set(KERNEL_VERSION "${KERNEL_VERSION_MAJOR}.${KERNEL_VERSION_MINOR}.${KERNEL_VERSION_PATCH_LEVEL}-${WINARCH}")
-if(NOT KERNEL_VERSION_BUILD_TYPE STREQUAL "")
-    set(KERNEL_VERSION "${KERNEL_VERSION}-${KERNEL_VERSION_BUILD_TYPE}")
-endif()
+function(rc95_git output)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" ${ARGN}
+        WORKING_DIRECTORY "${REACTOS_SOURCE_DIR}"
+        RESULT_VARIABLE result OUTPUT_VARIABLE value
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(result STREQUAL "0")
+        set(${output} "${value}" PARENT_SCOPE)
+    else()
+        set(${output} "" PARENT_SCOPE)
+    endif()
+endfunction()
 
-if(DLL_EXPORT_VERSION GREATER_EQUAL 0x600)
-math(EXPR REACTOS_DLL_VERSION_MAJOR "${KERNEL_VERSION_MAJOR}+43")
-else()
-math(EXPR REACTOS_DLL_VERSION_MAJOR "${KERNEL_VERSION_MAJOR}+42")
-endif()
-set(DLL_VERSION_STR "${REACTOS_DLL_VERSION_MAJOR}.${KERNEL_VERSION_MINOR}.${KERNEL_VERSION_PATCH_LEVEL}")
-if(NOT KERNEL_VERSION_BUILD_TYPE STREQUAL "")
-    set(DLL_VERSION_STR "${DLL_VERSION_STR}-${KERNEL_VERSION_BUILD_TYPE}")
-endif()
-
-# Get Git revision through "git describe"
-set(COMMIT_HASH "unknown-hash")
-set(REVISION "unknown-revision")
-
-if((EXISTS "${REACTOS_SOURCE_DIR}/.git") AND (NOT NO_REACTOS_BUILDNO))
-    find_package(Git)
+set(RC95_VERSION_COMMIT_HASH "")
+set(_rc95_branch "")
+set(_rc95_count "")
+if(EXISTS "${REACTOS_SOURCE_DIR}/.git")
+    find_package(Git QUIET)
     if(GIT_FOUND)
-        execute_process(
-            COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
-            WORKING_DIRECTORY ${REACTOS_SOURCE_DIR}
-            OUTPUT_VARIABLE GIT_COMMIT_HASH
-            RESULT_VARIABLE GIT_CALL_RESULT
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-        )
-        if(GIT_CALL_RESULT EQUAL 0)
-            set(COMMIT_HASH "${GIT_COMMIT_HASH}")
+        rc95_git(RC95_VERSION_COMMIT_HASH rev-parse --verify HEAD)
+        rc95_git(_rc95_branch symbolic-ref --quiet --short HEAD)
+        rc95_git(_rc95_shallow rev-parse --is-shallow-repository)
+        if(RC95_VERSION_COMMIT_HASH AND _rc95_shallow STREQUAL "false")
+            execute_process(COMMAND "${GIT_EXECUTABLE}" merge-base --is-ancestor "${RC95_VERSION_BASE_COMMIT}" HEAD
+                WORKING_DIRECTORY "${REACTOS_SOURCE_DIR}" RESULT_VARIABLE _rc95_ancestor ERROR_QUIET)
+            if(_rc95_ancestor STREQUAL "0")
+                rc95_git(_rc95_count rev-list --count "${RC95_VERSION_BASE_COMMIT}..HEAD")
+            endif()
         endif()
 
-        execute_process(
-            COMMAND "${GIT_EXECUTABLE}" describe --abbrev=7 --long --always
-            WORKING_DIRECTORY ${REACTOS_SOURCE_DIR}
-            OUTPUT_VARIABLE GIT_DESCRIBE_REVISION
-            RESULT_VARIABLE GIT_CALL_RESULT
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-        )
-        if(GIT_CALL_RESULT EQUAL 0)
-            set(REVISION "${GIT_DESCRIBE_REVISION}")
+        # Regenerate the version when HEAD, the current branch, or packed refs change.
+        if(NOT CMAKE_SCRIPT_MODE_FILE)
+            rc95_git(_rc95_ref symbolic-ref --quiet HEAD)
+            foreach(_ref HEAD "${_rc95_ref}" packed-refs shallow)
+                if(NOT _ref STREQUAL "")
+                    rc95_git(_path rev-parse --git-path "${_ref}")
+                    if(_path)
+                        get_filename_component(_path "${_path}" ABSOLUTE BASE_DIR "${REACTOS_SOURCE_DIR}")
+                        if(EXISTS "${_path}")
+                            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_path}")
+                        endif()
+                    endif()
+                endif()
+            endforeach()
         endif()
     endif()
 endif()
 
-configure_file(sdk/include/reactos/version.h.cmake ${REACTOS_BINARY_DIR}/sdk/include/reactos/version.h)
-configure_file(sdk/include/reactos/buildno.h.cmake ${REACTOS_BINARY_DIR}/sdk/include/reactos/buildno.h)
+if(NOT RC95_VERSION_BRANCH STREQUAL "")
+    set(_rc95_branch "${RC95_VERSION_BRANCH}")
+elseif(NOT _rc95_branch)
+    if(NOT "$ENV{GITHUB_HEAD_REF}" STREQUAL "")
+        set(_rc95_branch "$ENV{GITHUB_HEAD_REF}")
+    elseif("$ENV{GITHUB_REF_TYPE}" STREQUAL "branch" AND NOT "$ENV{GITHUB_REF_NAME}" STREQUAL "")
+        set(_rc95_branch "$ENV{GITHUB_REF_NAME}")
+    else()
+        set(_rc95_branch "detached")
+    endif()
+endif()
+# Keep generated C/RC literals safe, and the complete version bounded for consumers.
+string(REGEX REPLACE "[^A-Za-z0-9._/-]" "-" RC95_VERSION_BRANCH_NAME "${_rc95_branch}")
+if(NOT "${RC95_VERSION_BRANCH_NAME}" STREQUAL "${_rc95_branch}")
+    message(WARNING "Unsupported characters in RC95-OS branch name were replaced with '-'")
+endif()
+string(LENGTH "${RC95_VERSION_BRANCH_NAME}" _rc95_branch_length)
+if(_rc95_branch_length GREATER 100)
+    message(FATAL_ERROR "RC95-OS branch name exceeds 100 characters; set RC95_VERSION_BRANCH")
+endif()
+
+if(NOT RC95_VERSION_COMMIT_HASH)
+    set(RC95_VERSION_COMMIT_HASH "${RC95_VERSION_COMMIT}")
+endif()
+if(NOT RC95_VERSION_COMMIT_HASH)
+    set(RC95_VERSION_COMMIT_HASH "unknown")
+else()
+    string(LENGTH "${RC95_VERSION_COMMIT_HASH}" _rc95_hash_length)
+    if(NOT RC95_VERSION_COMMIT_HASH MATCHES "^[0-9a-fA-F]+$" OR
+       (NOT _rc95_hash_length EQUAL 40 AND NOT _rc95_hash_length EQUAL 64))
+        message(FATAL_ERROR "RC95-OS commit must be a full Git object hash")
+    endif()
+endif()
+
+if(NOT RC95_VERSION_COMMIT_COUNT STREQUAL "")
+    set(_rc95_count "${RC95_VERSION_COMMIT_COUNT}")
+endif()
+if(_rc95_count STREQUAL "")
+    message(WARNING "Full RC95-OS Git history unavailable; using base version. Fetch full history or set RC95_VERSION_COMMIT_COUNT.")
+    set(_rc95_count 0)
+endif()
+if(NOT _rc95_count MATCHES "^(0|[1-9][0-9]*)$")
+    message(FATAL_ERROR "RC95_VERSION_COMMIT_COUNT must be a nonnegative decimal integer")
+endif()
+math(EXPR RC95_VERSION_BUILD "${RC95_VERSION_BASE_BUILD} + ${_rc95_count} / 16")
+math(EXPR RC95_VERSION_REVISION "${_rc95_count} % 16")
+if(RC95_VERSION_BUILD GREATER 65535)
+    message(FATAL_ERROR "RC95-OS build number exceeds the 16-bit PE version field")
+endif()
+set(RC95_VERSION_NUMBER "${RC95_VERSION_MAJOR}.${RC95_VERSION_MINOR}.${RC95_VERSION_BUILD}.${RC95_VERSION_REVISION}")
+set(RC95_VERSION_ARCH "${WINARCH}")
+
+# Sample the UTC clock once, honour SOURCE_DATE_EPOCH, and convert to UTC+07:30
+# without changing the host timezone or depending on locale-specific day names.
+if(NOT RC95_VERSION_EPOCH STREQUAL "")
+    set(_rc95_epoch "${RC95_VERSION_EPOCH}")
+else()
+    string(TIMESTAMP _rc95_epoch "%s" UTC)
+endif()
+if(NOT _rc95_epoch MATCHES "^(0|[1-9][0-9]*)$")
+    message(FATAL_ERROR "RC95-OS build epoch must be a nonnegative Unix timestamp")
+endif()
+set(RC95_VERSION_BUILD_EPOCH "${_rc95_epoch}")
+math(EXPR _rc95_local_epoch "${_rc95_epoch} + 27000")
+if(DEFINED ENV{SOURCE_DATE_EPOCH})
+    set(_rc95_saved_epoch "$ENV{SOURCE_DATE_EPOCH}")
+else()
+    unset(_rc95_saved_epoch)
+endif()
+set(ENV{SOURCE_DATE_EPOCH} "${_rc95_local_epoch}")
+string(TIMESTAMP RC95_VERSION_DATE "%Y%m%d" UTC)
+string(TIMESTAMP RC95_VERSION_TIME "%H%M" UTC)
+string(TIMESTAMP _rc95_weekday "%w" UTC)
+if(DEFINED _rc95_saved_epoch)
+    set(ENV{SOURCE_DATE_EPOCH} "${_rc95_saved_epoch}")
+else()
+    unset(ENV{SOURCE_DATE_EPOCH})
+endif()
+set(_rc95_weekdays Sunday Monday Tuesday Wednesday Thursday Friday Saturday)
+list(GET _rc95_weekdays ${_rc95_weekday} RC95_VERSION_WEEKDAY)
+
+set(RC95_VERSION "${RC95_VERSION_NUMBER}.${RC95_VERSION_BRANCH_NAME}-${RC95_VERSION_ARCH}.${RC95_VERSION_COMMIT_HASH}.${RC95_VERSION_WEEKDAY}.${RC95_VERSION_DATE}-${RC95_VERSION_TIME}")
+message(STATUS "RC95-OS version: ${RC95_VERSION}")
+
+configure_file("${CMAKE_CURRENT_LIST_DIR}/version.h.cmake" "${REACTOS_BINARY_DIR}/sdk/include/reactos/version.h" @ONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/buildno.h.cmake" "${REACTOS_BINARY_DIR}/sdk/include/reactos/buildno.h" @ONLY)

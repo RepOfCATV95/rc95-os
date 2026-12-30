@@ -50,6 +50,9 @@ SeCaptureSubjectContextEx(
     /* Save the unique ID */
     SubjectContext->ProcessAuditId = Process->UniqueProcessId;
 
+    /* Define the field even when no impersonation token is present. */
+    SubjectContext->ImpersonationLevel = SecurityAnonymous;
+
     /* Check if we have a thread */
     if (!Thread)
     {
@@ -173,12 +176,16 @@ SeReleaseSubjectContext(
 {
     PAGED_CODE();
 
-    /* Drop reference on the primary */
-    ObFastDereferenceObject(&PsGetCurrentProcess()->Token, SubjectContext->PrimaryToken);
+    /* The capture may describe another process, or the current thread
+     * may have attached to a different process since capture. Release the
+     * token reference directly rather than assuming a fast-ref owner. */
+    if (SubjectContext->PrimaryToken)
+        PsDereferencePrimaryToken(SubjectContext->PrimaryToken);
     SubjectContext->PrimaryToken = NULL;
 
     /* Drop reference on the impersonation, if there was one */
-    PsDereferenceImpersonationToken(SubjectContext->ClientToken);
+    if (SubjectContext->ClientToken)
+        PsDereferenceImpersonationToken(SubjectContext->ClientToken);
     SubjectContext->ClientToken = NULL;
 }
 

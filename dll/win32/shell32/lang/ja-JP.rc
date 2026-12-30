@@ -780,7 +780,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "インストール済みのプリンタや FAX プリンタを表示し、新しいのを追加するのを助けます。"
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "バージョン %S (%S)"
+    IDS_ABOUT_VERSION_STRING "バージョン %S"
 
     /* context menus */
     IDS_VIEW_LARGE "大きいアイコン(&G)"

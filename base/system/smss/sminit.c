@@ -2614,12 +2614,22 @@ SmpLoadDataFromRegistry(OUT PUNICODE_STRING InitialCommand)
 
         /* Execute it */
         RegEntry = CONTAINING_RECORD(NextEntry, SMP_REGISTRY_VALUE, Entry);
-        SmpExecuteCommand(&RegEntry->Name, 0, NULL, 0);
+        SmpExecuteCommand(&RegEntry->Name, 0, NULL, SMP_BOOT_EXECUTE_FLAG);
 
         /* And free it */
         if (RegEntry->AnsiValue) RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry->AnsiValue);
         if (RegEntry->Value.Buffer) RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry->Value.Buffer);
         RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry);
+    }
+
+    /* Do not mark volume startup complete while an asynchronous BootExecute
+     * application remains alive. Autochk itself is always waited on.
+     */
+    Status = SmpWaitForBootExecute();
+    if (!NT_SUCCESS(Status))
+    {
+        SMSS_CHECKPOINT(SmpWaitForBootExecute, Status);
+        return Status;
     }
 
     /* Now do any pending file rename operations... */
@@ -2806,11 +2816,11 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
     Status = SmpLoadDataFromRegistry(InitialCommand);
     if (NT_SUCCESS(Status))
     {
-        /* Autochk should've run now. Set the event and save the CSRSS handle */
+        /* BootExecute has completed. Set the event and save the CSRSS handle. */
         *ProcessHandle = SmpWindowsSubSysProcess;
         NtSetEvent(EventHandle, NULL);
-        NtClose(EventHandle);
     }
+    NtClose(EventHandle);
 
     /* All done */
     return Status;

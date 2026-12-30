@@ -150,6 +150,19 @@ CcIsThereDirtyData (
     return Dirty;
 }
 
+/* Normalize the half-open byte interval before referencing a cache map. */
+static BOOLEAN
+CcpGetPurgeRange(PLARGE_INTEGER FileOffset, ULONG Length,
+                 LONGLONG *StartOffset, LONGLONG *EndOffset)
+{
+    *StartOffset = FileOffset ? FileOffset->QuadPart : 0;
+    if (*StartOffset < 0 ||
+        (FileOffset && Length && *StartOffset > MAXLONGLONG - Length))
+        return FALSE;
+    *EndOffset = (!FileOffset || !Length) ? MAXLONGLONG : *StartOffset + Length;
+    return TRUE;
+}
+
 /*
  * @unimplemented
  */
@@ -159,8 +172,14 @@ CcPurgeCacheSection (
     IN PSECTION_OBJECT_POINTERS SectionObjectPointer,
     IN PLARGE_INTEGER FileOffset OPTIONAL,
     IN ULONG Length,
+#if (NTDDI_VERSION >= NTDDI_VISTA)
+    IN ULONG Flags)
+{
+    BOOLEAN UninitializeCacheMaps = BooleanFlagOn(Flags, 1);
+#else
     IN BOOLEAN UninitializeCacheMaps)
 {
+#endif
     PROS_SHARED_CACHE_MAP SharedCacheMap;
     PPRIVATE_CACHE_MAP PrivateCacheMap;
     LONGLONG StartOffset;
@@ -175,13 +194,21 @@ CcPurgeCacheSection (
     CCTRACE(CC_API_DEBUG, "SectionObjectPointer=%p\n FileOffset=%p Length=%lu UninitializeCacheMaps=%d",
         SectionObjectPointer, FileOffset, Length, UninitializeCacheMaps);
 
-    /* Obtain the shared cache from the section */
+    if (!SectionObjectPointer)
+        return FALSE;
+
+    if (!CcpGetPurgeRange(FileOffset, Length, &StartOffset, &EndOffset))
+        return FALSE;
+
+    /* Pin the shared map across private-map teardown and MM purge. The
+     * master lock serializes this reference with final cache-map deletion. */
+    OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
     SharedCacheMap = SectionObjectPointer->SharedCacheMap;
+    if (SharedCacheMap)
+        ++SharedCacheMap->OpenCount;
+    KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
     if (!SharedCacheMap)
-    {
-        Success = TRUE;
-        goto purgeMm;
-    }
+        return MmPurgeSegment(SectionObjectPointer, FileOffset, Length);
 
     if (UninitializeCacheMaps)
     {
@@ -192,28 +219,28 @@ CcPurgeCacheSection (
          * have the shared cache map from above, iterate
          * over that cache's private lists.
          */
-        while (!IsListEmpty(&SharedCacheMap->PrivateList))
+        for (;;)
         {
-            /*
-             * This list is not empty, grab the
-             * private cache map.
-             */
-            PrivateCacheMap = CONTAINING_RECORD(SharedCacheMap->PrivateList.Flink, PRIVATE_CACHE_MAP, PrivateLinks);
+            PFILE_OBJECT FileObject;
 
-            /* Unintialize the private cache now */
-            CcUninitializeCacheMap(PrivateCacheMap->FileObject, NULL, NULL);
+            OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
+            KeAcquireSpinLockAtDpcLevel(&SharedCacheMap->CacheMapLock);
+            if (IsListEmpty(&SharedCacheMap->PrivateList))
+            {
+                KeReleaseSpinLockFromDpcLevel(&SharedCacheMap->CacheMapLock);
+                KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
+                break;
+            }
+            PrivateCacheMap = CONTAINING_RECORD(SharedCacheMap->PrivateList.Flink,
+                                                PRIVATE_CACHE_MAP, PrivateLinks);
+            FileObject = PrivateCacheMap->FileObject;
+            ObReferenceObject(FileObject);
+            KeReleaseSpinLockFromDpcLevel(&SharedCacheMap->CacheMapLock);
+            KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
+
+            CcUninitializeCacheMap(FileObject, NULL, NULL);
+            ObDereferenceObject(FileObject);
         }
-    }
-
-    StartOffset = FileOffset != NULL ? FileOffset->QuadPart : 0;
-    if (Length == 0 || FileOffset == NULL)
-    {
-        EndOffset = MAXLONGLONG;
-    }
-    else
-    {
-        EndOffset = StartOffset + Length;
-        ASSERT(EndOffset > StartOffset);
     }
 
     InitializeListHead(&FreeList);
@@ -236,9 +263,13 @@ CcPurgeCacheSection (
         {
             continue;
         }
-        ViewEnd = min(Vacb->FileOffset.QuadPart + VACB_MAPPING_GRANULARITY,
-                      SharedCacheMap->SectionSize.QuadPart);
-        if (ViewEnd >= EndOffset)
+        /* Avoid overflowing on a final view near the signed offset limit.
+         * A view ending exactly at EndOffset lies wholly in the purge range. */
+        ViewEnd = Vacb->FileOffset.QuadPart +
+                  min((LONGLONG)VACB_MAPPING_GRANULARITY,
+                      MAXLONGLONG - Vacb->FileOffset.QuadPart);
+        ViewEnd = min(ViewEnd, SharedCacheMap->SectionSize.QuadPart);
+        if (ViewEnd > EndOffset)
         {
             break;
         }
@@ -281,10 +312,12 @@ CcPurgeCacheSection (
     }
 
     /* Now make sure that Mm doesn't hold some pages here. */
-purgeMm:
     if (Success)
         Success = MmPurgeSegment(SectionObjectPointer, FileOffset, Length);
 
+    OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
+    CcRosReleaseCacheMapReference(SharedCacheMap, &OldIrql);
+    KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
     return Success;
 }
 
@@ -311,22 +344,30 @@ CcSetFileSizes (
            FileSizes->FileSize.QuadPart,
            FileSizes->ValidDataLength.QuadPart);
 
-    SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
-
     /*
      * It is valid to call this function on file objects that weren't
-     * initialized for caching. In this case it's simple no-op.
+     * initialized for caching. In this case it's a no-op.
      */
-    if (SharedCacheMap == NULL)
+    if (!FileObject->SectionObjectPointer)
         return;
 
+    OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
+    SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
+    if (SharedCacheMap == NULL)
+    {
+        KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
+        return;
+    }
+    ++SharedCacheMap->OpenCount;
+
     /* Update the relevant fields */
-    KeAcquireSpinLock(&SharedCacheMap->CacheMapLock, &OldIrql);
+    KeAcquireSpinLockAtDpcLevel(&SharedCacheMap->CacheMapLock);
     OldSectionSize = SharedCacheMap->SectionSize;
     SharedCacheMap->SectionSize = FileSizes->AllocationSize;
     SharedCacheMap->FileSize = FileSizes->FileSize;
     SharedCacheMap->ValidDataLength = FileSizes->ValidDataLength;
-    KeReleaseSpinLock(&SharedCacheMap->CacheMapLock, OldIrql);
+    KeReleaseSpinLockFromDpcLevel(&SharedCacheMap->CacheMapLock);
+    KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
 
     if (FileSizes->AllocationSize.QuadPart < OldSectionSize.QuadPart)
     {
@@ -335,11 +376,15 @@ CcSetFileSizes (
                             0,
                             FALSE);
     }
-    else
+    else if (FileSizes->AllocationSize.QuadPart > OldSectionSize.QuadPart)
     {
-        /* Extend our section object */
+        /* Extend our section object only when the allocation size grows. */
         MmExtendSection(SharedCacheMap->Section, &SharedCacheMap->SectionSize);
     }
+
+    OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
+    CcRosReleaseCacheMapReference(SharedCacheMap, &OldIrql);
+    KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
 }
 
 /*
@@ -375,23 +420,31 @@ CcUninitializeCacheMap (
     CCTRACE(CC_API_DEBUG, "FileObject=%p TruncateSize=%p UninitializeCompleteEvent=%p\n",
         FileObject, TruncateSize, UninitializeCompleteEvent);
 
-    if (TruncateSize != NULL &&
-        FileObject->SectionObjectPointer->SharedCacheMap != NULL)
+    if (TruncateSize && FileObject->SectionObjectPointer)
     {
+        OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
         SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
-        KeAcquireSpinLock(&SharedCacheMap->CacheMapLock, &OldIrql);
-        if (SharedCacheMap->FileSize.QuadPart > TruncateSize->QuadPart)
+        if (SharedCacheMap)
         {
-            SharedCacheMap->FileSize = *TruncateSize;
+            ++SharedCacheMap->OpenCount;
+            KeAcquireSpinLockAtDpcLevel(&SharedCacheMap->CacheMapLock);
+            if (SharedCacheMap->FileSize.QuadPart > TruncateSize->QuadPart)
+                SharedCacheMap->FileSize = *TruncateSize;
+            KeReleaseSpinLockFromDpcLevel(&SharedCacheMap->CacheMapLock);
         }
-        KeReleaseSpinLock(&SharedCacheMap->CacheMapLock, OldIrql);
-        CcPurgeCacheSection(FileObject->SectionObjectPointer,
-                            TruncateSize,
-                            0,
-                            FALSE);
+        KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
+
+        if (SharedCacheMap)
+        {
+            CcPurgeCacheSection(FileObject->SectionObjectPointer, TruncateSize, 0, FALSE);
+            OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
+            CcRosReleaseCacheMapReference(SharedCacheMap, &OldIrql);
+            KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
+        }
     }
 
-    Status = CcRosReleaseFileCache(FileObject);
+    Status = FileObject->SectionObjectPointer ?
+             CcRosReleaseFileCache(FileObject) : STATUS_SUCCESS;
     if (UninitializeCompleteEvent)
     {
         KeSetEvent(&UninitializeCompleteEvent->Event, IO_NO_INCREMENT, FALSE);
@@ -406,17 +459,24 @@ CcGetFileSizes (
     IN PCC_FILE_SIZES FileSizes)
 {
     PROS_SHARED_CACHE_MAP SharedCacheMap;
+    KIRQL OldIrql;
 
-    SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
-
-    if (!SharedCacheMap)
+    if (!FileObject || !FileSizes || !FileObject->SectionObjectPointer)
         return FALSE;
 
-    KIRQL OldIrql;
-    KeAcquireSpinLock(&SharedCacheMap->CacheMapLock, &OldIrql);
+    OldIrql = KeAcquireQueuedSpinLock(LockQueueMasterLock);
+    SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
+    if (!SharedCacheMap)
+    {
+        KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
+        return FALSE;
+    }
+
+    KeAcquireSpinLockAtDpcLevel(&SharedCacheMap->CacheMapLock);
     FileSizes->AllocationSize = SharedCacheMap->SectionSize;
     FileSizes->FileSize = SharedCacheMap->FileSize;
     FileSizes->ValidDataLength = SharedCacheMap->ValidDataLength;
-    KeReleaseSpinLock(&SharedCacheMap->CacheMapLock, OldIrql);
+    KeReleaseSpinLockFromDpcLevel(&SharedCacheMap->CacheMapLock);
+    KeReleaseQueuedSpinLock(LockQueueMasterLock, OldIrql);
     return TRUE;
 }

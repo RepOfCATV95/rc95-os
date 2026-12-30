@@ -56,6 +56,7 @@ HvpValidateBaseHeader(
     ASSERT(BaseBlock->Major == HSYS_MAJOR);
 }
 
+#if (NTDDI_VERSION < NTDDI_VISTA)
 /**
  * @unimplemented
  * @brief
@@ -287,6 +288,7 @@ Failure:
     RegistryHive->BaseBlock->CheckSum = OldChecksum;
     return FALSE;
 }
+#endif /* NTDDI_VERSION < NTDDI_VISTA */
 
 /**
  * @brief

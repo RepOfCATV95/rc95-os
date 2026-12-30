@@ -11,6 +11,10 @@
 #include <ntndk.h>
 #include <bugcodes.h>
 
+#if defined(RC95_KERNEL_ABI_NTDDI)
+C_ASSERT(NTDDI_VERSION == RC95_KERNEL_ABI_NTDDI);
+#endif
+
 /* KD Support */
 #define NOEXTAPI
 #include <windbgkd.h>

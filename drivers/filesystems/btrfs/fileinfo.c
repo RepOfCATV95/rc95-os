@@ -4516,7 +4516,7 @@ end:
     return Status;
 }
 
-#ifndef __REACTOS__
+#if !defined(__REACTOS__) && (NTDDI_VERSION >= NTDDI_WIN7)
 static NTSTATUS fill_in_file_standard_link_information(FILE_STANDARD_LINK_INFORMATION* fsli, fcb* fcb, file_ref* fileref, LONG* length) {
     TRACE("FileStandardLinkInformation\n");
 
@@ -4532,14 +4532,21 @@ static NTSTATUS fill_in_file_standard_link_information(FILE_STANDARD_LINK_INFORM
     return STATUS_SUCCESS;
 }
 
+#endif /* !__REACTOS__: standard link information is Windows 7+ */
+
+#if (NTDDI_VERSION >= NTDDI_VISTA)
 static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_ref* fileref, PIRP Irp, LONG* length) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     LONG bytes_needed;
     FILE_LINK_ENTRY_INFORMATION* feli;
     bool overflow = false;
-    fcb* fcb = fileref->fcb;
+    fcb* fcb;
     ULONG len;
+
+    if (!fileref || !fileref->fcb || !fli)
+        return STATUS_INVALID_PARAMETER;
+    fcb = fileref->fcb;
 
     if (fcb->ads)
         return STATUS_INVALID_PARAMETER;
@@ -4553,6 +4560,7 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
     len = bytes_needed;
     feli = NULL;
 
+    acquire_fcb_lock_exclusive(fcb->Vcb);
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
     if (fcb->inode == SUBVOL_ROOT_INODE) {
@@ -4560,10 +4568,14 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
 
         if (fcb == fcb->Vcb->root_fileref->fcb)
             namelen = sizeof(WCHAR);
-        else
+        else if (fileref->dc)
             namelen = fileref->dc->name.Length;
+        else {
+            Status = STATUS_FILE_CORRUPT_ERROR;
+            goto end;
+        }
 
-        bytes_needed += sizeof(FILE_LINK_ENTRY_INFORMATION) - sizeof(WCHAR) + namelen;
+        bytes_needed += offsetof(FILE_LINK_ENTRY_INFORMATION, FileName) + namelen;
 
         if (bytes_needed > *length)
             overflow = true;
@@ -4590,13 +4602,13 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
         ExAcquireResourceExclusiveLite(&fcb->Vcb->fileref_lock, true);
 
         if (IsListEmpty(&fcb->hardlinks)) {
-            if (!fileref->dc) {
+            if (!fileref->dc || !fileref->parent) {
                 ExReleaseResourceLite(&fcb->Vcb->fileref_lock);
                 Status = STATUS_INVALID_PARAMETER;
                 goto end;
             }
 
-            bytes_needed += sizeof(FILE_LINK_ENTRY_INFORMATION) + fileref->dc->name.Length - sizeof(WCHAR);
+            bytes_needed += offsetof(FILE_LINK_ENTRY_INFORMATION, FileName) + fileref->dc->name.Length;
 
             if (bytes_needed > *length)
                 overflow = true;
@@ -4625,6 +4637,8 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
 
                 if (!NT_SUCCESS(Status)) {
                     ERR("open_fileref_by_inode returned %08lx\n", Status);
+                    ExReleaseResourceLite(&fcb->Vcb->fileref_lock);
+                    goto end;
                 } else if (!parfr->deleted) {
                     LIST_ENTRY* le2;
                     bool found = false, deleted = false;
@@ -4653,17 +4667,23 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
                     if (!deleted) {
                         TRACE("fn = %.*S (found = %u)\n", (int)(fn->Length / sizeof(WCHAR)), fn->Buffer, found);
 
-                        if (feli)
+                        if (bytes_needed > MAXLONG - 7 - (LONG)offsetof(FILE_LINK_ENTRY_INFORMATION, FileName) - fn->Length) {
+                            free_fileref(parfr);
+                            ExReleaseResourceLite(&fcb->Vcb->fileref_lock);
+                            Status = STATUS_INTEGER_OVERFLOW;
+                            goto end;
+                        }
+                        if (bytes_needed != offsetof(FILE_LINKS_INFORMATION, Entry))
                             bytes_needed = (LONG)sector_align(bytes_needed, 8);
 
-                        bytes_needed += sizeof(FILE_LINK_ENTRY_INFORMATION) + fn->Length - sizeof(WCHAR);
+                        bytes_needed += offsetof(FILE_LINK_ENTRY_INFORMATION, FileName) + fn->Length;
 
                         if (bytes_needed > *length)
                             overflow = true;
 
                         if (!overflow) {
                             if (feli) {
-                                feli->NextEntryOffset = (ULONG)sector_align(sizeof(FILE_LINK_ENTRY_INFORMATION) + ((feli->FileNameLength - 1) * sizeof(WCHAR)), 8);
+                                feli->NextEntryOffset = (ULONG)sector_align(offsetof(FILE_LINK_ENTRY_INFORMATION, FileName) + feli->FileNameLength * sizeof(WCHAR), 8);
                                 feli = (FILE_LINK_ENTRY_INFORMATION*)((uint8_t*)feli + feli->NextEntryOffset);
                             } else
                                 feli = &fli->Entry;
@@ -4679,6 +4699,8 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
                         }
                     }
 
+                    free_fileref(parfr);
+                } else {
                     free_fileref(parfr);
                 }
 
@@ -4697,10 +4719,14 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
 
 end:
     ExReleaseResourceLite(fcb->Header.Resource);
+    release_fcb_lock(fcb->Vcb);
 
     return Status;
 }
 
+#endif /* Vista hard-link information */
+
+#if !defined(__REACTOS__) && (NTDDI_VERSION >= NTDDI_WIN10)
 static NTSTATUS fill_in_hard_link_full_id_information(FILE_LINKS_FULL_ID_INFORMATION* flfii, file_ref* fileref, PIRP Irp, LONG* length) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -5291,6 +5317,9 @@ static NTSTATUS query_info(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP 
             break;
         }
 
+#endif /* Vista */
+
+#if !defined(__REACTOS__) && (NTDDI_VERSION >= NTDDI_WIN7)
         case FileStandardLinkInformation:
         {
             FILE_STANDARD_LINK_INFORMATION* fsli = Irp->AssociatedIrp.SystemBuffer;
@@ -5307,6 +5336,9 @@ static NTSTATUS query_info(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP 
             Status = STATUS_INVALID_PARAMETER;
             goto exit;
 
+#endif /* Windows 7 */
+
+#if !defined(__REACTOS__) && (NTDDI_VERSION >= NTDDI_WIN10)
 #ifndef _MSC_VER
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wswitch"

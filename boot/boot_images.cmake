@@ -25,12 +25,13 @@ endif()
 set(_efisys_bcd_file ${CMAKE_BINARY_DIR}/boot/bootdata/uefi/BCD)
 if(DEFINED EFI_PLATFORM_ID AND TARGET rc95ldr_uefi)
     add_custom_target(efisys
-        COMMAND native-fatten ${CMAKE_CURRENT_BINARY_DIR}/efisys.bin -format 2880 EFIBOOT
-            -mkdir EFI -mkdir EFI/BOOT
-            -mkdir EFI/catv95 -mkdir EFI/catv95/Boot
-            -add $<TARGET_FILE:rc95ldr_uefi> EFI/BOOT/boot${EFI_PLATFORM_ID}.efi
-            -add $<TARGET_FILE:rc95ldr_uefi> EFI/catv95/Boot/rc95ldr.efi
-            -add ${_efisys_bcd_file} EFI/catv95/Boot/BCD
+        COMMAND ${CMAKE_COMMAND}
+            "-DFATTEN=$<TARGET_FILE:native-fatten>"
+            "-DLOADER=$<TARGET_FILE:rc95ldr_uefi>"
+            "-DBCD=${_efisys_bcd_file}"
+            "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/efisys.bin"
+            "-DPLATFORM=${EFI_PLATFORM_ID}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/create_efisys.cmake"
         DEPENDS native-fatten rc95ldr_uefi
         VERBATIM)
     # bootdata is configured after this file; create_registry_hives adds the
@@ -308,7 +309,7 @@ if(IMAGE_ARCH STREQUAL "i386" OR IMAGE_ARCH STREQUAL "amd64")
     endif()
     set(_core_files system32/ntoskrnl.exe system32/ntkrnlmp.exe
         system32/hal.dll system32/halmp.dll system32/ntdll.dll
-        system32/bootvid.dll system32/c_1252.nls system32/c_437.nls
+        system32/bootvid.dll system32/lfbbvid.dll system32/c_1252.nls system32/c_437.nls
         system32/l_intl.nls system32/drivers/acpi.sys
         system32/drivers/disk.sys system32/drivers/partmgr.sys
         system32/drivers/ramdisk.sys system32/drivers/wimfs.sys)

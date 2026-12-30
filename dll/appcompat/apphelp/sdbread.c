@@ -155,8 +155,16 @@ TAGID WINAPI SdbGetFirstChild(PDB pdb, TAGID parent)
     if ((SdbGetTagFromTagID(pdb, parent) & TAG_TYPE_MASK) != TAG_TYPE_LIST)
         return TAGID_NULL;
 
-    /* first child is sizeof(TAG) + sizeof(DWORD) bytes after beginning of list */
-    return parent + sizeof(TAG) + sizeof(DWORD);
+    /* An empty list has no first child. Do not traverse a sibling as
+       though it belongs to the list, or wrap a malformed list extent. */
+    {
+        DWORD Size = SdbGetTagDataSize(pdb, parent);
+        DWORD Header = sizeof(TAG) + sizeof(DWORD);
+        if (parent > pdb->size || pdb->size - parent < Header ||
+            Size < sizeof(TAG) || Size > pdb->size - parent - Header)
+            return TAGID_NULL;
+        return parent + Header;
+    }
 }
 
 /**

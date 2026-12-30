@@ -790,7 +790,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "Kuvab installitud printerid ja faksprinterid ja aitab teil uusi lisada."
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "Versioon %S (%S)"
+    IDS_ABOUT_VERSION_STRING "Versioon %S"
 
     /* context menus */
     IDS_VIEW_LARGE "&Suured ikoonid"

@@ -57,7 +57,7 @@ RC95LDR_STATUS Rc95LdrBgfxShowProgress(const RC95LDR_BGFX_FRAMEBUFFER *f,
     if(s!=Rc95LdrSuccess)return s;
     if(!title||!operation||percent>100u||f->Width<320u||f->Height<200u)
         return Rc95LdrInvalidParameter;
-    z=f->Width>=1024u?2u:1u;
+    z=f->Width>=1024u&&f->Height>=240u?2u:1u;
     w=(uint32_t)((uint64_t)f->Width*3u/4u);
     x=(f->Width-w)/2u;
     y=f->Height/2u;
@@ -75,7 +75,7 @@ RC95LDR_STATUS Rc95LdrBgfxShowError(const RC95LDR_BGFX_FRAMEBUFFER *f,const char
     uint32_t x,y,z,columns;
     char line[128];
     if(s!=Rc95LdrSuccess)return s;
-    z=f->Width>=1024u?2u:1u;x=f->Width/12u;y=f->Height/6u;
+    z=f->Width>=1024u&&f->Height>=240u?2u:1u;x=f->Width/12u;y=f->Height/6u;
     s=Rc95LdrBgfxText(f,x,y,title?title:"BOOT ERROR",0xFFFFFFu,ERROR_BG,z);
     if(s!=Rc95LdrSuccess)return s;
     y+=24u*z;
@@ -116,6 +116,8 @@ RC95LDR_STATUS Rc95LdrBgfxText(const RC95LDR_BGFX_FRAMEBUFFER *f,uint32_t x,uint
         g=NULL;
         for(j=0;j<sizeof(Font)/sizeof(Font[0]);j++)
             if(Font[j].c==t[i]){g=&Font[j];break;}
+        if(!g)for(j=0;j<sizeof(Font)/sizeof(Font[0]);j++)
+            if(Font[j].c=='?'){g=&Font[j];break;}
         for(b=0;b<7;b++)for(a=0;a<5;a++){
             uint32_t color=(g&&(g->r[b]&(1u<<(4-a))))?fg:bg;
             for(k=0;k<z;k++)for(q=0;q<z;q++){
@@ -131,20 +133,30 @@ RC95LDR_STATUS Rc95LdrBgfxText(const RC95LDR_BGFX_FRAMEBUFFER *f,uint32_t x,uint
 static RC95LDR_STATUS Draw(const RC95LDR_BGFX_FRAMEBUFFER *f,const char *title,const char *const *items,size_t n,size_t sel,int adv)
 {
     size_t i,first,last,visible;
-    uint32_t x,y,w,h,z,footerY,itemTop,itemStep,itemHeight;
+    uint32_t x,y,w,h,z,footerY,itemTop,itemStep,itemHeight,headerHeight,titleY,headerTextY,rowTextOffset;
     RC95LDR_STATUS s=Rc95LdrBgfxValidateFramebuffer(f);
     if(s!=Rc95LdrSuccess)return s;
     if(!items||!n||n>RC95LDR_TEXTUI_MAX_MENU_ITEMS||sel>=n)return Rc95LdrInvalidParameter;
-    x=f->Width/12;y=f->Height/7;w=(f->Width/6)*5;h=(f->Height/7)*5;z=f->Width>=1024?2:1;
-    footerY=(uint64_t)y+h>=35u*z?y+h-35u*z:y;
-    itemTop=y+120u*z;
-    itemStep=42u*z;
-    itemHeight=34u*z;
+    if(f->Width<160u||f->Height<100u)return Rc95LdrUnsupported;
+    x=f->Width/12;y=f->Height/7;w=(f->Width/6)*5;h=(f->Height/7)*5;
+    z=f->Width>=1024u&&f->Height>=480u?2u:1u;
+    headerHeight=54u*z;headerTextY=18u*z;titleY=75u*z;
+    itemTop=y+120u*z;itemStep=42u*z;itemHeight=34u*z;rowTextOffset=10u*z;
+    footerY=y+h-35u*z;
+    if(footerY<itemTop+itemHeight){
+        /* Low-height VBE/GOP modes need a compact panel, not an offscreen row. */
+        z=1u;x=f->Width/20u;y=f->Height/20u;
+        w=f->Width-2u*x;h=f->Height-2u*y;
+        headerHeight=18u;headerTextY=5u;titleY=24u;
+        itemTop=y+38u;itemStep=16u;itemHeight=14u;rowTextOffset=3u;
+        footerY=y+h-12u;
+    }
+    if(footerY<itemTop+itemHeight)return Rc95LdrUnsupported;
 
     /* Keep the selected row inside the panel's usable viewport. Large BCD
        stores can contain more entries than fit on screen; render a moving
        window instead of drawing rows over the footer or beyond the panel. */
-    if(footerY>itemTop+itemHeight)
+    if(footerY>=itemTop+itemHeight)
         visible=(footerY-itemTop-itemHeight)/itemStep+1u;
     else
         visible=1u;
@@ -155,13 +167,13 @@ static RC95LDR_STATUS Draw(const RC95LDR_BGFX_FRAMEBUFFER *f,const char *title,c
 #define BGFX_DRAW(call) do{s=(call);if(s!=Rc95LdrSuccess)return s;}while(0)
     BGFX_DRAW(Rc95LdrBgfxFill(f,BG));
     BGFX_DRAW(Rc95LdrBgfxRectangle(f,x,y,w,h,PANEL));
-    BGFX_DRAW(Rc95LdrBgfxRectangle(f,x,y,w,54*z,ACCENT));
-    BGFX_DRAW(Rc95LdrBgfxText(f,x+28,y+18*z,adv?"RC95-OS ADVANCED STARTUP":"RC95-OS BOOT MANAGER",WHITE,ACCENT,z));
-    BGFX_DRAW(Rc95LdrBgfxText(f,x+28,y+75*z,title?title:(adv?"Choose startup option":"Select operating system"),WHITE,PANEL,z));
+    BGFX_DRAW(Rc95LdrBgfxRectangle(f,x,y,w,headerHeight,ACCENT));
+    BGFX_DRAW(Rc95LdrBgfxText(f,x+28,y+headerTextY,adv?"RC95-OS ADVANCED STARTUP":"RC95-OS BOOT MANAGER",WHITE,ACCENT,z));
+    BGFX_DRAW(Rc95LdrBgfxText(f,x+28,y+titleY,title?title:(adv?"Choose startup option":"Select operating system"),WHITE,PANEL,z));
     for(i=first;i<last;i++){
         uint32_t iy=itemTop+(uint32_t)(i-first)*itemStep;
         BGFX_DRAW(Rc95LdrBgfxRectangle(f,x+20,iy,w>40?w-40:0,itemHeight,i==sel?HILITE:PANEL2));
-        BGFX_DRAW(Rc95LdrBgfxText(f,x+34,iy+10*z,items[i]?items[i]:"(unnamed)",WHITE,i==sel?HILITE:PANEL2,z));
+        BGFX_DRAW(Rc95LdrBgfxText(f,x+34,iy+rowTextOffset,items[i]?items[i]:"(unnamed)",WHITE,i==sel?HILITE:PANEL2,z));
     }
     BGFX_DRAW(Rc95LdrBgfxText(f,x+28,footerY,adv?"UP/DOWN SCROLL ENTER ESC BACK":"UP/DOWN SCROLL ENTER F8 ADVANCED",MUTED,PANEL,z));
 #undef BGFX_DRAW
@@ -180,5 +192,5 @@ static RC95LDR_STATUS TextFallback(const RC95LDR_BGFX_PLATFORM *p,const RC95LDR_
     }
     return Rc95LdrTextUiRunBootMenu(tu,te,title,items,n,initial,selected);
 }
-RC95LDR_STATUS Rc95LdrBgfxRunBootMenu(const RC95LDR_BGFX_PLATFORM *p,const RC95LDR_BGFX_CONFIG *c,const RC95LDR_TEXTUI *tu,const RC95LDR_TEXTUI_EXT *te,const char *title,const char *const *items,size_t n,size_t initial,size_t *selected){RC95LDR_BGFX_FRAMEBUFFER f;uint32_t key;size_t sel=initial,a=0;RC95LDR_STATUS s;static const char *adv[]={"Safe Mode","Safe Mode with Networking","Disable automatic restart","Enable boot logging","Enable debugging","Return to boot menu"};if(!p||p->StructureSize<sizeof(*p)||p->Version!=RC95LDR_BGFX_VERSION||!p->ReadKey||!c||c->StructureSize<sizeof(*c)||c->Version!=RC95LDR_BGFX_VERSION||!selected||!items||!n||n>RC95LDR_TEXTUI_MAX_MENU_ITEMS||initial>=n)return Rc95LdrInvalidParameter;if(!p->AcquireFramebuffer)return TextFallback(p,tu,te,title,items,n,initial,selected);s=Rc95LdrBgfxInitialize(p,c,p->Firmware?p->Firmware:RC95LDR_BGFX_FIRMWARE_BIOS,&f);if(s!=Rc95LdrSuccess)return TextFallback(p,tu,te,title,items,n,initial,selected);for(;;){s=Rc95LdrBgfxShowBootMenu(&f,title,items,n,sel);if(s)return s;s=p->ReadKey(p->Context,&key);if(s)return s;if(key==RC95LDR_TEXTUI_KEY_UP)sel=sel?sel-1:n-1;else if(key==RC95LDR_TEXTUI_KEY_DOWN)sel=(sel+1)%n;else if(key==RC95LDR_TEXTUI_KEY_ENTER){*selected=sel;return Rc95LdrSuccess;}else if(key==RC95LDR_TEXTUI_KEY_ESCAPE)return Rc95LdrNotFound;else if(key==RC95LDR_TEXTUI_KEY_F8){for(;;){s=Rc95LdrBgfxShowAdvancedOptions(&f,adv,6,a);if(s)return s;s=p->ReadKey(p->Context,&key);if(s)return s;if(key==RC95LDR_TEXTUI_KEY_ESCAPE||(key==RC95LDR_TEXTUI_KEY_ENTER&&a==5))break;if(key==RC95LDR_TEXTUI_KEY_UP)a=a?a-1:5;else if(key==RC95LDR_TEXTUI_KEY_DOWN)a=(a+1)%6;else if(key==RC95LDR_TEXTUI_KEY_ENTER){if(!p->SelectAdvancedOption)return Rc95LdrUnsupported;s=p->SelectAdvancedOption(p->Context,a);if(s)return s;break;}}}}}
+RC95LDR_STATUS Rc95LdrBgfxRunBootMenu(const RC95LDR_BGFX_PLATFORM *p,const RC95LDR_BGFX_CONFIG *c,const RC95LDR_TEXTUI *tu,const RC95LDR_TEXTUI_EXT *te,const char *title,const char *const *items,size_t n,size_t initial,size_t *selected){RC95LDR_BGFX_FRAMEBUFFER f;uint32_t key;size_t sel=initial,a=0;RC95LDR_STATUS s;static const char *adv[]={"Safe Mode","Safe Mode with Networking","Disable automatic restart","Enable boot logging","Enable debugging","Return to boot menu"};if(!p||p->StructureSize<sizeof(*p)||p->Version!=RC95LDR_BGFX_VERSION||!p->ReadKey||!c||c->StructureSize<sizeof(*c)||c->Version!=RC95LDR_BGFX_VERSION||!selected||!items||!n||n>RC95LDR_TEXTUI_MAX_MENU_ITEMS||initial>=n)return Rc95LdrInvalidParameter;if(!p->AcquireFramebuffer)return TextFallback(p,tu,te,title,items,n,initial,selected);s=Rc95LdrBgfxInitialize(p,c,p->Firmware?p->Firmware:RC95LDR_BGFX_FIRMWARE_BIOS,&f);if(s!=Rc95LdrSuccess)return TextFallback(p,tu,te,title,items,n,initial,selected);for(;;){s=Rc95LdrBgfxShowBootMenu(&f,title,items,n,sel);if(s==Rc95LdrUnsupported)return TextFallback(p,tu,te,title,items,n,sel,selected);if(s)return s;s=p->ReadKey(p->Context,&key);if(s)return s;if(key==RC95LDR_TEXTUI_KEY_UP)sel=sel?sel-1:n-1;else if(key==RC95LDR_TEXTUI_KEY_DOWN)sel=(sel+1)%n;else if(key==RC95LDR_TEXTUI_KEY_ENTER){*selected=sel;return Rc95LdrSuccess;}else if(key==RC95LDR_TEXTUI_KEY_ESCAPE)return Rc95LdrNotFound;else if(key==RC95LDR_TEXTUI_KEY_F8){for(;;){s=Rc95LdrBgfxShowAdvancedOptions(&f,adv,6,a);if(s)return s;s=p->ReadKey(p->Context,&key);if(s)return s;if(key==RC95LDR_TEXTUI_KEY_ESCAPE||(key==RC95LDR_TEXTUI_KEY_ENTER&&a==5))break;if(key==RC95LDR_TEXTUI_KEY_UP)a=a?a-1:5;else if(key==RC95LDR_TEXTUI_KEY_DOWN)a=(a+1)%6;else if(key==RC95LDR_TEXTUI_KEY_ENTER){if(!p->SelectAdvancedOption)return Rc95LdrUnsupported;s=p->SelectAdvancedOption(p->Context,a);if(s)return s;break;}}}}}
 

@@ -212,6 +212,10 @@ PDEVOBJ_bDynamicModeChange(
     _Inout_ PPDEVOBJ ppdev,
     _Inout_ PPDEVOBJ ppdev2);
 
+BOOL
+PDEVOBJ_bEnableDisplay(
+    _Inout_ PPDEVOBJ ppdev);
+
 VOID
 PDEVOBJ_vEnableDisplay(
     _Inout_ PPDEVOBJ ppdev);

@@ -1118,7 +1118,6 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                 for (k = 0; k < sub_stripes; k++) {
                     if (c->devices[j + k]->devobj && context->stripes[j + k].csum_error) {
                         uint32_t so = 0;
-                        bool recovered = false;
 
                         pos = 0;
 
@@ -1143,8 +1142,6 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                                             uint64_t addr = offset + pos;
 
                                             log_error(Vcb, addr, c->devices[j + k]->devitem.dev_id, false, true, false);
-
-                                            recovered = true;
                                         }
 
                                         pos += Vcb->superblock.sector_size;
@@ -1160,8 +1157,6 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                                             uint64_t addr = offset + pos;
 
                                             log_error(Vcb, addr, c->devices[j + k]->devitem.dev_id, true, true, false);
-
-                                            recovered = true;
                                         }
 
                                         pos += Vcb->superblock.node_size;

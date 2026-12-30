@@ -18,7 +18,8 @@
 #include "btrfs_drv.h"
 #include "crc32c.h"
 
-#ifndef __REACTOS__
+#if !defined(__REACTOS__) && (NTDDI_VERSION >= NTDDI_WIN10)
+#define BTRFS_EXTENDED_DIR_CLASSES 1
 // not currently in mingw
 #ifndef _MSC_VER
 #define FileIdExtdDirectoryInformation (enum _FILE_INFORMATION_CLASS)60
@@ -61,10 +62,7 @@ typedef struct _FILE_ID_EXTD_BOTH_DIR_INFORMATION {
 } FILE_ID_EXTD_BOTH_DIR_INFORMATION, *PFILE_ID_EXTD_BOTH_DIR_INFORMATION;
 
 #endif
-#else
-#define FileIdExtdDirectoryInformation (enum _FILE_INFORMATION_CLASS)60
-#define FileIdExtdBothDirectoryInformation (enum _FILE_INFORMATION_CLASS)63
-#endif // __REACTOS__
+#endif // BTRFS_EXTENDED_DIR_CLASSES
 
 enum DirEntryType {
     DirEntryType_File,
@@ -270,9 +268,12 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
                             IrpSp->Parameters.QueryDirectory.FileInformationClass == FileDirectoryInformation ||
                             IrpSp->Parameters.QueryDirectory.FileInformationClass == FileFullDirectoryInformation ||
                             IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdBothDirectoryInformation ||
-                            IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdFullDirectoryInformation ||
-                            IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdExtdDirectoryInformation ||
-                            IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdExtdBothDirectoryInformation) {
+                            IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdFullDirectoryInformation
+#ifdef BTRFS_EXTENDED_DIR_CLASSES
+                            || IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdExtdDirectoryInformation
+                            || IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdExtdBothDirectoryInformation
+#endif
+                            ) {
 
                             bool dotfile = de->name.Length > sizeof(WCHAR) && de->name.Buffer[0] == '.';
 
@@ -282,9 +283,12 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
                         if (IrpSp->Parameters.QueryDirectory.FileInformationClass == FileBothDirectoryInformation ||
                             IrpSp->Parameters.QueryDirectory.FileInformationClass == FileFullDirectoryInformation ||
                             IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdBothDirectoryInformation ||
-                            IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdFullDirectoryInformation ||
-                            IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdExtdDirectoryInformation ||
-                            IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdExtdBothDirectoryInformation) {
+                            IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdFullDirectoryInformation
+#ifdef BTRFS_EXTENDED_DIR_CLASSES
+                            || IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdExtdDirectoryInformation
+                            || IrpSp->Parameters.QueryDirectory.FileInformationClass == FileIdExtdBothDirectoryInformation
+#endif
+                            ) {
                             ealen = get_ea_len(fcb->Vcb, r, inode, Irp);
                         }
                     }
@@ -522,7 +526,7 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wswitch"
 #endif
-#if (NTDDI_VERSION >= NTDDI_VISTA)
+#ifdef BTRFS_EXTENDED_DIR_CLASSES
         case FileIdExtdDirectoryInformation:
         {
             FILE_ID_EXTD_DIR_INFORMATION* fiedi = buf;
@@ -1013,8 +1017,10 @@ static NTSTATUS query_directory(PIRP Irp) {
                 case FileIdBothDirectoryInformation:
                 case FileFullDirectoryInformation:
                 case FileIdFullDirectoryInformation:
+#ifdef BTRFS_EXTENDED_DIR_CLASSES
                 case FileIdExtdDirectoryInformation:
                 case FileIdExtdBothDirectoryInformation:
+#endif
                     length -= length % 8;
                     break;
 #ifndef _MSC_VER

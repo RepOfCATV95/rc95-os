@@ -15,6 +15,7 @@
 /* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/session/consoleroutekernel.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -580,7 +581,7 @@ PspDeactivateProcessFromJobLocked(
 
     ASSERT(ExIsResourceAcquiredExclusiveLite(&Job->JobLock) != 0);
 
-    if (FlagOn(Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE))
+    if (FlagOn(RC95_PROCESS_JOB_STATUS(Process), PSP_JOB_NOT_REALLY_ACTIVE))
     {
         return FALSE;
     }
@@ -589,7 +590,7 @@ PspDeactivateProcessFromJobLocked(
 
     Job->ActiveProcesses--;
 
-    InterlockedOr((PLONG)&Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE);
+    InterlockedOr((PLONG)&RC95_PROCESS_JOB_STATUS(Process), PSP_JOB_NOT_REALLY_ACTIVE);
 
     return Job->ActiveProcesses == 0;
 }
@@ -726,7 +727,7 @@ PspTerminateProcessCallback(
        completed its active job transition */
     ExEnterCriticalRegionAndAcquireResourceExclusive(&Job->JobLock);
 
-    if (FlagOn(Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE))
+    if (FlagOn(RC95_PROCESS_JOB_STATUS(Process), PSP_JOB_NOT_REALLY_ACTIVE))
     {
         goto Exit;
     }
@@ -942,6 +943,7 @@ PspDeleteJob(_In_ PVOID ObjectBody)
 
     /* Delete the resource associated with the job object */
     ExDeleteResource(&Job->JobLock);
+    ExpReleaseWin32ObjectBinding(Job);
 }
 
 /*!
@@ -1122,7 +1124,11 @@ PspSetJobLimitsBasicOrExtended(
      */
 
     /* Acquire the memory limits lock */
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    ExAcquirePushLockExclusive(&Job->MemoryLimitsLock);
+#else
     KeAcquireGuardedMutexUnsafe(&Job->MemoryLimitsLock);
+#endif
 
     if (ExtendedLimit->BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY)
     {
@@ -1140,8 +1146,13 @@ PspSetJobLimitsBasicOrExtended(
 
 
     /* Release locks */
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+
+    ExReleasePushLockExclusive(&Job->MemoryLimitsLock);
+#else
 
     KeReleaseGuardedMutexUnsafe(&Job->MemoryLimitsLock);
+#endif
 
 ExitFromBasicLimits:
 
@@ -1185,7 +1196,7 @@ PspAssociateCompletionPortCallback(
     ASSERT(ExIsResourceAcquiredExclusiveLite(&Job->JobLock) != 0);
 
     /* Ensure the process is active and has a valid unique process ID */
-    if (!FlagOn(Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE) &&
+    if (!FlagOn(RC95_PROCESS_JOB_STATUS(Process), PSP_JOB_NOT_REALLY_ACTIVE) &&
         Process->UniqueProcessId)
     {
         (VOID)PspSendJobMessageLocked(Job,
@@ -1334,7 +1345,7 @@ PspQueryJobBasicAccountingInfo(
         PEPROCESS Process = CONTAINING_RECORD(NextEntry, EPROCESS, JobLinks);
 
         /* Skip folded accounting processes */
-        if (!FlagOn(Process->JobStatus, PSP_JOB_ACCOUNTING_FOLDED))
+        if (!FlagOn(RC95_PROCESS_JOB_STATUS(Process), PSP_JOB_ACCOUNTING_FOLDED))
         {
             KeQueryValuesProcess(&Process->Pcb, &Values);
 
@@ -1402,14 +1413,23 @@ PspQueryJobLimitInformation(
     /* If extended limits are requested, include memory limits */
     if (Extended)
     {
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+        ExAcquirePushLockExclusive(&Job->MemoryLimitsLock);
+#else
         KeAcquireGuardedMutexUnsafe(&Job->MemoryLimitsLock);
+#endif
 
         ExtendedLimit->ProcessMemoryLimit = Job->ProcessMemoryLimit << PAGE_SHIFT;
         ExtendedLimit->JobMemoryLimit = Job->JobMemoryLimit << PAGE_SHIFT;
         ExtendedLimit->PeakProcessMemoryUsed = Job->PeakProcessMemoryUsed << PAGE_SHIFT;
         ExtendedLimit->PeakJobMemoryUsed = Job->PeakJobMemoryUsed << PAGE_SHIFT;
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+
+        ExReleasePushLockExclusive(&Job->MemoryLimitsLock);
+#else
 
         KeReleaseGuardedMutexUnsafe(&Job->MemoryLimitsLock);
+#endif
 
         /* Zero out IoInfo to avoid kernel memory leaks */
         RtlZeroMemory(&ExtendedLimit->IoInfo, sizeof(ExtendedLimit->IoInfo));
@@ -1450,7 +1470,7 @@ PspQueryJobProcessIdListCallback(
     PPSP_QUERY_JOB_PROCESS_ID_CONTEXT QueryContext = (PPSP_QUERY_JOB_PROCESS_ID_CONTEXT)Context;
 
     /* Skip processes that are not really active */
-    if (FlagOn(Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE))
+    if (FlagOn(RC95_PROCESS_JOB_STATUS(Process), PSP_JOB_NOT_REALLY_ACTIVE))
     {
         /* Continue to the next process */
         return STATUS_SUCCESS;
@@ -1629,8 +1649,8 @@ PsSetJobUIRestrictionsClass(
  *     been registered (i.e. the win32 subsystem is not loaded yet).
  *
  * @remarks
- *     FIXME: TODO: We do not attach to the session of the job, as win32k is only ever
- *     loaded in one session.
+ *     A foreign GUI thread cannot safely execute the owning session's callbacks.
+ *     Until a session-local worker path exists such operations fail closed.
  */
 NTSTATUS
 NTAPI
@@ -1641,18 +1661,60 @@ PspInvokeW32JobCallout(
 )
 {
     WIN32_JOBCALLOUT_PARAMETERS Parameters;
+    PWIN32_CALLOUTS_FPNS Callouts;
+    PVOID SessionEntry = NULL;
+    KAPC_STATE ApcState;
+    NTSTATUS Status;
 
-    /* Nothing to do if win32k has not registered a callout */
-    if (PspW32JobCallout == NULL)
+    /* Job IDs cannot be recycled while the job object's binding exists.
+     * Resolve its UI restrictions in the owning session, never the caller's. */
+    if (MmGetCurrentMappedSessionId() != Job->SessionId &&
+        !(Job->SessionId == 0 && PspIsLegacyWin32kContext()))
     {
-        return STATUS_SUCCESS;
+        if (PsGetCurrentThreadWin32Thread())
+            return STATUS_NOT_SUPPORTED;
+        SessionEntry = MmGetSessionById(Job->SessionId);
+        if (!SessionEntry)
+            return CalloutType == PsW32JobCalloutTerminate ?
+                   STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+        Status = MmAttachSession(SessionEntry, &ApcState);
+        if (!NT_SUCCESS(Status))
+        {
+            MmQuitNextSession(SessionEntry);
+            return Status;
+        }
     }
 
-    Parameters.Job = Job;
-    Parameters.CalloutType = CalloutType;
-    Parameters.Data = Data;
+    Callouts = PspGetWin32kCallouts();
+    if (PsGetCurrentThreadWin32Thread() &&
+        KiGetThreadServiceTable(KeGetCurrentThread()) != PspGetWin32kServices())
+    {
+        Status = STATUS_NOT_SUPPORTED;
+        goto ExitCallout;
+    }
+    if (!Callouts || !Callouts->JobCallout)
+    {
+        /* Restrictions set before USER starts are applied when the process
+         * connects. A process already connected must never be accepted
+         * without enforcement. */
+        Status = CalloutType == PsW32JobCalloutAddProcess ?
+                 STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    }
+    else
+    {
+        Parameters.Job = Job;
+        Parameters.CalloutType = CalloutType;
+        Parameters.Data = Data;
+        Status = Callouts->JobCallout(&Parameters);
+    }
 
-    return PspW32JobCallout(&Parameters);
+ExitCallout:
+    if (SessionEntry)
+    {
+        MmDetachSession(SessionEntry, &ApcState);
+        MmQuitNextSession(SessionEntry);
+    }
+    return Status;
 }
 
 /*!
@@ -1788,7 +1850,11 @@ NtCreateJobObject(
     Job->SessionId = PsGetProcessSessionId(CurrentProcess);
 
     /* Initialize the job limits lock */
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    ExInitializePushLock(&Job->MemoryLimitsLock);
+#else
     KeInitializeGuardedMutex(&Job->MemoryLimitsLock);
+#endif
 
     /* Initialize the job lock */
     (VOID)ExInitializeResource(&Job->JobLock);
@@ -1803,6 +1869,14 @@ NtCreateJobObject(
     ExAcquireFastMutex(&PsJobListLock);
     InsertTailList(&PsJobListHead, &Job->JobLinks);
     ExReleaseFastMutex(&PsJobListLock);
+
+    /* Pin the session ID before publishing the object. */
+    Status = Rc95Win32kBindObject(Job);
+    if (!NT_SUCCESS(Status))
+    {
+        ObDereferenceObject(Job);
+        return Status;
+    }
 
     /* Insert the job object into the object table  */
     Status = ObInsertObject(Job,
@@ -1822,6 +1896,7 @@ NtCreateJobObject(
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
             Status = _SEH2_GetExceptionCode();
+            ObCloseHandle(Handle, PreviousMode);
         }
         _SEH2_END;
     }

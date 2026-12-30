@@ -1395,7 +1395,7 @@ AllowAccessOnSession(
     BOOL Success = FALSE;
     DWORD Index, SidLength, GroupsLength = 0;
     PTOKEN_GROUPS TokenGroup = NULL;
-    PSID LogonSid;
+    PSID LogonSid = NULL;
 
     /* Get required buffer size and allocate the TOKEN_GROUPS buffer */
     if (!GetTokenInformation(Session->UserToken,
@@ -1438,6 +1438,12 @@ AllowAccessOnSession(
             LogonSid = TokenGroup->Groups[Index].Sid;
             break;
         }
+    }
+
+    if (!LogonSid || !IsValidSid(LogonSid))
+    {
+        ERR("AllowAccessOnSession(): Token has no valid logon SID!\n");
+        goto Quit;
     }
 
     /* Allow window station access to this user within this session */

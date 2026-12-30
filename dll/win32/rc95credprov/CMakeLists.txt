@@ -1,0 +1,6 @@
+spec2def(rc95credprov.dll rc95credprov.spec)
+add_library(rc95credprov MODULE provider.c vista.c ${CMAKE_CURRENT_BINARY_DIR}/rc95credprov.def)
+set_module_type(rc95credprov win32dll ENTRYPOINT 0 UNICODE)
+target_link_libraries(rc95credprov uuid)
+add_importlibs(rc95credprov msvcrt kernel32 ole32 secur32 advapi32)
+add_cd_file(TARGET rc95credprov DESTINATION reactos/system32 FOR all)

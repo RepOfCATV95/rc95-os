@@ -6,7 +6,7 @@ list(APPEND SOURCE
     ${CMAKE_CURRENT_BINARY_DIR}/avrt_stubs.c
     ${CMAKE_CURRENT_BINARY_DIR}/avrt.def)
 
-add_library(avrt MODULE ${SOURCE})
+add_library(avrt MODULE ${SOURCE} avrt.rc)
 set_module_type(avrt win32dll)
 target_link_libraries(avrt wine)
 add_importlibs(avrt user32 msvcrt kernel32 ntdll)

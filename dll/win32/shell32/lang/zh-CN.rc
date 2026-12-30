@@ -791,7 +791,7 @@ BEGIN
     IDS_PRINTERS_DESCRIPTION "显示安装的打印机和传真打印机，并帮助您添加新的。"
 
     /* About shell dialog version string */
-    IDS_ABOUT_VERSION_STRING "版本 %S（%S）"
+    IDS_ABOUT_VERSION_STRING "版本 %S"
 
     /* context menus */
     IDS_VIEW_LARGE "大图标(&G)"

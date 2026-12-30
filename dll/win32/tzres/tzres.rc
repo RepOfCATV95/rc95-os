@@ -14,7 +14,7 @@
 
 #include <reactos/version.rc>
 
-LANGUAGE NEUTRAL, SUBLANG_NEUTRAL
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
 #pragma code_page(65001)
 

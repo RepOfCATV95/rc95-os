@@ -2404,6 +2404,7 @@ NetUserChangePassword(LPCWSTR domainname,
     PMSV1_0_CHANGEPASSWORD_REQUEST RequestBuffer = NULL;
     PMSV1_0_CHANGEPASSWORD_RESPONSE ResponseBuffer = NULL;
     ULONG RequestBufferSize;
+    SIZE_T DomainLength, UserLength, OldLength, NewLength;
     ULONG ResponseBufferSize = 0;
     LPWSTR Ptr;
     ANSI_STRING PackageName;
@@ -2411,15 +2412,25 @@ NetUserChangePassword(LPCWSTR domainname,
     HANDLE LsaHandle = NULL;
     NET_API_STATUS ApiStatus = NERR_Success;
     NTSTATUS Status = STATUS_SUCCESS;
-    NTSTATUS ProtocolStatus;
+    NTSTATUS ProtocolStatus = STATUS_SUCCESS;
 
     TRACE("(%s, %s, ..., ...)\n", debugstr_w(domainname), debugstr_w(username));
 
     /* FIXME: handle null domain or user name */
 
     /* Check the parameters */
-    if ((oldpassword == NULL) ||
-        (newpassword == NULL))
+    if (!domainname || !username || !oldpassword || !newpassword ||
+        !*domainname || !*username)
+        return ERROR_INVALID_PARAMETER;
+
+    DomainLength = wcslen(domainname);
+    UserLength = wcslen(username);
+    OldLength = wcslen(oldpassword);
+    NewLength = wcslen(newpassword);
+    if (DomainLength >= MAXUSHORT / sizeof(WCHAR) ||
+        UserLength >= MAXUSHORT / sizeof(WCHAR) ||
+        OldLength >= MAXUSHORT / sizeof(WCHAR) ||
+        NewLength >= MAXUSHORT / sizeof(WCHAR))
         return ERROR_INVALID_PARAMETER;
 
     /* Connect to the LSA server */
@@ -2523,13 +2534,16 @@ NetUserChangePassword(LPCWSTR domainname,
 
 done:
     if (RequestBuffer != NULL)
+    {
+        RtlSecureZeroMemory(RequestBuffer, RequestBufferSize);
         NetApiBufferFree(RequestBuffer);
+    }
 
     if (ResponseBuffer != NULL)
         LsaFreeReturnBuffer(ResponseBuffer);
 
     if (LsaHandle != NULL)
-        NtClose(LsaHandle);
+        LsaDeregisterLogonProcess(LsaHandle);
 
     return ApiStatus;
 }

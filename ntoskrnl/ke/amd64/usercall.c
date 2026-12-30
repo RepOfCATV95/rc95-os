@@ -328,7 +328,7 @@ KeUserModeCallback(
     if (GdiBatchCount)
     {
         *UserStackPointer -= 256;
-        KeGdiFlushUserBatch();
+        PspFlushWin32kBatch();
     }
 
     /* Restore stack and return */

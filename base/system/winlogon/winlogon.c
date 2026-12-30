@@ -102,49 +102,46 @@ StartLsass(VOID)
                          &StartupInfo,
                          &ProcessInformation);
 
+    if (!res) return FALSE;
     TRACE("WL: Created new process - %S\n", ServiceString);
 
     CloseHandle(ProcessInformation.hThread);
     CloseHandle(ProcessInformation.hProcess);
 
-    return res;
+    return TRUE;
 }
 
 
 static
-VOID
-WaitForLsass(VOID)
+BOOL
+WaitForLsass(DWORD SessionId)
 {
-    HANDLE hEvent;
-    DWORD dwError;
+    HANDLE Event = NULL;
+    DWORD Result, Retry;
 
-    hEvent = CreateEventW(NULL,
-                          TRUE,
-                          FALSE,
-                          L"LSA_RPC_SERVER_ACTIVE");
-    if (hEvent == NULL)
+    if (SessionId == 0)
     {
-        dwError = GetLastError();
-        TRACE("WL: Failed to create the notification event (Error %lu)\n", dwError);
-
-        if (dwError == ERROR_ALREADY_EXISTS)
+        Event = CreateEventW(NULL, TRUE, FALSE, L"LSA_RPC_SERVER_ACTIVE");
+    }
+    else
+    {
+        /* A secondary session must not create its own lookalike readiness
+         * event. Wait on the session-zero service's global event. */
+        for (Retry = 0; Retry < 120 && !Event; ++Retry)
         {
-            hEvent = OpenEventW(SYNCHRONIZE,
-                                FALSE,
-                                L"LSA_RPC_SERVER_ACTIVE");
-            if (hEvent == NULL)
+            Event = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\LSA_RPC_SERVER_ACTIVE");
+            if (!Event)
             {
-               ERR("WL: Could not open the notification event (Error %lu)\n", GetLastError());
-               return;
+                if (GetLastError() != ERROR_FILE_NOT_FOUND) return FALSE;
+                Sleep(250);
             }
         }
     }
 
-    TRACE("WL: Wait for the LSA server!\n");
-    WaitForSingleObject(hEvent, INFINITE);
-    TRACE("WL: LSA server running!\n");
-
-    CloseHandle(hEvent);
+    if (!Event) return FALSE;
+    Result = WaitForSingleObject(Event, SessionId == 0 ? INFINITE : 30000);
+    CloseHandle(Event);
+    return Result == WAIT_OBJECT_0;
 }
 
 
@@ -357,16 +354,14 @@ DisplayStatusMessage(
 {
     WCHAR StatusMsg[MAX_PATH];
 
-    if (Session->Gina.Version < WLX_VERSION_1_3)
-        return TRUE;
-
     if (Session->SuppressStatus)
         return TRUE;
 
     if (LoadStringW(hAppInstance, ResourceId, StatusMsg, MAX_PATH) == 0)
         return FALSE;
 
-    return Session->Gina.Functions.WlxDisplayStatusMessage(Session->Gina.Context, hDesktop, 0, NULL, StatusMsg);
+    UNREFERENCED_PARAMETER(hDesktop);
+    return WlShowStatus(Session, StatusMsg);
 }
 
 
@@ -374,57 +369,7 @@ BOOL
 RemoveStatusMessage(
     IN PWLSESSION Session)
 {
-    if (Session->Gina.Version < WLX_VERSION_1_3)
-        return TRUE;
-
-    return Session->Gina.Functions.WlxRemoveStatusMessage(Session->Gina.Context);
-}
-
-
-static
-INT_PTR
-CALLBACK
-GinaLoadFailedWindowProc(
-    IN HWND hwndDlg,
-    IN UINT uMsg,
-    IN WPARAM wParam,
-    IN LPARAM lParam)
-{
-    switch (uMsg)
-    {
-        case WM_COMMAND:
-        {
-            switch (LOWORD(wParam))
-            {
-                case IDOK:
-                    EndDialog(hwndDlg, IDOK);
-                    return TRUE;
-            }
-            break;
-        }
-
-        case WM_INITDIALOG:
-        {
-            int len;
-            WCHAR templateText[MAX_PATH], text[MAX_PATH];
-
-            len = GetDlgItemTextW(hwndDlg, IDC_GINALOADFAILED, templateText, MAX_PATH);
-            if (len)
-            {
-                wsprintfW(text, templateText, (LPWSTR)lParam);
-                SetDlgItemTextW(hwndDlg, IDC_GINALOADFAILED, text);
-            }
-            return TRUE;
-        }
-
-        case WM_CLOSE:
-        {
-            EndDialog(hwndDlg, IDCANCEL);
-            return TRUE;
-        }
-    }
-
-    return FALSE;
+    return WlHideStatus(Session);
 }
 
 
@@ -445,6 +390,7 @@ WinMain(
     NTSTATUS Status;
 #endif
     ULONG HardErrorResponse;
+    DWORD SessionId;
     MSG Msg;
 
     UNREFERENCED_PARAMETER(hPrevInstance);
@@ -453,17 +399,33 @@ WinMain(
 
     hAppInstance = hInstance;
 
-    /* Make us critical */
-    RtlSetProcessIsCritical(TRUE, NULL, FALSE);
-    RtlSetThreadIsCritical(TRUE, NULL, FALSE);
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &SessionId))
+        return 1;
 
-    /* Update the cached TCP/IP Information in the registry */
-    UpdateTcpIpInformation();
+    /* The legacy boot session owns system initialization. A secondary
+     * Winlogon exiting must not bugcheck the machine. */
+    if (SessionId == 0)
+    {
+        RtlSetProcessIsCritical(TRUE, NULL, FALSE);
+        RtlSetThreadIsCritical(TRUE, NULL, FALSE);
+        UpdateTcpIpInformation();
+        /* Session 0 starts system services only. Never create an interactive
+         * window station, register a logon endpoint, or display LogonUI. */
+        if (!StartRpcServer() || !StartServicesManager() ||
+            !StartLsass() || !WaitForLsass(0))
+        {
+            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL,
+                             OptionOk, &HardErrorResponse);
+            return 1;
+        }
+        for (;;) SleepEx(INFINITE, FALSE);
+    }
 
     if (!RegisterLogonProcess(GetCurrentProcessId(), TRUE))
     {
         ERR("WL: Could not register logon process\n");
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
+        if (SessionId == 0)
+            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
@@ -471,20 +433,20 @@ WinMain(
     if (!WLSession)
     {
         ERR("WL: Could not allocate memory for winlogon instance\n");
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
+        if (SessionId == 0)
+            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
     ZeroMemory(WLSession, sizeof(WLSESSION));
-    WLSession->DialogTimeout = 120; /* 2 minutes */
 
     /* Initialize the dialog tracking list */
-    InitDialogListHead();
 
     if (!CreateWindowStationAndDesktops(WLSession))
     {
         ERR("WL: Could not create window station and desktops\n");
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
+        if (SessionId == 0)
+            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
@@ -494,49 +456,30 @@ WinMain(
     if (!InitKeyboardLayouts())
     {
         ERR("WL: Could not preload keyboard layouts\n");
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
+        if (SessionId == 0)
+            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
-    if (!StartRpcServer())
+    if (!WaitForLsass(SessionId))
     {
-        ERR("WL: Could not start the RPC server\n");
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
-        ExitProcess(1);
+        ERR("WL: LSA readiness wait failed\n");
+        return 1;
     }
-
-    if (!StartServicesManager())
-    {
-        ERR("WL: Could not start services.exe\n");
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
-        ExitProcess(1);
-    }
-
-    if (!StartLsass())
-    {
-        ERR("WL: Failed to start lsass.exe service (error %lu)\n", GetLastError());
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
-        ExitProcess(1);
-    }
-
-    /* Wait for the LSA server */
-    WaitForLsass();
 
     /* Init Notifications */
     InitNotifications();
 
-    /* Load and initialize gina */
-    if (!GinaInit(WLSession))
+    if (!WlInitializeLogonUI(WLSession))
     {
-        ERR("WL: Failed to initialize Gina\n");
-        // FIXME: Retrieve the real name of the GINA DLL we were trying to load.
-        // It is known only inside the GinaInit function...
-        DialogBoxParam(hAppInstance, MAKEINTRESOURCE(IDD_GINALOADFAILED), GetDesktopWindow(), GinaLoadFailedWindowProc, (LPARAM)L"msgina.dll");
-        HandleShutdown(WLSession, WLX_SAS_ACTION_SHUTDOWN_REBOOT);
+        ERR("WL: LogonUI is unavailable\n");
+        if (SessionId == 0)
+            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
-    DisplayStatusMessage(WLSession, WLSession->WinlogonDesktop, IDS_REACTOSISSTARTINGUP);
+    if (WlIsConsoleAttached())
+        DisplayStatusMessage(WLSession, WLSession->WinlogonDesktop, IDS_REACTOSISSTARTINGUP);
 
 #if 0
     /* Connect to NetLogon service (lsass.exe) */
@@ -588,21 +531,25 @@ WinMain(
     WLSession->LogonState = STATE_INIT;
     RemoveStatusMessage(WLSession);
 
+    if (WlIsConsoleAttached())
+        NtInitializeRegistry(CM_BOOT_FLAG_ACCEPTED | 1);
+
     /* Check for pending setup */
-    if (GetSetupType() != 0)
+    if (WlIsConsoleAttached() && GetSetupType() != 0)
     {
         /* Run setup and reboot when done */
         TRACE("WL: Setup mode detected\n");
         RunSetup();
     }
-    else
+    else if (WlIsConsoleAttached())
     {
         PostMessageW(WLSession->SASWindow, WLX_WM_SAS, WLX_SAS_TYPE_CTRL_ALT_DEL, 0);
     }
-
-    /* Tell kernel that CurrentControlSet is good (needed
-     * to support Last good known configuration boot) */
-    NtInitializeRegistry(CM_BOOT_FLAG_ACCEPTED | 1);
+    else
+    {
+        WLSession->ConsoleDetached = TRUE;
+        WLSession->LogonState = STATE_LOGGED_OFF;
+    }
 
     /* Message loop for the SAS window */
     while (GetMessageW(&Msg, WLSession->SASWindow, 0, 0))

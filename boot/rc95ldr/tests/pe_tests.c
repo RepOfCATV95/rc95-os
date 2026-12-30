@@ -1,4 +1,12 @@
+/*
+ * PROJECT:    RC95-OS API tests
+ * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:    PE loading and native kernel compatibility regression tests
+ * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ */
 #include "rc95ldrpe.h"
+#include <reactos/rc95ldr/bootcontract.h>
+#include <reactos/rc95ldr/loaderblock.h>
 #include "rc95ldrwinload.h"
 #include "rc95ldrprofile.h"
 #include "rc95ldrrc95nativeprovider.h"
@@ -10,6 +18,7 @@
 #include <string.h>
 
 #define FILE_BYTES 0x400u
+#define CONTRACT_FILE_BYTES 0x600u
 #define NT_OFF 0x80u
 #define SEC_OFF32 0x178u
 #define SEC_OFF64 0x188u
@@ -30,19 +39,21 @@ static void MakePe(uint8_t *f,int plus)
     else W32(f+NT_OFF+24+28,0x400000);
     W32(f+NT_OFF+24+32,0x1000); W32(f+NT_OFF+24+36,0x200);
     W32(f+NT_OFF+24+56,0x2000); W32(f+NT_OFF+24+60,0x200);
+    W16(f+NT_OFF+24+68,1); /* IMAGE_SUBSYSTEM_NATIVE */
     W32(f+NT_OFF+24+(plus?108:92),16);
     memcpy(f+sec,".text",5); W32(f+sec+8,0x200); W32(f+sec+12,0x1000);
     W32(f+sec+16,0x200); W32(f+sec+20,0x200); W32(f+sec+36,0x60000020);
     f[0x200]=0xc3;
 }
 typedef struct _FAKE_PLATFORM {
-    uint8_t File[FILE_BYTES];
+    uint8_t File[CONTRACT_FILE_BYTES];
     void *Raw[4];
     uint64_t Address[4];
     uint64_t AllocationBytes[4];
     size_t AllocationCount;
     size_t OpenCount;
     size_t AllocateCalls, FailAllocateCall;
+    size_t AttestCalls, FailAttestCall;
 } FAKE_PLATFORM;
 static RC95LDR_STATUS FakeOpen(void *ctx,const uint16_t *path,RC95LDR_WINLOAD_FILE *file)
 {
@@ -113,11 +124,186 @@ static void MakePeWithRelocations(uint8_t *file,int plus)
     if(plus) W64(file+0x220,0x401234);
     else W32(file+0x220,0x401234);
 }
+/* Two actual PE sections: executable .text and readable contract data.
+   The export table and record use RVAs, not host structure casts. */
+static void MakePeWithKernelContract(uint8_t *File, int Plus, uint32_t Paging)
+{
+    uint32_t Directory = Plus ? 112u : 96u;
+    uint32_t Section = (Plus ? SEC_OFF64 : SEC_OFF32) + 40u;
+    uint8_t *Export = File + 0x400u;
+    uint8_t *Record = File + 0x500u;
+
+    MakePeWithRelocations(File, Plus);
+    memset(Export, 0, 0x200u);
+    W16(File + NT_OFF + 6u, 2);
+    W32(File + NT_OFF + 24u + 56u, 0x3000u);
+    W32(File + NT_OFF + 24u + Directory, 0x2000u);
+    W32(File + NT_OFF + 24u + Directory + 4u, 0x80u);
+    memcpy(File + Section, ".rdata", 6);
+    W32(File + Section + 8u, 0x200u);
+    W32(File + Section + 12u, 0x2000u);
+    W32(File + Section + 16u, 0x200u);
+    W32(File + Section + 20u, 0x400u);
+    W32(File + Section + 36u, 0x40000040u);
+    W32(Export + 16u, 1);
+    W32(Export + 20u, 1);
+    W32(Export + 24u, 1);
+    W32(Export + 28u, 0x2040u);
+    W32(Export + 32u, 0x2044u);
+    W32(Export + 36u, 0x2048u);
+    W32(Export + 0x40u, 0x2100u);
+    W32(Export + 0x44u, 0x2050u);
+    W16(Export + 0x48u, 0);
+    memcpy(Export + 0x50u, RC95LDR_KERNEL_CONTRACT_EXPORT,
+           sizeof(RC95LDR_KERNEL_CONTRACT_EXPORT));
+    W32(Record, RC95LDR_KERNEL_CONTRACT_SIGNATURE);
+    W32(Record + 4u, RC95LDR_KERNEL_CONTRACT_SIZE);
+    W32(Record + 8u, RC95LDR_KERNEL_CONTRACT_VERSION);
+    W32(Record + 12u, RC95LDR_RC95_LOADER_BLOCK_VERSION);
+    W32(Record + 16u, Plus ? RC95LDR_KERNEL_MACHINE_AMD64 : RC95LDR_KERNEL_MACHINE_I386);
+    W32(Record + 20u, Paging);
+    W32(Record + 24u, 0x06000200u);
+    W32(Record + 28u, 0x06000200u);
+}
+
+static void TestRc95KernelContract(int Plus, uint32_t Paging)
+{
+    uint8_t File[CONTRACT_FILE_BYTES], Image[0x3000u];
+    RC95LDR_PE_INFO Info;
+    const uint64_t Base = 0x400000u;
+    uint8_t *Record = Image + 0x2100u;
+    size_t I;
+    static const struct { uint32_t Offset, Value; RC95LDR_STATUS Status; } Cases[] = {
+        {0, 0, Rc95LdrInvalidImage},
+        {4, 31, Rc95LdrInvalidImage},
+        {8, 1, Rc95LdrUnsupported},
+        {12, 0, Rc95LdrUnsupported},
+        {16, 0, Rc95LdrInvalidImage},
+        {20, 0, Rc95LdrInvalidImage},
+        {24, 0x05020200u, Rc95LdrUnsupported},
+        {28, 0x05020200u, Rc95LdrUnsupported}
+    };
+    MakePe(File, Plus);
+    assert(Rc95LdrPeValidate(File, FILE_BYTES, 0, &Info)==Rc95LdrSuccess);
+    assert(Rc95LdrPeMap(File, FILE_BYTES, &Info, Image, sizeof(Image), Base)==Rc95LdrSuccess);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+        0x06000200u, Paging)==Rc95LdrNotFound);
+
+    MakePeWithKernelContract(File, Plus, Paging);
+    assert(Rc95LdrPeValidate(File, sizeof(File), 0, &Info)==Rc95LdrSuccess);
+    assert(Rc95LdrPeMap(File, sizeof(File), &Info, Image, sizeof(Image), Base)==Rc95LdrSuccess);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+        0x06000200u, Paging)==Rc95LdrSuccess);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+        0, Paging)==Rc95LdrSuccess);
+    if (!Plus)
+        assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base, 0x06000200u,
+            Paging==RC95LDR_KERNEL_PAGING_PAE ? RC95LDR_KERNEL_PAGING_I386 :
+            RC95LDR_KERNEL_PAGING_PAE)==Rc95LdrUnsupported);
+    for (I=0; I<RC95LDR_ARRAY_COUNT(Cases); ++I) {
+        uint32_t Saved = Rc95LdrReadU32(Record + Cases[I].Offset);
+        W32(Record + Cases[I].Offset, Cases[I].Value);
+        assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+            0x06000200u, Paging)==Cases[I].Status);
+        W32(Record + Cases[I].Offset, Saved);
+    }
+    /* NT 6.1 product compatibility retains the NT 6.0 SP2 private ABI. */
+    W32(Record + 24u, 0x06010100u);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+        0x06010100u, Paging)==Rc95LdrSuccess);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+        0x06000200u, Paging)==Rc95LdrUnsupported);
+    W32(Record + 28u, 0x06010100u);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+        0x06010100u, Paging)==Rc95LdrUnsupported);
+    W32(Record + 28u, 0x05020200u);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+        0x06010100u, Paging)==Rc95LdrUnsupported);
+    W32(Record + 24u, 0x06000200u);
+    W32(Record + 28u, 0x06000200u);
+    /* Misplaced, unaligned, executable, truncated, and forwarded exports. */
+    W32(Image + 0x2040u, 0x2101u);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base, 0, Paging)==Rc95LdrInvalidImage);
+    W32(Image + 0x2040u, 0x21f0u);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base, 0, Paging)==Rc95LdrInvalidImage);
+    W32(Image + 0x2040u, 0x1000u);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base, 0, Paging)==Rc95LdrInvalidImage);
+    W32(Image + 0x2040u, 0x2070u);
+    memcpy(Image + 0x2070u, "other.contract", sizeof("other.contract"));
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base, 0, Paging)==Rc95LdrInvalidImage);
+}
+
+static void MakePeWithHalContract(uint8_t *File, int Plus, uint32_t Paging)
+{
+    MakePeWithKernelContract(File, Plus, Paging);
+    memset(File + 0x450u, 0, sizeof(RC95LDR_KERNEL_CONTRACT_EXPORT));
+    memcpy(File + 0x450u, RC95LDR_HAL_CONTRACT_EXPORT,
+        sizeof(RC95LDR_HAL_CONTRACT_EXPORT));
+    W32(File + 0x500u, RC95LDR_HAL_CONTRACT_SIGNATURE);
+}
+
+static void TestRc95HalContract(int Plus, uint32_t Paging)
+{
+    uint8_t File[CONTRACT_FILE_BYTES], Image[0x3000u];
+    RC95LDR_PE_INFO Info;
+    uint16_t Machine = Plus ? RC95LDR_PE_MACHINE_AMD64 : RC95LDR_PE_MACHINE_I386;
+    uint32_t Section = (Plus ? SEC_OFF64 : SEC_OFF32) + 40u;
+    const uint64_t Base = 0x400000u;
+
+    MakePeWithHalContract(File, Plus, Paging);
+    assert(Rc95LdrPeValidate(File, sizeof(File), Machine, &Info)==Rc95LdrSuccess);
+    assert(Rc95LdrPeMap(File, sizeof(File), &Info, Image, sizeof(Image), Base)==Rc95LdrSuccess);
+    assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+        0x06000200u, Paging)==Rc95LdrSuccess);
+    assert(Rc95LdrPeCheckMappedNativeImage(Image, sizeof(Image), Machine,
+        0x06000200u)==Rc95LdrSuccess);
+    W16(Image + NT_OFF + 24u + 68u, 2);
+    assert(Rc95LdrPeCheckMappedNativeImage(Image, sizeof(Image), Machine,
+        0x06000200u)==Rc95LdrInvalidImage);
+    W16(Image + NT_OFF + 24u + 68u, 1);
+    W16(Image + NT_OFF + 24u + 48u, 10);
+    assert(Rc95LdrPeCheckMappedNativeImage(Image, sizeof(Image), Machine,
+        0x06000200u)==Rc95LdrUnsupported);
+    W16(Image + NT_OFF + 24u + 48u, 0);
+    assert(Rc95LdrPeCheckRc95KernelContract(Image, &Info, Base,
+        0x06000200u, Paging)==Rc95LdrNotFound);
+    assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+        0x05020200u, Paging)==Rc95LdrUnsupported);
+    if (!Plus)
+        assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+            0x06000200u, Paging == RC95LDR_KERNEL_PAGING_PAE ?
+            RC95LDR_KERNEL_PAGING_I386 : RC95LDR_KERNEL_PAGING_PAE)==Rc95LdrUnsupported);
+    W32(Image + 0x2100u + 28u, 0x05020200u);
+    assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+        0x06000200u, Paging)==Rc95LdrUnsupported);
+    W32(Image + 0x2100u + 28u, 0x06000200u);
+    W32(Image + 0x2100u + 24u, 0x06010100u);
+    assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+        0x06010100u, Paging)==Rc95LdrSuccess);
+    W32(Image + 0x2100u + 28u, 0x06010100u);
+    assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+        0x06010100u, Paging)==Rc95LdrUnsupported);
+    W32(Image + 0x2100u + 24u, 0x06000200u);
+    W32(Image + 0x2100u + 28u, 0x06000200u);
+    W32(Image + 0x2100u, RC95LDR_KERNEL_CONTRACT_SIGNATURE);
+    assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+        0x06000200u, Paging)==Rc95LdrInvalidImage);
+    W32(Image + 0x2100u, RC95LDR_HAL_CONTRACT_SIGNATURE);
+    W32(Image + Section + 36u, 0x60000040u);
+    assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+        0x06000200u, Paging)==Rc95LdrInvalidImage);
+    W32(Image + Section + 36u, 0x40000040u);
+    W32(Image + Section + 12u, 0x1000u); /* overlapping mapped sections */
+    assert(Rc95LdrPeCheckRc95HalContract(Image, sizeof(Image), Base, Machine,
+        0x06000200u, Paging)==Rc95LdrInvalidImage);
+}
+
 static RC95LDR_STATUS FakeValidateAllocationExtent(void *ctx,uint64_t virtualBase,
     uint64_t physicalBase,uint64_t imageSize,uint64_t allocationSize)
 {
     FAKE_PLATFORM *p=(FAKE_PLATFORM *)ctx;
     size_t i;
+    if (++p->AttestCalls == p->FailAttestCall) return Rc95LdrInvalidImage;
     if(!virtualBase || virtualBase!=physicalBase || !imageSize || allocationSize<imageSize)
         return Rc95LdrInvalidImage;
     for(i=0;i<p->AllocationCount;i++)
@@ -125,6 +311,84 @@ static RC95LDR_STATUS FakeValidateAllocationExtent(void *ctx,uint64_t virtualBas
             return Rc95LdrSuccess;
     return Rc95LdrInvalidImage;
 }
+static void TestHalLoadAndRollback(void)
+{
+    FAKE_PLATFORM Fake;
+    RC95LDR_WINLOAD_PLATFORM Platform;
+    RC95LDR_LOADED_MODULE Module;
+    const uint16_t Path[] = {'h','a','l',0};
+    uint32_t Product = 0x06000200u;
+    uint16_t Machine = RC95LDR_PE_MACHINE_AMD64;
+    uint32_t Paging = RC95LDR_KERNEL_PAGING_AMD64;
+    int Plus = 1;
+    size_t I;
+#if !defined(_M_AMD64) && !defined(_M_X64) && !defined(_AMD64_) && !defined(__x86_64__) && !defined(__amd64__)
+    Machine = RC95LDR_PE_MACHINE_I386;
+#ifdef _X86PAE_
+    Paging = RC95LDR_KERNEL_PAGING_PAE;
+#else
+    Paging = RC95LDR_KERNEL_PAGING_I386;
+#endif
+    Plus = 0;
+#endif
+#ifdef REACTOS_TARGET_NTDDI
+    Product = REACTOS_TARGET_NTDDI;
+#endif
+    memset(&Fake, 0, sizeof(Fake));
+    memset(&Platform, 0, sizeof(Platform));
+    Platform.StructureSize = sizeof(Platform);
+    Platform.Version = RC95LDR_WINLOAD_ABI_VERSION;
+    Platform.Context = &Fake;
+    Platform.OpenFile = FakeOpen;
+    Platform.ReadFileAt = FakeRead;
+    Platform.CloseFile = FakeClose;
+    Platform.AllocatePages = FakeAllocate;
+    Platform.FreePages = FakeFree;
+    Platform.ValidateAllocationExtent = FakeValidateAllocationExtent;
+    Platform.BuildNativePreparation = Rc95LdrRc95NativeBuildPreparation;
+
+    MakePeWithHalContract(Fake.File, Plus, Paging);
+    W32(Fake.File + 0x500u + 24u, Product);
+    for (I = 1; I <= 2; ++I) {
+        Fake.FailAllocateCall = Fake.AllocateCalls + I;
+        memset(&Module, 0xa5, sizeof(Module));
+        assert(Rc95LdrWinloadLoadPeModule(&Platform, Path, Machine,
+            RC95LDR_MODULE_HAL, "hal.dll", NULL, NULL, &Module)==Rc95LdrInvalidImage);
+        assert(!Fake.AllocationCount && !Module.PhysicalBase && !Module.ImageBase);
+    }
+    Fake.FailAllocateCall = 0;
+    for (I = 1; I <= 2; ++I) {
+        Fake.FailAttestCall = Fake.AttestCalls + I;
+        assert(Rc95LdrWinloadLoadPeModule(&Platform, Path, Machine,
+            RC95LDR_MODULE_HAL, "hal.dll", NULL, NULL, &Module)!=Rc95LdrSuccess);
+        assert(!Fake.AllocationCount && !Module.PhysicalBase && !Module.ImageBase);
+    }
+    Fake.FailAttestCall = 0;
+    assert(Rc95LdrWinloadLoadPeModule(&Platform, Path, Machine,
+        RC95LDR_MODULE_HAL, "hal.dll", NULL, NULL, &Module)==Rc95LdrSuccess);
+    assert(Fake.AllocationCount == 1);
+    assert(Rc95LdrWinloadValidateResidentHal(&Platform, &Module, Machine)==Rc95LdrSuccess);
+    W32((uint8_t *)(uintptr_t)Module.PhysicalBase + 0x2100u + 28u, 0);
+    assert(Rc95LdrWinloadValidateResidentHal(&Platform, &Module, Machine)==Rc95LdrUnsupported);
+    Rc95LdrWinloadReleasePeModule(&Platform, &Module);
+    assert(!Fake.AllocationCount);
+    W32(Fake.File + 0x500u + 12u, 0);
+    assert(Rc95LdrWinloadLoadPeModule(&Platform, Path, Machine,
+        RC95LDR_MODULE_HAL, "hal.dll", NULL, NULL, &Module)==Rc95LdrUnsupported);
+    assert(!Fake.AllocationCount && !Module.PhysicalBase);
+    MakePeWithRelocations(Fake.File, Plus);
+    if (Rc95LdrWinloadRequiresBootContract(&Platform)) {
+        assert(Rc95LdrWinloadLoadPeModule(&Platform, Path, Machine,
+            RC95LDR_MODULE_HAL, "hal.dll", NULL, NULL, &Module)==Rc95LdrNotFound);
+        assert(!Fake.AllocationCount && !Module.PhysicalBase);
+    } else {
+        assert(Rc95LdrWinloadLoadPeModule(&Platform, Path, Machine,
+            RC95LDR_MODULE_HAL, "hal.dll", NULL, NULL, &Module)==Rc95LdrSuccess);
+        Rc95LdrWinloadReleasePeModule(&Platform, &Module);
+        assert(!Fake.AllocationCount);
+    }
+}
+
 static RC95LDR_STATUS FakeGetMemoryMap(void *ctx,RC95LDR_WINLOAD_MEMORY_RANGE *ranges,size_t capacity,size_t *count)
 { (void)ctx;(void)ranges;(void)capacity;(void)count;return Rc95LdrUnsupported; }
 static RC95LDR_STATUS FakeExitFirmwareAndHandoff(void *ctx,uint64_t entry,uint64_t block,uint64_t size)
@@ -240,6 +504,29 @@ static void TestKernelLoadIntegration(void)
     status=Rc95LdrLoadAndBootWindows(&boot,&platform,&request,&result);
     assert(status==Rc95LdrInvalidParameter && boot.LastError.Detail==0x20fu);
     assert(fake.AllocationCount==0 && !result.KernelPhysicalBase);
+
+    /* A marked but incompatible kernel must fail during image loading,
+       before native preparation, and release both temporary allocations. */
+    platform.NativePrepareWorkspaceSize=sizeof(Workspace);
+    MakePeWithKernelContract(fake.File, plus, plus ?
+        RC95LDR_KERNEL_PAGING_AMD64 : RC95LDR_KERNEL_PAGING_I386);
+    W32(fake.File + 0x500u + 12u, 0); /* wrong loader-block version */
+    status=Rc95LdrLoadAndBootWindows(&boot,&platform,&request,&result);
+    assert(status==Rc95LdrUnsupported);
+    assert(boot.LastError.Detail==0x10bu);
+    assert(fake.AllocationCount==0 && !result.KernelPhysicalBase &&
+           !result.KernelImageBase && !result.ImageCount);
+
+#if defined(REACTOS_TARGET_NTDDI) && REACTOS_TARGET_NTDDI >= 0x06000000u
+    /* The configured Vista native provider must not accept an older image
+       with no contract, even though a custom host adapter can test it. */
+    platform.BuildNativePreparation=Rc95LdrRc95NativeBuildPreparation;
+    MakePeWithRelocations(fake.File, plus);
+    status=Rc95LdrLoadAndBootWindows(&boot,&platform,&request,&result);
+    assert(status==Rc95LdrNotFound && boot.LastError.Detail==0x10bu);
+    assert(fake.AllocationCount==0 && !result.KernelPhysicalBase &&
+           !result.KernelImageBase && !result.ImageCount);
+#endif
 }
 
 static void TestValidAndMap(int plus)
@@ -568,6 +855,15 @@ static RC95LDR_STATUS RejectPlatformImport(void *Context,const char *Module,
     return Rc95LdrNotFound;
 }
 
+static RC95LDR_STATUS UnexpectedPlatformImport(void *Context,const char *Module,
+    const char *Name,uint16_t Ordinal,int ByOrdinal,uint64_t *Address)
+{
+    (void)Context; (void)Module; (void)Name; (void)Ordinal; (void)ByOrdinal;
+    (void)Address;
+    assert(!"production native import escaped its admitted image graph");
+    return Rc95LdrUnsupported;
+}
+
 static RC95LDR_STATUS ObserveStorportImport(void *Context,const char *Module,
     const char *Name,uint16_t Ordinal,int ByOrdinal,uint64_t *Address)
 {
@@ -672,6 +968,14 @@ static void TestDeferredBootImages(int plus)
     Fake.Address[0]=(uintptr_t)Driver;Fake.Address[1]=(uintptr_t)Library;
     Fake.AllocationBytes[0]=sizeof(Driver);Fake.AllocationBytes[1]=sizeof(Library);
 
+    /* A later driver's missing export must not partially bind an earlier
+       dependency: all images pass a read-only preflight before IAT writes. */
+    memcpy(Driver+0x11a2,"MissingExport",sizeof("MissingExport"));
+    assert(Rc95LdrRc95NativeBindBootDriverImports(Native,FailurePath,sizeof(FailurePath))
+        ==Rc95LdrNotFound);
+    assert(!Rc95LdrReadU32(Driver+0x1180) && !Rc95LdrReadU32(Library+0x1180));
+    memcpy(Driver+0x11a2,"LibraryExport",sizeof("LibraryExport"));
+
     /* The support image imports a later boot driver while that driver
        imports the support image. Both were mapped before this pass. */
     assert(Rc95LdrRc95NativeBindBootDriverImports(Native,FailurePath,sizeof(FailurePath))
@@ -683,6 +987,12 @@ static void TestDeferredBootImages(int plus)
     Native->BootDriverCount=0;
     assert(Rc95LdrRc95NativeBindBootDriverImports(Native,FailurePath,sizeof(FailurePath))
         ==Rc95LdrNotFound && strstr(FailurePath,"storport.sys") && strstr(FailurePath,"bootdisk.sys!DriverExport"));
+    Platform.BuildNativePreparation=Rc95LdrRc95NativeBuildPreparation;
+    if (Rc95LdrWinloadRequiresBootContract(&Platform)) {
+        Platform.ResolveKernelImport=UnexpectedPlatformImport;
+        assert(Rc95LdrRc95NativeBindBootDriverImports(Native,FailurePath,sizeof(FailurePath))
+            ==Rc95LdrNotFound);
+    }
     free(Native);
 }
 
@@ -949,6 +1259,13 @@ int main(void)
     TestImportFailures();
     TestI386NativePair(); TestAmd64NativePair(); TestAmd64HighBaseRelocation();
     TestDeferredBootImages(0); TestDeferredBootImages(1); TestAmd64SupportLibrary(); TestAmd64DeferredDriverLibrary(); TestAmd64EmptyRelocations(); TestI386EmptyLibraryRelocations();
+    TestRc95KernelContract(0, RC95LDR_KERNEL_PAGING_I386);
+    TestRc95KernelContract(0, RC95LDR_KERNEL_PAGING_PAE);
+    TestRc95KernelContract(1, RC95LDR_KERNEL_PAGING_AMD64);
+    TestRc95HalContract(0, RC95LDR_KERNEL_PAGING_I386);
+    TestRc95HalContract(0, RC95LDR_KERNEL_PAGING_PAE);
+    TestRc95HalContract(1, RC95LDR_KERNEL_PAGING_AMD64);
+    TestHalLoadAndRollback();
     TestKernelLoadIntegration();
     puts("RC95LDR PE tests passed");
     return 0;

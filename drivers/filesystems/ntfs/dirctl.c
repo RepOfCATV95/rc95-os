@@ -60,7 +60,7 @@ NtfsGetFileSize(PDEVICE_EXTENSION DeviceExt,
 }
 
 
-#define ULONG_ROUND_UP(x)   ROUND_UP((x), (sizeof(ULONG)))
+#define NTFS_DIR_ENTRY_ALIGN(x) ROUND_UP((x), 8)
 
 
 static NTSTATUS
@@ -109,6 +109,7 @@ NtfsGetNamesInformation(PDEVICE_EXTENSION DeviceExt,
 
     if (First || (BufferLength >= FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName) + Length))
     {
+        RtlZeroMemory(Info, FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName));
         Info->FileNameLength = Length;
 
         *Written = FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName);
@@ -121,8 +122,8 @@ NtfsGetNamesInformation(PDEVICE_EXTENSION DeviceExt,
 
             if (BytesToCopy == Length)
             {
-                Info->NextEntryOffset = ULONG_ROUND_UP(sizeof(FILE_NAMES_INFORMATION) +
-                                                       BytesToCopy);
+                Info->NextEntryOffset = min(BufferLength, NTFS_DIR_ENTRY_ALIGN(*Written));
+                RtlZeroMemory((PUCHAR)Info + *Written, Info->NextEntryOffset - *Written);
                 Status = STATUS_SUCCESS;
             }
         }
@@ -167,7 +168,8 @@ NtfsGetDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
     }
 
     StdInfo = GetStandardInformationFromRecord(DeviceExt, FileRecord);
-    ASSERT(StdInfo != NULL);
+    if (!StdInfo)
+        return STATUS_FILE_CORRUPT_ERROR;
 
     if (OverrideName != NULL)
     {
@@ -182,6 +184,7 @@ NtfsGetDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
 
     if (First || (BufferLength >= FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName) + Length))
     {
+        RtlZeroMemory(Info, FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName));
         Info->FileNameLength = Length;
 
         *Written = FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName);
@@ -194,8 +197,8 @@ NtfsGetDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
 
             if (BytesToCopy == Length)
             {
-                Info->NextEntryOffset = ULONG_ROUND_UP(sizeof(FILE_DIRECTORY_INFORMATION) +
-                                                       BytesToCopy);
+                Info->NextEntryOffset = min(BufferLength, NTFS_DIR_ENTRY_ALIGN(*Written));
+                RtlZeroMemory((PUCHAR)Info + *Written, Info->NextEntryOffset - *Written);
                 Status = STATUS_SUCCESS;
             }
         }
@@ -252,7 +255,8 @@ NtfsGetFullDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
     }
 
     StdInfo = GetStandardInformationFromRecord(DeviceExt, FileRecord);
-    ASSERT(StdInfo != NULL);
+    if (!StdInfo)
+        return STATUS_FILE_CORRUPT_ERROR;
 
     if (OverrideName != NULL)
     {
@@ -267,6 +271,7 @@ NtfsGetFullDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
 
     if (First || (BufferLength >= FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName) + Length))
     {
+        RtlZeroMemory(Info, FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName));
         Info->FileNameLength = Length;
 
         *Written = FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName);
@@ -279,8 +284,8 @@ NtfsGetFullDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
 
             if (BytesToCopy == Length)
             {
-                Info->NextEntryOffset = ULONG_ROUND_UP(sizeof(FILE_FULL_DIR_INFORMATION) +
-                                                       BytesToCopy);
+                Info->NextEntryOffset = min(BufferLength, NTFS_DIR_ENTRY_ALIGN(*Written));
+                RtlZeroMemory((PUCHAR)Info + *Written, Info->NextEntryOffset - *Written);
                 Status = STATUS_SUCCESS;
             }
         }
@@ -339,7 +344,8 @@ NtfsGetBothDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
     ShortFileName = GetFileNameFromRecord(DeviceExt, FileRecord, NTFS_FILE_NAME_DOS);
 
     StdInfo = GetStandardInformationFromRecord(DeviceExt, FileRecord);
-    ASSERT(StdInfo != NULL);
+    if (!StdInfo)
+        return STATUS_FILE_CORRUPT_ERROR;
 
     if (OverrideName != NULL)
     {
@@ -354,6 +360,7 @@ NtfsGetBothDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
 
     if (First || (BufferLength >= FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName) + Length))
     {
+        RtlZeroMemory(Info, FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName));
         Info->FileNameLength = Length;
 
         *Written = FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName);
@@ -366,8 +373,8 @@ NtfsGetBothDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
 
             if (BytesToCopy == Length)
             {
-                Info->NextEntryOffset = ULONG_ROUND_UP(sizeof(FILE_BOTH_DIR_INFORMATION) +
-                                                       BytesToCopy);
+                Info->NextEntryOffset = min(BufferLength, NTFS_DIR_ENTRY_ALIGN(*Written));
+                RtlZeroMemory((PUCHAR)Info + *Written, Info->NextEntryOffset - *Written);
                 Status = STATUS_SUCCESS;
             }
         }
@@ -375,7 +382,11 @@ NtfsGetBothDirectoryInformation(PDEVICE_EXTENSION DeviceExt,
         if (ShortFileName && OverrideName == NULL)
         {
             /* Should we upcase the filename? */
-            ASSERT(ShortFileName->NameLength <= ARRAYSIZE(Info->ShortName));
+            if (ShortFileName->NameLength > ARRAYSIZE(Info->ShortName))
+            {
+                *Written = 0;
+                return STATUS_FILE_CORRUPT_ERROR;
+            }
             Info->ShortNameLength = ShortFileName->NameLength * sizeof(WCHAR);
             RtlCopyMemory(Info->ShortName, ShortFileName->Name, Info->ShortNameLength);
         }
@@ -546,7 +557,7 @@ NtfsQueryDirectory(PNTFS_IRP_CONTEXT IrpContext)
     PIRP Irp;
     PDEVICE_OBJECT DeviceObject;
     PDEVICE_EXTENSION DeviceExtension;
-    LONG BufferLength = 0;
+    ULONG BufferLength = 0;
     PUNICODE_STRING SearchPattern = NULL;
     FILE_INFORMATION_CLASS FileInformationClass;
     ULONG FileIndex = 0;
@@ -581,6 +592,10 @@ NtfsQueryDirectory(PNTFS_IRP_CONTEXT IrpContext)
     SearchPattern = Stack->Parameters.QueryDirectory.FileName;
     FileInformationClass = Stack->Parameters.QueryDirectory.FileInformationClass;
     FileIndex = Stack->Parameters.QueryDirectory.FileIndex;
+    if (!Fcb || !Ccb)
+        return STATUS_INVALID_PARAMETER;
+    if (!BufferLength)
+        return STATUS_BUFFER_TOO_SMALL;
 
     if (NtfsFCBIsCompressed(Fcb))
     {
@@ -646,6 +661,11 @@ NtfsQueryDirectory(PNTFS_IRP_CONTEXT IrpContext)
 
     /* Get Buffer for result */
     Buffer = NtfsGetUserBuffer(Irp, FALSE);
+    if (!Buffer)
+    {
+        ExReleaseResourceLite(&Fcb->MainResource);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     DPRINT("Buffer=%p tofind=%S\n", Buffer, Ccb->DirectorySearchPattern);
 
@@ -743,8 +763,9 @@ NtfsQueryDirectory(PNTFS_IRP_CONTEXT IrpContext)
                                                 &Written,
                                                 Buffer0 == NULL);
 
-            if (Status == STATUS_BUFFER_OVERFLOW || Status == STATUS_INVALID_INFO_CLASS)
+            if (!NT_SUCCESS(Status))
             {
+                ExFreeToNPagedLookasideList(&DeviceExtension->FileRecLookasideList, FileRecord);
                 break;
             }
         }

@@ -9,6 +9,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "smss.h"
+#include <reactos/session/sessioncontrol.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -82,7 +83,8 @@ SmpLocateKnownSubSysByCid(IN PCLIENT_ID ClientId)
     {
         /* Check if this one matches the client ID and is still valid */
         Subsystem = CONTAINING_RECORD(NextEntry, SMP_SUBSYSTEM, Entry);
-        if ((*(PULONGLONG)&Subsystem->ClientId == *(PULONGLONG)ClientId) &&
+        if ((Subsystem->ClientId.UniqueProcess == ClientId->UniqueProcess) &&
+            (Subsystem->ClientId.UniqueThread == ClientId->UniqueThread) &&
             !(Subsystem->Terminating))
         {
             /* Add a reference and return it */
@@ -151,7 +153,6 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
     SB_API_MSG SbApiMsg;
     RTL_USER_PROCESS_INFORMATION ProcessInformation;
     LARGE_INTEGER Timeout;
-    PVOID State;
     PSB_CREATE_PROCESS_MSG CreateProcess = &SbApiMsg.u.CreateProcess;
     PSB_CREATE_SESSION_MSG CreateSession = &SbApiMsg.u.CreateSession;
 
@@ -204,7 +205,7 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
     }
 
     /* Allocate a new subsystem! */
-    NewSubsystem = RtlAllocateHeap(SmpHeap, SmBaseTag, sizeof(SMP_SUBSYSTEM));
+    NewSubsystem = RtlAllocateHeap(SmpHeap, SmBaseTag | HEAP_ZERO_MEMORY, sizeof(SMP_SUBSYSTEM));
     if (!NewSubsystem)
     {
         RtlLeaveCriticalSection(&SmpKnownSubSysLock);
@@ -215,11 +216,14 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
     NewSubsystem->ReferenceCount = 1;
     NewSubsystem->MuSessionId = MuSessionId;
     NewSubsystem->ImageType = -1;
+    NewSubsystem->ConnectionStatus = STATUS_PENDING;
 
     /* Clear out all the other data for now */
     NewSubsystem->Terminating = FALSE;
     NewSubsystem->ProcessHandle = NULL;
     NewSubsystem->Event = NULL;
+    NewSubsystem->ClientId.UniqueProcess = NULL;
+    NewSubsystem->ClientId.UniqueThread = NULL;
     NewSubsystem->PortHandle = NULL;
     NewSubsystem->SbApiPort = NULL;
 
@@ -250,6 +254,7 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         if (!KnownSubsystem)
         {
             DPRINT1("SMSS: SmpLoadSubSystem - SmpLocateKnownSubSysByType Failed\n");
+            Status = STATUS_NOT_FOUND;
             goto Quickie2;
         }
 
@@ -416,6 +421,7 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         {
             /* Nope, it died. Cleanup should've ocurred in a different path. */
             DPRINT1("SMSS: SmpLoadSubSystem - session deleted\n");
+            NtClose(ProcessInformation.ThreadHandle);
             return STATUS_DELETE_PENDING;
         }
 
@@ -426,13 +432,22 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
             DPRINT1("SMSS: SmpLoadSubSystem - Timeout waiting for subsystem connect with Status %lx for sessionid %lu\n",
                     Status,
                     MuSessionId);
+            if (Status == STATUS_TIMEOUT) Status = STATUS_IO_TIMEOUT;
             goto Quickie;
         }
     }
     else
     {
-        /* This a session 0 subsystem, just wait for it to initialize */
-        NtWaitForSingleObject(NewSubsystem->Event, FALSE, NULL);
+        /* Session zero also needs a successful callback connection. */
+        Status = NtWaitForSingleObject(NewSubsystem->Event, FALSE, NULL);
+        if (Status != STATUS_WAIT_0) goto Quickie;
+    }
+
+    Status = NewSubsystem->ConnectionStatus;
+    if (Status != STATUS_SUCCESS)
+    {
+        if (NT_SUCCESS(Status)) Status = STATUS_UNSUCCESSFUL;
+        goto Quickie;
     }
 
     /* Subsystem is created, resumed, and initialized. Close handles and exit */
@@ -441,50 +456,8 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
     goto Quickie2;
 
 Quickie:
-    /* This is the failure path. First check if we need to detach from session */
-    if ((AttachedSessionId == -1) || (Flags & (SMP_POSIX_FLAG | SMP_OS2_FLAG)))
-    {
-        /* We were not attached, or did not launch subsystems that required it */
-        DPRINT1("SMSS: Did not detach from Session Space: SessionId=%x Flags=%x Status=%x\n",
-                AttachedSessionId,
-                Flags | SMP_DEFERRED_FLAG,
-                Status);
-    }
-    else
-    {
-        /* Get the privilege we need for detachment */
-        Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
-        if (!NT_SUCCESS(Status))
-        {
-            /* We can't detach without it */
-            DPRINT1("SMSS: Did not detach from Session Space: SessionId=%x Flags=%x Status=%x\n",
-                    AttachedSessionId,
-                    Flags | SMP_DEFERRED_FLAG,
-                    Status);
-        }
-        else
-        {
-            /* Now detach from the session */
-            Status = NtSetSystemInformation(SystemSessionDetach,
-                                            &AttachedSessionId,
-                                            sizeof(AttachedSessionId));
-            if (!NT_SUCCESS(Status))
-            {
-                /* Failed to detach. Note the DPRINT1 has a typo in Windows */
-                DPRINT1("SMSS: SmpStartCsr, Couldn't Detach from Session Space. Status=%x\n", Status);
-                ASSERT(NT_SUCCESS(Status));
-            }
-            else
-            {
-                /* Detachment worked, reset our attached session ID */
-                AttachedSessionId = -1;
-            }
-
-            /* And release the privilege we acquired */
-            SmpReleasePrivilege(State);
-        }
-    }
-
+    /* Only the startup transaction that created the leader mapping may
+     * detach it. A subsystem failure must not detach another session. */
     /* Since this is the failure path, terminate the subsystem process */
     NtTerminateProcess(ProcessInformation.ProcessHandle, Status);
     NtClose(ProcessInformation.ThreadHandle);
@@ -498,6 +471,13 @@ Quickie2:
     /* In the failure case, destroy the new subsystem we just created */
     if (!NT_SUCCESS(Status))
     {
+        if (!MuSessionId && SmpWindowsSubSysProcess == NewSubsystem->ProcessHandle)
+        {
+            SmpWindowsSubSysProcess = NULL;
+            SmpWindowsSubSysProcessId = NULL;
+        }
+        if (ProcessId) *ProcessId = NULL;
+        NewSubsystem->Terminating = TRUE;
         RemoveEntryList(&NewSubsystem->Entry);
         NtSetEvent(NewSubsystem->Event, NULL);
         SmpDereferenceSubsystem(NewSubsystem);
@@ -550,6 +530,7 @@ SmpLoadSubSystemsForMuSession(IN PULONG MuSessionId,
             {
                 Status = STATUS_OBJECT_PATH_SYNTAX_BAD;
                 DPRINT1("Failed: %lx\n", Status);
+                return Status;
             }
             else
             {
@@ -581,12 +562,22 @@ SmpLoadSubSystemsForMuSession(IN PULONG MuSessionId,
                                                     &DestinationString,
                                                     sizeof(DestinationString));
                     RtlFreeHeap(RtlGetProcessHeap(), 0, NtPath.Buffer);
-                    SmpReleasePrivilege(State);
                     if (!NT_SUCCESS(Status))
                     {
+                        Status2 = NtSetSystemInformation(SystemSessionDetach,
+                                                         &AttachedSessionId,
+                                                         sizeof(AttachedSessionId));
+                        if (NT_SUCCESS(Status2)) AttachedSessionId = -1;
+                        SmpReleasePrivilege(State);
                         DPRINT1("SMSS: Load of WIN32K failed.\n");
                         return Status;
                     }
+                    SmpReleasePrivilege(State);
+                }
+                else
+                {
+                    RtlFreeHeap(RtlGetProcessHeap(), 0, NtPath.Buffer);
+                    return Status;
                 }
             }
         }
@@ -673,5 +664,118 @@ SmpLoadSubSystemsForMuSession(IN PULONG MuSessionId,
     }
 
     /* Return status */
+    return Status;
+}
+
+
+/* A nonblocking gate is essential: a simultaneous LPC request must not
+ * occupy the other SM worker needed for CSRSS's callback connection. */
+volatile LONG SmpInteractiveStartupEnabled;
+static volatile LONG SmpInteractiveStartupBusy;
+
+NTSTATUS
+SmpStartInteractiveSession(OUT PULONG SessionId,
+                           OUT PHANDLE CsrPid,
+                           OUT PHANDLE WinlogonPid)
+{
+    NTSTATUS Status, DetachStatus;
+    PVOID PrivilegeState = NULL;
+    ULONG Id = MAXULONG;
+    HANDLE Csr = NULL, Winlogon = NULL, WinlogonProcess = NULL;
+    PLIST_ENTRY Link;
+    PSMP_REGISTRY_VALUE Windows = NULL;
+    PSMP_SUBSYSTEM Subsystem;
+    UNICODE_STRING InitialCommand;
+    RC95_SESSION_IMAGE_PREPARE Request = {
+        sizeof(Request), RC95_SESSION_VERSION, 0, 0
+    };
+
+    *SessionId = MAXULONG;
+    *CsrPid = *WinlogonPid = NULL;
+    if (!InterlockedCompareExchange(&SmpInteractiveStartupEnabled, 0, 0) ||
+        InterlockedCompareExchange(&SmpInteractiveStartupBusy, 1, 0))
+        return STATUS_DEVICE_BUSY;
+
+    if (AttachedSessionId != MAXULONG)
+    {
+        Status = STATUS_DEVICE_BUSY;
+        goto Done;
+    }
+    for (Link = SmpSubSystemsToLoad.Flink; Link != &SmpSubSystemsToLoad; Link = Link->Flink)
+    {
+        PSMP_REGISTRY_VALUE Entry = CONTAINING_RECORD(Link, SMP_REGISTRY_VALUE, Entry);
+        if (_wcsicmp(Entry->Name.Buffer, L"Windows") == 0)
+        {
+            Windows = Entry;
+            break;
+        }
+    }
+    if (!Windows)
+    {
+        Status = STATUS_NOT_FOUND;
+        goto Done;
+    }
+
+    Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &PrivilegeState);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Status = NtSetSystemInformation(SystemSessionCreate, &Id, sizeof(Id));
+    if (!NT_SUCCESS(Status)) goto Done;
+    AttachedSessionId = Id;
+    if (!Id)
+    {
+        Status = STATUS_INVALID_DEVICE_STATE;
+        goto Detach;
+    }
+
+    Request.SessionId = Id;
+    Status = NtSetSystemInformation((SYSTEM_INFORMATION_CLASS)RC95_SYSTEM_SESSION_PREPARE_WIN32K,
+                                    &Request, sizeof(Request));
+    if (!NT_SUCCESS(Status)) goto Detach;
+    Request.Flags = RC95_SESSION_IMAGE_INITIALIZE;
+    Status = NtSetSystemInformation((SYSTEM_INFORMATION_CLASS)RC95_SYSTEM_SESSION_PREPARE_WIN32K,
+                                    &Request, sizeof(Request));
+    if (!NT_SUCCESS(Status)) goto Detach;
+
+    /* Start only Windows, never replay BootExecute/SetupExecute/Execute. */
+    Status = SmpExecuteCommand(&Windows->Value, Id, &Csr, SMP_SUBSYSTEM_FLAG);
+    if (NT_SUCCESS(Status) && !Csr) Status = STATUS_INVALID_DEVICE_STATE;
+
+    /* Session membership is inherited at creation time, not assignable later.
+     * Retain the leader mapping until BOTH children have been created. */
+    if (NT_SUCCESS(Status))
+    {
+        RtlInitUnicodeString(&InitialCommand, DEFAULT_INITIAL_COMMAND);
+        Status = SmpExecuteInitialCommand(Id, &InitialCommand, &WinlogonProcess, &Winlogon);
+    }
+
+Detach:
+    DetachStatus = NtSetSystemInformation(SystemSessionDetach, &Id, sizeof(Id));
+    if (NT_SUCCESS(DetachStatus)) AttachedSessionId = MAXULONG;
+    else if (NT_SUCCESS(Status)) Status = DetachStatus;
+
+    if (!NT_SUCCESS(Status))
+    {
+        if (WinlogonProcess) NtTerminateProcess(WinlogonProcess, Status);
+        /* Target by the tracked subsystem, not an untrusted/reused PID. */
+        if (Csr)
+        {
+            Subsystem = SmpLocateKnownSubSysByType(Id, IMAGE_SUBSYSTEM_WINDOWS_GUI);
+            if (Subsystem)
+            {
+                NtTerminateProcess(Subsystem->ProcessHandle, Status);
+                SmpDereferenceSubsystem(Subsystem);
+            }
+        }
+        goto Done;
+    }
+
+    *SessionId = Id;
+    *CsrPid = Csr;
+    *WinlogonPid = Winlogon;
+
+Done:
+    if (WinlogonProcess) NtClose(WinlogonProcess);
+    if (PrivilegeState) SmpReleasePrivilege(PrivilegeState);
+    InterlockedExchange(&SmpInteractiveStartupBusy, 0);
     return Status;
 }

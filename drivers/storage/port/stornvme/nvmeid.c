@@ -85,9 +85,10 @@ NvmpIdentifyController(
     Data = Adapter->ScratchBuffer;
 
     Adapter->VendorId = Data->VID;
-    Adapter->PowerStateCount = Data->NPSS;
+    Adapter->PowerStateCount = (UCHAR)min(Data->NPSS, RTL_NUMBER_OF(Data->PDS) - 1);
     Adapter->NamespaceCount = Data->NN;
     Adapter->VolatileWriteCache = (Data->VWC.Present != 0);
+    Adapter->VerifySupported = (Data->ONCS.Verify != 0);
     Adapter->MaximumTransferLength = NvmpMaximumTransfer(Adapter, Data);
 
     RtlCopyMemory(Adapter->SerialNumber, Data->SN, sizeof(Adapter->SerialNumber));
@@ -130,7 +131,9 @@ NvmpIdentifyNamespace(
         return FALSE;
 
     Format = Data->FLBAS.LbaFormatIndex;
-    if (Format > Data->NLBAF)
+    if (Adapter->Version.MJR >= 2)
+        Format |= (ULONG)Data->FLBAS.LbaFormatIndexMS << 4;
+    if (Format >= RTL_NUMBER_OF(Data->LBAF) || Format > Data->NLBAF)
     {
         DPRINT1("Namespace %lu names format %lu of %u\n",
                 NamespaceId, Format, Data->NLBAF);
@@ -146,7 +149,9 @@ NvmpIdentifyNamespace(
     }
 
     /* LBADS below 9 means the format is not supported */
-    if (Data->LBAF[Format].LBADS < NVME_MIN_BLOCK_SHIFT)
+    if (Data->LBAF[Format].LBADS < NVME_MIN_BLOCK_SHIFT ||
+        Data->LBAF[Format].LBADS >= 32 ||
+        (1UL << Data->LBAF[Format].LBADS) > Adapter->MaximumTransferLength)
     {
         DPRINT1("Namespace %lu names an unusable block size of 2^%u\n",
                 NamespaceId, Data->LBAF[Format].LBADS);
@@ -170,24 +175,50 @@ NvmpIdentifyNamespace(
 
 
 /**
- * @brief Identifies NSID 1 through NN and records the active namespaces.
+ * @brief Discover active NSIDs, retaining actual NSID even for sparse lists.
+ * NVMe 1.0 and controllers rejecting CNS 2 use the bounded legacy scan.
  */
 VOID
 NvmpEnumerateNamespaces(
     _In_ PNVME_ADAPTER_EXTENSION Adapter)
 {
-    ULONG NamespaceId;
-    ULONG Found = 0;
+    ULONG Ids[NVME_MAX_NAMESPACES];
+    ULONG Count = 0, Index, Id, Previous = 0, Found = 0;
+    PNVME_ACTIVE_NAMESPACE_ID_LIST Active = Adapter->ScratchBuffer;
 
-    for (NamespaceId = 1; NamespaceId <= Adapter->NamespaceCount; NamespaceId++)
+    if ((Adapter->Version.MJR > 1 ||
+         (Adapter->Version.MJR == 1 && Adapter->Version.MNR >= 1)) &&
+        NvmpIdentify(Adapter, 0, NVME_IDENTIFY_CNS_ACTIVE_NAMESPACES))
     {
-        if (NvmpIdentifyNamespace(Adapter,
-                                  NamespaceId,
-                                  &Adapter->Namespaces[NamespaceId - 1]))
+        /* Identify Namespace reuses the scratch page, so first copy IDs. */
+        for (Index = 0; Index < RTL_NUMBER_OF(Active->NSID) &&
+                        Count < NVME_MAX_NAMESPACES; Index++)
         {
-            Found++;
+            Id = Active->NSID[Index];
+            if (!Id)
+                break;
+            if (Id <= Previous || Id == MAXULONG)
+            {
+                DPRINT1("Invalid active namespace list\n");
+                Adapter->NamespaceCount = 0;
+                return;
+            }
+            Ids[Count++] = Id;
+            Previous = Id;
         }
     }
+    else if (!Adapter->AdminTimedOut)
+    {
+        Count = Adapter->NamespaceCount;
+        for (Index = 0; Index < Count; Index++)
+            Ids[Index] = Index + 1;
+    }
 
+    for (Index = 0; Index < Count && !Adapter->AdminTimedOut; Index++)
+    {
+        if (NvmpIdentifyNamespace(Adapter, Ids[Index], &Adapter->Namespaces[Found]))
+            Found++;
+    }
+    Adapter->NamespaceCount = Found;
     DPRINT1("Found %lu attached namespaces\n", Found);
 }

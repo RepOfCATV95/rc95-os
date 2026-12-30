@@ -1096,6 +1096,11 @@ USBPORT_CompletePdoWaitWake(
 
 VOID
 NTAPI
+USBPORT_CancelPdoWaitWake(
+  IN PDEVICE_OBJECT FdoDevice);
+
+VOID
+NTAPI
 USBPORT_DoSetPowerD0(
   IN PDEVICE_OBJECT FdoDevice);
 

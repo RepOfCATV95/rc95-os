@@ -136,11 +136,12 @@ static const BIOS_CONFIG_TABLE BiosConfigTable =
  * Some programs otherwise look for "COPR. IBM" at F000:E008 .
  */
 static const CHAR BiosCopyright[] = "0000000 NTVDM IBM COMPATIBLE 486 BIOS COPYRIGHT (C) ReactOS Team 1996-"COPYRIGHT_YEAR;
-static const CHAR BiosVersion[]   = "ReactOS NTVDM 32-bit BIOS Version "KERNEL_VERSION_STR"\0"
-                                    "BIOS32 Version "KERNEL_VERSION_STR" (Build "KERNEL_VERSION_BUILD_STR")";
+static const CHAR BiosVersion[]   = "RC95-OS NTVDM 32-bit BIOS Version "RC95_VERSION_STR"\0"
+                                    "BIOS32 Version "RC95_VERSION_STR;
 static const CHAR BiosDate[]      = "06/17/13";
 
 C_ASSERT(sizeof(BiosCopyright)-1 <= 0x5B); // Ensures that we won't overflow on the POST Code starting at F000:E05B
+C_ASSERT(sizeof(BiosVersion)-1 <= 0x685); // Before the BIOS configuration table at F000:E6F5.
 C_ASSERT(sizeof(BiosDate)-1      == 0x08);
 
 /* 16-bit bootstrap code at F000:FFF0 */

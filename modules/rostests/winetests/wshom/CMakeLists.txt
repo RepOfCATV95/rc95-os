@@ -1,8 +1,8 @@
 
 add_definitions(-DUSE_WINE_TODOS)
 
-remove_definitions(-D_WIN32_WINNT=0x502)
-add_definitions(-D_WIN32_WINNT=0x600)
+remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
+add_definitions(-D_WIN32_WINNT=0x600 -DWINVER=0x600)
 
 add_idl_headers(wshom_winetest_idlheaders wshom.idl)
 add_executable(wshom_winetest wshom.c testlist.c)

@@ -57,6 +57,23 @@ MsqInitializeImpl(VOID)
    return(STATUS_SUCCESS);
 }
 
+VOID
+MsqCleanupImpl(VOID)
+{
+    if (pgMessageLookasideList)
+    {
+        ExDeletePagedLookasideList(pgMessageLookasideList);
+        ExFreePoolWithTag(pgMessageLookasideList, TAG_USRMSG);
+        pgMessageLookasideList = NULL;
+    }
+    if (pgSendMsgLookasideList)
+    {
+        ExDeletePagedLookasideList(pgSendMsgLookasideList);
+        ExFreePoolWithTag(pgSendMsgLookasideList, TAG_USRMSG);
+        pgSendMsgLookasideList = NULL;
+    }
+}
+
 PWND FASTCALL
 IntTopLevelWindowFromPoint(INT x, INT y)
 {
@@ -1050,6 +1067,74 @@ co_MsqSendMessageAsync(PTHREADINFO ptiReceiver,
     MsqWakeQueue(ptiReceiver, QS_SENDMESSAGE, TRUE);
 
     return TRUE;
+}
+
+/* Queue a copied payload, coalescing a pending observation for this exact
+ * window registration. Unlike PostMessage, the receiver owns the buffer
+ * and the regular sent-message marshaller copies it to user mode. */
+BOOL
+MsqQueuePowerSetting(PWND Window, ULONG_PTR Cookie, LPCGUID Guid, ULONG Value)
+{
+    PTHREADINFO pti = Window->head.pti;
+    PLIST_ENTRY Entry;
+    PUSER_SENT_MESSAGE Message;
+    PPOWERBROADCAST_SETTING Payload;
+    SIZE_T Size = FIELD_OFFSET(POWERBROADCAST_SETTING, Data) + sizeof(Value);
+    HWND Hwnd = UserHMGetHandle(Window);
+
+    if (pti->TIF_flags & TIF_INCLEANUP)
+        return FALSE;
+
+    for (Entry = pti->SentMessagesListHead.Flink;
+         Entry != &pti->SentMessagesListHead; Entry = Entry->Flink)
+    {
+        Message = CONTAINING_RECORD(Entry, USER_SENT_MESSAGE, ListEntry);
+        if (Message->Msg.hwnd == Hwnd && Message->Msg.message == WM_POWERBROADCAST &&
+            Message->Msg.wParam == PBT_POWERSETTINGCHANGE && Message->HasPackedLParam &&
+            Message->CompletionCallback == NULL && Message->CompletionCallbackContext == Cookie)
+        {
+            Payload = (PPOWERBROADCAST_SETTING)Message->Msg.lParam;
+            RtlCopyMemory(Payload->Data, &Value, sizeof(Value));
+            return TRUE;
+        }
+    }
+
+    Payload = ExAllocatePoolWithTag(NonPagedPool, Size, TAG_MSG);
+    if (!Payload)
+        return FALSE;
+    Payload->PowerSetting = *Guid;
+    Payload->DataLength = sizeof(Value);
+    RtlCopyMemory(Payload->Data, &Value, sizeof(Value));
+    if (!co_MsqSendMessageAsync(pti, Hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE,
+                                (LPARAM)Payload, NULL, Cookie, TRUE, MSQ_NORMAL))
+    {
+        ExFreePoolWithTag(Payload, TAG_MSG);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+VOID
+MsqCancelPowerSetting(PWND Window, ULONG_PTR Cookie)
+{
+    PTHREADINFO pti = Window->head.pti;
+    PLIST_ENTRY Entry = pti->SentMessagesListHead.Flink;
+    PUSER_SENT_MESSAGE Message;
+
+    while (Entry != &pti->SentMessagesListHead)
+    {
+        Message = CONTAINING_RECORD(Entry, USER_SENT_MESSAGE, ListEntry);
+        Entry = Entry->Flink;
+        if (Message->Msg.hwnd == UserHMGetHandle(Window) &&
+            Message->Msg.message == WM_POWERBROADCAST &&
+            Message->Msg.wParam == PBT_POWERSETTINGCHANGE && Message->HasPackedLParam &&
+            Message->CompletionCallback == NULL && Message->CompletionCallbackContext == Cookie)
+        {
+            ClearMsgBitsMask(pti, Message->QS_Flags);
+            ExFreePoolWithTag((PVOID)Message->Msg.lParam, TAG_MSG);
+            FreeUserMessage(Message);
+        }
+    }
 }
 
 NTSTATUS FASTCALL
@@ -2163,9 +2248,9 @@ MsqIsHung(PTHREADINFO pti, DWORD TimeOut)
             "PsGetThreadFreezeCount(pti->pEThread) = %lu\n",
             pti, TimeOut,
             pti->pEThread,
-            pti->pEThread ? pti->pEThread->ThreadsProcess : NULL,
-            (pti->pEThread && pti->pEThread->ThreadsProcess)
-                ? pti->pEThread->ThreadsProcess->ImageFileName : "(None)",
+            pti->pEThread ? PsGetThreadProcess(pti->pEThread) : NULL,
+            (pti->pEThread && PsGetThreadProcess(pti->pEThread))
+                ? PsGetThreadProcess(pti->pEThread)->ImageFileName : "(None)",
             dwTimeStamp,
             pti->pcti->timeLastRead,
             pti->timeLast,

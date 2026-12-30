@@ -1016,24 +1016,12 @@ static BOOL ConfirmDialog(HWND hWndOwner, UINT PromptId, UINT TitleId)
     return MessageBoxW(hWndOwner, Prompt, Title, MB_YESNO | MB_ICONQUESTION) == IDYES;
 }
 
-typedef HRESULT (WINAPI *tShellDimScreen)(IUnknown** Unknown, HWND* hWindow);
-
 BOOL
 CallShellDimScreen(IUnknown** pUnknown, HWND* hWindow)
 {
-    static tShellDimScreen ShellDimScreen;
-    static BOOL Initialized = FALSE;
-    if (!Initialized)
-    {
-        HMODULE mod = LoadLibraryW(L"msgina.dll");
-        ShellDimScreen = (tShellDimScreen)GetProcAddress(mod, (LPCSTR)16);
-        Initialized = TRUE;
-    }
-
-    HRESULT hr = E_FAIL;
-    if (ShellDimScreen)
-        hr = ShellDimScreen(pUnknown, hWindow);
-    return SUCCEEDED(hr);
+    if (pUnknown) *pUnknown = NULL;
+    if (hWindow) *hWindow = NULL;
+    return FALSE; /* No GINA dependency in the Vista session host. */
 }
 
 
@@ -1571,119 +1559,71 @@ int WINAPI RestartDialog(HWND hWndOwner, LPCWSTR lpstrReason, DWORD uFlags)
     return RestartDialogEx(hWndOwner, lpstrReason, uFlags, 0);
 }
 
-/*************************************************************************
- * ExitWindowsDialog_backup
- *
- * NOTES
- *     Used as a backup solution to shutdown the OS in case msgina.dll
- *     somehow cannot be found.
- */
-VOID ExitWindowsDialog_backup(HWND hWndOwner)
+/* The shell owns this ordinary user-desktop dialog. Winlogon owns the
+ * secure-desktop security options and session transition status. */
+static INT_PTR CALLBACK
+ShutdownChoiceProc(HWND Dialog, UINT Message, WPARAM wParam, LPARAM lParam)
 {
-    TRACE("(%p)\n", hWndOwner);
-
-    if (ConfirmDialog(hWndOwner, IDS_SHUTDOWN_PROMPT, IDS_SHUTDOWN_TITLE))
+    UNREFERENCED_PARAMETER(lParam);
+    HWND Combo = GetDlgItem(Dialog, 8224);
+    switch (Message)
     {
-        EnablePrivilege(L"SeShutdownPrivilege", TRUE);
-        ExitWindowsEx(EWX_SHUTDOWN, 0);
-        EnablePrivilege(L"SeShutdownPrivilege", FALSE);
-    }
-}
-
-/*************************************************************************
- * ExitWindowsDialog                [SHELL32.60]
- *
- * NOTES
- *     exported by ordinal
- */
-/*
- * TODO:
- * - Implement the ability to show either the Welcome Screen or the classic dialog boxes based upon the
- *   registry value: SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\LogonType.
- */
-void WINAPI ExitWindowsDialog(HWND hWndOwner)
-{
-    typedef DWORD (WINAPI *ShellShFunc)(HWND hWndParent, LPCWSTR pUserName, DWORD dwExcludeOptions);
-    HINSTANCE msginaDll = LoadLibraryW(L"msgina.dll");
-
-    TRACE("(%p)\n", hWndOwner);
-
-    CComPtr<IUnknown> fadeHandler;
-    HWND parent;
-    if (!CallShellDimScreen(&fadeHandler, &parent))
-        parent = hWndOwner;
-
-    /* If the DLL cannot be found for any reason, then it simply uses a
-       dialog box to ask if the user wants to shut down the computer. */
-    if (!msginaDll)
-    {
-        TRACE("Unable to load msgina.dll.\n");
-        ExitWindowsDialog_backup(parent);
-        return;
-    }
-
-    ShellShFunc pShellShutdownDialog = (ShellShFunc)GetProcAddress(msginaDll, "ShellShutdownDialog");
-    if (pShellShutdownDialog)
-    {
-        /* Actually call the function */
-        DWORD returnValue = pShellShutdownDialog(parent, NULL, 0);
-
-        switch (returnValue)
-        {
-        case 0x01: /* Log off user */
-        {
-            ExitWindowsEx(EWX_LOGOFF, 0);
-            break;
-        }
-        case 0x02: /* Shut down */
-        {
-            EnablePrivilege(L"SeShutdownPrivilege", TRUE);
-            ExitWindowsEx(EWX_SHUTDOWN, 0);
-            EnablePrivilege(L"SeShutdownPrivilege", FALSE);
-            break;
-        }
-        case 0x03: /* Install Updates/Shutdown (?) */
-        {
-            break;
-        }
-        case 0x04: /* Reboot */
-        {
-            EnablePrivilege(L"SeShutdownPrivilege", TRUE);
-            ExitWindowsEx(EWX_REBOOT, 0);
-            EnablePrivilege(L"SeShutdownPrivilege", FALSE);
-            break;
-        }
-        case 0x10: /* Sleep */
-        {
+        case WM_INITDIALOG:
+            SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Sign out");
+            SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Shut down");
+            SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Restart");
             if (IsPwrSuspendAllowed())
             {
-                EnablePrivilege(L"SeShutdownPrivilege", TRUE);
-                SetSuspendState(FALSE, FALSE, FALSE);
-                EnablePrivilege(L"SeShutdownPrivilege", FALSE);
+                LRESULT Index = SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Sleep");
+                if (Index >= 0) SendMessageW(Combo, CB_SETITEMDATA, Index, 4);
             }
-            break;
-        }
-        case 0x40: /* Hibernate */
-        {
             if (IsPwrHibernateAllowed())
             {
-                EnablePrivilege(L"SeShutdownPrivilege", TRUE);
-                SetSuspendState(TRUE, FALSE, TRUE);
-                EnablePrivilege(L"SeShutdownPrivilege", FALSE);
+                LRESULT Index = SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Hibernate");
+                if (Index >= 0) SendMessageW(Combo, CB_SETITEMDATA, Index, 5);
+            }
+            SendMessageW(Combo, CB_SETCURSEL, 1, 0);
+            SetDlgItemTextW(Dialog, 8225, L"");
+            ShowWindow(GetDlgItem(Dialog, IDHELP), SW_HIDE);
+            return TRUE;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK)
+            {
+                LRESULT Selected = SendMessageW(Combo, CB_GETCURSEL, 0, 0);
+                LRESULT Action = Selected >= 3 ? SendMessageW(Combo, CB_GETITEMDATA, Selected, 0)
+                                               : Selected >= 0 ? Selected + 1 : 0;
+                EndDialog(Dialog, Action >= 1 && Action <= 5 ? Action : 0);
+                return TRUE;
+            }
+            if (LOWORD(wParam) == IDCANCEL)
+            {
+                EndDialog(Dialog, 0);
+                return TRUE;
             }
             break;
-        }
-        /* If the option is any other value */
-        default:
-            break;
-        }
+        case WM_CLOSE:
+            EndDialog(Dialog, 0);
+            return TRUE;
     }
-    else
-    {
-        /* If the function cannot be found, then revert to using the backup solution */
-        TRACE("Unable to find the 'ShellShutdownDialog' function");
-        ExitWindowsDialog_backup(parent);
-    }
+    return FALSE;
+}
 
-    FreeLibrary(msginaDll);
+void WINAPI ExitWindowsDialog(HWND hWndOwner)
+{
+    INT_PTR Choice = DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(IDD_SHUTDOWN),
+                                     hWndOwner, ShutdownChoiceProc, 0);
+    if (Choice == 1)
+        ExitWindowsEx(EWX_LOGOFF, 0);
+    else if (Choice >= 2 && Choice <= 5)
+    {
+        if (EnablePrivilege(L"SeShutdownPrivilege", TRUE))
+        {
+            if (Choice <= 3)
+                ExitWindowsEx(Choice == 2 ? EWX_SHUTDOWN : EWX_REBOOT, 0);
+            else if ((Choice == 4 && IsPwrSuspendAllowed()) ||
+                     (Choice == 5 && IsPwrHibernateAllowed()))
+                SetSuspendState(Choice == 5, FALSE, FALSE);
+            EnablePrivilege(L"SeShutdownPrivilege", FALSE);
+        }
+    }
 }

@@ -302,12 +302,12 @@ ExpFreeHandleTableEntry(IN PHANDLE_TABLE HandleTable,
 
         /* Select which entry to use */
         Free = (HandleTable->HandleTableLock[LockIndex].Locked) ?
-                &HandleTable->FirstFree : &HandleTable->LastFree;
+                &RC95_HANDLE_FIRST_FREE(HandleTable) : &RC95_HANDLE_LAST_FREE(HandleTable);
     }
     else
     {
         /* No need to worry about locking, take the last entry */
-        Free = &HandleTable->LastFree;
+        Free = &RC95_HANDLE_LAST_FREE(HandleTable);
     }
 
     /* Start value change loop */
@@ -402,7 +402,7 @@ ExpAllocateHandleTable(IN PEPROCESS Process OPTIONAL,
         /* Terminate the last entry */
         HandleEntry->Value = 0;
         HandleEntry->NextFreeTableEntry = 0;
-        HandleTable->FirstFree = INDEX_TO_HANDLE_VALUE(1);
+        RC95_HANDLE_FIRST_FREE(HandleTable) = INDEX_TO_HANDLE_VALUE(1);
     }
 
     /* Set the next handle needing pool after our allocated page from above */
@@ -628,11 +628,11 @@ ExpAllocateHandleTableEntrySlow(IN PHANDLE_TABLE HandleTable,
         for (;;)
         {
             /* Setup the first free index */
-            FirstFree = HandleTable->FirstFree;
+            FirstFree = RC95_HANDLE_FIRST_FREE(HandleTable);
             Low[LOW_LEVEL_ENTRIES - 1].NextFreeTableEntry = FirstFree;
 
             /* Change the index */
-            NewFree = InterlockedCompareExchange((PLONG) &HandleTable->FirstFree,
+            NewFree = InterlockedCompareExchange((PLONG) &RC95_HANDLE_FIRST_FREE(HandleTable),
                                                  Index,
                                                  FirstFree);
             if (NewFree == FirstFree) break;
@@ -652,7 +652,7 @@ ExpMoveFreeHandles(IN PHANDLE_TABLE HandleTable)
     EXHANDLE Handle;
 
     /* Clear the last free index */
-    LastFree = InterlockedExchangeUL(&HandleTable->LastFree, 0);
+    LastFree = InterlockedExchangeUL(&RC95_HANDLE_LAST_FREE(HandleTable), 0);
 
     /* Check if we had no index */
     if (!LastFree) return LastFree;
@@ -667,7 +667,7 @@ ExpMoveFreeHandles(IN PHANDLE_TABLE HandleTable)
     if (!HandleTable->StrictFIFO)
     {
         /* Update the first free index */
-        FirstFree = InterlockedCompareExchangeUL(&HandleTable->FirstFree, LastFree, 0);
+        FirstFree = InterlockedCompareExchangeUL(&RC95_HANDLE_FIRST_FREE(HandleTable), LastFree, 0);
         if (FirstFree == 0)
         {
             /* We're done, exit */
@@ -687,11 +687,11 @@ ExpMoveFreeHandles(IN PHANDLE_TABLE HandleTable)
         }
 
         /* Now do the exchange in a loop, handling any concurrent
-           change to HandleTable->FirstFree */
+           change to RC95_HANDLE_FIRST_FREE(HandleTable) */
         do
         {
             Entry->NextFreeTableEntry = FirstFree;
-            FirstFree = InterlockedCompareExchangeUL(&HandleTable->FirstFree,
+            FirstFree = InterlockedCompareExchangeUL(&RC95_HANDLE_FIRST_FREE(HandleTable),
                                                      LastFree,
                                                      Entry->NextFreeTableEntry);
         } while (FirstFree != Entry->NextFreeTableEntry);
@@ -719,7 +719,7 @@ ExpAllocateHandleTableEntry(IN PHANDLE_TABLE HandleTable,
     for (;;)
     {
         /* Get the current link */
-        OldValue = HandleTable->FirstFree;
+        OldValue = RC95_HANDLE_FIRST_FREE(HandleTable);
         while (!OldValue)
         {
             /* No free entries remain, lock the handle table */
@@ -727,7 +727,7 @@ ExpAllocateHandleTableEntry(IN PHANDLE_TABLE HandleTable,
             ExAcquirePushLockExclusive(&HandleTable->HandleTableLock[0]);
 
             /* Check the value again */
-            OldValue = HandleTable->FirstFree;
+            OldValue = RC95_HANDLE_FIRST_FREE(HandleTable);
             if (OldValue)
             {
                 /* Another thread has already created a new level, bail out */
@@ -752,7 +752,7 @@ ExpAllocateHandleTableEntry(IN PHANDLE_TABLE HandleTable,
             /* Unlock the table and get the value now */
             ExReleasePushLockExclusive(&HandleTable->HandleTableLock[0]);
             KeLeaveCriticalRegion();
-            OldValue = HandleTable->FirstFree;
+            OldValue = RC95_HANDLE_FIRST_FREE(HandleTable);
 
             /* Check if allocation failed */
             if (!Result)
@@ -780,7 +780,7 @@ ExpAllocateHandleTableEntry(IN PHANDLE_TABLE HandleTable,
         ExAcquirePushLockShared(&HandleTable->HandleTableLock[i]);
 
         /* Check if the value changed after acquiring the lock */
-        if (OldValue != *(volatile ULONG*)&HandleTable->FirstFree)
+        if (OldValue != *(volatile ULONG*)&RC95_HANDLE_FIRST_FREE(HandleTable))
         {
             /* It did, so try again */
             ExReleasePushLockShared(&HandleTable->HandleTableLock[i]);
@@ -790,7 +790,7 @@ ExpAllocateHandleTableEntry(IN PHANDLE_TABLE HandleTable,
 
         /* Now get the next value and do the compare */
         NewValue = *(volatile ULONG*)&Entry->NextFreeTableEntry;
-        NewValue1 = InterlockedCompareExchange((PLONG) &HandleTable->FirstFree,
+        NewValue1 = InterlockedCompareExchange((PLONG) &RC95_HANDLE_FIRST_FREE(HandleTable),
                                                NewValue,
                                                OldValue);
 
@@ -1126,7 +1126,7 @@ ExDupHandleTable(IN PEPROCESS Process,
     /* Setup the initial handle table data */
     NewTable->HandleCount = 0;
     NewTable->ExtraInfoPages = 0;
-    NewTable->FirstFree = 0;
+    RC95_HANDLE_FIRST_FREE(NewTable) = 0;
 
     /* Setup the first handle value  */
     Handle.Value = INDEX_TO_HANDLE_VALUE(1);
@@ -1186,8 +1186,8 @@ ExDupHandleTable(IN PEPROCESS Process,
             {
                 /* Free this entry */
                 NewEntry->Object = NULL;
-                NewEntry->NextFreeTableEntry = NewTable->FirstFree;
-                NewTable->FirstFree = (ULONG)Handle.Value;
+                NewEntry->NextFreeTableEntry = RC95_HANDLE_FIRST_FREE(NewTable);
+                RC95_HANDLE_FIRST_FREE(NewTable) = (ULONG)Handle.Value;
             }
 
             /* Increase the handle value and move to the next entry */

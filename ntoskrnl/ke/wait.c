@@ -331,7 +331,7 @@ KeDelayExecutionThread(IN KPROCESSOR_MODE WaitMode,
     if (!Thread->WaitNext) goto WaitStart;
 
     /*  Otherwise, we already have the lock, so initialize the wait */
-    Thread->WaitNext = FALSE;
+    KI_SET_THREAD_MISC_FLAG(Thread, WaitNext, 3, FALSE);
     KxDelayThreadWait();
 
     /* Start wait loop */
@@ -454,7 +454,7 @@ KeWaitForSingleObject(IN PVOID Object,
     if (!Thread->WaitNext) goto WaitStart;
 
     /*  Otherwise, we already have the lock, so initialize the wait */
-    Thread->WaitNext = FALSE;
+    KI_SET_THREAD_MISC_FLAG(Thread, WaitNext, 3, FALSE);
     KxSingleThreadWait();
 
     /* Start wait loop */
@@ -655,7 +655,7 @@ KeWaitForMultipleObjects(IN ULONG Count,
     if (!Thread->WaitNext) goto WaitStart;
 
     /*  Otherwise, we already have the lock, so initialize the wait */
-    Thread->WaitNext = FALSE;
+    KI_SET_THREAD_MISC_FLAG(Thread, WaitNext, 3, FALSE);
     /*  Note that KxMultiThreadWait is a macro, defined in ke_x.h, that  */
     /*  uses  (and modifies some of) the following local                 */
     /*  variables:                                                       */

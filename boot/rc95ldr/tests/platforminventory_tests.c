@@ -265,6 +265,8 @@ static void TestMcfgPciAndSmbios(void)
     assert(Rc95LdrBuildPlatformInventory(&in,&out)==Rc95LdrSuccess);
     assert(out.Smbios.MajorVersion==2&&out.Smbios.MinorVersion==8);
     assert(out.Smbios.StructureCount==2);
+    assert(out.Smbios.UsedTableLength==off+6);
+    assert(out.AcpiRootSize==44);
     assert(strcmp(out.Smbios.Manufacturer,"ACME")==0);
     assert(strcmp(out.Smbios.ProductName,"RC95 Board")==0);
     assert(strcmp(out.Smbios.SerialNumber,"SN123")==0);
@@ -287,6 +289,18 @@ static void TestMcfgPciAndSmbios(void)
         }
         assert(foundPci && foundSmbios);
     }
+    /* SMBIOS 3.x advertises capacity, not exact used length. */
+    memset(ep, 0, 32);
+    memcpy(ep, "_SM3_", 5);
+    ep[6]=24; ep[7]=3; ep[8]=2; ep[10]=1;
+    Put32(ep+12, 128); Put32(ep+16, 0x5000);
+    SetChecksum(ep,24,5);
+    assert(Rc95LdrBuildPlatformInventory(&in,&out)==Rc95LdrSuccess);
+    assert(out.Smbios.TableLength==128 && out.Smbios.UsedTableLength==off+6);
+    assert(out.Smbios.MajorVersion==3 && out.Smbios.StructureCount==2);
+    Put32(ep+12,off+6); SetChecksum(ep,24,5);
+    table[off]=126;
+    assert(Rc95LdrBuildPlatformInventory(&in,&out)==Rc95LdrInvalidImage);
 }
 
 static unsigned ApmChecks;
@@ -412,6 +426,27 @@ static void TestBootDisplay(void)
             else assert(red==0xFF0000 && green==0xFF00 && blue==0xFF);
         }
     }
+    /* The optional record fits both native resource list layouts, and
+       invalid EDID does not block a usable firmware framebuffer. */
+    memset(input.Edid,0,sizeof(input.Edid));
+    memset(input.Edid+1,0xff,6);
+    input.Edid[18]=1; input.Edid[127]=5;
+    for (arch=0;arch<2;arch++) {
+        const uint8_t *data;
+        stride=arch?20u:16u; off=8+2*stride;
+        memset(&out,0,sizeof(out));out.ComponentCount=1;
+        assert(Rc95LdrAppendBootDisplay(&out,&input,arch)==Rc95LdrSuccess);
+        data=(const uint8_t *)out.Components[2].ConfigurationData;
+        assert(out.Components[2].ConfigurationDataLength==off+44+RC95_EDID_SUFFIX_BYTES);
+        memcpy(&value,data+12+stride,4);
+        assert(value==44+RC95_EDID_SUFFIX_BYTES);
+        assert(Rc95EdidSuffix(data+off+44,value-44));
+        assert(!memcmp(Rc95EdidSuffix(data+off+44,value-44),input.Edid,RC95_EDID_BYTES));
+    }
+    input.Edid[127]^=1;
+    memset(&out,0,sizeof(out));out.ComponentCount=1;
+    assert(Rc95LdrAppendBootDisplay(&out,&input,0)==Rc95LdrSuccess);
+    assert(out.Components[2].ConfigurationDataLength==84);
     request.GraphicsModeDisabled=1;
     assert(Rc95LdrWinloadAcquireFramebuffer(&platform,&request,&acquired)==Rc95LdrUnsupported);
     assert(acquired.Base==NULL);

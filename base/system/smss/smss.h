@@ -52,6 +52,7 @@
 #define SMP_DEFERRED_FLAG   0x20
 #define SMP_POSIX_FLAG      0x100
 #define SMP_OS2_FLAG        0x200
+#define SMP_BOOT_EXECUTE_FLAG 0x400
 
 /* STRUCTURES *****************************************************************/
 
@@ -69,6 +70,7 @@ typedef struct _SMP_SUBSYSTEM
     HANDLE Event;
     HANDLE ProcessHandle;
     ULONG ImageType;
+    NTSTATUS ConnectionStatus;
     HANDLE PortHandle;
     HANDLE SbApiPort;
     CLIENT_ID ClientId;
@@ -212,6 +214,9 @@ SmpSetProcessMuSessionId(
 /* smss.c */
 
 NTSTATUS
+SmpWaitForBootExecute(VOID);
+
+NTSTATUS
 NTAPI
 SmpExecuteImage(
     IN PUNICODE_STRING FileName,
@@ -235,7 +240,7 @@ NTSTATUS
 NTAPI
 SmpExecuteInitialCommand(IN ULONG MuSessionId,
                          IN PUNICODE_STRING InitialCommand,
-                         IN HANDLE InitialCommandProcess,
+                         OUT PHANDLE InitialCommandProcess,
                          OUT PHANDLE ReturnPid);
 
 NTSTATUS
@@ -289,6 +294,11 @@ SmpLoadSubSystemsForMuSession(
     OUT PHANDLE ProcessId,
     IN PUNICODE_STRING InitialCommand
 );
+
+NTSTATUS SmpStartInteractiveSession(OUT PULONG SessionId,
+                                    OUT PHANDLE CsrPid,
+                                    OUT PHANDLE WinlogonPid);
+extern volatile LONG SmpInteractiveStartupEnabled;
 
 /* smutil.c */
 

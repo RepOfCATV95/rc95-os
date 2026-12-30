@@ -586,6 +586,7 @@ HalpAcpiTableCacheInit(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     ULONG TableLength, RootLength, RootSignature;
     PRSDT Rsdt;
     PLOADER_PARAMETER_EXTENSION LoaderExtension;
+    BOOLEAN SnapshotUsed = FALSE;
 
     /* An initialized list head is not evidence of a cached root table.
        A failed phase-zero discovery must not be reported as success. */
@@ -632,21 +633,34 @@ HalpAcpiTableCacheInit(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         }
     }
 
-    Rsdt = HalpAcpiCopyBiosTable(LoaderBlock, &Rsdt->Header);
+    LoaderExtension = LoaderBlock->Extension;
+#if OSVER(RC95_ARC_LOADER_NTDDI) == NTDDI_LONGHORN
+    /* RC95LDR publishes a snapshot of the firmware root, not an ACPI
+       override. Accept it only when it matches the discovered root. */
+    if (LoaderExtension &&
+        LoaderExtension->Size >= RTL_SIZEOF_THROUGH_FIELD(LOADER_PARAMETER_EXTENSION, AcpiTableSize) &&
+        LoaderExtension->AcpiTable && LoaderExtension->AcpiTableSize == RootLength &&
+        RtlCompareMemory(LoaderExtension->AcpiTable, Rsdt, RootLength) == RootLength)
+    {
+        Rsdt = HalpAcpiCopyBiosTable(LoaderBlock, LoaderExtension->AcpiTable);
+        SnapshotUsed = TRUE;
+    }
+    else
+#endif
+        Rsdt = HalpAcpiCopyBiosTable(LoaderBlock, &Rsdt->Header);
     HalpAcpiUnmapPages(LoaderBlock, MappedAddress, TableLength);
     if (!Rsdt) return STATUS_INSUFFICIENT_RESOURCES;
-
-    LoaderExtension = LoaderBlock->Extension;
 
     /* Cache the RSDT */
     HalpAcpiCacheTable(&Rsdt->Header);
     HalpAcpiTableCacheInitialized = TRUE;
 
     /* Check for compatible loader block extension */
-    if (LoaderExtension && (LoaderExtension->Size >= 0x58))
+    if (LoaderExtension && LoaderExtension->Size >=
+        RTL_SIZEOF_THROUGH_FIELD(LOADER_PARAMETER_EXTENSION, AcpiTableSize))
     {
         /* Compatible loader: did it provide an ACPI table override? */
-        if ((LoaderExtension->AcpiTable) && (LoaderExtension->AcpiTableSize))
+        if (LoaderExtension->AcpiTable && LoaderExtension->AcpiTableSize && !SnapshotUsed)
         {
             /* Great, because we don't support it! */
             DPRINT1("ACPI Table Overrides Not Supported!\n");
