@@ -2,7 +2,7 @@
 set(RC95_VERSION_MAJOR 6)
 set(RC95_VERSION_MINOR 0)
 set(RC95_VERSION_BASE_BUILD 1100)
-set(COPYRIGHT_YEAR "2028")
+set(COPYRIGHT_YEAR "2029")
 
 # The commit which introduced the RC95-OS 6.0.1100.0 release numbering.
 set(RC95_VERSION_BASE_COMMIT "74ad18f62ae65879c26ac04f396b8dd364b02bb4" CACHE STRING "Commit corresponding to RC95-OS 6.0.1100.0")
