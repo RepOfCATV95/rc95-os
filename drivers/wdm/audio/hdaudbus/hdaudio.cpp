@@ -524,6 +524,29 @@ HDA_GetResourceInformation(
 		*FunctionGroupStartNode = devData->CodecIds.FunctionGroupStartNode;
 }
 
+static bool
+HdaComputeBufferLayout(SIZE_T Requested, ULONG Notifications,
+                       UINT32 *AllocationSize, UINT32 *Offset, UINT32 *Half)
+{
+    if (!Requested || Requested > (SIZE_T)HDA_MAX_BDL_ENTRIES * PAGE_SIZE ||
+        (Notifications != 1 && Notifications != 2) ||
+        (Notifications == 2 && Requested < 2))
+        return false;
+
+    UINT32 size = (UINT32)Requested;
+    UINT32 half = Notifications == 2 ? size / 2 : 0;
+    UINT32 offset = half ? (PAGE_SIZE - half % PAGE_SIZE) % PAGE_SIZE : 0;
+    UINT32 entries = half ? (offset + half + PAGE_SIZE - 1) / PAGE_SIZE : 0;
+    entries += (size - half + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (entries > HDA_MAX_BDL_ENTRIES)
+        return false;
+
+    *AllocationSize = size + offset;
+    *Offset = offset;
+    *Half = half;
+    return true;
+}
+
 NTSTATUS
 NTAPI
 HDA_AllocateDmaBufferWithNotification(
@@ -537,6 +560,18 @@ HDA_AllocateDmaBufferWithNotification(
 	_Out_ PUCHAR StreamId,
 	_Out_ PULONG FifoSize
 ) {
+    UINT32 allocSize, allocOffset, halfSize;
+    if (!_context || !Handle || !BufferMdl || !AllocatedBufferSize ||
+        !OffsetFromFirstPage || !StreamId || !FifoSize)
+        return STATUS_INVALID_PARAMETER;
+    *BufferMdl = NULL;
+    *AllocatedBufferSize = *OffsetFromFirstPage = 0;
+    *StreamId = 0;
+    *FifoSize = 0;
+    if (!HdaComputeBufferLayout(RequestedBufferSize, NotificationCount,
+                                &allocSize, &allocOffset, &halfSize))
+        return STATUS_INVALID_PARAMETER;
+
 	if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
 		return STATUS_UNSUCCESSFUL;
 	}
@@ -555,7 +590,7 @@ HDA_AllocateDmaBufferWithNotification(
 		return STATUS_INVALID_DEVICE_REQUEST;
 	}
 
-	if (stream->mdlBuf) {
+	if (stream->mdlBuf || stream->dmaBuf || !stream->bdl) {
 		return STATUS_INVALID_DEVICE_REQUEST;
 	}
 
@@ -564,21 +599,25 @@ HDA_AllocateDmaBufferWithNotification(
 	PHYSICAL_ADDRESS maxAddr;
 	maxAddr.QuadPart = devData->FdoContext->is64BitOK ? MAXULONG64 : MAXULONG32;
 
-	UINT32 allocSize = (UINT32)RequestedBufferSize;
-	UINT32 allocOffset = 0;
-	UINT32 halfSize = 0;
-	if (NotificationCount == 2) {
-		halfSize = (UINT32)RequestedBufferSize / 2;
-		allocOffset = PAGE_SIZE - (halfSize % PAGE_SIZE);
-		allocSize = (UINT32)RequestedBufferSize + allocOffset;
-	}
-
 	PMDL mdl = MmAllocatePagesForMdl(zeroAddr, maxAddr, zeroAddr, allocSize);
 	if (!mdl) {
 		return STATUS_NO_MEMORY;
 	}
 
+    if (MmGetMdlByteCount(mdl) < allocSize) {
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
 	WdfInterruptAcquireLock(devData->FdoContext->Interrupt);
+    if (stream->PdoContext != devData || stream->running ||
+        stream->mdlBuf || stream->dmaBuf) {
+        WdfInterruptReleaseLock(devData->FdoContext->Interrupt);
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
 	stream->mdlBuf = mdl;
 	stream->bufSz = (UINT32)RequestedBufferSize;
 
@@ -598,12 +637,7 @@ HDA_AllocateDmaBufferWithNotification(
 		PPFN_NUMBER pfnArray = MmGetMdlPfnArray(mdl);
 		UINT32 offset = allocOffset;
 		while (halfSize > 0) {
-			if (numBlocks > HDA_MAX_BDL_ENTRIES) {
-				SklHdAudBusPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "%s Too many BDL entries!\n", __func__);
-				numBlocks = HDA_MAX_BDL_ENTRIES;
-				break;
-			}
-
+			ASSERT(numBlocks < HDA_MAX_BDL_ENTRIES);
 			UINT32 pageOff = offset % PAGE_SIZE;
 			UINT32 chunk = (pageOff == 0) ? PAGE_SIZE : (PAGE_SIZE - pageOff);
 			if (halfSize < chunk)
@@ -611,9 +645,9 @@ HDA_AllocateDmaBufferWithNotification(
 
 			PFN_NUMBER pfn = pfnArray[pageNum];
 			PHYSICAL_ADDRESS addr = { 0 };
-			addr.QuadPart = pfn << PAGE_SHIFT;
+			addr.QuadPart = ((ULONGLONG)pfn << PAGE_SHIFT) + pageOff;
 
-			bdl->lowAddr = addr.LowPart + pageOff;
+			bdl->lowAddr = addr.LowPart;
 			bdl->highAddr = addr.HighPart;
 			bdl->len = chunk;
 
@@ -630,12 +664,7 @@ HDA_AllocateDmaBufferWithNotification(
 		}
 
 		while (size > 0) {
-			if (numBlocks > HDA_MAX_BDL_ENTRIES) {
-				SklHdAudBusPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "%s Too many BDL entries!\n", __func__);
-				numBlocks = HDA_MAX_BDL_ENTRIES;
-				break;
-			}
-
+			ASSERT(numBlocks < HDA_MAX_BDL_ENTRIES);
 			UINT32 pageOff = offset % PAGE_SIZE;
 			UINT32 chunk = (pageOff == 0) ? PAGE_SIZE : (PAGE_SIZE - pageOff);
 			if (size < chunk)
@@ -643,8 +672,8 @@ HDA_AllocateDmaBufferWithNotification(
 
 			PFN_NUMBER pfn = pfnArray[pageNum];
 			PHYSICAL_ADDRESS addr = { 0 };
-			addr.QuadPart = pfn << PAGE_SHIFT;
-			bdl->lowAddr = addr.LowPart + pageOff;
+			addr.QuadPart = ((ULONGLONG)pfn << PAGE_SHIFT) + pageOff;
+			bdl->lowAddr = addr.LowPart;
 			bdl->highAddr = addr.HighPart;
 			bdl->len = chunk;
 
@@ -677,8 +706,8 @@ HDA_FreeDmaBufferWithNotification(
 	_In_ PMDL BufferMdl,
 	_In_ SIZE_T BufferSize
 ) {
-	UNREFERENCED_PARAMETER(BufferMdl);
-	UNREFERENCED_PARAMETER(BufferSize);
+    if (!_context || !Handle || !BufferMdl)
+        return STATUS_INVALID_PARAMETER;
 
 	if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
 		return STATUS_UNSUCCESSFUL;
@@ -703,6 +732,11 @@ HDA_FreeDmaBufferWithNotification(
 	}
 
 	WdfInterruptAcquireLock(devData->FdoContext->Interrupt);
+    if (stream->running || stream->mdlBuf != BufferMdl ||
+        stream->bufSz != BufferSize) {
+        WdfInterruptReleaseLock(devData->FdoContext->Interrupt);
+        return STATUS_INVALID_PARAMETER;
+    }
 
 	stream_write32(stream, SD_BDLPL, 0);
 	stream_write32(stream, SD_BDLPU, 0);
@@ -710,6 +744,8 @@ HDA_FreeDmaBufferWithNotification(
 
 	PMDL mdl = stream->mdlBuf;
 	stream->mdlBuf = NULL;
+    stream->bufSz = 0;
+    stream->numBlocks = 0;
 
 	WdfInterruptReleaseLock(devData->FdoContext->Interrupt);
 

@@ -51,7 +51,10 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="rt64-sync-") as tmp:
         t = pathlib.Path(tmp)
-        run([cc, "-m64", "-x", "assembler-with-cpp", "-c",
+        # The production GNU-target Clang build uses GNU binutils to
+        # assemble this byte-exact island. Match that pipeline for MASM sync.
+        assembler_flags = ["-fno-integrated-as"] if "clang" in run([cc, "--version"]).stdout.lower() else []
+        run([cc, *assembler_flags, "-m64", "-x", "assembler-with-cpp", "-c",
              str(bios / "arch/amd64/gas/transition_image.S"), "-o", str(t / "rt64.o")])
         run([ld, "-m", "elf_x86_64", "-Ttext", "0", "-e",
              "Rc95LdrBiosAmd64TransitionImageStart", "-o", str(t / "rt64.elf"), str(t / "rt64.o")])

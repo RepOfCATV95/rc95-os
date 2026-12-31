@@ -31,7 +31,8 @@ static VOID SetInsert(DWORD dwFlag)
      */
     DWORD dwMode;
     HANDLE hConsole = GetStdHandle(STD_INPUT_HANDLE);
-    GetConsoleMode(hConsole, &dwMode);
+    if (!GetConsoleMode(hConsole, &dwMode))
+        return;
     dwMode |= ENABLE_EXTENDED_FLAGS;
     SetConsoleMode(hConsole, (dwMode & ~ENABLE_INSERT_MODE) | dwFlag);
 }
@@ -42,16 +43,21 @@ static VOID PrintHistory(VOID)
     PBYTE HistBuf;
     WCHAR *Hist;
     WCHAR *HistEnd;
+    DWORD Actual;
+
+    if (!Length || Length % sizeof(WCHAR) || Length > MAXDWORD - sizeof(WCHAR))
+        return;
 
     HistBuf = HeapAlloc(GetProcessHeap(),
                         HEAP_ZERO_MEMORY,
-                        Length);
+                        (SIZE_T)Length + sizeof(WCHAR));
     if (!HistBuf) return;
     Hist = (WCHAR *)HistBuf;
-    HistEnd = (WCHAR *)&HistBuf[Length];
-
-    if (GetConsoleCommandHistoryW(Hist, Length, pszExeName))
+    Actual = GetConsoleCommandHistoryW(Hist, Length, pszExeName);
+    if (Actual && Actual <= Length && Actual % sizeof(WCHAR) == 0)
     {
+        HistEnd = (WCHAR *)&HistBuf[Actual];
+        *HistEnd = L'\0';
         for (; Hist < HistEnd; Hist += wcslen(Hist) + 1)
         {
             wprintf(L"%s\n", Hist);
@@ -102,16 +108,21 @@ static VOID PrintMacros(LPWSTR pszExeName, LPWSTR Indent)
     PBYTE AliasBuf;
     WCHAR *Alias;
     WCHAR *AliasEnd;
+    DWORD Actual;
+
+    if (!Length || Length % sizeof(WCHAR) || Length > MAXDWORD - sizeof(WCHAR))
+        return;
 
     AliasBuf = HeapAlloc(GetProcessHeap(),
                          HEAP_ZERO_MEMORY,
-                         Length * sizeof(BYTE));
+                         (SIZE_T)Length + sizeof(WCHAR));
     if (!AliasBuf) return;
     Alias = (WCHAR *)AliasBuf;
-    AliasEnd = (WCHAR *)&AliasBuf[Length];
-
-    if (GetConsoleAliasesW(Alias, Length * sizeof(BYTE), pszExeName))
+    Actual = GetConsoleAliasesW(Alias, Length * sizeof(BYTE), pszExeName);
+    if (Actual && Actual <= Length && Actual % sizeof(WCHAR) == 0)
     {
+        AliasEnd = (WCHAR *)&AliasBuf[Actual];
+        *AliasEnd = L'\0';
         for (; Alias < AliasEnd; Alias += wcslen(Alias) + 1)
         {
             wprintf(L"%s%s\n", Indent, Alias);
@@ -123,20 +134,25 @@ static VOID PrintMacros(LPWSTR pszExeName, LPWSTR Indent)
 
 static VOID PrintAllMacros(VOID)
 {
-    DWORD Length = GetConsoleAliasExesLength();
+    DWORD Length = GetConsoleAliasExesLengthW();
     PBYTE ExeNameBuf;
     WCHAR *ExeName;
     WCHAR *ExeNameEnd;
+    DWORD Actual;
+
+    if (!Length || Length % sizeof(WCHAR) || Length > MAXDWORD - sizeof(WCHAR))
+        return;
 
     ExeNameBuf = HeapAlloc(GetProcessHeap(),
                            HEAP_ZERO_MEMORY,
-                           Length * sizeof(BYTE));
+                           (SIZE_T)Length + sizeof(WCHAR));
     if (!ExeNameBuf) return;
     ExeName = (WCHAR *)ExeNameBuf;
-    ExeNameEnd = (WCHAR *)&ExeNameBuf[Length];
-
-    if (GetConsoleAliasExesW(ExeName, Length * sizeof(BYTE)))
+    Actual = GetConsoleAliasExesW(ExeName, Length * sizeof(BYTE));
+    if (Actual && Actual <= Length && Actual % sizeof(WCHAR) == 0)
     {
+        ExeNameEnd = (WCHAR *)&ExeNameBuf[Actual];
+        *ExeNameEnd = L'\0';
         for (; ExeName < ExeNameEnd; ExeName += wcslen(ExeName) + 1)
         {
             wprintf(L"[%s]\n", ExeName);

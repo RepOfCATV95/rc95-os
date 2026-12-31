@@ -1237,7 +1237,7 @@ WimInitUndoMetadata(WIM_UNDO_ENTRY *Entry, WIM_PROGRESS *Progress)
     Entry->Canonical = Node->Identity;
     if (Node->ReparseTag)
     {
-        SIZE_T Used;
+        size_t Used;
         UCHAR Digest[20];
         Entry->ReparseData = WimAlloc(NULL, 16384);
         if (!Entry->ReparseData) return STATUS_NO_MEMORY;

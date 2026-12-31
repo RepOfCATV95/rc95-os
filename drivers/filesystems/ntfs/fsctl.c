@@ -66,6 +66,11 @@ NtfsHasFileSystem(PDEVICE_OBJECT DeviceToMount)
         return Status;
     }
 
+    if (Size != sizeof(DiskGeometry))
+    {
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
     if (DiskGeometry.MediaType == FixedMedia)
     {
         /* We have found a hard disk */
@@ -81,6 +86,11 @@ NtfsHasFileSystem(PDEVICE_OBJECT DeviceToMount)
         {
             DPRINT1("NtfsDeviceIoControl() failed (Status %lx)\n", Status);
             return Status;
+        }
+
+        if (Size != sizeof(PartitionInfo))
+        {
+            return STATUS_DEVICE_DATA_ERROR;
         }
 
         if (PartitionInfo.PartitionType != PARTITION_IFS)
@@ -228,6 +238,11 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
     {
         DPRINT("NtfsDeviceIoControl() failed (Status %lx)\n", Status);
         return Status;
+    }
+
+    if (Size != sizeof(DiskGeometry))
+    {
+        return STATUS_DEVICE_DATA_ERROR;
     }
 
     if (DiskGeometry.BytesPerSector < 512 || DiskGeometry.BytesPerSector > 4096 ||

@@ -1,4 +1,12 @@
 
+if(ARCH STREQUAL "arm")
+    message(FATAL_ERROR "MSVC does not support 32-bit ARM builds (ARCH=arm).")
+endif()
+
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION LESS 1930)
+    message(FATAL_ERROR "Visual Studio 2022 (MSVC 19.30) or newer is required; found MSVC ${MSVC_VERSION}.")
+endif()
+
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     add_compile_options(/Ox /Ob2 /Ot /Oy-)
     # User-mode fiber-safe TLS. Kernel module targets remove this option.
@@ -75,10 +83,10 @@ if(CMAKE_GENERATOR STREQUAL "Ninja" AND CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_JOB_POOL_LINK link_pool)
 endif()
 
-# VS14+ tries to use thread-safe initialization
+# MSVC tries to use thread-safe initialization
 add_compile_options(/Zc:threadSafeInit-)
 
-# HACK: Disable use of __CxxFrameHandler4 on VS 16.3+ (x64 only)
+# HACK: Disable use of __CxxFrameHandler4 on MSVC 19.23+ (x64 only)
 # See https://developercommunity.visualstudio.com/content/problem/746534/visual-c-163-runtime-uses-an-unsupported-api-for-u.html
 if(ARCH STREQUAL "amd64" AND MSVC_VERSION GREATER 1922)
     if (NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
@@ -243,7 +251,7 @@ endif()
 
 # We don't put <INCLUDES> <DEFINES> <FLAGS> because this is handled in add_asm_files macro
 if (NOT MSVC_IDE)
-    if(ARCH STREQUAL "arm" OR ARCH STREQUAL "arm64")
+    if(ARCH STREQUAL "arm64")
         set(CMAKE_ASM_MASM_COMPILE_OBJECT "<CMAKE_ASM_MASM_COMPILER> -nologo -o <OBJECT> <SOURCE>")
     else()
         set(CMAKE_ASM_MASM_COMPILE_OBJECT "<CMAKE_ASM_MASM_COMPILER> /nologo ${_quiet_flag} /Cp /Fo <OBJECT> /c /Ta <SOURCE>")
@@ -289,8 +297,6 @@ function(set_subsystem MODULE SUBSYSTEM)
     string(TOUPPER ${SUBSYSTEM} _subsystem)
     if(ARCH STREQUAL "amd64")
         target_link_options(${MODULE} PRIVATE "/SUBSYSTEM:${_subsystem},5.02")
-    elseif(ARCH STREQUAL "arm")
-        target_link_options(${MODULE} PRIVATE "/SUBSYSTEM:${_subsystem},6.02")
     elseif(ARCH STREQUAL "arm64")
         target_link_options(${MODULE} PRIVATE "/SUBSYSTEM:${_subsystem},6.02")
     else()
@@ -375,7 +381,7 @@ function(generate_import_lib _libname _dllname _spec_file __version_arg __dbg_ar
         DEPENDS ${_spec_file} native-spec2def)
 
     # Compile the generated asm stub file
-    if(ARCH STREQUAL "arm" OR ARCH STREQUAL "arm64")
+    if(ARCH STREQUAL "arm64")
         set(_asm_stub_command ${CMAKE_ASM_MASM_COMPILER} -nologo -o ${_asm_stubs_file}.obj ${_asm_stubs_file})
     else()
         set(_asm_stub_command ${CMAKE_ASM_MASM_COMPILER} /nologo ${_quiet_flag} /Cp /Fo${_asm_stubs_file}.obj /c /Ta ${_asm_stubs_file})
@@ -410,8 +416,6 @@ if(ARCH STREQUAL "amd64")
     # See https://software.intel.com/en-us/forums/topic/404643
     add_definitions(/D__x86_64)
     set(SPEC2DEF_ARCH x86_64)
-elseif(ARCH STREQUAL "arm")
-    set(SPEC2DEF_ARCH arm)
 elseif(ARCH STREQUAL "arm64")
     add_definitions(/D__arm64__)
     set(SPEC2DEF_ARCH arm64)
@@ -472,9 +476,7 @@ set(PSEH_LIB "pseh")
 
 # Setup MASM/ML for compiling 16-bit x86 ASM code on x86 or non-x86 ports.
 if(NOT ARCH STREQUAL "i386")
-    if((MSVC_VERSION LESS_EQUAL 1900) AND (DEFINED ENV{VCINSTALLDIR}))
-        set(CMAKE_ASM16_COMPILER $ENV{VCINSTALLDIR}/bin/ml.exe)
-    elseif(DEFINED ENV{VCToolsInstallDir})
+    if(DEFINED ENV{VCToolsInstallDir})
         set(CMAKE_ASM16_COMPILER $ENV{VCToolsInstallDir}/bin/Host$ENV{VSCMD_ARG_HOST_ARCH}/x86/ml.exe)
     else()
         set(CMAKE_ASM16_COMPILER ml.exe)

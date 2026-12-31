@@ -1,14 +1,14 @@
 #!/bin/sh
 
 if [ "x$ROS_ARCH" = "x" ]; then
-	echo "Could not detect RosBE."
+	echo "Could not detect RC95-OS build environment."
 	exit 1
 fi
 
 BUILD_ENVIRONMENT=MinGW
 ARCH=$ROS_ARCH
-REACTOS_SOURCE_DIR=$(cd `dirname $0` && pwd)
-REACTOS_OUTPUT_PATH=output-$BUILD_ENVIRONMENT-$ARCH
+REPCATV_SOURCE_DIR=$(cd `dirname $0` && pwd)
+REPCATV_OUTPUT_PATH=output-$BUILD_ENVIRONMENT-$ARCH
 
 usage() {
 	echo "Invalid parameter given."
@@ -40,21 +40,21 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
-echo "Configuring a new ReactOS build on:"
+echo "Configuring a new RC95-OS build on:"
 echo $(uname -srvpio); echo
 
-if [ "$REACTOS_SOURCE_DIR" = "$PWD" ]; then
-	echo "Creating directories in $REACTOS_OUTPUT_PATH"
-	mkdir -p "$REACTOS_OUTPUT_PATH"
-	cd "$REACTOS_OUTPUT_PATH"
+if [ "$REPCATV_SOURCE_DIR" = "$PWD" ]; then
+	echo "Creating directories in $REPCATV_OUTPUT_PATH"
+	mkdir -p "$REPCATV_OUTPUT_PATH"
+	cd "$REPCATV_OUTPUT_PATH"
 fi
 
 rm -f CMakeCache.txt host-tools/CMakeCache.txt
 
-cmake -G "$CMAKE_GENERATOR" -DENABLE_CCACHE:BOOL=0 -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-gcc.cmake -DARCH:STRING=$ARCH $EXTRA_ARGS $ROS_CMAKEOPTS "$REACTOS_SOURCE_DIR"
+cmake -G "$CMAKE_GENERATOR" -DENABLE_CCACHE:BOOL=0 -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-gcc.cmake -DARCH:STRING=$ARCH $EXTRA_ARGS $ROS_CMAKEOPTS "$REPCATV_SOURCE_DIR"
 if [ $? -ne 0 ]; then
-    echo "An error occurred while configuring ReactOS"
+    echo "An error occurred while configuring RC95-OS"
     exit 1
 fi
 
-echo "Configure script complete! Execute appropriate build commands (e.g. ninja, make, makex, etc.) from $REACTOS_OUTPUT_PATH"
+echo "Configure script complete! Execute appropriate build commands (e.g. ninja, make, makex, etc.) from $REPCATV_OUTPUT_PATH"

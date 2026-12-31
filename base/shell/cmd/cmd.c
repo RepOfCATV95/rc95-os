@@ -664,7 +664,12 @@ ExecuteAsync(PARSED_COMMAND *Cmd)
     PROCESS_INFORMATION prci;
 
     /* Get the path to cmd.exe */
-    GetModuleFileName(NULL, CmdPath, ARRAYSIZE(CmdPath));
+    DWORD PathLength = GetModuleFileName(NULL, CmdPath, ARRAYSIZE(CmdPath));
+    if (!PathLength || PathLength >= ARRAYSIZE(CmdPath))
+    {
+        ErrorMessage(PathLength ? ERROR_INSUFFICIENT_BUFFER : GetLastError(), NULL);
+        return NULL;
+    }
 
     /* Build the parameter string to pass to cmd.exe */
     ParamsEnd = _stpcpy(CmdParams, _T("/S/D/C\""));
@@ -2173,9 +2178,9 @@ Initialize(VOID)
 #endif
 
     /* Set COMSPEC environment variable */
-    if (GetModuleFileName(NULL, ModuleName, ARRAYSIZE(ModuleName)) != 0)
+    DWORD ModuleLength = GetModuleFileName(NULL, ModuleName, ARRAYSIZE(ModuleName));
+    if (ModuleLength && ModuleLength < ARRAYSIZE(ModuleName))
     {
-        ModuleName[MAX_PATH] = _T('\0');
         SetEnvironmentVariable (_T("COMSPEC"), ModuleName);
     }
 

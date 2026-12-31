@@ -1317,7 +1317,9 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
 {
     KIRQL OldIrql;
     PFN_NUMBER TableBaseIndex, HyperIndex, WsListIndex;
+#ifndef _X86PAE_
     ULONG Color;
+#endif
 
     /* Make sure we don't already have a page directory setup */
     ASSERT(RC95_PROCESS_DIRECTORY_BASE(&Process->Pcb) == 0);
@@ -1339,7 +1341,9 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
      * when we are already attached to the process.
      * The other pages (if any) are allocated in the arch-specific part.
      */
+#ifndef _X86PAE_
     Color = MI_GET_NEXT_PROCESS_COLOR(Process);
+#endif
     MI_SET_USAGE(MI_USAGE_PAGE_DIRECTORY);
 #ifdef _X86PAE_
     TableBaseIndex = MiRemovePaePageBelow(MI_PAE_LOW_PFN_LIMIT);
@@ -1365,7 +1369,9 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
     }
 #endif
     MI_SET_USAGE(MI_USAGE_PAGE_DIRECTORY);
+#ifndef _X86PAE_
     Color = MI_GET_NEXT_PROCESS_COLOR(Process);
+#endif
 #ifdef _X86PAE_
     HyperIndex = MiRemovePaePageBelow(MI_PAE_LOW_PFN_LIMIT);
     if (!HyperIndex)
@@ -1391,7 +1397,9 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
     }
 #endif
     MI_SET_USAGE(MI_USAGE_PAGE_TABLE);
+#ifndef _X86PAE_
     Color = MI_GET_NEXT_PROCESS_COLOR(Process);
+#endif
 #ifdef _X86PAE_
     WsListIndex = MiRemovePaePageBelow((PFN_NUMBER)-1);
     if (!WsListIndex)

@@ -52,8 +52,10 @@ SmpSessionComplete(IN PSM_API_MSG SmApiMsg,
                    IN PSMP_CLIENT_CONTEXT ClientContext,
                    IN HANDLE SmApiPort)
 {
-    DPRINT1("%s is not yet implemented\n", __FUNCTION__);
-    return STATUS_NOT_IMPLEMENTED;
+    UNREFERENCED_PARAMETER(SmApiPort);
+    return SmpCompleteSession(SmApiMsg->u.SessionComplete.SessionId,
+                              ClientContext->Subsystem,
+                              SmApiMsg->h.ClientId.UniqueProcess);
 }
 
 NTSTATUS
@@ -153,7 +155,8 @@ SmpLoadDeferedSubsystem(
 
     /* Validate DeferedSubsystem's length */
     if ((SmLoadDefered->Length <= 0) ||
-        (SmLoadDefered->Length > sizeof(SmLoadDefered->Buffer)))
+        (SmLoadDefered->Length > sizeof(SmLoadDefered->Buffer)) ||
+        (SmLoadDefered->Length % sizeof(WCHAR)))
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -215,8 +218,6 @@ SmpStartCsr(IN PSM_API_MSG SmApiMsg,
     NTSTATUS Status;
 
     UNREFERENCED_PARAMETER(SmApiPort);
-    if (SmApiMsg->h.u1.s1.DataLength < sizeof(SM_START_CSR_MSG) + 2 * sizeof(ULONG))
-        return STATUS_INFO_LENGTH_MISMATCH;
     Request->MuSessionId = MAXULONG;
     Request->WindowsSubSysProcessId = NULL;
     Request->SmpInitialCommandProcessId = NULL;
@@ -268,6 +269,28 @@ const PSM_API_HANDLER SmpApiDispatch[SmpMaxApiNumber - SmpCreateForeignSessionAp
     SmpStartCsr,
     SmpStopCsr
 };
+
+static NTSTATUS
+SmpValidateApiMessage(const SM_API_MSG *Message)
+{
+    static const USHORT PayloadSize[] = {
+        0, sizeof(SM_SESSION_COMPLETE_MSG), 0, sizeof(SM_EXEC_PGM_MSG),
+        sizeof(SM_LOAD_DEFERED_SUBSYSTEM_MSG), sizeof(SM_START_CSR_MSG),
+        sizeof(SM_STOP_CSR_MSG)
+    };
+    const ULONG Prefix = FIELD_OFFSET(SM_API_MSG, u) - sizeof(PORT_MESSAGE);
+    ULONG DataLength = (USHORT)Message->h.u1.s1.DataLength;
+    ULONG TotalLength = (USHORT)Message->h.u1.s1.TotalLength;
+
+    if (TotalLength < sizeof(PORT_MESSAGE) || TotalLength > sizeof(*Message) ||
+        DataLength > TotalLength - sizeof(PORT_MESSAGE) || DataLength < Prefix)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    if ((ULONG)Message->ApiNumber >= RTL_NUMBER_OF(PayloadSize))
+        return STATUS_NOT_IMPLEMENTED;
+    if (DataLength < Prefix + PayloadSize[Message->ApiNumber])
+        return STATUS_INFO_LENGTH_MISMATCH;
+    return STATUS_SUCCESS;
+}
 
 #if DBG
 const PCSTR SmpApiName[SmpMaxApiNumber - SmpCreateForeignSessionApi + 1] =
@@ -502,13 +525,24 @@ SmpApiLoop(
         /* Begin waiting on a request */
         Status = NtReplyWaitReceivePort(SmApiPort,
                                         (PVOID*)&ClientContext,
-                                        &ReplyMsg->h,
+                                        ReplyMsg ? &ReplyMsg->h : NULL,
                                         &RequestMsg.h);
         if (Status == STATUS_NO_MEMORY)
         {
             /* Ran out of memory, so do a little timeout and try again */
             if (ReplyMsg) DPRINT1("SMSS: Failed to reply to calling thread, retrying.\n");
             Timeout.QuadPart = -50000000;
+            NtDelayExecution(FALSE, &Timeout);
+            continue;
+        }
+
+        /* A failed receive does not initialize RequestMsg. Never dispatch
+         * the previous client's message or use its stale context. */
+        if (Status != STATUS_SUCCESS)
+        {
+            ReplyMsg = NULL;
+            DPRINT1("SMSS: LPC receive failed: %lx\n", Status);
+            Timeout.QuadPart = -1000000;
             NtDelayExecution(FALSE, &Timeout);
             continue;
         }
@@ -532,7 +566,7 @@ SmpApiLoop(
                 break;
 
             /* An actual API message */
-            default:
+            case LPC_REQUEST:
             {
                 if (!ClientContext)
                 {
@@ -540,23 +574,28 @@ SmpApiLoop(
                     break;
                 }
 
+                Status = SmpValidateApiMessage(&RequestMsg);
+                if (!NT_SUCCESS(Status))
+                {
+                    /* Reply with just the status prefix, not unreceived
+                     * payload bytes from the previous request. */
+                    RequestMsg.ApiNumber = (SMSRV_API_NUMBER)SmpMaxApiNumber;
+                    RequestMsg.ReturnValue = Status;
+                    RequestMsg.h.u1.s1.DataLength = FIELD_OFFSET(SM_API_MSG, u) - sizeof(PORT_MESSAGE);
+                    RequestMsg.h.u1.s1.TotalLength = FIELD_OFFSET(SM_API_MSG, u);
+                    ReplyMsg = &RequestMsg;
+                    break;
+                }
+
 #if DBG
-                DPRINT("SMSS: %s Api Request received from %lx.%lx\n",
-                       SmpApiName[min(RequestMsg.ApiNumber, SmpMaxApiNumber)],
+                DPRINT("SMSS: %s Api Request received from %p.%p\n",
+                       SmpApiName[RequestMsg.ApiNumber],
                        RequestMsg.h.ClientId.UniqueProcess,
                        RequestMsg.h.ClientId.UniqueThread);
 #endif
 
                 RequestMsg.ReturnValue = STATUS_PENDING;
-
-                /* Check if the API is valid */
-                if (RequestMsg.ApiNumber >= SmpMaxApiNumber)
-                {
-                    /* It isn't, fail */
-                    DPRINT1("SMSS: Invalid Sm Api Number %lx\n", RequestMsg.ApiNumber);
-                    Status = STATUS_NOT_IMPLEMENTED;
-                }
-                else if ((RequestMsg.ApiNumber <= SmpTerminateForeignSessionApi) &&
+                if ((RequestMsg.ApiNumber <= SmpTerminateForeignSessionApi) &&
                          !(ClientContext->Subsystem))
                 {
                     /* It's valid, but doesn't have a subsystem with it */
@@ -585,6 +624,11 @@ SmpApiLoop(
                 ReplyMsg = &RequestMsg;
                 break;
             }
+
+            default:
+                /* Notifications and datagrams are not synchronous SM APIs. */
+                ReplyMsg = NULL;
+                break;
         }
     }
 

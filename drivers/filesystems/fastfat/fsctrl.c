@@ -2664,6 +2664,26 @@ Return Value:
         Result = FALSE;
     }
 
+    if (Result) {
+        ULONGLONG TotalSectors = Bpb.Sectors ? Bpb.Sectors : Bpb.LargeSectors;
+        ULONGLONG FatSectors = Bpb.SectorsPerFat ? Bpb.SectorsPerFat : Bpb.LargeSectorsPerFat;
+        ULONGLONG RootSectors = ((ULONG)Bpb.RootEntries * 32 + Bpb.BytesPerSector - 1) /
+                                Bpb.BytesPerSector;
+        ULONGLONG FirstDataSector = Bpb.ReservedSectors + FatSectors * Bpb.Fats + RootSectors;
+
+        /* Reject a layout that would underflow the data-cluster count or
+         * overflow the 32-bit sector arithmetic used by the mount path. */
+        if (FirstDataSector >= TotalSectors ||
+            TotalSectors - FirstDataSector < Bpb.SectorsPerCluster) {
+            Result = FALSE;
+        } else if (!Bpb.SectorsPerFat &&
+                   (Bpb.RootEntries != 0 || Bpb.RootDirFirstCluster < 2 ||
+                    Bpb.RootDirFirstCluster - 2 >=
+                    (TotalSectors - FirstDataSector) / Bpb.SectorsPerCluster)) {
+            Result = FALSE;
+        }
+    }
+
     DebugTrace(-1, Dbg, "FatIsBootSectorFat -> %08lx\n", Result);
 
     return Result;

@@ -56,6 +56,9 @@ SHLWAPI_GetCachedZonesManager(
     _Out_ PVOID *ppv)
 {
     HRESULT hr;
+    if (!ppv)
+        return E_POINTER;
+    *ppv = NULL;
     EnterCriticalSection(&g_csZoneMgrLock);
     hr = SHLWAPI_GetCachedZonesManagerInner(riid, ppv);
     LeaveCriticalSection(&g_csZoneMgrLock);

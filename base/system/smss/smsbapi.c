@@ -42,7 +42,9 @@ SmpSbCreateSession(IN PVOID Reserved,
     NTSTATUS Status;
     ULONG SubSystemType = ProcessInformation->ImageInformation.SubSystemType;
     ULONG MuSessionId;
-    ULONG SessionId;
+    ULONG SessionId = 0;
+    HANDLE RemoteProcess = NULL, RemoteThread = NULL;
+    BOOLEAN Sent = FALSE;
     PSMP_SUBSYSTEM KnownSubsys;
     SB_API_MSG SbApiMsg = {0};
     PSB_CREATE_SESSION_MSG CreateSessionMsg = &SbApiMsg.u.CreateSession;
@@ -65,86 +67,65 @@ SmpSbCreateSession(IN PVOID Reserved,
     if (!NT_SUCCESS(Status) || !SmpCheckDuplicateMuSessionId(MuSessionId))
     {
         if (NT_SUCCESS(Status)) Status = STATUS_OBJECT_NAME_NOT_FOUND;
-        NtTerminateProcess(ProcessInformation->ProcessHandle, Status);
-        NtClose(ProcessInformation->ProcessHandle);
-        NtClose(ProcessInformation->ThreadHandle);
-        DPRINT1("SMSS: CreateSession status=%x\n", Status);
-        return Status;
+        goto Finish;
     }
 
-    /* Find the subsystem suitable for this initial process */
+    /* Retain the original handles until the request has actually completed,
+     * so a failed handoff cannot leave a suspended process behind. */
     KnownSubsys = SmpLocateKnownSubSysByType(MuSessionId, SubSystemType);
     if (KnownSubsys)
     {
-        /* Duplicate the process handle into the message */
+        if (KnownSubsys->ConnectionStatus != STATUS_SUCCESS || !KnownSubsys->SbApiPort)
+        {
+            Status = STATUS_DEVICE_NOT_READY;
+            goto ReleaseSubsystem;
+        }
+        Status = SmpAllocateSessionId(KnownSubsys, OtherSubsystem, &SessionId);
+        if (!NT_SUCCESS(Status)) goto ReleaseSubsystem;
+
         Status = NtDuplicateObject(NtCurrentProcess(),
                                    ProcessInformation->ProcessHandle,
                                    KnownSubsys->ProcessHandle,
-                                   &CreateSessionMsg->ProcessInfo.ProcessHandle,
-                                   PROCESS_ALL_ACCESS,
-                                   0,
-                                   0);
-        if (NT_SUCCESS(Status))
+                                   &RemoteProcess,
+                                   PROCESS_ALL_ACCESS, 0, 0);
+        if (!NT_SUCCESS(Status)) goto ReleaseSubsystem;
+
+        Status = NtDuplicateObject(NtCurrentProcess(),
+                                   ProcessInformation->ThreadHandle,
+                                   KnownSubsys->ProcessHandle,
+                                   &RemoteThread,
+                                   THREAD_ALL_ACCESS, 0, 0);
+        if (!NT_SUCCESS(Status)) goto ReleaseSubsystem;
+
+        CreateSessionMsg->ProcessInfo.ProcessHandle = RemoteProcess;
+        CreateSessionMsg->ProcessInfo.ThreadHandle = RemoteThread;
+        CreateSessionMsg->SessionId = SessionId;
+        SbApiMsg.ApiNumber = SbpCreateSession;
+        SbApiMsg.h.u2.ZeroInit = 0;
+        SbApiMsg.h.u1.s1.DataLength = sizeof(SB_CREATE_SESSION_MSG) + 8;
+        SbApiMsg.h.u1.s1.TotalLength = sizeof(SbApiMsg);
+
+        /* Once submitted, only the receiving subsystem may release its
+         * copies: a failed reply does not prove that it never saw them. */
+        Sent = TRUE;
+        Status = NtRequestWaitReplyPort(KnownSubsys->SbApiPort,
+                                        &SbApiMsg.h, &SbApiMsg.h);
+        if (NT_SUCCESS(Status)) Status = SbApiMsg.ReturnValue;
+
+ReleaseSubsystem:
+        if (!Sent)
         {
-            /* Duplicate the thread handle into the message */
-            Status = NtDuplicateObject(NtCurrentProcess(),
-                                       ProcessInformation->ThreadHandle,
-                                       KnownSubsys->ProcessHandle,
-                                       &CreateSessionMsg->ProcessInfo.ThreadHandle,
-                                       THREAD_ALL_ACCESS,
-                                       0,
-                                       0);
-            if (!NT_SUCCESS(Status))
-            {
-                /* Close everything on failure */
-                NtClose(ProcessInformation->ProcessHandle);
-                NtClose(ProcessInformation->ThreadHandle);
-                SmpDereferenceSubsystem(KnownSubsys);
-                DPRINT1("SmpSbCreateSession: NtDuplicateObject (Thread) Failed %lx\n", Status);
-                return Status;
-            }
-
-            /* Close the original handles as they are no longer needed */
-            NtClose(ProcessInformation->ProcessHandle);
-            NtClose(ProcessInformation->ThreadHandle);
-
-            /* Finally, allocate a new SMSS session ID for this session */
-            SessionId = SmpAllocateSessionId(KnownSubsys, OtherSubsystem);
-            CreateSessionMsg->SessionId = SessionId;
-
-            /* Fill out the LPC message header and send it to the client! */
-            SbApiMsg.ApiNumber = SbpCreateSession;
-            SbApiMsg.h.u2.ZeroInit = 0;
-            SbApiMsg.h.u1.s1.DataLength = sizeof(SB_CREATE_SESSION_MSG) + 8;
-            SbApiMsg.h.u1.s1.TotalLength = sizeof(SbApiMsg);
-            Status = NtRequestWaitReplyPort(KnownSubsys->SbApiPort,
-                                            &SbApiMsg.h,
-                                            &SbApiMsg.h);
-            if (!NT_SUCCESS(Status))
-            {
-                /* Bail out */
-                DPRINT1("SmpSbCreateSession: NtRequestWaitReply Failed %lx\n", Status);
-            }
-            else
-            {
-                /* If the API succeeded, get the result value from the LPC */
-                Status = SbApiMsg.ReturnValue;
-            }
-
-            /* Delete the session on any kind of failure */
-            if (!NT_SUCCESS(Status)) SmpDeleteSession(SessionId);
+            if (RemoteThread)
+                NtDuplicateObject(KnownSubsys->ProcessHandle, RemoteThread,
+                                  NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
+            if (RemoteProcess)
+                NtDuplicateObject(KnownSubsys->ProcessHandle, RemoteProcess,
+                                  NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
         }
-        else
-        {
-            /* Close the handles on failure */
-            DPRINT1("SmpSbCreateSession: NtDuplicateObject (Process) Failed %lx\n", Status);
-            NtClose(ProcessInformation->ProcessHandle);
-            NtClose(ProcessInformation->ThreadHandle);
-        }
-
-        /* Dereference the subsystem and return the status of the LPC call */
+        if (!NT_SUCCESS(Status) && SessionId)
+            SmpDeleteSession(SessionId);
         SmpDereferenceSubsystem(KnownSubsys);
-        return Status;
+        goto Finish;
     }
 
     /* If we don't yet have a subsystem, only native images can be launched */
@@ -165,9 +146,7 @@ SmpSbCreateSession(IN PVOID Reserved,
         DPRINT1("SMSS: %s SubSystem not found (either not started or destroyed).\n", SubSysName);
 #endif
         Status = STATUS_UNSUCCESSFUL;
-        NtClose(ProcessInformation->ProcessHandle);
-        NtClose(ProcessInformation->ThreadHandle);
-        return Status;
+        goto Finish;
     }
 
 #if 0
@@ -207,8 +186,13 @@ SmpSbCreateSession(IN PVOID Reserved,
 
     /* This is a native application being started as the initial command */
     DPRINT("Subsystem active, starting thread\n");
-    NtClose(ProcessInformation->ProcessHandle);
-    NtResumeThread(ProcessInformation->ThreadHandle, NULL);
+    Status = NtResumeThread(ProcessInformation->ThreadHandle, NULL);
+
+Finish:
+    if (!NT_SUCCESS(Status))
+        NtTerminateProcess(ProcessInformation->ProcessHandle, Status);
     NtClose(ProcessInformation->ThreadHandle);
-    return STATUS_SUCCESS;
+    NtClose(ProcessInformation->ProcessHandle);
+    ProcessInformation->ThreadHandle = ProcessInformation->ProcessHandle = NULL;
+    return Status;
 }

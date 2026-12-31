@@ -40,6 +40,7 @@ GetAvailableModes(
    ULONG ulTemp;
    VIDEO_NUM_MODES Modes;
    PVIDEO_MODE_INFORMATION ModeInfoPtr;
+   ULONG BufferSize;
 
    /*
     * Get the number of modes supported by the mini-port
@@ -51,19 +52,22 @@ GetAvailableModes(
       return 0;
    }
 
-   if (Modes.NumModes == 0)
+   if (ulTemp != sizeof(Modes) || Modes.NumModes == 0 ||
+       Modes.ModeInformationLength < sizeof(VIDEO_MODE_INFORMATION) ||
+       Modes.ModeInformationLength % sizeof(ULONG) ||
+       Modes.NumModes > MAXDWORD / Modes.ModeInformationLength)
    {
       return 0;
    }
 
    *ModeInfoSize = Modes.ModeInformationLength;
+   BufferSize = Modes.NumModes * Modes.ModeInformationLength;
 
    /*
     * Allocate the buffer for the miniport to write the modes in.
     */
 
-   *ModeInfo = (PVIDEO_MODE_INFORMATION)EngAllocMem(0, Modes.NumModes *
-      Modes.ModeInformationLength, ALLOC_TAG);
+   *ModeInfo = (PVIDEO_MODE_INFORMATION)EngAllocMem(0, BufferSize, ALLOC_TAG);
 
    if (*ModeInfo == NULL)
    {
@@ -75,8 +79,7 @@ GetAvailableModes(
     */
 
    if (EngDeviceIoControl(hDriver, IOCTL_VIDEO_QUERY_AVAIL_MODES, NULL, 0,
-                          *ModeInfo, Modes.NumModes * Modes.ModeInformationLength,
-                          &ulTemp))
+                          *ModeInfo, BufferSize, &ulTemp) || ulTemp != BufferSize)
    {
       EngFreeMem(*ModeInfo);
       *ModeInfo = NULL;
@@ -99,7 +102,13 @@ GetAvailableModes(
 
    while (ulTemp--)
    {
-      if ((ModeInfoPtr->NumberOfPlanes != 1) ||
+      if (ModeInfoPtr->Length < sizeof(VIDEO_MODE_INFORMATION) ||
+          ModeInfoPtr->Length > Modes.ModeInformationLength ||
+          !ModeInfoPtr->VisScreenWidth || !ModeInfoPtr->VisScreenHeight ||
+          ModeInfoPtr->VisScreenWidth > MAXLONG ||
+          ModeInfoPtr->VisScreenHeight > MAXLONG ||
+          ModeInfoPtr->ScreenStride <= 0 ||
+          (ModeInfoPtr->NumberOfPlanes != 1) ||
           !(ModeInfoPtr->AttributeFlags & VIDEO_MODE_GRAPHICS) ||
           ((ModeInfoPtr->BitsPerPlane != 8) &&
            (ModeInfoPtr->BitsPerPlane != 16) &&
@@ -240,7 +249,8 @@ IntInitScreenInfo(
 
    if (!EngDeviceIoControl(ppdev->hDriver, IOCTL_VIDEO_QUERY_COLOR_CAPABILITIES,
                            NULL, 0, &ColorCapabilities,
-                           sizeof(VIDEO_COLOR_CAPABILITIES), &Temp))
+                           sizeof(VIDEO_COLOR_CAPABILITIES), &Temp) &&
+       Temp == sizeof(ColorCapabilities))
    {
       pGdiInfo->ciDevice.Red.x = ColorCapabilities.RedChromaticity_x;
       pGdiInfo->ciDevice.Red.y = ColorCapabilities.RedChromaticity_y;
@@ -377,8 +387,23 @@ DrvGetModes(
 
    if (pdm == NULL)
    {
+      OutputSize = 0;
+      ModeInfoPtr = ModeInfo;
+      while (ModeCount-- > 0)
+      {
+         if (ModeInfoPtr->Length)
+         {
+            if (OutputSize > MAXDWORD - sizeof(DEVMODEW))
+            {
+               OutputSize = 0;
+               break;
+            }
+            OutputSize += sizeof(DEVMODEW);
+         }
+         ModeInfoPtr = (PVIDEO_MODE_INFORMATION)((PUCHAR)ModeInfoPtr + ModeInfoSize);
+      }
       EngFreeMem(ModeInfo);
-      return ModeCount * sizeof(DEVMODEW);
+      return OutputSize;
    }
 
    /*
@@ -396,6 +421,8 @@ DrvGetModes(
          continue;
       }
 
+      if (cjSize - OutputSize < sizeof(DEVMODEW))
+         break;
       memset(pdm, 0, sizeof(DEVMODEW));
       memcpy(pdm->dmDeviceName, DEVICE_NAME, sizeof(DEVICE_NAME));
       pdm->dmSpecVersion =

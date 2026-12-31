@@ -13,17 +13,17 @@ if /I "%1" == "/?" (
 :help
     echo Help for configure script
     echo Syntax: path\to\source\configure.cmd [script-options] [Cmake-options]
-    echo Available script-options: Codeblocks, Eclipse, Makefiles, clang, VSSolution
+    echo Available script-options: Codeblocks, Eclipse, Makefiles, clang (LLVM 24.0.0), VSSolution
     echo Cmake-options: -DVARIABLE:TYPE=VALUE
     goto quit
 )
 
 REM Get the source root directory
-set REACTOS_SOURCE_DIR=%~dp0
-set REACTOS_SOURCE_DIR=%REACTOS_SOURCE_DIR:\=/%
+set REPCATV_SOURCE_DIR=%~dp0
+set REPCATV_SOURCE_DIR=%REPCATV_SOURCE_DIR:\=/%
 
 REM Ensure there's no spaces in the source path
-echo %REACTOS_SOURCE_DIR%| find " " > NUL
+echo %REPCATV_SOURCE_DIR%| find " " > NUL
 if %ERRORLEVEL% == 0 (
     echo. & echo   Your source path contains at least one space.
     echo   This will cause problems with building.
@@ -50,16 +50,12 @@ if defined ROS_ARCH (
     REM VS command prompt does not put this in environment vars
     cl 2>&1 | find "x86" > NUL && set ARCH=i386
     cl 2>&1 | find "x64" > NUL && set ARCH=amd64
-    cl 2>&1 | find "ARM" > NUL && set ARCH=arm
     cl 2>&1 | find "ARM64" > NUL && set ARCH=arm64
-    cl 2>&1 | find "19.00." > NUL && set VS_VERSION=14
-    cl 2>&1 | findstr /R /c:"19\.1.\." > NUL && set VS_VERSION=15
-    cl 2>&1 | findstr /R /c:"19\.2.\." > NUL && set VS_VERSION=16
     cl 2>&1 | findstr /R /c:"19\.3.\." > NUL && set VS_VERSION=17
     cl 2>&1 | findstr /R /c:"19\.4.\." > NUL && set VS_VERSION=17
     cl 2>&1 | findstr /R /c:"19\.5.\." > NUL && set VS_VERSION=18
     if not defined VS_VERSION (
-        echo Error: Visual Studio version too old ^(before 14 ^(2015^)^) or version detection failed.
+        echo Error: Visual Studio 2022 or newer is required, or version detection failed.
         goto quit
     )
     set BUILD_ENVIRONMENT=VS
@@ -138,8 +134,6 @@ set REMAINING=%*
                 set CMAKE_ARCH=-A Win32
             ) else if "!ARCH!" == "amd64" (
                 set CMAKE_ARCH=-A x64
-            ) else if "!ARCH!" == "arm" (
-                set CMAKE_ARCH=-A ARM
             ) else if "!ARCH!" == "arm64" (
                 set CMAKE_ARCH=-A ARM64
             )
@@ -160,24 +154,25 @@ if "!CMAKE_GENERATOR!" == "Ninja" (
 )
 
 REM Display information
-echo Configuring a new ReactOS build on:
+echo Configuring a new RC95-OS build on:
 (for /f "delims=" %%x in ('ver') do @echo %%x) & echo.
 
 REM Create directories
-set REACTOS_OUTPUT_PATH=output-%BUILD_ENVIRONMENT%-%ARCH%
+set REPCATV_OUTPUT_PATH=output-%BUILD_ENVIRONMENT%-%ARCH%
+if "%USE_CLANG_CL%" == "1" set REPCATV_OUTPUT_PATH=output-ClangCL-%ARCH%
 
 if "%VS_SOLUTION%" == "1" (
-    set REACTOS_OUTPUT_PATH=%REACTOS_OUTPUT_PATH%-sln
+    set REPCATV_OUTPUT_PATH=%REPCATV_OUTPUT_PATH%-sln
 )
 
-if "%REACTOS_SOURCE_DIR%" == "%CD:\=/%/" (
+if "%REPCATV_SOURCE_DIR%" == "%CD:\=/%/" (
     set CD_SAME_AS_SOURCE=1
-    echo Creating directories in %REACTOS_OUTPUT_PATH%
+    echo Creating directories in %REPCATV_OUTPUT_PATH%
 
-    if not exist %REACTOS_OUTPUT_PATH% (
-        mkdir %REACTOS_OUTPUT_PATH%
+    if not exist %REPCATV_OUTPUT_PATH% (
+        mkdir %REPCATV_OUTPUT_PATH%
     )
-    cd %REACTOS_OUTPUT_PATH%
+    cd %REPCATV_OUTPUT_PATH%
 )
 
 if "%VS_SOLUTION%" == "1" (
@@ -200,11 +195,11 @@ if EXIST CMakeCache.txt (
 )
 
 if "%BUILD_ENVIRONMENT%" == "MinGW" (
-    cmake -G %CMAKE_GENERATOR% -DENABLE_CCACHE:BOOL=0 -DCMAKE_TOOLCHAIN_FILE:FILEPATH=%MINGW_TOOCHAIN_FILE% -DARCH:STRING=%ARCH% %BUILD_TOOLS_FLAG% %CMAKE_PARAMS% "%REACTOS_SOURCE_DIR%"
+    cmake -G %CMAKE_GENERATOR% -DENABLE_CCACHE:BOOL=0 -DCMAKE_TOOLCHAIN_FILE:FILEPATH=%MINGW_TOOCHAIN_FILE% -DARCH:STRING=%ARCH% %BUILD_TOOLS_FLAG% %CMAKE_PARAMS% "%REPCATV_SOURCE_DIR%"
 ) else if %USE_CLANG_CL% == 1 (
-    cmake -G %CMAKE_GENERATOR% -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=%ARCH% %BUILD_TOOLS_FLAG% -DUSE_CLANG_CL:BOOL=1 %CMAKE_PARAMS% "%REACTOS_SOURCE_DIR%"
+    cmake -G %CMAKE_GENERATOR% -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=%ARCH% %BUILD_TOOLS_FLAG% -DUSE_CLANG_CL:BOOL=1 %CMAKE_PARAMS% "%REPCATV_SOURCE_DIR%"
 ) else (
-    cmake -G %CMAKE_GENERATOR% %CMAKE_ARCH% -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=%ARCH% %BUILD_TOOLS_FLAG% %CMAKE_PARAMS% "%REACTOS_SOURCE_DIR%"
+    cmake -G %CMAKE_GENERATOR% %CMAKE_ARCH% -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=%ARCH% %BUILD_TOOLS_FLAG% %CMAKE_PARAMS% "%REPCATV_SOURCE_DIR%"
 )
 
 if %ERRORLEVEL% NEQ 0 (
@@ -212,7 +207,7 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 if "%CD_SAME_AS_SOURCE%" == "1" (
-    set ENDV= from %REACTOS_OUTPUT_PATH%
+    set ENDV= from %REPCATV_OUTPUT_PATH%
 )
 
 if "%VS_SOLUTION%" == "1" (

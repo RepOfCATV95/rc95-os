@@ -53,14 +53,20 @@ WhereSearchGeneric(LPCWSTR pattern, LPWSTR path, size_t path_len, BOOL bDir,
 {
     LPWSTR pch;
     size_t cch;
-    BOOL ret;
+    BOOL ret = TRUE;
     WIN32_FIND_DATAW data;
     HANDLE hFind = FindFirstFileExW(path, FindExInfoStandard, &data, FindExSearchNameMatch,
                                     NULL, 0);
     if (hFind == INVALID_HANDLE_VALUE)
         return TRUE; // not found
 
-    pch = wcsrchr(path, L'\\') + 1;
+    pch = wcsrchr(path, L'\\');
+    pch = pch ? pch + 1 : path;
+    if ((size_t)(pch - path) >= path_len)
+    {
+        FindClose(hFind);
+        return FALSE;
+    }
     cch = path_len - (pch - path);
     do
     {
@@ -71,7 +77,11 @@ WhereSearchGeneric(LPCWSTR pattern, LPWSTR path, size_t path_len, BOOL bDir,
         if (data.dwFileAttributes & FILE_ATTRIBUTE_VIRTUAL)
             continue; // ignore virtual
 
-        StringCchCopyW(pch, cch, data.cFileName); // build full path
+        if (FAILED(StringCchCopyW(pch, cch, data.cFileName)))
+        {
+            ret = FALSE;
+            break;
+        }
 
         ret = callback(pattern, path, &data);
         if (!ret) // out of memory
@@ -190,7 +200,8 @@ static BOOL WhereGetVariable(LPCWSTR name, LPWSTR *value)
     }
 
     *value = malloc(cch * sizeof(WCHAR));
-    if (!*value || !GetEnvironmentVariableW(name, *value, cch))
+    DWORD actual = *value ? GetEnvironmentVariableW(name, *value, cch) : 0;
+    if (!actual || actual >= cch)
     {
         free(*value);
         *value = NULL;

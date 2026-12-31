@@ -388,6 +388,23 @@ WdmAudDeviceControl(
     return SetIrpIoStatus(Irp, STATUS_NOT_IMPLEMENTED, 0);
 }
 
+/* KS stream probing creates a separate MDL chain; the original request
+ * MDL is restored for I/O manager completion. */
+static VOID
+WdmAudReleaseStreamMdls(PIRP Irp, PMDL Original)
+{
+    PMDL Mdl = Irp->MdlAddress;
+    while (Mdl && Mdl != Original)
+    {
+        PMDL Next = Mdl->Next;
+        if (Mdl->MdlFlags & MDL_PAGES_LOCKED)
+            MmUnlockPages(Mdl);
+        IoFreeMdl(Mdl);
+        Mdl = Next;
+    }
+    Irp->MdlAddress = Original;
+}
+
 NTSTATUS
 NTAPI
 IoCompletion (
@@ -395,33 +412,11 @@ IoCompletion (
     PIRP Irp,
     PVOID Ctx)
 {
-    PKSSTREAM_HEADER Header;
-    PMDL Mdl, NextMdl;
     PWDMAUD_COMPLETION_CONTEXT Context = (PWDMAUD_COMPLETION_CONTEXT)Ctx;
 
-    /* get stream header */
-    Header = (PKSSTREAM_HEADER)Irp->AssociatedIrp.SystemBuffer;
-
-    /* sanity check */
-    ASSERT(Header);
-
-    /* time to free all allocated mdls */
-    Mdl = Irp->MdlAddress;
-
-    while(Mdl)
-    {
-        /* get next mdl */
-        NextMdl = Mdl->Next;
-
-        /* unlock pages */
-        MmUnlockPages(Mdl);
-
-        /* grab next mdl */
-        Mdl = NextMdl;
-    }
-    //IoFreeMdl(Mdl);
-    /* clear mdl list */
-    Irp->MdlAddress = Context->Mdl;
+    WdmAudReleaseStreamMdls(Irp, Context->Mdl);
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
 
 
 
@@ -457,6 +452,12 @@ WdmAudReadWrite(
     BOOLEAN Read = TRUE;
     PWDMAUD_COMPLETION_CONTEXT Context;
 
+    IoStack = IoGetCurrentIrpStackLocation(Irp);
+    Length = IoStack->Parameters.Write.Length;
+    if (!Irp->MdlAddress || Length < sizeof(WDMAUD_DEVICE_INFO) ||
+        MmGetMdlByteCount(Irp->MdlAddress) < Length)
+        return SetIrpIoStatus(Irp, STATUS_INVALID_BUFFER_SIZE, 0);
+
     /* allocate completion context */
     Context = AllocateItem(NonPagedPool, sizeof(WDMAUD_COMPLETION_CONTEXT));
 
@@ -469,9 +470,6 @@ WdmAudReadWrite(
         /* done */
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    /* get current irp stack location */
-    IoStack = IoGetCurrentIrpStackLocation(Irp);
 
     /* store the input buffer in UserBuffer - as KsProbeStreamIrp operates on IRP_MJ_DEVICE_CONTROL */
     Irp->UserBuffer = MmGetMdlVirtualAddress(Irp->MdlAddress);
@@ -511,7 +509,7 @@ WdmAudReadWrite(
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("KsProbeStreamIrp failed with Status %x Cancel %u\n", Status, Irp->Cancel);
-        Irp->MdlAddress = Mdl;
+        WdmAudReleaseStreamMdls(Irp, Mdl);
         FreeItem(Context);
         return SetIrpIoStatus(Irp, Status, 0);
     }
@@ -525,7 +523,7 @@ WdmAudReadWrite(
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Invalid pin handle %p\n", DeviceInfo->hDevice);
-        Irp->MdlAddress = Mdl;
+        WdmAudReleaseStreamMdls(Irp, Mdl);
         FreeItem(Context);
         return SetIrpIoStatus(Irp, Status, 0);
     }
@@ -533,10 +531,8 @@ WdmAudReadWrite(
     /* store file object whose reference is released in the completion callback */
     Context->FileObject = FileObject;
 
-    /* skip current irp stack location */
-    IoSkipCurrentIrpStackLocation(Irp);
-
-    /* get next stack location */
+    /* Preserve the current stack frame when installing a completion routine. */
+    IoCopyCurrentIrpStackLocationToNext(Irp);
     IoStack = IoGetNextIrpStackLocation(Irp);
 
     /* prepare stack location */

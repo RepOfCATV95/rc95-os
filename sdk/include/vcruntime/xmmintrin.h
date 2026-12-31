@@ -19,6 +19,22 @@
  */
 
 #pragma once
+
+#if defined(__clang__) && __clang_major__ >= 24
+
+// Keep RC95-OS's aligned allocation API and avoid pulling in stdlib.h
+// from the compiler header in kernel and CRT implementation builds.
+#if !defined(_VCRT_BUILD) && !defined(_INC_MALLOC)
+#include <malloc.h>
+#endif
+#pragma push_macro("__MM_MALLOC_H")
+#ifndef __MM_MALLOC_H
+#define __MM_MALLOC_H
+#endif
+#include_next <xmmintrin.h>
+#pragma pop_macro("__MM_MALLOC_H")
+
+#else
 #ifndef _INCLUDED_MM2
 #define _INCLUDED_MM2
 
@@ -1242,3 +1258,5 @@ __INTRIN_INLINE_SSE __m64 _mm_sad_pu8(__m64 __a, __m64 __b)
 #endif // __cplusplus
 
 #endif /* _INCLUDED_MM2 */
+
+#endif /* Clang 24+ */

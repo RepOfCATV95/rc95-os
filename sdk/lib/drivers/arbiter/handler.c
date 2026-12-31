@@ -326,14 +326,18 @@ ArbpSeedRangeList(
     ULONG WindowCount = 0;
     ULONGLONG Next;
     ULONG Index;
+    RTL_RANGE_LIST Staged;
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG Stamp;
 
     PAGED_CODE();
 
-    RtlFreeRangeList(RangeList);
-    RtlInitializeRangeList(RangeList);
+    RtlInitializeRangeList(&Staged);
 
     if ((Arbiter->UnpackResource == NULL) || (ResourceCount == 0))
-        return STATUS_SUCCESS;
+        goto Publish;
+    if (!Resources || ResourceCount > MAXULONG / sizeof(ARBITER_SEED_WINDOW))
+        return STATUS_INVALID_PARAMETER;
 
     Windows = ExAllocatePoolWithTag(PagedPool,
                                     ResourceCount * sizeof(ARBITER_SEED_WINDOW),
@@ -355,7 +359,14 @@ ArbpSeedRangeList(
             continue;
         }
 
-        Arbiter->UnpackResource(&Resources[Index], &Start, &Length);
+        Status = Arbiter->UnpackResource(&Resources[Index], &Start, &Length);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+        if (!ArbpRangeFits(Start, ARBITER_MAXIMUM_ADDRESS, Length))
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Cleanup;
+        }
         if (Length == 0)
             continue;
 
@@ -379,8 +390,7 @@ ArbpSeedRangeList(
      */
     if (WindowCount == 0)
     {
-        ExFreePoolWithTag(Windows, TAG_ARBITER);
-        return STATUS_SUCCESS;
+        goto Cleanup;
     }
 
     /*
@@ -394,27 +404,44 @@ ArbpSeedRangeList(
     {
         if (Windows[Index].Start > Next)
         {
-            RtlAddRange(RangeList, Next, Windows[Index].Start - 1, 0,
-                        RTL_RANGE_LIST_ADD_IF_CONFLICT, NULL, NULL);
+            Status = RtlAddRange(&Staged, Next, Windows[Index].Start - 1, 0,
+                                 RTL_RANGE_LIST_ADD_IF_CONFLICT, NULL, NULL);
+            if (!NT_SUCCESS(Status))
+                goto Cleanup;
         }
 
-        /* Overlapping windows merge, so only ever move the mark forward */
+        /* A window running to the top of the space leaves no tail to block. */
+        if (Windows[Index].End == ARBITER_MAXIMUM_ADDRESS)
+            goto Cleanup;
+
+        /* Overlapping windows merge, so only ever move the mark forward. */
         if (Windows[Index].End >= Next)
             Next = Windows[Index].End + 1;
-
-        /* A window running to the top of the space leaves no tail to block */
-        if (Windows[Index].End == ARBITER_MAXIMUM_ADDRESS)
-        {
-            ExFreePoolWithTag(Windows, TAG_ARBITER);
-            return STATUS_SUCCESS;
-        }
     }
 
-    RtlAddRange(RangeList, Next, ARBITER_MAXIMUM_ADDRESS, 0,
-                RTL_RANGE_LIST_ADD_IF_CONFLICT, NULL, NULL);
+    Status = RtlAddRange(&Staged, Next, ARBITER_MAXIMUM_ADDRESS, 0,
+                         RTL_RANGE_LIST_ADD_IF_CONFLICT, NULL, NULL);
 
+Cleanup:
     ExFreePoolWithTag(Windows, TAG_ARBITER);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeRangeList(&Staged);
+        return Status;
+    }
 
+Publish:
+    Stamp = RangeList->Stamp;
+    RtlFreeRangeList(RangeList);
+    *RangeList = Staged;
+    RangeList->Stamp = Stamp + 1;
+    if (IsListEmpty(&Staged.ListHead))
+        InitializeListHead(&RangeList->ListHead);
+    else
+    {
+        RangeList->ListHead.Flink->Blink = &RangeList->ListHead;
+        RangeList->ListHead.Blink->Flink = &RangeList->ListHead;
+    }
     return STATUS_SUCCESS;
 }
 

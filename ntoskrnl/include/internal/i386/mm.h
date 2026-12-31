@@ -14,7 +14,7 @@
 #define MI_PAE_LOW_PFN_LIMIT (1UL << (32 - PAGE_SHIFT))
 #include <internal/i386/paevalidate.h>
 
-FORCEINLINE
+static __inline
 ULONGLONG
 MiPaeGetPhysicalAddressLimit(VOID)
 {

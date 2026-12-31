@@ -79,9 +79,14 @@ wWinMain(IN HINSTANCE hInstance,
     DPRINT("  Done...\n");
 
 ByeBye:
-    NtTerminateThread(NtCurrentThread(), Status);
+    /* Failure after creating RPC threads must terminate the entire process,
+     * rather than leaving a partially initialized security authority alive. */
+    if (!NT_SUCCESS(Status))
+        NtTerminateProcess(NtCurrentProcess(), Status);
+    else
+        NtTerminateThread(NtCurrentThread(), Status);
 
-    return 0;
+    return (INT)Status;
 }
 
 /* EOF */

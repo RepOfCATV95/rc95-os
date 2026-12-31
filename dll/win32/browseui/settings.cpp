@@ -34,6 +34,7 @@ void ShellSettings::Load()
 
 void CabinetStateSettings::Load()
 {
+    ZeroMemory(static_cast<CABINETSTATE *>(this), sizeof(CABINETSTATE));
     this->cLength = sizeof(CABINETSTATE);
     ReadCabinetState(this, this->cLength);
 

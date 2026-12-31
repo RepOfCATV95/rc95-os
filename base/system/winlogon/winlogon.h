@@ -277,6 +277,9 @@ HandleShutdown(IN OUT PWLSESSION Session,
 BOOL
 InitializeSAS(IN OUT PWLSESSION Session);
 
+VOID
+UninitializeSAS(IN OUT PWLSESSION Session);
+
 /* screensaver.c */
 BOOL
 InitializeScreenSaver(IN OUT PWLSESSION Session);

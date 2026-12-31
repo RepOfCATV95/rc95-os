@@ -31,9 +31,11 @@ ExExtendZone(PZONE_HEADER Zone,
      * BlockSize and Segment must be 8-byte aligned.
      * Blocksize cannot exceed Segment Size.
      */
-    if (((ULONG_PTR)Segment & 7) ||
-        (SegmentSize & 7) ||
-        (Zone->BlockSize > SegmentSize))
+    if (!Segment || ((ULONG_PTR)Segment & 7) ||
+        (SegmentSize & 7) || !Zone->BlockSize || (Zone->BlockSize & 7) ||
+        SegmentSize < sizeof(ZONE_SEGMENT_HEADER) ||
+        Zone->BlockSize > SegmentSize - sizeof(ZONE_SEGMENT_HEADER) ||
+        Zone->TotalSegmentSize > MAXULONG - SegmentSize)
     {
         DPRINT1("Invalid ExExtendZone Alignment and/or Size\n");
         return STATUS_INVALID_PARAMETER;
@@ -114,9 +116,10 @@ ExInitializeZone(PZONE_HEADER Zone,
      * BlockSize and Segment must be 8-byte aligned.
      * Blocksize cannot exceed Segment Size.
      */
-    if (((ULONG_PTR)InitialSegment & 7) ||
-        (InitialSegmentSize & 7) ||
-        (BlockSize > InitialSegmentSize))
+    if (!InitialSegment || ((ULONG_PTR)InitialSegment & 7) ||
+        (InitialSegmentSize & 7) || !BlockSize || (BlockSize & 7) ||
+        InitialSegmentSize < sizeof(ZONE_SEGMENT_HEADER) ||
+        BlockSize > InitialSegmentSize - sizeof(ZONE_SEGMENT_HEADER))
     {
         DPRINT1("Invalid ExInitializeZone Alignment and/or Size\n");
         return STATUS_INVALID_PARAMETER;

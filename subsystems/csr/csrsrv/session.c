@@ -492,20 +492,19 @@ CsrSbApiRequestThread(
     /* Start the loop */
     while (TRUE)
     {
-        /* Wait for a message to come in */
+        /* A pending reply is optional, including the initial receive. */
+        PortContext = NULL;
         Status = NtReplyWaitReceivePort(CsrSbApiPort,
                                         &PortContext,
-                                        &ReplyMsg->h,
+                                        ReplyMsg ? &ReplyMsg->h : NULL,
                                         &ReceiveMsg.h);
 
         /* Check if we didn't get success */
         if (Status != STATUS_SUCCESS)
         {
-            /* If we only got a warning, keep going */
-            if (NT_SUCCESS(Status)) continue;
-
-            /* We failed big time, so start out fresh */
+            /* Start fresh even if the receive returned a non-error status. */
             ReplyMsg = NULL;
+            if (NT_SUCCESS(Status)) continue;
             DPRINT1("CSRSS: ReceivePort failed - Status == %X\n", Status);
             continue;
         }

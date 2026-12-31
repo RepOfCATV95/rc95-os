@@ -495,7 +495,7 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
 
     /* Set Node Data */
     Prcb->ParentNode = KeNodeBlock[0];
-    Prcb->ParentNode->ProcessorMask |= Prcb->SetMember;
+    InterlockedOr((PLONG)&Prcb->ParentNode->ProcessorMask, (LONG)Prcb->SetMember);
 
     /* Check if this is the Boot CPU */
     if (!Number)
@@ -553,7 +553,7 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     InitThread->State = Running;
     InitThread->Affinity = 1UL << Number;
     InitThread->WaitIrql = DISPATCH_LEVEL;
-    InitProcess->ActiveProcessors |= 1UL << Number;
+    InterlockedOr((PLONG)&InitProcess->ActiveProcessors, (LONG)(1UL << Number));
 
     /* HACK for MmUpdatePageDir */
     ((PETHREAD)InitThread)->ThreadsProcess = (PEPROCESS)InitProcess;
@@ -648,7 +648,8 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
 
     /* If there's no thread scheduled, put this CPU in the Idle summary */
     KiAcquirePrcbLock(Prcb);
-    if (!Prcb->NextThread) KiIdleSummary |= 1UL << Number;
+    if (!Prcb->NextThread)
+        InterlockedOr((PLONG)&KiIdleSummary, (LONG)(1UL << Number));
     KiReleasePrcbLock(Prcb);
 
     /* Raise back to HIGH_LEVEL and clear the PRCB for the loader block */
@@ -731,7 +732,7 @@ KiSystemStartupBootStack(VOID)
         InterlockedOr((PLONG)&KeActiveProcessors,
                       (LONG)KeGetCurrentPrcb()->SetMember);
         KeMemoryBarrier();
-        KeLoaderBlock->Prcb = 0;
+        InterlockedExchange((PLONG)&KeLoaderBlock->Prcb, 0);
     }
 
 
@@ -777,8 +778,9 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PKIPCR Pcr;
     KIRQL DummyIrql;
 
-    /* Boot cycles timestamp */
-    BootCycles = __rdtsc();
+    /* AP startup must not overwrite the BSP's boot timestamp. */
+    if (!KeNumberProcessors)
+        BootCycles = __rdtsc();
 
 #ifdef _X86PAE_
     /* A two-level loader cannot start this kernel. Avoid touching the

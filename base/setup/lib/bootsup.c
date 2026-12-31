@@ -318,7 +318,7 @@ InstallVeneerImageInMbrGap(
                                   &Geometry, sizeof(Geometry));
     if (!NT_SUCCESS(Status))
         goto Cleanup;
-    if (IoStatusBlock.Information < sizeof(Geometry) || Geometry.BytesPerSector != SECTORSIZE)
+    if (IoStatusBlock.Information != sizeof(Geometry) || Geometry.BytesPerSector != SECTORSIZE)
     {
         Status = STATUS_NOT_SUPPORTED;
         goto Cleanup;
@@ -340,7 +340,7 @@ InstallVeneerImageInMbrGap(
     if (!NT_SUCCESS(Status))
         goto Cleanup;
 
-    if (IoStatusBlock.Information <
+    if (IoStatusBlock.Information > LayoutSize || IoStatusBlock.Information <
         FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry))
     {
         Status = STATUS_INFO_LENGTH_MISMATCH;

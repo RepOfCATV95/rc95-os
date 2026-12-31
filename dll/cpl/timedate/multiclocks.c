@@ -139,7 +139,12 @@ INT_PTR CALLBACK MultiClocksPageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 LONG error = GetWindowLongPtrW(hwnd, DWLP_USER) == 1 ?
                              SaveClocks(hwnd) : ERROR_SUCCESS;
                 if (error != ERROR_SUCCESS) TdError(hwnd, error);
-                else SetWindowLongPtrW(hwnd, DWLP_USER, 0);
+                else
+                {
+                    if (GetWindowLongPtrW(hwnd, DWLP_USER) == 1)
+                        SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 0);
+                    SetWindowLongPtrW(hwnd, DWLP_USER, 0);
+                }
                 SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, error == ERROR_SUCCESS ?
                                   PSNRET_NOERROR : PSNRET_INVALID_NOCHANGEPAGE);
                 return TRUE;

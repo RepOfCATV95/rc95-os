@@ -1043,6 +1043,7 @@ static NTSTATUS query_directory(PIRP Irp) {
                     if (!has_wildcard || FsRtlIsNameInExpression(&ccb->query_string, &de.name, !ccb->case_sensitive, NULL)) {
                         curitem = (uint8_t*)buf + IrpSp->Parameters.QueryDirectory.Length - length;
                         count++;
+                        (void)count;
 
                         TRACE("file(%lu) %Iu = %.*S\n", count, curitem - (uint8_t*)buf, (int)(de.name.Length / sizeof(WCHAR)), de.name.Buffer);
                         TRACE("offset = %I64u\n", ccb->query_dir_offset - 1);

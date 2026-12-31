@@ -16,9 +16,6 @@
 
 LARGE_INTEGER HalpCpuClockFrequency = {{INITIAL_STALL_COUNT * 1000000}};
 
-UCHAR TscCalibrationPhase;
-ULONG64 TscCalibrationArray[NUM_SAMPLES];
-
 #define RTC_MODE 6 /* Mode 6 is 1024 Hz */
 #define SAMPLE_FREQUENCY ((32768 << 1) >> RTC_MODE)
 
@@ -50,10 +47,10 @@ DoLinearRegression(
     return (SumXY + (SumXX/2)) / SumXX;
 }
 
-#ifdef _M_AMD64
 /* The BSP has an IDT at this point, but normal clock delivery and the
- * executive are not initialized. Poll RTC periodic status instead of
- * waiting indefinitely for an interrupt from the IOAPIC. */
+ * executive are not initialized. On i386 as well as AMD64, poll RTC
+ * periodic status with IF clear instead of depending on an IOAPIC
+ * interrupt, an assembly ISR or resetting the hardware TSC. */
 #define RTC_PERIODIC_FLAG 0x40
 #define RTC_POLL_BUDGET   250000u
 
@@ -140,13 +137,11 @@ HalpTscFrequencyFromCpuid(BOOLEAN AllowNominal)
     }
     return 0;
 }
-#endif
 
 VOID
 NTAPI
 HalpInitializeTsc(VOID)
 {
-#ifdef _M_AMD64
     ULONG64 Frequency;
     if (!(KeGetCurrentPrcb()->FeatureBits & KF_RDTSC))
         KeBugCheck(HAL_INITIALIZATION_FAILED);
@@ -163,66 +158,6 @@ HalpInitializeTsc(VOID)
                 Frequency);
     }
     HalpCpuClockFrequency.QuadPart = Frequency;
-#else
-    ULONG_PTR Flags;
-    PVOID PreviousHandler;
-    UCHAR RegisterA, RegisterB;
-
-    /* Check if the CPU supports RDTSC */
-    if (!(KeGetCurrentPrcb()->FeatureBits & KF_RDTSC))
-    {
-        KeBugCheck(HAL_INITIALIZATION_FAILED);
-    }
-
-     /* Save flags and disable interrupts */
-    Flags = __readeflags();
-    _disable();
-
-    /* Enable the periodic interrupt in the CMOS */
-    RegisterB = HalpReadCmos(RTC_REGISTER_B);
-    HalpWriteCmos(RTC_REGISTER_B, RegisterB | RTC_REG_B_PI);
-
-    /* Modify register A to RTC_MODE to get SAMPLE_FREQUENCY */
-    RegisterA = HalpReadCmos(RTC_REGISTER_A);
-    RegisterA = (RegisterA & 0xF0) | RTC_MODE;
-    HalpWriteCmos(RTC_REGISTER_A, RegisterA);
-
-    /* Save old IDT entry */
-    PreviousHandler = KeQueryInterruptHandler(APIC_CLOCK_VECTOR);
-
-    /* Set the calibration ISR */
-    KeRegisterInterruptHandler(APIC_CLOCK_VECTOR, TscCalibrationISR);
-
-    /* Reset TSC value to 0 */
-    __writemsr(MSR_RDTSC, 0);
-
-    /* Enable the timer interrupt */
-    HalEnableSystemInterrupt(APIC_CLOCK_VECTOR, CLOCK_LEVEL, Latched);
-
-    /* Read register C, so that the next interrupt can happen */
-    HalpReadCmos(RTC_REGISTER_C);
-
-    /* Wait for completion */
-    _enable();
-    while (TscCalibrationPhase < NUM_SAMPLES) _ReadWriteBarrier();
-    _disable();
-
-    /* Disable the periodic interrupt in the CMOS */
-    HalpWriteCmos(RTC_REGISTER_B, RegisterB & ~RTC_REG_B_PI);
-
-    /* Disable the timer interrupt */
-    HalDisableSystemInterrupt(APIC_CLOCK_VECTOR, CLOCK_LEVEL);
-
-    /* Restore the previous handler */
-    KeRegisterInterruptHandler(APIC_CLOCK_VECTOR, PreviousHandler);
-
-    /* Calculate an average, using simplified linear regression */
-    HalpCpuClockFrequency.QuadPart = DoLinearRegression(NUM_SAMPLES - 1,
-                                                        TscCalibrationArray);
-
-    /* Restore flags */
-    __writeeflags(Flags);
-#endif
 }
 
 CODE_SEG("INIT")

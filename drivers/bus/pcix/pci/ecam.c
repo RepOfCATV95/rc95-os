@@ -32,21 +32,31 @@ static
 BOOLEAN
 NTAPI
 PciEcamParseWindow(
-    _In_ PKEY_VALUE_PARTIAL_INFORMATION Value)
+    _In_ PKEY_VALUE_PARTIAL_INFORMATION Value, _In_ ULONG ValueSize)
 {
     PIO_RESOURCE_REQUIREMENTS_LIST Requirements;
     PIO_RESOURCE_DESCRIPTOR Window;
     ULONGLONG Start, End, Buses;
     PAGED_CODE();
 
-    if ((Value->Type != REG_RESOURCE_REQUIREMENTS_LIST) ||
-        (Value->DataLength < sizeof(IO_RESOURCE_REQUIREMENTS_LIST)))
+    if (ValueSize < FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) ||
+        Value->Type != REG_RESOURCE_REQUIREMENTS_LIST ||
+        Value->DataLength > ValueSize - FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) ||
+        Value->DataLength < FIELD_OFFSET(IO_RESOURCE_REQUIREMENTS_LIST, List[0].Descriptors) +
+                            sizeof(IO_RESOURCE_DESCRIPTOR))
     {
         return FALSE;
     }
 
     Requirements = (PIO_RESOURCE_REQUIREMENTS_LIST)Value->Data;
-    if (!(Requirements->AlternativeLists) || !(Requirements->List[0].Count)) return FALSE;
+    if (!Requirements->AlternativeLists || !Requirements->List[0].Count ||
+        Requirements->ListSize > Value->DataLength ||
+        Requirements->ListSize < FIELD_OFFSET(IO_RESOURCE_REQUIREMENTS_LIST, List[0].Descriptors) +
+                                 sizeof(IO_RESOURCE_DESCRIPTOR) ||
+        Requirements->List[0].Count >
+        (Requirements->ListSize - FIELD_OFFSET(IO_RESOURCE_REQUIREMENTS_LIST, List[0].Descriptors)) /
+        sizeof(IO_RESOURCE_DESCRIPTOR))
+        return FALSE;
 
     Window = &Requirements->List[0].Descriptors[0];
     if ((Window->Type != CmResourceTypeMemory) &&
@@ -57,7 +67,10 @@ PciEcamParseWindow(
 
     Start = (ULONGLONG)Window->u.Memory.MinimumAddress.QuadPart;
     End = (ULONGLONG)Window->u.Memory.MaximumAddress.QuadPart;
-    if (End < Start) return FALSE;
+    if (!Start || End < Start || (Start & (PCI_ECAM_BUS_SIZE - 1)) ||
+        End > MAXLONGLONG || (End - Start) >= (ULONGLONG)PCI_ECAM_BUS_COUNT * PCI_ECAM_BUS_SIZE ||
+        ((End - Start + 1) % PCI_ECAM_BUS_SIZE))
+        return FALSE;
 
     Buses = (End - Start + 1) / PCI_ECAM_BUS_SIZE;
     if (!(Buses) || (Buses > PCI_ECAM_BUS_COUNT)) return FALSE;
@@ -118,7 +131,7 @@ PciEcamQueryWindow(VOID)
                              &Size);
     ZwClose(KeyHandle);
 
-    if ((NT_SUCCESS(Status)) && !(PciEcamParseWindow(Value)))
+    if ((NT_SUCCESS(Status)) && !(PciEcamParseWindow(Value, Size)))
     {
         Status = STATUS_UNSUCCESSFUL;
     }
@@ -254,11 +267,14 @@ PciEcamTransfer(
             Width = sizeof(ULONG);
             if (Read)
             {
-                *(PULONG)Buffer = READ_REGISTER_ULONG((PULONG)Register);
+                ULONG Value = READ_REGISTER_ULONG((PULONG)Register);
+                RtlCopyMemory(Buffer, &Value, sizeof(Value));
             }
             else
             {
-                WRITE_REGISTER_ULONG((PULONG)Register, *(PULONG)Buffer);
+                ULONG Value;
+                RtlCopyMemory(&Value, Buffer, sizeof(Value));
+                WRITE_REGISTER_ULONG((PULONG)Register, Value);
             }
         }
         else
@@ -266,11 +282,14 @@ PciEcamTransfer(
             Width = sizeof(USHORT);
             if (Read)
             {
-                *(PUSHORT)Buffer = READ_REGISTER_USHORT((PUSHORT)Register);
+                USHORT Value = READ_REGISTER_USHORT((PUSHORT)Register);
+                RtlCopyMemory(Buffer, &Value, sizeof(Value));
             }
             else
             {
-                WRITE_REGISTER_USHORT((PUSHORT)Register, *(PUSHORT)Buffer);
+                USHORT Value;
+                RtlCopyMemory(&Value, Buffer, sizeof(Value));
+                WRITE_REGISTER_USHORT((PUSHORT)Register, Value);
             }
         }
 

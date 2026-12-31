@@ -37,6 +37,8 @@ PsSetCreateProcessNotifyRoutine(IN PCREATE_PROCESS_NOTIFY_ROUTINE NotifyRoutine,
     PEX_CALLBACK_ROUTINE_BLOCK CallBack;
     PAGED_CODE();
 
+    if (!NotifyRoutine) return STATUS_INVALID_PARAMETER;
+
     /* Check if we're removing */
     if (Remove)
     {
@@ -179,6 +181,8 @@ PsSetLoadImageNotifyRoutine(IN PLOAD_IMAGE_NOTIFY_ROUTINE NotifyRoutine)
     PEX_CALLBACK_ROUTINE_BLOCK CallBack;
     PAGED_CODE();
 
+    if (!NotifyRoutine) return STATUS_INVALID_PARAMETER;
+
     /* Allocate a callback */
     CallBack = ExAllocateCallBack((PVOID)NotifyRoutine, NULL);
     if (!CallBack) return STATUS_INSUFFICIENT_RESOURCES;
@@ -262,6 +266,8 @@ PsSetCreateThreadNotifyRoutine(IN PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine)
     ULONG i;
     PEX_CALLBACK_ROUTINE_BLOCK CallBack;
     PAGED_CODE();
+
+    if (!NotifyRoutine) return STATUS_INVALID_PARAMETER;
 
     /* Allocate a callback */
     CallBack = ExAllocateCallBack((PVOID)NotifyRoutine, NULL);

@@ -838,7 +838,11 @@ VideoPortForwardDeviceControl(
 
     INFO_(VIDEOPRT, "- IoControlCode: %x\n", vrp.IoControlCode);
 
-    /* We're assuming METHOD_BUFFERED */
+    /* Miniports on this path receive a shared buffered request. */
+    if (METHOD_FROM_CTL_CODE(vrp.IoControlCode) != METHOD_BUFFERED)
+        return STATUS_INVALID_DEVICE_REQUEST;
+    Irp->IoStatus.Status = ERROR_INVALID_FUNCTION;
+    Irp->IoStatus.Information = 0;
     vrp.InputBuffer = Irp->AssociatedIrp.SystemBuffer;
     vrp.InputBufferLength = IrpStack->Parameters.DeviceIoControl.InputBufferLength;
     vrp.OutputBuffer = Irp->AssociatedIrp.SystemBuffer;
@@ -854,10 +858,20 @@ VideoPortForwardDeviceControl(
     switch (Irp->IoStatus.Status)
     {
         case NO_ERROR:
+            if (Irp->IoStatus.Information > vrp.OutputBufferLength)
+            {
+                Irp->IoStatus.Information = 0;
+                return STATUS_DEVICE_DATA_ERROR;
+            }
             return STATUS_SUCCESS;
         case ERROR_NOT_ENOUGH_MEMORY:
             return STATUS_INSUFFICIENT_RESOURCES;
         case ERROR_MORE_DATA:
+            if (Irp->IoStatus.Information > vrp.OutputBufferLength)
+            {
+                Irp->IoStatus.Information = 0;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
             return STATUS_BUFFER_OVERFLOW;
         case ERROR_INVALID_FUNCTION:
             return STATUS_NOT_IMPLEMENTED;
@@ -868,7 +882,8 @@ VideoPortForwardDeviceControl(
         case ERROR_DEV_NOT_EXIST:
             return STATUS_DEVICE_DOES_NOT_EXIST;
         case ERROR_IO_PENDING:
-            return STATUS_PENDING;
+            /* This synchronous dispatch has no asynchronous VRP completion path. */
+            return STATUS_NOT_SUPPORTED;
         default:
             return STATUS_UNSUCCESSFUL;
     }
@@ -922,6 +937,7 @@ IntVideoPortDispatchDeviceControl(
             return STATUS_SUCCESS;
     }
 
+    Irp->IoStatus.Information = 0;
     IoControlCode = IrpStack->Parameters.DeviceIoControl.IoControlCode;
 
     INFO_(VIDEOPRT, "- IoControlCode: 0x%x: %s\n", IoControlCode, IoctlName(IoControlCode));
@@ -956,16 +972,28 @@ IntVideoPortDispatchDeviceControl(
 
         case IOCTL_VIDEO_ENUM_MONITOR_PDO:
             INFO_(VIDEOPRT, "- IOCTL_VIDEO_ENUM_MONITOR_PDO\n");
-            Status = VideoPortEnumMonitorPdo(DeviceObject,
-                                             Irp->AssociatedIrp.SystemBuffer,
-                                             &Irp->IoStatus.Information);
+            if (Irp->RequestorMode != KernelMode)
+                Status = STATUS_ACCESS_DENIED;
+            else if (!Irp->AssociatedIrp.SystemBuffer ||
+                IrpStack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(PVIDEO_MONITOR_DEVICE))
+                Status = STATUS_BUFFER_TOO_SMALL;
+            else
+                Status = VideoPortEnumMonitorPdo(DeviceObject,
+                                                 Irp->AssociatedIrp.SystemBuffer,
+                                                 &Irp->IoStatus.Information);
             break;
 
         case IOCTL_VIDEO_INIT_WIN32K_CALLBACKS:
             INFO_(VIDEOPRT, "- IOCTL_VIDEO_INIT_WIN32K_CALLBACKS\n");
+            if (Irp->RequestorMode != KernelMode)
+            {
+                Status = STATUS_ACCESS_DENIED;
+                break;
+            }
             Status = VideoPortInitWin32kCallbacks(DeviceObject,
                                                   Irp->AssociatedIrp.SystemBuffer,
-                                                  IrpStack->Parameters.DeviceIoControl.InputBufferLength,
+                                                  min(IrpStack->Parameters.DeviceIoControl.InputBufferLength,
+                                                      IrpStack->Parameters.DeviceIoControl.OutputBufferLength),
                                                   &Irp->IoStatus.Information);
             break;
 
@@ -1006,6 +1034,8 @@ IntVideoPortDispatchDeviceControl(
 
     INFO_(VIDEOPRT, "- Returned status: 0x%x\n", Status);
 
+    if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW)
+        Irp->IoStatus.Information = 0;
     Irp->IoStatus.Status = Status;
     IoCompleteRequest(Irp, IO_VIDEO_INCREMENT);
     return Status;

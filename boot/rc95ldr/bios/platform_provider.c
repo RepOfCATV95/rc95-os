@@ -566,7 +566,8 @@ Rc95LdrBiosCaptureNativeFirmwareState(RC95LDR_BIOS_STARTUP *Startup,
     } else {
         Services->UnmapLowMemory(Services->Context, Mapping,
             sizeof(Startup->FirmwareStateSnapshot));
-#if defined(RC95LDR_BIOS_NATIVE_I386) || defined(RC95LDR_BIOS_NATIVE_AMD64)
+#if (defined(RC95LDR_BIOS_NATIVE_I386) || defined(RC95LDR_BIOS_NATIVE_AMD64)) && \
+    !defined(RC95LDR_BIOS_HOST_TEST)
         /* Confirm the identity mapping using a nonzero address. Never pass
          * a null pointer to memcpy, even in a freestanding build. */
         Status = Services->MapLowMemory(Services->Context, 1u,

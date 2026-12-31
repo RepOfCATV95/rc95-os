@@ -16,6 +16,8 @@
 #define MM_HAL_HEAP_START   (PVOID)(MM_HAL_VA_START + (1024 * 1024))
 #ifdef _M_AMD64
 #define MM_HAL_HEAP_END     0xfffffffffffe0000ULL /* exclusive: APIC aperture */
+#else
+#define MM_HAL_HEAP_END     0xfffe0000UL
 #endif
 
 /* GLOBALS *******************************************************************/
@@ -204,11 +206,9 @@ HalpMapPhysicalMemory64Vista(IN PHYSICAL_ADDRESS PhysicalAddress,
     {
         /* If this overflows past the HAL heap, it means there's no space */
         if (VirtualAddress == NULL) return NULL;
-#ifdef _M_AMD64
         /* The fixed local/I/O APIC mappings occupy the top 128 KiB.
            Do not allocate over them even before their PTEs are installed. */
         if ((ULONG_PTR)VirtualAddress >= MM_HAL_HEAP_END) return NULL;
-#endif
 
         /* Get the PTE for this address */
         PointerPte = HalAddressToPte(VirtualAddress);
@@ -284,13 +284,11 @@ HalpUnmapVirtualAddressVista(IN PVOID VirtualAddress,
     /* Align it down to page size */
     VirtualAddress = (PVOID)((ULONG_PTR)VirtualAddress & ~(PAGE_SIZE - 1));
 
-#ifdef _M_AMD64
     /* Do not unmap fixed APIC pages or the reserved area below the heap. */
     if (VirtualAddress < MM_HAL_HEAP_START ||
         (ULONG_PTR)VirtualAddress >= MM_HAL_HEAP_END ||
         PageCount > (MM_HAL_HEAP_END - (ULONG_PTR)VirtualAddress) / PAGE_SIZE)
         return;
-#endif
 
     /* Loop PTEs */
     PointerPte = HalAddressToPte(VirtualAddress);

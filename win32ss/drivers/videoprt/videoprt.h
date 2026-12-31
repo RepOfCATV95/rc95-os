@@ -100,6 +100,7 @@ typedef struct _VIDEO_PORT_DEVICE_EXTENSTION
    ULONG SystemIoBusNumber;
    ULONG SystemIoSlotNumber;
    LIST_ENTRY AddressMappingListHead;
+   KMUTEX AddressMappingLock;
    KDPC DpcObject;
    VIDEO_PORT_DRIVER_EXTENSION *DriverExtension;
    ULONG DeviceOpened;

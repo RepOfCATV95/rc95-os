@@ -505,6 +505,7 @@ AcpiNsLookup (
 
             if (SearchParentFlag == ACPI_NS_NO_UPSEARCH)
             {
+                (void) NumCarats; /* Also when ACPI_DEBUG_PRINT is compiled out */
                 ACPI_DEBUG_PRINT ((ACPI_DB_NAMES,
                     "Search scope is [%4.4s], path has %u carat(s)\n",
                     AcpiUtGetNodeName (ThisNode), NumCarats));

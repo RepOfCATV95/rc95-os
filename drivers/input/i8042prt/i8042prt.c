@@ -150,6 +150,8 @@ i8042SendHookWorkItem(
 	}
 
 	KeInitializeEvent(&Event, NotificationEvent, FALSE);
+	IoStatus.Status = STATUS_UNSUCCESSFUL;
+	IoStatus.Information = 0;
 	TopOfStack = IoGetAttachedDeviceReference(DeviceObject);
 
 	NewIrp = IoBuildDeviceIoControlRequest(

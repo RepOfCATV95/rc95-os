@@ -176,6 +176,9 @@ CSR_API(BaseSrvNlsGetUserInfo)
     NTSTATUS Status;
     PBASE_NLS_GET_USER_INFO NlsMsg = &((PBASE_API_MESSAGE)ApiMessage)->Data.NlsGetUserInfo;
 
+    if (!pNlsRegUserInfo)
+        return STATUS_DEVICE_NOT_READY;
+
     /* Make sure the buffer is valid and of the right size */
     if ((CsrValidateMessageBuffer(ApiMessage, &NlsMsg->NlsUserInfo, NlsMsg->Size, sizeof(BYTE))) &&
         (NlsMsg->Size == sizeof(NLS_USER_INFO)))

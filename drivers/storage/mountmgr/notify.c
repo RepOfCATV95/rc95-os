@@ -340,6 +340,7 @@ MountMgrNotifyNameChange(IN PDEVICE_EXTENSION DeviceExtension,
     PDEVICE_RELATIONS DeviceRelations;
     PDEVICE_INFORMATION DeviceInformation;
     TARGET_DEVICE_CUSTOM_NOTIFICATION DeviceNotification;
+    ULONG Index;
 
     /* If we have to validate volume */
     if (ValidateVolume)
@@ -377,6 +378,9 @@ MountMgrNotifyNameChange(IN PDEVICE_EXTENSION DeviceExtension,
     DeviceObject = IoGetAttachedDeviceReference(FileObject->DeviceObject);
 
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
+
+    IoStatusBlock.Status = STATUS_NOT_SUPPORTED;
+    IoStatusBlock.Information = 0;
 
     /* Set up empty IRP (yes, yes!) */
     Irp = IoBuildDeviceIoControlRequest(0,
@@ -424,8 +428,15 @@ MountMgrNotifyNameChange(IN PDEVICE_EXTENSION DeviceExtension,
 
     /* Validate device return */
     DeviceRelations = (PDEVICE_RELATIONS)IoStatusBlock.Information;
-    if (DeviceRelations->Count < 1)
+    if (!DeviceRelations)
+        return;
+    if (DeviceRelations->Count != 1 || !DeviceRelations->Objects[0])
     {
+        for (Index = 0; Index < DeviceRelations->Count; ++Index)
+        {
+            if (DeviceRelations->Objects[Index])
+                ObDereferenceObject(DeviceRelations->Objects[Index]);
+        }
         ExFreePool(DeviceRelations);
         return;
     }

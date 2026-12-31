@@ -36,6 +36,7 @@ extern HALP_APIC_INFO_TABLE HalpApicInfoTable;
 typedef struct _HALP_IOAPIC_UNIT
 {
     ULONG_PTR Base;
+    ULONG PhysicalBase;
     ULONG InputBase;
     ULONG InputCount;
     ULONG ApicId;
@@ -47,6 +48,28 @@ ULONG HalpIoApicCount;
 
 /* One past the highest input served by an I/O APIC */
 ULONG HalpMaxGsi;
+static volatile LONG HalpIoApicLock;
+
+/* IOREGSEL/IOWIN and the allocation/shadow tables form one transaction.
+ * Disable local interrupts before taking the lock; no firmware callback
+ * or other external routine is called with this lock held. */
+static ULONG_PTR
+HalpLockIoApic(VOID)
+{
+    ULONG_PTR Flags = __readeflags();
+    _disable();
+    while (InterlockedCompareExchange(&HalpIoApicLock, 1, 0) != 0)
+        YieldProcessor();
+    return Flags;
+}
+
+static VOID
+HalpUnlockIoApic(ULONG_PTR Flags)
+{
+    InterlockedExchange(&HalpIoApicLock, 0);
+    if (Flags & EFLAGS_INTERRUPT_MASK)
+        _enable();
+}
 
 /* Input of the RTC periodic interrupt (ISA IRQ 8, or what the firmware routes it to) */
 ULONG HalpClockInput = APIC_CLOCK_INDEX;
@@ -178,13 +201,21 @@ HalpFindIoApicInput(
     return FALSE;
 }
 
+static BOOLEAN
+HalpIoApicInputAvailable(ULONG Input)
+{
+    PHALP_IOAPIC_UNIT Unit;
+    return HalpFindIoApicInput(Input, &Unit) &&
+           HalpIoApicShadow[Input].MessageType != APIC_MT_SMI;
+}
+
 /**
  * @brief
  * Programs a redirection entry and records it in the shadow table.
  *
  * @remarks
- * Callers serialize through the dispatcher lock or run before other
- * processors are started, since IOREGSEL and IOWIN are shared.
+ * Callers hold HalpIoApicLock or run before other processors are started,
+ * since IOREGSEL and IOWIN are shared.
  */
 FORCEINLINE
 VOID
@@ -194,6 +225,7 @@ ApicWriteIORedirectionEntry(
 {
     PHALP_IOAPIC_UNIT Unit;
     UCHAR Register;
+    ULONG OldLow;
 
     if (!HalpFindIoApicInput(Input, &Unit))
     {
@@ -201,13 +233,15 @@ ApicWriteIORedirectionEntry(
         return;
     }
 
-    HalpIoApicShadow[Input] = ReDirReg;
-
-    /* The destination has to be in place before the low half unmasks the
-       entry, so that an asserted input cannot reach a stale processor */
+    /* Mask an already enabled input before changing its destination.
+     * Publish the new low half last so it cannot reach a stale CPU. */
     Register = (UCHAR)(IOAPIC_REDTBL + 2 * (Input - Unit->InputBase));
+    OldLow = IOApicRead(Unit->Base, Register);
+    if (!(OldLow & (1u << 16)))
+        IOApicWrite(Unit->Base, Register, OldLow | (1u << 16));
     IOApicWrite(Unit->Base, Register + 1, ReDirReg.Long1);
     IOApicWrite(Unit->Base, Register, ReDirReg.Long0);
+    HalpIoApicShadow[Input] = ReDirReg;
 }
 
 /**
@@ -228,7 +262,8 @@ FORCEINLINE
 VOID
 ApicRequestSelfInterrupt(IN UCHAR Vector, UCHAR TriggerMode)
 {
-    ULONG Flags;
+    ULONG_PTR Flags;
+    ULONG Wait;
     APIC_INTERRUPT_COMMAND_REGISTER Icr;
     APIC_INTERRUPT_COMMAND_REGISTER IcrStatus;
 
@@ -253,10 +288,15 @@ ApicRequestSelfInterrupt(IN UCHAR Vector, UCHAR TriggerMode)
     _disable();
 
     /* Wait for the APIC to be idle */
-    do
+    for (Wait = 0; Wait < 1000000; ++Wait)
     {
         IcrStatus.Long0 = ApicRead(APIC_ICR0);
-    } while (IcrStatus.DeliveryStatus);
+        if (!IcrStatus.DeliveryStatus)
+            break;
+        YieldProcessor();
+    }
+    if (Wait == 1000000)
+        KeBugCheckEx(HAL_INITIALIZATION_FAILED, Vector, 3, IcrStatus.Long0, 0);
 
     /* Write high dword first, then low dword to send the interrupt */
     ApicWrite(APIC_ICR1, Icr.Long1);
@@ -265,10 +305,14 @@ ApicRequestSelfInterrupt(IN UCHAR Vector, UCHAR TriggerMode)
     /* Wait until we see the interrupt request.
      * It will stay in requested state until we re-enable interrupts.
      */
-    while (!(ApicRead(Irr) & IrrBit))
+    for (Wait = 0; Wait < 1000000; ++Wait)
     {
+        if (ApicRead(Irr) & IrrBit)
+            break;
         YieldProcessor();
     }
+    if (Wait == 1000000)
+        KeBugCheckEx(HAL_INITIALIZATION_FAILED, Vector, 4, Irr, 0);
 
     /* Finally, restore the original interrupt state */
     if (Flags & EFLAGS_INTERRUPT_MASK)
@@ -373,6 +417,37 @@ HalpSendEOI(VOID)
     ApicSendEOI();
 }
 
+/* Prefer a processor-specific NMI route to a wildcard for the same LINT. */
+static BOOLEAN
+HalpGetLocalNmiFlags(ULONG Cpu, ULONG Lint, PUSHORT Flags)
+{
+    ULONG Index;
+    BOOLEAN Found = FALSE;
+    for (Index = 0; Index < HalpApicInfoTable.LocalNmiRouteCount; ++Index)
+    {
+        const HALP_LOCAL_NMI_ROUTE *Route = &HalpApicInfoTable.LocalNmiRoutes[Index];
+        ULONG Id = Route->MatchApicId ? HalpProcessorIdentity[Cpu].LapicId :
+                                       HalpProcessorIdentity[Cpu].ProcessorId;
+        if (Route->Lint != Lint) continue;
+        if (!Route->AllProcessors && Route->ProcessorId == Id)
+        {
+            *Flags = Route->Flags;
+            return TRUE;
+        }
+        if (Route->AllProcessors && !Found)
+        {
+            *Flags = Route->Flags;
+            Found = TRUE;
+        }
+    }
+    if (!HalpApicInfoTable.LocalNmiRouteCount && Lint == 1)
+    {
+        *Flags = 0;
+        Found = TRUE;
+    }
+    return Found;
+}
+
 VOID
 NTAPI
 ApicInitializeLocalApic(
@@ -447,17 +522,31 @@ ApicInitializeLocalApic(
         }
     }
 
-    /* LINT0 */
-    LvtEntry.Vector = APIC_SPURIOUS_VECTOR;
-    LvtEntry.MessageType = APIC_MT_ExtInt;
-    ApicWrite(APIC_LINT0, LvtEntry.Long);
-
-    /* Enable LINT1 (NMI) */
-    LvtEntry.Mask = 0;
-    LvtEntry.Vector = APIC_NMI_VECTOR;
-    LvtEntry.MessageType = APIC_MT_NMI;
-    LvtEntry.TriggerMode = APIC_TGM_Level;
-    ApicWrite(APIC_LINT1, LvtEntry.Long);
+    /* Firmware may route NMI through either local pin. Preserve an SMI
+     * LVT owned by firmware and mask unused pins (including ExtINT). */
+    for (Index = 0; Index < 2; ++Index)
+    {
+        APIC_REGISTER Register = Index ? APIC_LINT1 : APIC_LINT0;
+        USHORT Flags;
+        LVT_REGISTER Old;
+        Old.Long = ApicRead(Register);
+        if (Old.MessageType == APIC_MT_SMI)
+            continue;
+        LvtEntry.Long = 0;
+        LvtEntry.Vector = APIC_SPURIOUS_VECTOR;
+        LvtEntry.Mask = 1;
+        if (HalpGetLocalNmiFlags(Cpu, Index, &Flags))
+        {
+            LvtEntry.Vector = APIC_NMI_VECTOR;
+            LvtEntry.MessageType = APIC_MT_NMI;
+            LvtEntry.TriggerMode = ((Flags >> 2) & 3) == 3 ? APIC_TGM_Level : APIC_TGM_Edge;
+            if ((Flags & 3) == 3)
+                LvtEntry.Long |= 1u << 13; /* LINT input polarity */
+            LvtEntry.Mask = 0;
+        }
+        ApicWrite(Register, LvtEntry.Long);
+    }
+    LvtEntry.Long = 0;
 
     /* Clear any error from the writes above */
     ApicWrite(APIC_ESR, 0);
@@ -484,13 +573,15 @@ HalpAllocateSystemInterrupt(
 {
     IOAPIC_REDIRECTION_REGISTER ReDirReg;
 
-    ASSERT(Irq < HalpMaxGsi);
+    ASSERT(HalpIoApicInputAvailable(Irq));
     ASSERT(HalpVectorToIndex[Vector] == APIC_FREE_VECTOR);
 
-    /* Setup a redirection entry */
+    /* Use a physical destination consistently, including before unmasking.
+     * A hardware APIC ID is not a flat-logical destination mask. */
+    ReDirReg.LongLong = 0;
     ReDirReg.Vector = Vector;
-    ReDirReg.MessageType = APIC_MT_LowestPriority;
-    ReDirReg.DestinationMode = APIC_DM_Logical;
+    ReDirReg.MessageType = APIC_MT_Fixed;
+    ReDirReg.DestinationMode = APIC_DM_Physical;
     ReDirReg.DeliveryStatus = 0;
     ReDirReg.Polarity = 0;
     ReDirReg.RemoteIRR = 0;
@@ -517,16 +608,17 @@ HalpGetRootInterruptVector(
     _Out_ PKIRQL OutIrql,
     _Out_ PKAFFINITY OutAffinity)
 {
-    PHALP_IOAPIC_UNIT Unit;
     UCHAR Vector;
     KIRQL Irql;
+    ULONG_PTR Flags = HalpLockIoApic();
 
-    /* Resources that already hold a system vector are translated here too, so stay quiet */
-    if (!HalpFindIoApicInput(BusInterruptLevel, &Unit))
+    /* Firmware-owned SMI entries must not become driver IRQs. */
+    if (!HalpIoApicInputAvailable(BusInterruptLevel))
     {
         DPRINT("No I/O APIC serves input %lu\n", BusInterruptLevel);
         *OutAffinity = 0;
         *OutIrql = 0;
+        HalpUnlockIoApic(Flags);
         return 0;
     }
 
@@ -567,6 +659,7 @@ HalpGetRootInterruptVector(
         DPRINT1("Failed to get an interrupt vector for IRQ %lu\n", BusInterruptLevel);
         *OutAffinity = 0;
         *OutIrql = 0;
+        HalpUnlockIoApic(Flags);
         return 0;
     }
 
@@ -574,6 +667,7 @@ Exit:
 
     *OutAffinity = HalpDefaultInterruptAffinity;
     ASSERT(HalpDefaultInterruptAffinity);
+    HalpUnlockIoApic(Flags);
 
     return Vector;
 }
@@ -597,36 +691,23 @@ HalpMapIoApic(
     _In_ ULONG ApicId)
 {
     PHALP_IOAPIC_UNIT Unit;
-    PHARDWARE_PTE Pte;
-    ULONG Version;
+    ULONG Version, Index;
 
-    if ((HalpIoApicCount == HALP_MAX_IOAPICS) || (InputBase >= HALP_MAX_INPUTS))
+    if ((HalpIoApicCount == HALP_MAX_IOAPICS) || (InputBase >= HALP_MAX_INPUTS) ||
+        !PhysicalBase || (PhysicalBase & (PAGE_SIZE - 1)))
     {
         DPRINT1("I/O APIC at 0x%lx with input base %lu ignored\n", PhysicalBase, InputBase);
         return;
     }
 
+    for (Index = 0; Index < HalpIoApicCount; ++Index)
+        if (HalpIoApics[Index].PhysicalBase == PhysicalBase)
+            return;
+
     /* Each I/O APIC takes the next page from IOAPIC_BASE */
     Unit = &HalpIoApics[HalpIoApicCount];
     Unit->Base = (ULONG_PTR)IOAPIC_BASE + HalpIoApicCount * PAGE_SIZE;
-    Pte = HalAddressToPte(Unit->Base);
-#ifdef _M_AMD64
-    /* Use the same supervisor, uncached and non-executable mapping as the
-       boot local APIC, replacing all bits before the first MMIO access. */
-    *(volatile ULONG64 *)Pte =
-        ((ULONG64)PhysicalBase & 0x000ffffffffff000ULL) | 0x1bULL |
-        ((__readmsr(0xc0000080) & (1ULL << 11)) ? (1ULL << 63) : 0);
-    __invlpg((PVOID)Unit->Base);
-#else
-    Pte->PageFrameNumber = PhysicalBase / PAGE_SIZE;
-    Pte->Valid = 1;
-    Pte->Write = 1;
-    Pte->Owner = 1;
-    Pte->CacheDisable = 1;
-    Pte->Global = 1;
-    _ReadWriteBarrier();
-#endif
-    Unit->Base += BYTE_OFFSET(PhysicalBase);
+    HalpMapApicPage(Unit->Base, PhysicalBase);
 
     /* Nothing decodes the address when all bits read back set */
     Version = IOApicRead(Unit->Base, IOAPIC_VER);
@@ -641,6 +722,16 @@ HalpMapIoApic(
     Unit->ApicId = ApicId;
     Unit->InputCount = min(((Version >> 16) & 0xFF) + 1, HALP_IOAPIC_MAX_ENTRIES);
     Unit->InputCount = min(Unit->InputCount, HALP_MAX_INPUTS - InputBase);
+    for (Index = 0; Index < HalpIoApicCount; ++Index)
+    {
+        if (InputBase < HalpIoApics[Index].InputBase + HalpIoApics[Index].InputCount &&
+            HalpIoApics[Index].InputBase < InputBase + Unit->InputCount)
+        {
+            DPRINT1("HAL: overlapping I/O APIC GSI range at %lu\n", InputBase);
+            return;
+        }
+    }
+    Unit->PhysicalBase = PhysicalBase;
     HalpMaxGsi = max(HalpMaxGsi, InputBase + Unit->InputCount);
     HalpIoApicCount++;
 }
@@ -667,6 +758,7 @@ ApicInitializeIOApic(VOID)
     /* Rebuild the runtime controller/GSI map from firmware topology. */
     HalpIoApicCount = 0;
     HalpMaxGsi = 0;
+    RtlZeroMemory(HalpIoApicShadow, sizeof(HalpIoApicShadow));
 
     /* Use the I/O APICs from the MADT, or the default one without it */
     for (Index = 0; Index < HALP_APIC_INFO_TABLE_IOAPIC_NUMBER; Index++)
@@ -699,6 +791,7 @@ ApicInitializeIOApic(VOID)
         {
             PHALP_MPS_INTERRUPT_ROUTE Route =
                 &HalpApicInfoTable.MpsInterruptRoutes[RouteIndex];
+            Route->GlobalSystemInterrupt = MAXULONG;
             for (Unit = HalpIoApics;
                  Unit < HalpIoApics + HalpIoApicCount;
                  ++Unit)
@@ -723,10 +816,13 @@ ApicInitializeIOApic(VOID)
                     ULONG Irq = Route->SourceBusIrq;
                     HalpApicInfoTable.IsaIrqGsi[Irq] =
                         Route->GlobalSystemInterrupt;
+                    /* Conforming ISA/EISA polarity is active high.
+                     * EISA's conforming trigger is selected by its ELCR. */
                     HalpApicInfoTable.IsaIrqPolarity[Irq] =
-                        (Polarity == 3) ? InterruptActiveLow :
-                        (Polarity == 1) ? InterruptActiveHigh :
-                        InterruptPolarityUnknown;
+                        (Polarity == 3) ? InterruptActiveLow : InterruptActiveHigh;
+                    if (!Trigger && Route->SourceBusType == 2)
+                        Trigger = (READ_PORT_UCHAR((PUCHAR)(ULONG_PTR)(0x4d0 + Irq / 8)) &
+                                   (1u << (Irq % 8))) ? 3 : 1;
                     HalpApicInfoTable.IsaIrqTrigger[Irq] =
                         (Trigger == 3) ? LevelSensitive : Latched;
                 }
@@ -738,23 +834,18 @@ ApicInitializeIOApic(VOID)
         }
     }
 
-    /* MPS may route ISA IRQ 8 to another input, use the one the firmware names */
+    /* Both MPS and ACPI can route ISA IRQ 8 away from the default pin. */
     HalpClockInput = APIC_CLOCK_INDEX;
+    if (HalpApicInfoTable.IsaIrqPolarity[APIC_CLOCK_INDEX] != InterruptPolarityUnknown)
+        HalpClockInput = HalpApicInfoTable.IsaIrqGsi[APIC_CLOCK_INDEX];
     if (HalpApicInfoTable.ApicMode == HALP_APIC_MODE_LEGACY)
     {
         ULONG RouteIndex;
-        for (RouteIndex = 0;
-             RouteIndex < HalpApicInfoTable.MpsInterruptRouteCount;
-             ++RouteIndex)
+        for (RouteIndex = 0; RouteIndex < HalpApicInfoTable.MpsInterruptRouteCount; ++RouteIndex)
         {
-            PHALP_MPS_INTERRUPT_ROUTE Route =
-                &HalpApicInfoTable.MpsInterruptRoutes[RouteIndex];
+            PHALP_MPS_INTERRUPT_ROUTE Route = &HalpApicInfoTable.MpsInterruptRoutes[RouteIndex];
             if ((Route->SourceBusType == 1 || Route->SourceBusType == 2) &&
-                Route->InterruptType == 0 &&
-                Route->SourceBusIrq == APIC_CLOCK_INDEX &&
-                Route->GlobalSystemInterrupt != MAXULONG &&
-                Route->GlobalSystemInterrupt < HALP_MAX_INPUTS &&
-                HalpFindIoApicInput(Route->GlobalSystemInterrupt, &Unit))
+                Route->InterruptType == 0 && Route->SourceBusIrq == APIC_CLOCK_INDEX)
             {
                 HalpClockInput = Route->GlobalSystemInterrupt;
                 break;
@@ -797,11 +888,20 @@ ApicInitializeIOApic(VOID)
         HalpGsivToVector[Vector] = APIC_FREE_VECTOR;
     }
 
-    /* Enable the timer interrupt (but keep it masked) */
+    /* Never reserve an out-of-range or firmware-owned RTC input. A system
+     * without a usable timer cannot continue booting this HAL. */
+    if (!HalpIoApicInputAvailable(HalpClockInput))
+        KeBugCheckEx(HAL_INITIALIZATION_FAILED, HalpClockInput, HalpMaxGsi, 0, 0);
+
+    /* Initialize the timer interrupt (but keep it masked) */
     ReDirReg.Vector = APIC_CLOCK_VECTOR;
     ReDirReg.MessageType = APIC_MT_Fixed;
     ReDirReg.DestinationMode = APIC_DM_Physical;
-    ReDirReg.TriggerMode = APIC_TGM_Level;
+    ReDirReg.TriggerMode =
+        HalpApicInfoTable.IsaIrqTrigger[APIC_CLOCK_INDEX] == LevelSensitive
+        && HalpApicInfoTable.IsaIrqPolarity[APIC_CLOCK_INDEX] != InterruptPolarityUnknown
+        ? APIC_TGM_Level : APIC_TGM_Edge;
+    ReDirReg.Polarity = HalpApicInfoTable.IsaIrqPolarity[APIC_CLOCK_INDEX] == InterruptActiveLow;
     ReDirReg.Mask = 1;
     ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
     ApicWriteIORedirectionEntry(HalpClockInput, ReDirReg);
@@ -1118,8 +1218,40 @@ HalpGetInputPolarity(
         }
     }
 
+    if (HalpApicInfoTable.ApicMode == HALP_APIC_MODE_LEGACY)
+    {
+        for (Irq = 0; Irq < HalpApicInfoTable.MpsInterruptRouteCount; ++Irq)
+        {
+            const HALP_MPS_INTERRUPT_ROUTE *Route = &HalpApicInfoTable.MpsInterruptRoutes[Irq];
+            if (Route->SourceBusType == 3 && Route->InterruptType == 0 &&
+                Route->GlobalSystemInterrupt == Input)
+                return (Route->Flags & 3) == 1 ? InterruptActiveHigh : InterruptActiveLow;
+        }
+    }
+
     /* PCI lines are level and active low, ISA lines are edge and active high */
     return (Mode == LevelSensitive) ? InterruptActiveLow : InterruptActiveHigh;
+}
+
+static KINTERRUPT_MODE
+HalpGetInputMode(ULONG Input, KINTERRUPT_MODE DefaultMode)
+{
+    ULONG Irq;
+    for (Irq = 0; Irq < HALP_ISA_IRQ_COUNT; ++Irq)
+        if (HalpApicInfoTable.IsaIrqPolarity[Irq] != InterruptPolarityUnknown &&
+            HalpApicInfoTable.IsaIrqGsi[Irq] == Input)
+            return HalpApicInfoTable.IsaIrqTrigger[Irq];
+    if (HalpApicInfoTable.ApicMode == HALP_APIC_MODE_LEGACY)
+    {
+        for (Irq = 0; Irq < HalpApicInfoTable.MpsInterruptRouteCount; ++Irq)
+        {
+            const HALP_MPS_INTERRUPT_ROUTE *Route = &HalpApicInfoTable.MpsInterruptRoutes[Irq];
+            if (Route->SourceBusType == 3 && Route->InterruptType == 0 &&
+                Route->GlobalSystemInterrupt == Input)
+                return ((Route->Flags >> 2) & 3) == 1 ? Latched : LevelSensitive;
+        }
+    }
+    return DefaultMode;
 }
 
 BOOLEAN
@@ -1130,77 +1262,80 @@ HalEnableSystemInterrupt(
     _In_ KINTERRUPT_MODE InterruptMode)
 {
     IOAPIC_REDIRECTION_REGISTER ReDirReg;
-    KINTERRUPT_POLARITY Polarity;
+    KINTERRUPT_POLARITY Polarity = InterruptPolarityUnknown;
     NTSTATUS Status;
     ULONG Input;
     UCHAR Index;
-    ASSERT(Irql <= HIGH_LEVEL);
-    ASSERT((IrqlToTpr(Irql) & 0xF0) == (Vector & 0xF0));
+    ULONG_PTR Flags;
+    BOOLEAN Result = FALSE;
 
-    /* Get the irq for this vector */
+    if (Vector >= RTL_NUMBER_OF(HalpVectorToIndex) || Irql > HIGH_LEVEL ||
+        (IrqlToTpr(Irql) & 0xF0) != (Vector & 0xF0))
+        return FALSE;
+
+    Flags = HalpLockIoApic();
     Index = HalpVectorToIndex[Vector];
 
-    /* Message-signaled interrupts have no input to unmask */
-    if (Index == APIC_MSI_VECTOR)
-    {
-        return TRUE;
-    }
-
-    /* The ACPI driver allocates vectors itself when it arbitrates interrupts */
-    Polarity = InterruptPolarityUnknown;
+    /* The ACPI driver may allocate vectors itself. Do not call its
+     * override routine with the hardware lock held. Recheck on return. */
     if (Index == APIC_FREE_VECTOR)
     {
+        HalpUnlockIoApic(Flags);
         Status = HalpQueryVectorInput(Vector, &Input, &Polarity);
-        if (Status == STATUS_INVALID_PARAMETER)
+        Flags = HalpLockIoApic();
+        Index = HalpVectorToIndex[Vector];
+        if (Index == APIC_FREE_VECTOR)
         {
-            HalpVectorToIndex[Vector] = APIC_MSI_VECTOR;
-            return TRUE;
-        }
+            if (Status == STATUS_INVALID_PARAMETER)
+            {
+                HalpVectorToIndex[Vector] = APIC_MSI_VECTOR;
+                Result = TRUE;
+                goto Exit;
+            }
+            if (!NT_SUCCESS(Status) || !HalpIoApicInputAvailable(Input) ||
+                HalpGsivToVector[Input] != APIC_FREE_VECTOR)
+                goto Exit;
 
-        /* Don't take over an input that belongs to another vector */
-        if (!NT_SUCCESS(Status) || (HalpGsivToVector[Input] != APIC_FREE_VECTOR))
+            HalpAllocateSystemInterrupt((UCHAR)Input, (UCHAR)Vector);
+            Index = (UCHAR)Input;
+        }
+        else if (!NT_SUCCESS(Status) || Input != Index)
         {
-            DPRINT1("No free input for vector 0x%lx, status 0x%lx\n", Vector, Status);
-            return FALSE;
+            Polarity = InterruptPolarityUnknown;
         }
-
-        HalpAllocateSystemInterrupt((UCHAR)Input, (UCHAR)Vector);
-        Index = (UCHAR)Input;
     }
 
-    /* Check if its valid */
-    if (Index >= HalpMaxGsi)
+    if (Index == APIC_MSI_VECTOR)
     {
-        /* Interrupt is not in use */
-        return FALSE;
+        Result = TRUE;
+        goto Exit;
     }
 
-    /* Read the redirection entry */
+    if (!HalpIoApicInputAvailable(Index))
+        goto Exit;
+
     ReDirReg = ApicReadIORedirectionEntry(Index);
-
-    /* Check if the interrupt is already enabled */
-    if (ReDirReg.Mask == FALSE)
+    if (!ReDirReg.Mask)
     {
-        /* If the vector matches, there is nothing more to do,
-           otherwise something is wrong. */
-        return (ReDirReg.Vector == Vector);
+        Result = (ReDirReg.Vector == Vector);
+        goto Exit;
     }
 
-    /* Set up the redirection entry */
+    InterruptMode = HalpGetInputMode(Index, InterruptMode);
     ReDirReg.Vector = Vector;
     ReDirReg.MessageType = APIC_MT_Fixed;
     ReDirReg.DestinationMode = APIC_DM_Physical;
     ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
-    ReDirReg.TriggerMode = (InterruptMode == LevelSensitive) ?
-        APIC_TGM_Level : APIC_TGM_Edge;
+    ReDirReg.TriggerMode = InterruptMode == LevelSensitive ? APIC_TGM_Level : APIC_TGM_Edge;
     ReDirReg.Polarity =
         (HalpGetInputPolarity(Index, InterruptMode, Polarity) == InterruptActiveLow);
     ReDirReg.Mask = FALSE;
-
-    /* Write back the entry */
     ApicWriteIORedirectionEntry(Index, ReDirReg);
+    Result = TRUE;
 
-    return TRUE;
+Exit:
+    HalpUnlockIoApic(Flags);
+    return Result;
 }
 
 VOID
@@ -1211,19 +1346,20 @@ HalDisableSystemInterrupt(
 {
     IOAPIC_REDIRECTION_REGISTER ReDirReg;
     UCHAR Index;
-    ASSERT(Irql <= HIGH_LEVEL);
-    ASSERT(Vector < RTL_NUMBER_OF(HalpVectorToIndex));
+    ULONG_PTR Flags;
 
-    Index = HalpVectorToIndex[Vector];
-
-    /* Message-signaled and reserved vectors have no entry to mask */
-    if (Index >= HalpMaxGsi)
+    if (Vector >= RTL_NUMBER_OF(HalpVectorToIndex) || Irql > HIGH_LEVEL)
         return;
 
-    /* Mask the redirection entry */
-    ReDirReg = ApicReadIORedirectionEntry(Index);
-    ReDirReg.Mask = 1;
-    ApicWriteIORedirectionEntry(Index, ReDirReg);
+    Flags = HalpLockIoApic();
+    Index = HalpVectorToIndex[Vector];
+    if (HalpIoApicInputAvailable(Index))
+    {
+        ReDirReg = ApicReadIORedirectionEntry(Index);
+        ReDirReg.Mask = 1;
+        ApicWriteIORedirectionEntry(Index, ReDirReg);
+    }
+    HalpUnlockIoApic(Flags);
 }
 
 BOOLEAN

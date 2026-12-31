@@ -526,7 +526,7 @@ C_ASSERT(sizeof(KDDEBUGGER_DATA64) >= 0x318);
 #endif
 KDDEBUGGER_DATA64 KdDebuggerDataBlock =
 {
-    {{0}},
+    {{0, 0}, 0, 0},
     0,
     PtrToUL64(RtlpBreakWithStatusInstruction),
     0,
@@ -703,12 +703,12 @@ KDDEBUGGER_DATA64 KdDebuggerDataBlock =
     PtrToUL64(IopTriageDumpDataBlocks),
 
 #if (NTDDI_VERSION >= NTDDI_LONGHORN)
-    0, /* VfCrashDataBlock: unavailable */
-    0, /* MmBadPagesDetected: unavailable */
-    0, /* MmZeroedPageSingleBitErrorsDetected: unavailable */
+    PtrToUL64(0), /* VfCrashDataBlock: unavailable */
+    PtrToUL64(0), /* MmBadPagesDetected: unavailable */
+    PtrToUL64(0), /* MmZeroedPageSingleBitErrorsDetected: unavailable */
 #endif
 #if (NTDDI_VERSION >= NTDDI_WIN7)
-    0, /* EtwpDebuggerData: unavailable */
+    PtrToUL64(0), /* EtwpDebuggerData: unavailable */
     0, /* OffsetPrcbContext: unavailable */
 #endif
 };

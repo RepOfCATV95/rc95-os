@@ -19,6 +19,15 @@
  */
 
 #pragma once
+
+#if defined(__clang__) && __clang_major__ >= 24
+
+// LLVM 24 removed most MMX backend builtins; its resource header uses
+// the supported implementation without globally changing target ISA flags.
+#include <vcruntime.h>
+#include_next <mmintrin.h>
+
+#else
 #ifndef _MMINTRIN_H_INCLUDED
 #define _MMINTRIN_H_INCLUDED
 
@@ -660,3 +669,5 @@ __INTRIN_INLINE_MMX __m64 _mm_set1_pi8(char b)
 #endif
 
 #endif /* _MMINTRIN_H_INCLUDED */
+
+#endif /* Clang 24+ */

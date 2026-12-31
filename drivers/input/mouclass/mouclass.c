@@ -688,6 +688,8 @@ ConnectPortDriver(
 
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
 
+    IoStatus.Status = STATUS_UNSUCCESSFUL;
+    IoStatus.Information = 0;
     ConnectData.ClassDeviceObject = ClassDO;
     ConnectData.ClassService      = ClassCallback;
 

@@ -65,7 +65,8 @@ Rc95LdrUefiInitializeAmd64HandoffContext(
 
     /* The target AMD64 page tables use 48-bit canonical virtual addresses;
      * the EFI physical allocation is identity-mapped by the provider. */
-    if (!Address || Address >= RC95_UEFI_BOOT_LIMIT ||
+    if (!Address || (Address & (EFI_PAGE_SIZE - 1u)) ||
+        Address >= RC95_UEFI_BOOT_LIMIT ||
         (Pages * EFI_PAGE_SIZE) > RC95_UEFI_BOOT_LIMIT - Address) {
         (void)Image->BootServices->FreePages(Address, Pages);
         return Rc95LdrOutOfBounds;

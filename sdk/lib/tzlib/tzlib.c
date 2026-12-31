@@ -31,7 +31,10 @@ GetTimeZoneListIndex(
     unsigned long iLanguageID;
     WCHAR szLanguageIdString[9];
 
-    if (*pIndex == -1)
+    if (!pIndex)
+        return FALSE;
+
+    if (*pIndex == (ULONG)-1)
     {
         *pIndex = 85; /* fallback to GMT time zone */
 
@@ -45,18 +48,21 @@ GetTimeZoneListIndex(
             return FALSE;
         }
 
-        dwValueSize = sizeof(szLanguageIdString);
+        dwValueSize = sizeof(szLanguageIdString) - sizeof(WCHAR);
+        szLanguageIdString[0] = 0;
         lError = RegQueryValueExW(hKey,
                                   L"Default",
                                   NULL,
-                                  NULL,
+                                  &dwType,
                                   (LPBYTE)szLanguageIdString,
                                   &dwValueSize);
-        if (lError != ERROR_SUCCESS)
+        if (lError != ERROR_SUCCESS || dwType != REG_SZ ||
+            dwValueSize % sizeof(WCHAR))
         {
             RegCloseKey(hKey);
             return FALSE;
         }
+        szLanguageIdString[dwValueSize / sizeof(WCHAR)] = 0;
 
         iLanguageID = wcstoul(szLanguageIdString, NULL, 16);
         RegCloseKey(hKey);
@@ -83,13 +89,15 @@ GetTimeZoneListIndex(
                               &dwType,
                               NULL,
                               &dwValueSize);
-    if ((lError != ERROR_SUCCESS) || (dwType != REG_MULTI_SZ))
+    if ((lError != ERROR_SUCCESS) || (dwType != REG_MULTI_SZ) ||
+        dwValueSize < 2 * sizeof(WCHAR) || dwValueSize % sizeof(WCHAR) ||
+        dwValueSize > MAXDWORD - 2 * sizeof(WCHAR))
     {
         RegCloseKey(hKey);
         return FALSE;
     }
 
-    Buffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwValueSize);
+    Buffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwValueSize + 2 * sizeof(WCHAR));
     if (Buffer == NULL)
     {
         RegCloseKey(hKey);
@@ -111,6 +119,14 @@ GetTimeZoneListIndex(
         return FALSE;
     }
 
+    /* Registry string values are not guaranteed to be terminated. */
+    if (dwValueSize % sizeof(WCHAR))
+    {
+        HeapFree(GetProcessHeap(), 0, Buffer);
+        return FALSE;
+    }
+    Buffer[dwValueSize / sizeof(WCHAR)] = 0;
+    Buffer[dwValueSize / sizeof(WCHAR) + 1] = 0;
     Ptr = Buffer;
     while (*Ptr != 0)
     {
@@ -124,9 +140,12 @@ GetTimeZoneListIndex(
 
         if (bFound)
         {
-            *pIndex = wcstoul(Ptr, &End, 10);
+            ULONG Index = wcstoul(Ptr, &End, 10);
+            bFound = (End != Ptr && *End == 0);
+            if (bFound)
+                *pIndex = Index;
             HeapFree(GetProcessHeap(), 0, Buffer);
-            return TRUE;
+            return bFound;
         }
 
         Length = wcslen(Ptr);

@@ -490,6 +490,8 @@ public:
 
     LRESULT OnPagerMessage(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
     {
+        if (uMsg == WM_SETTINGCHANGE)
+            SendMessageW(m_hwndClock, uMsg, wParam, lParam);
         return SendMessageW(m_hwndPager, uMsg, wParam, lParam);
     }
 
@@ -544,6 +546,7 @@ public:
         MESSAGE_HANDLER(WM_NCLBUTTONDBLCLK, OnClockMessage)
         MESSAGE_HANDLER(WM_SETFONT, OnClockMessage)
         MESSAGE_HANDLER(WM_SETTINGCHANGE, OnPagerMessage)
+        MESSAGE_HANDLER(WM_TIMECHANGE, OnClockMessage)
         MESSAGE_HANDLER(WM_COPYDATA, OnPagerMessage)
         MESSAGE_HANDLER(TWM_SETTINGSCHANGED, OnTaskbarSettingsChanged)
         NOTIFY_CODE_HANDLER(NTNWM_REALIGN, OnRealign)

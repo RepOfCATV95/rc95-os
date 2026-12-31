@@ -37,18 +37,26 @@ typedef struct _HALP_MPS_IOAPIC {
     ULONG Address;
 } HALP_MPS_IOAPIC, *PHALP_MPS_IOAPIC;
 typedef struct _HALP_MPS_EXT_ADDRESS {
-    UCHAR Type, BusId, AddressType, Reserved;
+    UCHAR Type, EntryLength, BusId, AddressType;
     ULONGLONG Base, Length;
 } HALP_MPS_EXT_ADDRESS, *PHALP_MPS_EXT_ADDRESS;
 typedef struct _HALP_MPS_EXT_HIERARCHY {
-    UCHAR Type, BusId, BusInfo, ParentBus, Reserved[3];
+    UCHAR Type, EntryLength, BusId, BusInfo, ParentBus, Reserved[3];
 } HALP_MPS_EXT_HIERARCHY, *PHALP_MPS_EXT_HIERARCHY;
 typedef struct _HALP_MPS_EXT_COMPAT {
-    UCHAR Type, BusId, Modifier, Reserved;
+    UCHAR Type, EntryLength, BusId, Modifier;
     ULONG RangeList;
 } HALP_MPS_EXT_COMPAT, *PHALP_MPS_EXT_COMPAT;
 
 #include <poppack.h>
+
+C_ASSERT(sizeof(HALP_MPS_FP) == 16);
+C_ASSERT(sizeof(HALP_MPS_HEADER) == 44);
+C_ASSERT(sizeof(HALP_MPS_CPU) == 20);
+C_ASSERT(sizeof(HALP_MPS_IOAPIC) == 8);
+C_ASSERT(sizeof(HALP_MPS_EXT_ADDRESS) == 20);
+C_ASSERT(sizeof(HALP_MPS_EXT_HIERARCHY) == 8);
+C_ASSERT(sizeof(HALP_MPS_EXT_COMPAT) == 8);
 
 extern HALP_APIC_INFO_TABLE HalpApicInfoTable;
 
@@ -144,7 +152,7 @@ HalpMpsFindFloatingPointer(_Out_ PHALP_MPS_FP Found)
      */
     Bda = HalpMpsMap(0x400, 0x20, &PageCount);
     if (!Bda)
-        return FALSE;
+        return HalpMpsScan(0xF0000, 0x10000, Found);
     EbdaSegment = (USHORT)(Bda[0x0E] | (Bda[0x0F] << 8));
     ConventionalKb = (USHORT)(Bda[0x13] | (Bda[0x14] << 8));
     HalpUnmapVirtualAddress((PVOID)Bda, PageCount);
@@ -155,7 +163,7 @@ HalpMpsFindFloatingPointer(_Out_ PHALP_MPS_FP Found)
      * the first 1 KiB of base memory over the firmware-defined locations.
      */
     EbdaBase = (ULONG)EbdaSegment << 4;
-    if (EbdaSegment != 0 && EbdaBase >= 0x80000 && EbdaBase < 0xA0000)
+    if (EbdaSegment != 0 && EbdaBase >= 0x80000 && EbdaBase <= 0xA0000 - 0x400)
     {
         if (HalpMpsScan(EbdaBase, 0x400, Found))
             return TRUE;
@@ -187,7 +195,8 @@ HalpMpsUseBspOnly(VOID)
 
 
 static BOOLEAN
-HalpMpsParseExtendedTable(PUCHAR Data, USHORT Length, UCHAR Checksum)
+HalpMpsParseExtendedTable(PUCHAR Data, USHORT Length, UCHAR Checksum,
+                           const BOOLEAN *BusSeen)
 {
     PUCHAR Entry = Data, End = Data + Length;
     UCHAR Sum = Checksum;
@@ -198,18 +207,31 @@ HalpMpsParseExtendedTable(PUCHAR Data, USHORT Length, UCHAR Checksum)
 
     while (Entry < End) {
         ULONG Size;
+        /* Unlike base entries, every MPS 1.4 extended entry includes its
+         * length in byte 1. Unknown entries can be skipped safely. */
+        if (End - Entry < 2) return FALSE;
+        Size = Entry[1];
+        if (Size < 2 || (ULONG)(End - Entry) < Size) return FALSE;
         switch (Entry[0]) {
-        case MPS_EXT_ADDRESS: Size = sizeof(HALP_MPS_EXT_ADDRESS); break;
-        case MPS_EXT_HIERARCHY: Size = sizeof(HALP_MPS_EXT_HIERARCHY); break;
-        case MPS_EXT_COMPAT: Size = sizeof(HALP_MPS_EXT_COMPAT); break;
-        default: return FALSE;
+        case MPS_EXT_ADDRESS:
+            if (Size != sizeof(HALP_MPS_EXT_ADDRESS)) return FALSE;
+            break;
+        case MPS_EXT_HIERARCHY:
+            if (Size != sizeof(HALP_MPS_EXT_HIERARCHY)) return FALSE;
+            break;
+        case MPS_EXT_COMPAT:
+            if (Size != sizeof(HALP_MPS_EXT_COMPAT)) return FALSE;
+            break;
+        default:
+            Entry += Size;
+            continue;
         }
-        if ((ULONG)(End - Entry) < Size) return FALSE;
+        if (!BusSeen[Entry[2]]) return FALSE;
         if (Entry[0] == MPS_EXT_ADDRESS) {
             PHALP_MPS_EXT_ADDRESS E = (PHALP_MPS_EXT_ADDRESS)Entry;
             ULONG n = HalpApicInfoTable.MpsExtendedAddressRangeCount;
             if (n >= HALP_MPS_MAX_EXT_ADDRESS_RANGES || E->AddressType > 2 ||
-                E->Reserved != 0 || E->Length == 0 || E->Base + E->Length < E->Base) return FALSE;
+                E->Length == 0 || E->Length - 1 > MAXULONGLONG - E->Base) return FALSE;
             HalpApicInfoTable.MpsExtendedAddressRanges[n].BusId = E->BusId;
             HalpApicInfoTable.MpsExtendedAddressRanges[n].AddressType = E->AddressType;
             HalpApicInfoTable.MpsExtendedAddressRanges[n].BaseAddress = E->Base;
@@ -219,7 +241,7 @@ HalpMpsParseExtendedTable(PUCHAR Data, USHORT Length, UCHAR Checksum)
             PHALP_MPS_EXT_HIERARCHY E = (PHALP_MPS_EXT_HIERARCHY)Entry;
             ULONG n = HalpApicInfoTable.MpsBusHierarchyCount;
             if (n >= HALP_MPS_MAX_BUS_HIERARCHIES || E->BusId == E->ParentBus ||
-                E->Reserved[0] || E->Reserved[1] || E->Reserved[2]) return FALSE;
+                !BusSeen[E->ParentBus] || (E->BusInfo & ~1) || E->Reserved[0] || E->Reserved[1] || E->Reserved[2]) return FALSE;
             HalpApicInfoTable.MpsBusHierarchies[n].BusId = E->BusId;
             HalpApicInfoTable.MpsBusHierarchies[n].BusInfo = E->BusInfo;
             HalpApicInfoTable.MpsBusHierarchies[n].ParentBus = E->ParentBus;
@@ -227,7 +249,7 @@ HalpMpsParseExtendedTable(PUCHAR Data, USHORT Length, UCHAR Checksum)
         } else {
             PHALP_MPS_EXT_COMPAT E = (PHALP_MPS_EXT_COMPAT)Entry;
             ULONG n = HalpApicInfoTable.MpsCompatibilityRangeCount;
-            if (n >= HALP_MPS_MAX_COMPATIBILITY_RANGES || E->Modifier > 1 || E->Reserved) return FALSE;
+            if (n >= HALP_MPS_MAX_COMPATIBILITY_RANGES || E->Modifier > 1 || E->RangeList > 1) return FALSE;
             HalpApicInfoTable.MpsCompatibilityRanges[n].BusId = E->BusId;
             HalpApicInfoTable.MpsCompatibilityRanges[n].Modifier = E->Modifier;
             HalpApicInfoTable.MpsCompatibilityRanges[n].Address = E->RangeList;
@@ -239,7 +261,7 @@ HalpMpsParseExtendedTable(PUCHAR Data, USHORT Length, UCHAR Checksum)
 }
 
 static BOOLEAN
-HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table)
+HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table, _In_ ULONG MappedLength)
 {
     PUCHAR Entry, End, Scan;
     ULONG i, ScanIndex, CpuCount = 0, IoCount = 0;
@@ -249,7 +271,10 @@ HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table)
     BOOLEAN BusSeen[256] = {FALSE};
     ULONG BusTypes[256] = {0};
 
-    if ((ULONG_PTR)Table + Table->Length + Table->ExtendedLength < (ULONG_PTR)Table ||
+    if (MappedLength < sizeof(*Table) ||
+        (ULONG)Table->Length + Table->ExtendedLength > MappedLength ||
+        (Table->Revision == 1 && Table->ExtendedLength) ||
+        (ULONG_PTR)Table + Table->Length + Table->ExtendedLength < (ULONG_PTR)Table ||
         RtlCompareMemory(Table->Signature, "PCMP", 4) != 4 ||
         Table->Length < sizeof(*Table) ||
         Table->LocalApicAddress == 0 ||
@@ -341,23 +366,20 @@ HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table)
                 HalpProcessorIdentity[CpuCount].BSPCheck = (Cpu->Flags & 2) != 0;
                 ++CpuCount;
             }
-        } else if (Entry[0] == MPS_BUS) {
-            if (RtlCompareMemory(Entry + 2, "ISA   ", 6) == 6) BusTypes[Entry[1]] = 1;
-            else if (RtlCompareMemory(Entry + 2, "EISA  ", 6) == 6) BusTypes[Entry[1]] = 2;
-            else if (RtlCompareMemory(Entry + 2, "PCI   ", 6) == 6) BusTypes[Entry[1]] = 3;
-            else if (RtlCompareMemory(Entry + 2, "MCA   ", 6) == 6) BusTypes[Entry[1]] = 4;
         } else if (Entry[0] == MPS_IOAPIC) {
             PHALP_MPS_IOAPIC Io = (PHALP_MPS_IOAPIC)Entry;
             if (Io->Flags & 1)
             {
                 ULONG Previous;
                 if ((Io->Flags & ~1) != 0 ||
+                    Io->ApicId == 0xFF || Io->Address == Table->LocalApicAddress ||
                     Io->Address == 0 ||
                     (Io->Address & (PAGE_SIZE - 1)) != 0 ||
                     IoCount >= HALP_APIC_INFO_TABLE_IOAPIC_NUMBER)
                     return FALSE;
                 for (Previous = 0; Previous < IoCount; ++Previous)
-                    if (HalpApicInfoTable.IoApicId[Previous] == Io->ApicId)
+                    if (HalpApicInfoTable.IoApicId[Previous] == Io->ApicId ||
+                        HalpApicInfoTable.IoApicPA[Previous] == Io->Address)
                         return FALSE;
                 HalpApicInfoTable.IoApicPA[IoCount] = Io->Address;
                 HalpApicInfoTable.IoApicId[IoCount] = Io->ApicId;
@@ -366,7 +388,6 @@ HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table)
         } else if (Entry[0] == MPS_INTSRC) {
             HALP_MPS_INTERRUPT_ROUTE *Route;
             ULONG n = HalpApicInfoTable.MpsInterruptRouteCount;
-            ULONG Polarity, Trigger;
             if (n >= HALP_MPS_MAX_INTERRUPT_ROUTES) return FALSE;
             Route = &HalpApicInfoTable.MpsInterruptRoutes[n];
             Route->InterruptType = Entry[1];
@@ -383,19 +404,27 @@ HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table)
             Route->DestinationInt = Entry[7];
             Route->GlobalSystemInterrupt = MAXULONG;
             ++HalpApicInfoTable.MpsInterruptRouteCount;
-            if ((BusTypes[Entry[4]] == 1 || BusTypes[Entry[4]] == 2) &&
-                Entry[1] == 0 && Entry[5] < HALP_ISA_IRQ_COUNT) {
-                Polarity = Route->Flags & 3;
-                Trigger = (Route->Flags >> 2) & 3;
-                HalpApicInfoTable.IsaIrqGsi[Entry[5]] = Entry[7]; /* translated to GSI after IOAPIC probing */
-                if (Polarity == 0)
-                    Polarity = (BusTypes[Entry[4]] == 3) ? 3 : 1;
-                if (Trigger == 0)
-                    Trigger = (BusTypes[Entry[4]] == 1) ? 1 : 3;
-                HalpApicInfoTable.IsaIrqPolarity[Entry[5]] =
-                    (Polarity == 3) ? InterruptActiveLow : InterruptActiveHigh;
-                HalpApicInfoTable.IsaIrqTrigger[Entry[5]] =
-                    (Trigger == 3) ? LevelSensitive : Latched;
+        } else if (Entry[0] == MPS_LINTSRC) {
+            USHORT Flags;
+            RtlCopyMemory(&Flags, Entry + 2, sizeof(Flags));
+            if (Entry[1] > 3 || Entry[7] > 1 || (Flags & 0xFFF0) ||
+                (Flags & 3) == 2 || ((Flags >> 2) & 3) == 2 || !BusSeen[Entry[4]])
+                return FALSE;
+
+            /* MPS type 1 is NMI. ExtINT stays masked with the legacy PIC;
+             * fixed LINT sources need a separate vector allocation. */
+            if (Entry[1] == 1)
+            {
+                HALP_LOCAL_NMI_ROUTE *Route;
+                ULONG n = HalpApicInfoTable.LocalNmiRouteCount;
+                if (n >= HALP_MAX_LOCAL_NMI_ROUTES) return FALSE;
+                Route = &HalpApicInfoTable.LocalNmiRoutes[n];
+                Route->ProcessorId = Entry[6];
+                Route->AllProcessors = Entry[6] == 0xFF;
+                Route->MatchApicId = TRUE;
+                Route->Flags = Flags;
+                Route->Lint = Entry[7];
+                ++HalpApicInfoTable.LocalNmiRouteCount;
             }
         }
         Entry += Size;
@@ -421,6 +450,15 @@ HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table)
             }
         }
 
+        /* MPS permits a broadcast destination. A single controller gives
+         * it an unambiguous GSI; otherwise keep the route unresolved rather
+         * than rejecting the entire processor topology. */
+        if (Route->DestinationApic == 0xFF)
+        {
+            if (IoCount == 1)
+                Route->DestinationApic = (UCHAR)HalpApicInfoTable.IoApicId[0];
+            continue;
+        }
         if (!DestinationFound)
             return FALSE;
     }
@@ -438,7 +476,7 @@ HalpMpsParseTable(_In_ PHALP_MPS_HEADER Table)
     HalpApicInfoTable.IOAPICCount = IoCount;
     return HalpMpsParseExtendedTable((PUCHAR)Table + Table->Length,
                                      Table->ExtendedLength,
-                                     Table->ExtendedChecksum);
+                                     Table->ExtendedChecksum, BusSeen);
 }
 
 /* Maps the configuration table (base and extended part) and parses it */
@@ -467,7 +505,7 @@ HalpMpsParseTablePhysical(_In_ ULONG TableAddress)
     Header = HalpMpsMap(TableAddress, TotalLength, &PageCount);
     if (!Header)
         return FALSE;
-    Result = HalpMpsParseTable(Header);
+    Result = HalpMpsParseTable(Header, TotalLength);
     HalpUnmapVirtualAddress(Header, PageCount);
     return Result;
 }
@@ -497,7 +535,7 @@ HalpMpsGetPciInterruptGsi(
     _In_ ULONG InterruptPin,
     _Out_ PULONG GlobalSystemInterrupt)
 {
-    ULONG Index;
+    ULONG Index, Gsi = MAXULONG;
     UCHAR SourceBusIrq;
 
     if (GlobalSystemInterrupt == NULL ||
@@ -518,11 +556,17 @@ HalpMpsGetPciInterruptGsi(
             Route->InterruptType == 0 &&
             Route->GlobalSystemInterrupt != MAXULONG)
         {
-            *GlobalSystemInterrupt = Route->GlobalSystemInterrupt;
-            return TRUE;
+            /* A malformed table may assign the same PCI INTx source to
+             * multiple pins. Never return an arbitrary one. */
+            if (Gsi != MAXULONG && Gsi != Route->GlobalSystemInterrupt)
+                return FALSE;
+            Gsi = Route->GlobalSystemInterrupt;
         }
     }
-    return FALSE;
+    if (Gsi == MAXULONG)
+        return FALSE;
+    *GlobalSystemInterrupt = Gsi;
+    return TRUE;
 }
 
 VOID

@@ -463,14 +463,14 @@ SeCaptureLuidAndAttributesArray(
         return STATUS_INVALID_PARAMETER;
     }
 
+    BufferSize = PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
+    *Length = ROUND_UP(BufferSize, 4); /* round up to a 4 byte alignment */
+
     if (PreviousMode == KernelMode && !CaptureIfKernel)
     {
         *Dest = Src;
         return STATUS_SUCCESS;
     }
-
-    BufferSize = PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
-    *Length = ROUND_UP(BufferSize, 4); /* round up to a 4 byte alignment */
 
     /* probe the buffer */
     if (PreviousMode != KernelMode)

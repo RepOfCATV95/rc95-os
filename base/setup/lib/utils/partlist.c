@@ -1768,6 +1768,16 @@ UpdateHwDiskNumbers(
     }
 }
 
+/* Validate the returned header before dereferencing it. Use division to
+ * avoid overflow when a driver reports an untrusted entry count. */
+static BOOLEAN
+ValidDiscoveryLayout(SIZE_T Returned, SIZE_T Capacity, SIZE_T Header,
+                     SIZE_T EntrySize, ULONG Count)
+{
+    return Returned >= Header && Returned <= Capacity && EntrySize != 0 &&
+           Count <= (Returned - Header) / EntrySize;
+}
+
 static
 VOID
 AddDiskToList(
@@ -1809,7 +1819,7 @@ AddDiskToList(
         return;
 
     /* The MBR structure occupies the first 512 bytes of a logical sector. */
-    if (Iosb.Information < sizeof(DiskGeometry) ||
+    if (Iosb.Information != sizeof(DiskGeometry) ||
         DiskGeometry.BytesPerSector < 512 || DiskGeometry.BytesPerSector > 65536 ||
         (DiskGeometry.BytesPerSector & (DiskGeometry.BytesPerSector - 1)))
         return;
@@ -1835,7 +1845,7 @@ AddDiskToList(
                                    0,
                                    &ScsiAddress,
                                    sizeof(ScsiAddress));
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status) || Iosb.Information != sizeof(ScsiAddress))
         return;
 
     /*
@@ -1949,11 +1959,12 @@ AddDiskToList(
     {
         DiskEntry->DiskStyle = PARTITION_STYLE_RAW;
     }
-    /* Check partitions types: if first is 0xEE and all the others 0, we have GPT */
-    else if (Mbr->Partition[0].PartitionType == EFI_PMBR_OSTYPE_EFI &&
-             Mbr->Partition[1].PartitionType == 0 &&
-             Mbr->Partition[2].PartitionType == 0 &&
-             Mbr->Partition[3].PartitionType == 0)
+    /* Never expose protective or hybrid GPT as an editable legacy MBR.
+     * The extended layout query below must confirm GPT before use. */
+    else if (Mbr->Partition[0].PartitionType == EFI_PMBR_OSTYPE_EFI ||
+             Mbr->Partition[1].PartitionType == EFI_PMBR_OSTYPE_EFI ||
+             Mbr->Partition[2].PartitionType == EFI_PMBR_OSTYPE_EFI ||
+             Mbr->Partition[3].PartitionType == EFI_PMBR_OSTYPE_EFI)
     {
         DiskEntry->DiskStyle = PARTITION_STYLE_GPT;
     }
@@ -2104,7 +2115,7 @@ AddDiskToList(
         if (DiskEntry->LayoutBufferEx == NULL)
         {
             DPRINT1("Failed to allocate the extended GPT disk layout buffer!\n");
-            return;
+            goto InvalidLayout;
         }
 
         /* Keep growing the buffer until the complete GPT layout is returned. */
@@ -2123,22 +2134,22 @@ AddDiskToList(
             if (NT_SUCCESS(Status))
                 break;
 
-            if (Status != STATUS_BUFFER_TOO_SMALL)
+            if (Status != STATUS_BUFFER_TOO_SMALL && Status != STATUS_BUFFER_OVERFLOW)
             {
                 DPRINT1("IOCTL_DISK_GET_DRIVE_LAYOUT_EX failed (Status: 0x%08lx)\n",
                         Status);
                 RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
                 DiskEntry->LayoutBufferEx = NULL;
-                return;
+                goto InvalidLayout;
             }
 
-            if (LayoutBufferExSize > MAXULONG -
+            if (LayoutBufferExSize > 16 * 1024 * 1024 -
                 (4 * sizeof(PARTITION_INFORMATION_EX)))
             {
                 DPRINT1("GPT disk layout buffer size overflow!\n");
                 RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
                 DiskEntry->LayoutBufferEx = NULL;
-                return;
+                goto InvalidLayout;
             }
 
             LayoutBufferExSize += 4 * sizeof(PARTITION_INFORMATION_EX);
@@ -2151,18 +2162,20 @@ AddDiskToList(
                 DPRINT1("Failed to grow the extended GPT disk layout buffer!\n");
                 RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
                 DiskEntry->LayoutBufferEx = NULL;
-                return;
+                goto InvalidLayout;
             }
 
             DiskEntry->LayoutBufferEx = NewLayoutBufferEx;
         }
 
-        if (DiskEntry->LayoutBufferEx->PartitionStyle != PARTITION_STYLE_GPT)
+        if (Iosb.Information < FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry) ||
+            Iosb.Information > LayoutBufferExSize ||
+            DiskEntry->LayoutBufferEx->PartitionStyle != PARTITION_STYLE_GPT)
         {
             DPRINT1("Extended layout did not confirm GPT partition style!\n");
             RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
             DiskEntry->LayoutBufferEx = NULL;
-            return;
+            goto InvalidLayout;
         }
 
         /*
@@ -2181,18 +2194,16 @@ AddDiskToList(
                 DiskEntry->LayoutBufferEx->PartitionCount,
                 DiskEntry->GptDiskIdValid ? "valid" : "zero/invalid");
 
-        if (DiskEntry->LayoutBufferEx->PartitionCount >
-                (MAXULONG - FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)) /
-                sizeof(PARTITION_INFORMATION_EX) ||
-            Iosb.Information <
-                FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry) +
-                ((SIZE_T)DiskEntry->LayoutBufferEx->PartitionCount * sizeof(PARTITION_INFORMATION_EX)))
+        if (!ValidDiscoveryLayout(Iosb.Information, LayoutBufferExSize,
+                                  FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry),
+                                  sizeof(PARTITION_INFORMATION_EX),
+                                  DiskEntry->LayoutBufferEx->PartitionCount))
         {
             DPRINT1("GPT layout response is shorter than its partition count!\n");
             RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBufferEx);
             DiskEntry->LayoutBufferEx = NULL;
             DiskEntry->GptDiskIdValid = FALSE;
-            return;
+            goto InvalidLayout;
         }
 
         DPRINT1("Projected %lu read-only GPT partition entries for disk %lu\n",
@@ -2210,7 +2221,7 @@ AddDiskToList(
     if (DiskEntry->LayoutBuffer == NULL)
     {
         DPRINT1("Failed to allocate the disk layout buffer!\n");
-        return;
+        goto InvalidLayout;
     }
 
     /* Keep looping while the drive layout buffer is too small */
@@ -2230,10 +2241,13 @@ AddDiskToList(
         if (NT_SUCCESS(Status))
             break;
 
-        if (Status != STATUS_BUFFER_TOO_SMALL)
+        if ((Status != STATUS_BUFFER_TOO_SMALL && Status != STATUS_BUFFER_OVERFLOW) ||
+            LayoutBufferSize > 16 * 1024 * 1024 - 4 * sizeof(PARTITION_INFORMATION))
         {
-            DPRINT1("NtDeviceIoControlFile() failed (Status: 0x%08lx)\n", Status);
-            return;
+            DPRINT1("Invalid MBR disk layout response (Status: 0x%08lx)\n", Status);
+            RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBuffer);
+            DiskEntry->LayoutBuffer = NULL;
+            goto InvalidLayout;
         }
 
         LayoutBufferSize += 4 * sizeof(PARTITION_INFORMATION);
@@ -2244,11 +2258,29 @@ AddDiskToList(
         if (NewLayoutBuffer == NULL)
         {
             DPRINT1("Failed to reallocate the disk layout buffer!\n");
-            return;
+            RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBuffer);
+            DiskEntry->LayoutBuffer = NULL;
+            goto InvalidLayout;
         }
 
         DiskEntry->LayoutBuffer = NewLayoutBuffer;
     }
+
+    if (Iosb.Information < FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION, PartitionEntry) ||
+        !ValidDiscoveryLayout(Iosb.Information, LayoutBufferSize,
+                              FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION, PartitionEntry),
+                              sizeof(PARTITION_INFORMATION),
+                              DiskEntry->LayoutBuffer->PartitionCount) ||
+        (DiskEntry->LayoutBuffer->PartitionCount > 1 &&
+         (DiskEntry->LayoutBuffer->PartitionCount % 4) != 0))
+    {
+        DPRINT1("Malformed MBR partition layout returned by disk driver!\n");
+        RtlFreeHeap(ProcessHeap, 0, DiskEntry->LayoutBuffer);
+        DiskEntry->LayoutBuffer = NULL;
+        goto InvalidLayout;
+    }
+    if (DiskEntry->LayoutBuffer->PartitionCount == 0)
+        RtlZeroMemory(DiskEntry->LayoutBuffer->PartitionEntry, 4 * sizeof(PARTITION_INFORMATION));
 
     DPRINT1("PartitionCount: %lu\n", DiskEntry->LayoutBuffer->PartitionCount);
 
@@ -2308,8 +2340,11 @@ AddDiskToList(
 
     if (DiskEntry->NewDisk)
     {
-        if (DiskEntry->LayoutBuffer->PartitionCount == 0)
+        if (DiskEntry->LayoutBuffer->PartitionCount < 4)
+        {
+            RtlZeroMemory(DiskEntry->LayoutBuffer->PartitionEntry, 4 * sizeof(PARTITION_INFORMATION));
             DiskEntry->LayoutBuffer->PartitionCount = 4;
+        }
 
         for (i = 0; i < DiskEntry->LayoutBuffer->PartitionCount; ++i)
         {
@@ -2319,7 +2354,7 @@ AddDiskToList(
     else
     {
         /* Enumerate and add the first four primary partitions */
-        for (i = 0; i < 4; i++)
+        for (i = 0; i < min(4UL, DiskEntry->LayoutBuffer->PartitionCount); i++)
         {
             AddPartitionToDisk(DiskNumber, DiskEntry, i, FALSE);
         }
@@ -2332,6 +2367,24 @@ AddDiskToList(
     }
 
     ScanForUnpartitionedDiskSpace(DiskEntry);
+
+    return;
+
+InvalidLayout:
+    /* No partition regions have been created on failure. Remove this disk
+     * from both inventories so later operations cannot target it. */
+    for (ListEntry = List->BiosDiskListHead.Flink;
+         ListEntry != &List->BiosDiskListHead;
+         ListEntry = ListEntry->Flink)
+    {
+        BiosDiskEntry = CONTAINING_RECORD(ListEntry, BIOSDISKENTRY, ListEntry);
+        if (BiosDiskEntry->DiskEntry == DiskEntry)
+            BiosDiskEntry->DiskEntry = NULL;
+    }
+    RemoveEntryList(&DiskEntry->ListEntry);
+    RtlFreeUnicodeString(&DiskEntry->DriverName);
+    RtlFreeHeap(ProcessHeap, 0, DiskEntry);
+
 }
 
 /*

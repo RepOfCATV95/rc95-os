@@ -151,9 +151,10 @@ BOOL TdFillZones(HWND combo, LPCWSTR selected)
             return TRUE;
         }
     }
+    // A missing saved key must not silently select an unrelated zone.
     if (count > 0 && (!selected || !*selected))
-        SendMessageW(combo, CB_SETCURSEL, 0, 0);
-    return count > 0;
+        return SendMessageW(combo, CB_SETCURSEL, 0, 0) != CB_ERR;
+    return FALSE;
 }
 
 const TD_ZONE *TdSelectedZone(HWND combo)
@@ -281,31 +282,48 @@ static VOID TdZoneRuleForYear(const TD_ZONE *zone, WORD year, TIME_ZONE_INFORMAT
     RegCloseKey(key);
 }
 
+static BOOL TdZoneInfoForYear(const TD_ZONE *zone, WORD year, TIME_ZONE_INFORMATION *info)
+{
+    ZeroMemory(info, sizeof(*info));
+    info->Bias = zone->Info.Bias;
+    info->StandardBias = zone->Info.StandardBias;
+    info->DaylightBias = zone->Info.DaylightBias;
+    info->StandardDate = zone->Info.StandardDate;
+    info->DaylightDate = zone->Info.DaylightDate;
+    TdZoneRuleForYear(zone, year, info);
+    if (zone->Info.DynamicDaylightTimeDisabled)
+    {
+        LONGLONG bias = (LONGLONG)info->Bias + info->StandardBias;
+        if (bias < -(LONGLONG)MAXLONG - 1 || bias > MAXLONG)
+            return FALSE;
+        ZeroMemory(&info->StandardDate, sizeof(info->StandardDate));
+        ZeroMemory(&info->DaylightDate, sizeof(info->DaylightDate));
+        info->Bias = (LONG)bias;
+        info->StandardBias = info->DaylightBias = 0;
+    }
+    return TRUE;
+}
+
 BOOL TdZoneLocalTime(const TD_ZONE *zone, const SYSTEMTIME *utc, SYSTEMTIME *local)
 {
     TIME_ZONE_INFORMATION info;
-    ZeroMemory(&info, sizeof(info));
-    info.Bias = zone->Info.Bias;
-    info.StandardBias = zone->Info.StandardBias;
-    info.DaylightBias = zone->Info.DaylightBias;
-    info.StandardDate = zone->Info.StandardDate;
-    info.DaylightDate = zone->Info.DaylightDate;
-    TdZoneRuleForYear(zone, utc->wYear, &info);
-    if (zone->Info.DynamicDaylightTimeDisabled)
-    {
-        ZeroMemory(&info.StandardDate, sizeof(info.StandardDate));
-        ZeroMemory(&info.DaylightDate, sizeof(info.DaylightDate));
-        info.Bias += info.StandardBias;
-        info.StandardBias = info.DaylightBias = 0;
-    }
-    if (!SystemTimeToTzSpecificLocalTime(&info, utc, local))
+    if (!TdZoneInfoForYear(zone, utc->wYear, &info) ||
+        !SystemTimeToTzSpecificLocalTime(&info, utc, local))
         return FALSE;
-    if (local->wYear != utc->wYear && !zone->Info.DynamicDaylightTimeDisabled)
+    if (local->wYear != utc->wYear)
     {
         SYSTEMTIME adjusted;
-        TdZoneRuleForYear(zone, local->wYear, &info);
-        if (SystemTimeToTzSpecificLocalTime(&info, utc, &adjusted))
+        // Reload from the base rule, not the previously resolved year.
+        if (TdZoneInfoForYear(zone, local->wYear, &info) &&
+            SystemTimeToTzSpecificLocalTime(&info, utc, &adjusted))
             *local = adjusted;
     }
     return TRUE;
+}
+
+BOOL TdZoneUtcTime(const TD_ZONE *zone, const SYSTEMTIME *local, SYSTEMTIME *utc)
+{
+    TIME_ZONE_INFORMATION info;
+    return TdZoneInfoForYear(zone, local->wYear, &info) &&
+           TzSpecificLocalTimeToSystemTime(&info, local, utc);
 }

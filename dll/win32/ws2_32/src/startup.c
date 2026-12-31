@@ -48,7 +48,7 @@ WSApSetPostRoutine(PVOID Routine)
 {
     /* Set the post routine */
     DPRINT("WSApSetPostRoutine: %p\n", Routine);
-    WsSockPostRoutine = (PWS_SOCK_POST_ROUTINE)Routine;
+    InterlockedExchangePointer((PVOID volatile *)&WsSockPostRoutine, Routine);
     return ERROR_SUCCESS;
 }
 

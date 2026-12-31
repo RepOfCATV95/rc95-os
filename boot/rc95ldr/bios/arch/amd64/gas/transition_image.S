@@ -268,7 +268,10 @@ Rt64Real:
     mov ds, ax
     mov fs, ax
     mov gs, ax
-    lidt cs:[Rt64RealIdt - Rc95LdrBiosAmd64TransitionImageStart]
+    /* Fixed instruction encodings with assembly-time displacements:
+     * LLVM's Intel parser rejects two symbols in a memory operand. */
+    .byte 0x2e, 0x0f, 0x01, 0x1e     /* LIDT CS:[disp16] */
+    .word Rt64RealIdt - Rc95LdrBiosAmd64TransitionImageStart
     mov DWORD PTR es:[W_PHASE], RC95LDR_BIOS_AMD64_PHASE_REAL_MODE
 
     /* NMI policy: re-open NMI only if the caller had it open. Done after the
@@ -320,7 +323,8 @@ Rt64RealReturn:
     /* Precompute the 32-bit protected target, then set PE and transfer
      * immediately: PUSH dword CODE32; PUSH dword (B + Rt64Pm32); RETFD. */
     mov eax, ebx
-    add eax, Rt64Pm32 - Rc95LdrBiosAmd64TransitionImageStart
+    .byte 0x66, 0x05                 /* ADD EAX, imm32 */
+    .long Rt64Pm32 - Rc95LdrBiosAmd64TransitionImageStart
     .byte 0x66, 0x6A, RC95LDR_BIOS_AMD64_SEL_CODE32     /* PUSH dword imm8 */
     .byte 0x66, 0x50                                    /* PUSH eax */
     mov edx, cr0
@@ -351,7 +355,8 @@ Rt64Pm32:
     mov edx, DWORD PTR [ebx + S_BASE + RC95LDR_BIOS_AMD64_STATE_OFF_EFER + 4]
     and eax, NOT_EFER_LMA             /* LMA is read-only/status */
     wrmsr
-    lea edx, [ebx + Rt64Long - Rc95LdrBiosAmd64TransitionImageStart]
+    .byte 0x8d, 0x93                 /* LEA EDX, [EBX+disp32] */
+    .long Rt64Long - Rc95LdrBiosAmd64TransitionImageStart
     push RC95LDR_BIOS_AMD64_SEL_CODE64
     push edx
     mov eax, DWORD PTR [ebx + S_BASE + RC95LDR_BIOS_AMD64_STATE_OFF_CR0]

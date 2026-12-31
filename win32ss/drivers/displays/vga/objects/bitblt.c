@@ -291,7 +291,7 @@ VGADDI_BltBrush(
             WRITE_REGISTER_UCHAR(Video, 0xFF);
 #else
             char volatile Temp = *Video;
-            Temp |= 0;
+            (void)Temp; /* Read the VGA latches before writing. */
             *Video = 0xFF;
 #endif
         }

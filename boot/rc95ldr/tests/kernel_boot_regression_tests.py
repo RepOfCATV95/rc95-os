@@ -178,6 +178,401 @@ class KernelBootRegressionTests(unittest.TestCase):
                 self.assertGreater(symbols["HalpAPEntry32"],
                                    symbols["HalpAPEntryData"])
 
+    def test_amd64_ap_stack_paging_and_publication(self):
+        asm = source("hal/halx86/smp/amd64/apentry.S")
+        entry = asm.split("HalpAPEntry32:", 1)[1]
+        self.assertLess(entry.index("mov rsp, qword ptr"), entry.index("lgdt"))
+        self.assertLess(entry.index("mov rsp, qword ptr"), entry.index("push rax"))
+        self.assertIn("lea rbx, [HalpAPEntryData]", entry)
+        self.assertIn("lea rax, [HalpAPSegmentsReady]", entry)
+        self.assertLess(entry.index("and eax, HEX(FFFFFFF3)"), entry.index("ldmxcsr"))
+        self.assertLess(entry.index("mov gs, ax"), entry.rindex("wrmsr"))
+        self.assertLess(entry.rindex("wrmsr"), entry.index("jmp r11"))
+
+        hal = source("hal/halx86/smp/amd64/spinup.c")
+        self.assertIn("sizeof(*EntryData) > StubSize - DataOffset", hal)
+        self.assertIn("ProcessorState->SpecialRegisters.Cr3 != __readcr3()", hal)
+        self.assertLess(hal.index("ApicStopApplicationProcessor(ProcessorNumber)"),
+                        hal.index("KeBugCheckEx(HAL_INITIALIZATION_FAILED"))
+        kernel = source("ntoskrnl/ke/amd64/kiinit.c")
+        self.assertLess(kernel.index("__writecr3(Pcr->Prcb.ProcessorState"),
+                        kernel.index("KiInitializeCpu(Pcr);", kernel.index("KiSystemStartup(IN")))
+        self.assertLess(kernel.index("__writecr3(Pcr->Prcb.ProcessorState"),
+                        kernel.index("HalInitializeProcessor(Cpu"))
+        start = source("ntoskrnl/ke/amd64/mproc.c")
+        self.assertIn("ContextFrame.EFlags = 2;", start)
+        self.assertIn("!*(volatile ULONG_PTR *)&KeLoaderBlock->Prcb", start)
+        self.assertIn("KeBugCheckEx(HAL_INITIALIZATION_FAILED", start)
+        idle = source("ntoskrnl/ke/amd64/krnlinit.c")
+        publish = idle.index("InterlockedOr64((PLONG64)&KeActiveProcessors")
+        self.assertLess(idle.index("Thread->WaitIrql = DISPATCH_LEVEL;"), publish)
+        self.assertLess(publish, idle.index("*(volatile ULONG_PTR *)&LoaderBlock->Prcb = 0"))
+
+    def test_amd64_winload_transition_mapping_contract(self):
+        transfer = source("boot/rc95ldr/winload/amd64transfer.c")
+        self.assertIn("TransferEnd > TransferStart", transfer)
+        self.assertIn("CHECK(TransferStart, TransferStart, TransferEnd - TransferStart, 0, 1)", transfer)
+        self.assertIn("TextTrace = Handoff->Firmware == Rc95LdrFirmwareBios", transfer)
+        smoke = source("boot/rc95ldr/tests/efi_smoke/transfer_smoke.c")
+        self.assertIn("Rc95LdrAmd64TransferValidated(&Frame, Cr3, 1u, 0u)", smoke)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc"))
+                         and shutil.which("nm"), "requires native AMD64 assembler and nm")
+    def test_amd64_winload_transition_object(self):
+        cc = os.environ.get("CC", "cc")
+        if "x86_64" not in subprocess.check_output([cc, "-dumpmachine"], text=True):
+            self.skipTest("requires an x86_64 compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = pathlib.Path(tmp) / "transfer.o"
+            subprocess.run([cc, "-c", "-x", "assembler-with-cpp", "-D_M_AMD64",
+                            "-D_AMD64_", "-I", str(ROOT / "sdk/include/asm"),
+                            str(ROOT / "boot/rc95ldr/winload/arch/amd64/transfer.S"),
+                            "-o", str(obj)], check=True)
+            symbols = {m.group(2): int(m.group(1), 16) for m in
+                       re.finditer(r"^([0-9a-fA-F]+) [tT] (\w+)$",
+                                   subprocess.check_output(["nm", str(obj)], text=True), re.M)}
+            self.assertLess(symbols["Rc95LdrAmd64TransferValidated"],
+                            symbols["Rc95LdrAmd64HaltForever"])
+            self.assertEqual(symbols["Rc95LdrAmd64TransferEnd"] -
+                             symbols["Rc95LdrAmd64HaltForever"], 4)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc")),
+                         "requires a GCC/Clang-style host C compiler")
+    def test_amd64_transition_cross_page_mapping(self):
+        # Compile the production range walker, without invoking privileged
+        # instructions, against synthetic four-level page tables.
+        cc = os.environ.get("CC", "cc")
+        transfer = source("boot/rc95ldr/winload/amd64transfer.c")
+        walker = transfer[transfer.index("#define AMD64_PT_ADDRESS"):
+                          transfer.index("static int\nRc95Amd64ValidateNativeMappings")]
+        program = "#include <stdint.h>\n#include <assert.h>\n" + walker + r"""
+static _Alignas(4096) uint64_t tables[4][512];
+int main(void)
+{
+    uint64_t root = (uintptr_t)tables;
+    uint64_t end = root + sizeof(tables);
+    uint64_t va = 0x1ff0, pa = 0x9ff0;
+    tables[0][0] = (uintptr_t)tables[1] | 3;
+    tables[1][0] = (uintptr_t)tables[2] | 3;
+    tables[2][0] = (uintptr_t)tables[3] | 3;
+    tables[3][1] = 0x9000 | 3;
+    tables[3][2] = 0xa000 | 3;
+    assert(Rc95Amd64RangeMapped(root, root, end, va, pa, 32, 0, 1));
+    tables[3][2] |= AMD64_PT_NX;
+    assert(Rc95Amd64RangeMapped(root, root, end, va, pa, 16, 0, 1));
+    assert(!Rc95Amd64RangeMapped(root, root, end, va, pa, 32, 0, 1));
+    tables[3][2] = 0;
+    assert(!Rc95Amd64RangeMapped(root, root, end, va, pa, 32, 0, 1));
+    tables[3][2] = 0xb000 | 3;
+    assert(!Rc95Amd64RangeMapped(root, root, end, va, pa, 32, 0, 1));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "mapping.c"
+            src.write_text(program)
+            for opt in ("-O0", "-O2"):
+                exe = pathlib.Path(tmp) / "mapping"
+                subprocess.run([cc, "-std=c11", opt, "-Wall", "-Werror",
+                                str(src), "-o", str(exe)], check=True)
+                subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc")),
+                         "requires native GCC/Clang-style C compiler")
+    def test_mps_extended_firmware_records(self):
+        # Compile the actual firmware record declarations and parser with
+        # minimal host NT types. No physical address or MMIO is accessed.
+        mps = source("hal/halx86/smp/mps/mps.c")
+        smp = source("hal/halx86/include/smp.h")
+        header = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+typedef uint8_t UCHAR, BOOLEAN, *PUCHAR;
+typedef char CHAR;
+typedef uint16_t USHORT;
+typedef uint32_t ULONG;
+typedef uint64_t ULONGLONG;
+typedef uintptr_t ULONG_PTR;
+typedef void VOID;
+typedef struct { ULONG InitialApicId; } KPRCB, *PKPRCB;
+typedef int KINTERRUPT_POLARITY, KINTERRUPT_MODE;
+#define _In_
+#define _In_reads_bytes_(n)
+#define TRUE 1
+#define FALSE 0
+#define PAGE_SIZE 4096
+#define MAXULONG UINT32_MAX
+#define MAXULONGLONG UINT64_MAX
+#define MAXIMUM_PROCESSORS 32
+#define RtlCopyMemory memcpy
+#define RtlMoveMemory memmove
+#define RtlZeroMemory(p,n) memset(p,0,n)
+static size_t RtlCompareMemory(const void *a, const void *b, size_t n) {
+    size_t i;
+    for (i=0; i<n && ((const char *)a)[i]==((const char *)b)[i]; ++i) {}
+    return i;
+}
+static KPRCB boot_cpu = { 1 };
+static PKPRCB KeGetCurrentPrcb(void) { return &boot_cpu; }
+"""
+        topology = smp[smp.index("typedef struct _PROCESSOR_IDENTITY"):
+                       smp.index("extern PROCESSOR_IDENTITY")]
+        topology += smp[smp.index("#define HALP_APIC_INFO_TABLE_IOAPIC_NUMBER"):
+                        smp.index("VOID\nHalpParseApicTables")]
+        records = mps[mps.index("typedef struct _HALP_MPS_FP"):
+                      mps.index("#include <poppack.h>")]
+        constants = mps[mps.index("#define MPS_CPU"):mps.index("/*\n * Firmware memory")]
+        parsers = mps[mps.index("static BOOLEAN\nHalpMpsParseExtendedTable"):
+                      mps.index("/* Maps the configuration table")]
+        program = header + topology + "#pragma pack(push,1)\n" + records + \
+            "#pragma pack(pop)\nHALP_APIC_INFO_TABLE HalpApicInfoTable;\n" + \
+            "PROCESSOR_IDENTITY HalpProcessorIdentity[MAXIMUM_PROCESSORS];\n" + constants + parsers + r"""
+static UCHAR checksum(const UCHAR *p, size_t n) {
+    UCHAR sum = 0;
+    while (n--) sum = (UCHAR)(sum + *p++);
+    return (UCHAR)(0 - sum);
+}
+static void seal(HALP_MPS_HEADER *h) {
+    h->ExtendedChecksum = checksum((UCHAR *)h + h->Length, h->ExtendedLength);
+    h->Checksum = 0;
+    h->Checksum = checksum((UCHAR *)h, h->Length);
+}
+int main(void) {
+    UCHAR bytes[160] = {0};
+    HALP_MPS_HEADER *h = (HALP_MPS_HEADER *)bytes;
+    UCHAR *p = bytes + sizeof(*h), *ext;
+    HALP_MPS_CPU cpu = {0};
+    HALP_MPS_IOAPIC io = {0};
+    HALP_MPS_EXT_ADDRESS addr = {128, 20, 2, 1, 0x100000, 0x200000};
+    HALP_MPS_EXT_HIERARCHY hier = {129, 8, 3, 1, 2, {0}};
+    HALP_MPS_EXT_COMPAT compat = {130, 8, 2, 1, 0};
+    UCHAR bus2[] = {1,2,'P','C','I',' ',' ',' '};
+    UCHAR bus3[] = {1,3,'I','S','A',' ',' ',' '};
+    UCHAR unknown[] = {200,3,0};
+    UCHAR lint[] = {4,1,0x0f,0,3,0,0xff,0};
+    memcpy(h->Signature, "PCMP", 4);
+    h->Revision = 4; h->LocalApicAddress = 0xfee00000;
+    cpu.ApicId = 1; cpu.Flags = 3;
+    io.Type = 2; io.ApicId = 2; io.Flags = 1; io.Address = 0xfec00000;
+    memcpy(p,&cpu,sizeof(cpu)); p+=sizeof(cpu);
+    memcpy(p,bus2,sizeof(bus2)); p+=sizeof(bus2);
+    memcpy(p,bus3,sizeof(bus3)); p+=sizeof(bus3);
+    memcpy(p,&io,sizeof(io)); p+=sizeof(io);
+    memcpy(p,lint,sizeof(lint)); p+=sizeof(lint);
+    h->EntryCount = 5; h->Length = (USHORT)(p-bytes); ext = p;
+    memcpy(p,&addr,sizeof(addr)); p+=sizeof(addr);
+    memcpy(p,&hier,sizeof(hier)); p+=sizeof(hier);
+    memcpy(p,&compat,sizeof(compat)); p+=sizeof(compat);
+    memcpy(p,unknown,sizeof(unknown)); p+=sizeof(unknown);
+    h->ExtendedLength = (USHORT)(p-ext);
+    seal(h);
+    assert(HalpMpsParseTable(h, (ULONG)(p-bytes)));
+    assert(HalpApicInfoTable.LocalNmiRouteCount == 1);
+    assert(HalpApicInfoTable.LocalNmiRoutes[0].AllProcessors);
+    assert(HalpApicInfoTable.LocalNmiRoutes[0].MatchApicId);
+    assert(HalpApicInfoTable.LocalNmiRoutes[0].Flags == 15);
+    assert(HalpApicInfoTable.LocalNmiRoutes[0].Lint == 0);
+    ext[-1] = 2; seal(h); assert(!HalpMpsParseTable(h, (ULONG)(p-bytes)));
+    ext[-1] = 0; seal(h); assert(HalpMpsParseTable(h, (ULONG)(p-bytes)));
+    assert(HalpApicInfoTable.MpsExtendedAddressRangeCount == 1);
+    assert(HalpApicInfoTable.MpsExtendedAddressRanges[0].BusId == 2);
+    assert(HalpApicInfoTable.MpsExtendedAddressRanges[0].BaseAddress == 0x100000);
+    assert(HalpApicInfoTable.MpsBusHierarchyCount == 1);
+    assert(HalpApicInfoTable.MpsBusHierarchies[0].ParentBus == 2);
+    assert(HalpApicInfoTable.MpsCompatibilityRangeCount == 1);
+    assert(!HalpMpsParseTable(h, (ULONG)(p-bytes-1)));
+    ext[1] = 0; seal(h); assert(!HalpMpsParseTable(h, (ULONG)(p-bytes)));
+    ext[1] = 20; ext[2] = 99; seal(h); assert(!HalpMpsParseTable(h, (ULONG)(p-bytes)));
+    ext[2] = 2; ext[20+1] = 7; seal(h); assert(!HalpMpsParseTable(h, (ULONG)(p-bytes)));
+    ext[20+1] = 8; ext[20+4] = 99; seal(h);
+    assert(!HalpMpsParseTable(h, (ULONG)(p-bytes)));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "mps.c"
+            src.write_text(program)
+            for opt in ("-O0", "-O2"):
+                exe = pathlib.Path(tmp) / "mps"
+                subprocess.run([os.environ.get("CC", "cc"), "-std=c11", opt,
+                                "-Wall", "-Wextra", "-Werror", str(src),
+                                "-o", str(exe)], check=True)
+                subprocess.run([str(exe)], check=True)
+
+    def test_arbiter_inclusive_ranges_and_alignment(self):
+        header = source("sdk/lib/drivers/arbiter/arbiter.h")
+        helpers = header[header.index("#define ARBITER_MAXIMUM_ADDRESS"):
+                         header.index("/*\n * ARBITER_ALTERNATIVE.Priority")]
+        program = r"""
+#include <stdint.h>
+#include <assert.h>
+typedef uint64_t UINT64, ULONGLONG, *PUINT64;
+typedef int BOOLEAN;
+#define TRUE 1
+#define FALSE 0
+""" + helpers + r"""
+int main(void) {
+    UINT64 n = UINT64_MAX - 1;
+    assert(ArbpRangeFits(0, UINT64_MAX, UINT64_MAX));
+    assert(ArbpRangeFits(UINT64_MAX, UINT64_MAX, 1));
+    assert(!ArbpRangeFits(UINT64_MAX, UINT64_MAX, 2));
+    assert(!ArbpRangeFits(6, 5, 0));
+    assert(!ArbpAlignMinimum(&n, 4));
+    assert(n == UINT64_MAX - 1);
+    n = 13; assert(ArbpAlignMinimum(&n, 3) && n == 15);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "arbiter.c"
+            src.write_text(program)
+            for opt in ("-O0", "-O2"):
+                exe = pathlib.Path(tmp) / "arbiter"
+                subprocess.run([os.environ.get("CC", "cc"), "-std=c11", opt,
+                                "-Wall", "-Wextra", "-Werror", str(src),
+                                "-o", str(exe)], check=True)
+                subprocess.run([str(exe)], check=True)
+
+    def test_legacy_pci_bar_probe_restoration(self):
+        pdo = source("drivers/bus/pci/pdo.c")
+        probe = pdo[pdo.index("static BOOLEAN\nPdoReadPciBar"):
+                    pdo.index("static BOOLEAN\nPdoGetRangeLength")]
+        program = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+typedef uint8_t UCHAR;
+typedef uint16_t USHORT;
+typedef uint32_t ULONG, *PULONG;
+typedef int BOOLEAN;
+#define TRUE 1
+#define FALSE 0
+#define MAXULONG UINT32_MAX
+#define PCIConfiguration 4
+#define PCI_ADDRESS_IO_SPACE 1
+#define PCI_ADDRESS_MEMORY_TYPE_MASK 6
+#define PCI_TYPE_32BIT 0
+#define PCI_TYPE_20BIT 2
+#define PCI_TYPE_64BIT 4
+#define PCI_ENABLE_IO_SPACE 1
+#define PCI_ENABLE_MEMORY_SPACE 2
+#define FIELD_OFFSET(t,f) offsetof(t,f)
+#define DPRINT1(...) ((void)0)
+typedef struct { ULONG Id; USHORT Command; } PCI_COMMON_CONFIG;
+typedef struct { ULONG BusNumber; struct { union { ULONG AsULONG; } u; } SlotNumber; } DEV;
+typedef struct { DEV *PciDevice; } PDO, *PPDO_DEVICE_EXTENSION;
+static USHORT command = 7;
+static ULONG bars[2] = {0x12345004, 1};
+static ULONG writes, fail;
+static ULONG HalGetBusDataByOffset(int type, ULONG bus, ULONG slot, void *data, ULONG offset, ULONG size) {
+    (void)type; (void)bus; (void)slot;
+    if (offset == 4) { memcpy(data,&command,size); return size; }
+    assert(offset == 16);
+    if (bars[0] == MAXULONG) {
+        const ULONG mask[2] = {0xfffff004, MAXULONG};
+        assert((command & 3) == 0);
+        memcpy(data,mask,size);
+    } else memcpy(data,bars,size);
+    return size;
+}
+static ULONG HalSetBusDataByOffset(int type, ULONG bus, ULONG slot, void *data, ULONG offset, ULONG size) {
+    (void)type; (void)bus; (void)slot;
+    ++writes;
+    if (offset == 4) { memcpy(&command,data,size); return size; }
+    assert(offset == 16 && (command & 3) == 0 && size == 8);
+    if (fail == writes) { memcpy(bars,data,4); return 4; }
+    memcpy(bars,data,size);
+    return size;
+}
+""" + probe + r"""
+int main(void) {
+    DEV dev = {0}; PDO pdo = {&dev};
+    ULONG original[2], mask[2];
+    assert(!PdoReadPciBar(&pdo,16,1,original,mask) && writes==0);
+    assert(PdoReadPciBar(&pdo,16,2,original,mask));
+    assert(original[0]==0x12345004 && original[1]==1);
+    assert(mask[0]==0xfffff004 && mask[1]==MAXULONG);
+    assert(command==7 && bars[0]==0x12345004 && bars[1]==1);
+    writes=0; fail=2;
+    assert(!PdoReadPciBar(&pdo,16,2,original,mask));
+    assert(command==7 && bars[0]==0x12345004 && bars[1]==1);
+    writes=0; fail=3;
+    assert(!PdoReadPciBar(&pdo,16,2,original,mask));
+    assert((command & 3)==0);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "pci.c"
+            src.write_text(program)
+            for opt in ("-O0", "-O2"):
+                exe = pathlib.Path(tmp) / "pci"
+                subprocess.run([os.environ.get("CC", "cc"), "-std=c11", opt,
+                                "-Wall", "-Wextra", "-Werror", str(src),
+                                "-o", str(exe)], check=True)
+                subprocess.run([str(exe)], check=True)
+
+    def test_pci_and_arbiter_regression_contracts(self):
+        ecam = source("drivers/bus/pcix/pci/ecam.c")
+        config = source("drivers/bus/pcix/pci/config.c")
+        pdo = source("drivers/bus/pci/pdo.c")
+        arb = source("sdk/lib/drivers/arbiter/transaction.c")
+        madt = source("hal/halx86/acpi/madt.c")
+        apic = source("hal/halx86/apic/apic.c")
+        self.assertIn("Requirements->ListSize > Value->DataLength", ecam)
+        self.assertIn("Length > PCI_EXTENDED_CONFIG_LENGTH - Offset", config)
+        self.assertIn("RemainingBars < 2", pdo)
+        self.assertIn("DisabledCommand", pdo)
+        self.assertIn("ARBITER_STATE_FLAG_ALLOCATION_FAILED", arb)
+        self.assertIn("State.Start != ExpectedStart", arb)
+        self.assertIn("HalpMadtEntriesValid(MadtTable)", madt)
+        self.assertIn("HalpGetLocalNmiFlags(Cpu, Index, &Flags)", apic)
+
+    def test_apic_mmio_mapping_and_routing_contract(self):
+        halinit = source("hal/halx86/apic/halinit.c")
+        self.assertIn("HalpMapApicPage(LOCAL_APIC_BASE, PhysicalBase);", halinit)
+        self.assertIn("InterlockedCompareExchange64((PLONG64)Pte", halinit)
+        self.assertLess(halinit.index("HalpMapBootLocalApic();"),
+                        halinit.index("HalpParseApicTables(LoaderBlock);"))
+        memory = source("hal/halx86/generic/memory.c")
+        self.assertIn("#define MM_HAL_HEAP_END     0xfffe0000UL", memory)
+        self.assertIn("PageCount > (MM_HAL_HEAP_END", memory)
+        apic = source("hal/halx86/apic/apic.c")
+        self.assertIn("HalpMapApicPage(Unit->Base, PhysicalBase);", apic)
+        self.assertIn("HalpIoApics[Index].InputBase < InputBase + Unit->InputCount", apic)
+        self.assertIn("HalpIoApicShadow[Input].MessageType != APIC_MT_SMI", apic)
+        self.assertIn("!HalpIoApicInputAvailable(HalpClockInput)", apic)
+        write = apic.split("ApicWriteIORedirectionEntry(", 1)[1].split("ApicReadIORedirectionEntry(", 1)[0]
+        self.assertLess(write.index("OldLow | (1u << 16)"),
+                        write.index("Register + 1, ReDirReg.Long1"))
+        self.assertLess(write.index("Register + 1, ReDirReg.Long1"),
+                        write.index("Register, ReDirReg.Long0"))
+        enable = apic.split("HalEnableSystemInterrupt(", 1)[1]
+        self.assertLess(enable.index("HalpUnlockIoApic(Flags);"),
+                        enable.index("HalpQueryVectorInput(Vector"))
+        self.assertIn("InterruptMode = HalpGetInputMode(Index, InterruptMode);", enable)
+        ipi = source("hal/halx86/apic/apicsmp.c")
+        self.assertIn("KeQueryActiveProcessors() & HalpActiveProcessors", ipi)
+        self.assertNotIn("HalpBroadcastIpiSpecifyVector(Vector, TRUE)", ipi)
+        self.assertIn("RemainingSet = TargetSet;", ipi)
+        cmake = source("hal/halx86/CMakeLists.txt")
+        self.assertIn("add_hal(halapic SOURCES apic/halapic.rc COMPONENTS generic legacy pcibus_mps", cmake)
+        self.assertIn("sparse-checkout set llvm clang cmake third-party libc",
+                      source(".github/workflows/build.yml"))
+
+    def test_apic_tsc_calibration_is_bounded_on_both_architectures(self):
+        tsc = source("hal/halx86/apic/tsc.c")
+        self.assertNotIn("#ifdef _M_AMD64", tsc)
+        self.assertNotIn("__writemsr(MSR_RDTSC", tsc)
+        self.assertNotIn("TscCalibrationISR", tsc)
+        self.assertIn("while (Sample < NUM_SAMPLES && Polls != 0)", tsc)
+        self.assertIn("HalpWriteCmos(RTC_REGISTER_B, RegisterB);", tsc)
+        self.assertIn("HalpTscFrequencyFromCpuid(TRUE)", tsc)
+        self.assertNotIn("tsccal.S", source("hal/halx86/apic.cmake"))
+
     def test_up_and_mp_pcr_access_is_segment_relative(self):
         header = source("sdk/include/ndk/i386/ketypes.h")
         definitions = re.findall(r"^#define KeGetPcr\(\).*", header, re.M)
@@ -292,6 +687,18 @@ class KernelBootRegressionTests(unittest.TestCase):
         for tool in ("CMAKE_DLLTOOL dlltool", "CMAKE_OBJCOPY objcopy", "CMAKE_STRIP strip", "LD_EXECUTABLE ld"):
             self.assertIn("rc95_require_clang_binutil(" + tool + ")", clang)
         self.assertIn('set(GXX_EXECUTABLE "${RC95_CLANG_GXX}")', gcc)
+
+    def test_cmake_freestanding_abi_probe_contract(self):
+        for name in ("gcc", "clang"):
+            toolchain = source(f"toolchain-{name}.cmake")
+            self.assertIn("GLOBAL PROPERTY IN_TRY_COMPILE", toolchain)
+            self.assertRegex(toolchain, r"if\(_rc95_in_try_compile\)\s+set\(_rc95_archive_mode cr\)")
+            self.assertIn("set(_rc95_archive_mode crT)", toolchain)
+        check = source("sdk/cmake/toolchain-versions.cmake")
+        self.assertIn("if(NOT CMAKE_SIZEOF_VOID_P)", check)
+        self.assertIn("check_c_source_compiles", check)
+        self.assertIn("check_cxx_source_compiles", check)
+        self.assertIn("-DCLANG_ENABLE_CIR=OFF", source(".github/workflows/build.yml"))
 
     @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc")),
                          "requires a native GCC/Clang-style C compiler")
@@ -419,22 +826,36 @@ void startup(void) { application_main(); }
             script = path / "check.cmake"
             env = os.environ.copy()
             env["PATH"] = str(path) + os.pathsep + env["PATH"]
+            for name in ("clang-24", "clang++-24"):
+                shim = path / name
+                shim.write_text("#!/bin/sh\nexit 0\n")
+                shim.chmod(0o755)
+            env["TEST_GCC_VERSION"] = "16.2.0"
             for arch, triplet in (("i386", "i686-w64-mingw32"), ("amd64", "x86_64-w64-mingw32")):
-                for tool in ("gcc", "g++", "windres", "dlltool", "strip", "objcopy", "ld"):
+                for tool in ("gcc", "g++", "windres", "dlltool", "strip", "objcopy", "ld", "ar", "ranlib", "nm"):
                     shim = path / (triplet + "-" + tool)
-                    shim.write_text('#!/bin/sh\ncase "$1" in\n-dumpmachine) echo "${TEST_MACHINE}";;\n-dumpversion) echo 14.2.0;;\nesac\n')
+                    shim.write_text('#!/bin/sh\ncase "$1" in\n-dumpmachine) echo "${TEST_MACHINE}";;\n-dumpfullversion|-dumpversion) echo "${TEST_GCC_VERSION}";;\nesac\n')
                     shim.chmod(0o755)
                 env["TEST_MACHINE"] = triplet
                 for compiler in ("gcc", "clang"):
                     script.write_text(f'include("{ROOT / ("toolchain-" + compiler + ".cmake")}")\n'
                                       f'if(NOT CMAKE_LINKER STREQUAL "{path / (triplet + "-ld")}")\n'
-                                      'message(FATAL_ERROR "wrong linker")\nendif()\n')
+                                      'message(FATAL_ERROR "wrong linker")\nendif()\n'
+                                      f'if(NOT CMAKE_AR STREQUAL "{path / (triplet + "-ar")}")\n'
+                                      'message(FATAL_ERROR "wrong archiver")\nendif()\n'
+                                      f'if(NOT CMAKE_RANLIB STREQUAL "{path / (triplet + "-ranlib")}")\n'
+                                      'message(FATAL_ERROR "wrong ranlib")\nendif()\n')
                     cmd = ["cmake", f"-DARCH={arch}", "-P", str(script)]
                     subprocess.run(cmd, env=env, check=True, capture_output=True, text=True)
                     env["TEST_MACHINE"] = "aarch64-wrong-mingw32"
                     rejected = subprocess.run(cmd, env=env, capture_output=True, text=True)
                     self.assertNotEqual(rejected.returncode, 0)
                     env["TEST_MACHINE"] = triplet
+                    env["TEST_GCC_VERSION"] = "8.4.0"
+                    rejected = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("GCC 16.2.0 is required", rejected.stderr)
+                    env["TEST_GCC_VERSION"] = "16.2.0"
             for generator, expected in (("Ninja", ""), ("Visual Studio 17 2022", "Win32")):
                 script.write_text(f'set(CMAKE_GENERATOR "{generator}")\n'
                                   f'include("{ROOT / "toolchain-msvc.cmake"}")\n'

@@ -41,7 +41,7 @@ BOOL TdReadString(HKEY key, LPCWSTR name, LPWSTR buffer, DWORD chars)
 {
     DWORD type = 0, size;
     LONG rc;
-    if (!chars) return FALSE;
+    if (!buffer || !chars || chars > MAXDWORD / sizeof(WCHAR)) return FALSE;
     buffer[0] = 0;
     size = chars * sizeof(WCHAR);
     rc = RegQueryValueExW(key, name, NULL, &type, (BYTE *)buffer, &size);

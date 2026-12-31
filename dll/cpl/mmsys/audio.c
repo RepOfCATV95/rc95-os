@@ -65,9 +65,10 @@ InitAudioDlg(HWND hwnd, PGLOBAL_DATA pGlobalData)
             if (waveOutGetDevCapsW(uIndex, &waveOutputPaps, sizeof(waveOutputPaps)))
                 continue;
 
+            waveOutputPaps.szPname[_countof(waveOutputPaps.szPname) - 1] = UNICODE_NULL;
             Res = SendMessageW(hCB, CB_ADDSTRING, 0, (LPARAM)waveOutputPaps.szPname);
 
-            if (CB_ERR != Res)
+            if (Res >= 0)
             {
                 SendMessageW(hCB, CB_SETITEMDATA, Res, (LPARAM)uIndex);
                 if (!_wcsicmp(waveOutputPaps.szPname, DefaultDevice))
@@ -107,9 +108,10 @@ InitAudioDlg(HWND hwnd, PGLOBAL_DATA pGlobalData)
             if (waveInGetDevCapsW(uIndex, &waveInputPaps, sizeof(waveInputPaps)))
                 continue;
 
+            waveInputPaps.szPname[_countof(waveInputPaps.szPname) - 1] = UNICODE_NULL;
             Res = SendMessageW(hCB, CB_ADDSTRING, 0, (LPARAM)waveInputPaps.szPname);
 
-            if (CB_ERR != Res)
+            if (Res >= 0)
             {
                 SendMessageW(hCB, CB_SETITEMDATA, Res, (LPARAM)uIndex);
                 if (!_wcsicmp(waveInputPaps.szPname, DefaultDevice))
@@ -148,9 +150,10 @@ InitAudioDlg(HWND hwnd, PGLOBAL_DATA pGlobalData)
             if (midiOutGetDevCapsW(uIndex, &midiOutCaps, sizeof(midiOutCaps)))
                 continue;
 
+            midiOutCaps.szPname[_countof(midiOutCaps.szPname) - 1] = UNICODE_NULL;
             Res = SendMessageW(hCB, CB_ADDSTRING, 0, (LPARAM)midiOutCaps.szPname);
 
-            if (CB_ERR != Res)
+            if (Res >= 0)
             {
                 SendMessageW(hCB, CB_SETITEMDATA, Res, (LPARAM)uIndex);
                 if (!_wcsicmp(midiOutCaps.szPname, DefaultDevice))

@@ -332,6 +332,7 @@ IntVideoPortCreateAdapterDeviceObject(
     }
 
     InitializeListHead(&DeviceExtension->AddressMappingListHead);
+    KeInitializeMutex(&DeviceExtension->AddressMappingLock, 0);
     InitializeListHead(&DeviceExtension->DmaAdapterList);
 
     KeInitializeDpc(&DeviceExtension->DpcObject,

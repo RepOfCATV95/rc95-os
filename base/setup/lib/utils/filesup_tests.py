@@ -121,7 +121,7 @@ int main(void)
     for (ULONG i=0;i<sizeof(data);i++)data[i]=(unsigned char)(i*17);
     source_attrs=FILE_ATTRIBUTE_NORMAL;
     size=sizeof(data);assert(SetupCopyFile(L"source",L"dest",0)==0);
-    assert(dest_size==size && !memcmp(data,dest,size) && flushes==1);
+    assert(dest_size==size && !memcmp(data,dest,size) && flushes==1 && opens==1);
     size=0;assert(SetupCopyFile(L"source",L"dest",0)==0 && !dest_size);
     size=13;zero_read=1;assert(SetupCopyFile(L"source",L"dest",0)==STATUS_DEVICE_DATA_ERROR);zero_read=0;
     zero_write=1;assert(SetupCopyFile(L"source",L"dest",0)==STATUS_DEVICE_DATA_ERROR);zero_write=0;

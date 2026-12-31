@@ -1236,7 +1236,13 @@ NtfsDeviceIoControl(IN PDEVICE_OBJECT DeviceObject,
 
     if (OutputBufferSize)
     {
-        *OutputBufferSize = IoStatus.Information;
+        if (IoStatus.Information > MAXULONG ||
+            (NT_SUCCESS(Status) && IoStatus.Information > *OutputBufferSize))
+        {
+            *OutputBufferSize = 0;
+            return STATUS_DEVICE_DATA_ERROR;
+        }
+        *OutputBufferSize = (ULONG)IoStatus.Information;
     }
 
     return Status;

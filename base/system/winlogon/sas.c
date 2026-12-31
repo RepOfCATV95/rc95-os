@@ -295,7 +295,7 @@ PlayLogonSoundThread(
     _In_ LPVOID lpParameter)
 {
     PLOGON_SOUND_DATA SoundData = (PLOGON_SOUND_DATA)lpParameter;
-    SERVICE_STATUS_PROCESS Info;
+    SERVICE_STATUS_PROCESS Info = {0};
     DWORD dwSize;
     ULONG Index = 0;
     SC_HANDLE hSCManager, hService;
@@ -359,6 +359,7 @@ PlayLogonSoundThread(
     }
 
 Cleanup:
+    CloseHandle(SoundData->UserToken);
     HeapFree(GetProcessHeap(), 0, SoundData);
     return 0;
 }
@@ -375,12 +376,19 @@ PlayLogonSound(
     if (!SoundData)
         return;
 
-    SoundData->UserToken = Session->UserToken;
+    if (!DuplicateHandle(GetCurrentProcess(), Session->UserToken,
+                         GetCurrentProcess(), &SoundData->UserToken,
+                         0, FALSE, DUPLICATE_SAME_ACCESS))
+    {
+        HeapFree(GetProcessHeap(), 0, SoundData);
+        return;
+    }
     SoundData->IsStartup = IsFirstLogon(Session);
 
     hThread = CreateThread(NULL, 0, PlayLogonSoundThread, SoundData, 0, NULL);
     if (!hThread)
     {
+        CloseHandle(SoundData->UserToken);
         HeapFree(GetProcessHeap(), 0, SoundData);
         return;
     }
@@ -1031,7 +1039,6 @@ ShutdownComputerWindowProc(
     return FALSE;
 }
 
-static
 VOID
 UninitializeSAS(
     IN OUT PWLSESSION Session)
@@ -1759,6 +1766,8 @@ SASWindowProc(
             KillTimer(hwndDlg, WL_CONSOLE_TIMER);
             if (!GetSetupType())
                 UnregisterHotKeys(Session, hwndDlg);
+            if (Session && Session->SASWindow == hwndDlg)
+                Session->SASWindow = NULL;
             PostQuitMessage(0);
             return TRUE;
         }

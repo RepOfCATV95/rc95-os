@@ -55,6 +55,8 @@ struct FxUsbDeviceControlContext : public FxUsbRequestContext {
         __in FxRequestBase* Request
         );
 
+    using FxUsbRequestContext::StoreAndReferenceMemory;
+
     VOID
     StoreAndReferenceMemory(
         __in FxUsbDevice* Device,

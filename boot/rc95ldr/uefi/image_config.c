@@ -80,14 +80,12 @@ Rc95LdrUefiImageReleasePlatform(
 }
 
 RC95LDR_UEFI_IMAGE_BOOT_CONFIG Rc95LdrUefiImageBootConfiguration = {
-    RC95LDR_UEFI_IMAGE_BOOT_CONFIG_SIGNATURE,
-    sizeof(RC95LDR_UEFI_IMAGE_BOOT_CONFIG),
-    RC95LDR_UEFI_IMAGE_BOOT_CONFIG_VERSION,
-    RC95LDR_UEFI_IMAGE_ARCHITECTURE,
-    /* Partitions .. HiveCapacity: WindowsBcd scratch, unused in WIM mode. */
-    NULL, 0, NULL, 0, 0, NULL, 0,
-    /* Startup */
-    {
+    .Signature = RC95LDR_UEFI_IMAGE_BOOT_CONFIG_SIGNATURE,
+    .StructureSize = sizeof(RC95LDR_UEFI_IMAGE_BOOT_CONFIG),
+    .Version = RC95LDR_UEFI_IMAGE_BOOT_CONFIG_VERSION,
+    .Architecture = RC95LDR_UEFI_IMAGE_ARCHITECTURE,
+    /* WindowsBcd scratch and all output structures are zero-initialized. */
+    .Startup = {
         sizeof(RC95LDR_WINLOAD_STARTUP),
         RC95LDR_STARTUP_ABI_VERSION,
         Rc95LdrFirmwareUefi,
@@ -99,11 +97,8 @@ RC95LDR_UEFI_IMAGE_BOOT_CONFIG Rc95LdrUefiImageBootConfiguration = {
         NULL,                                    /* SelectedInstallation: set by the flow */
         NULL                                     /* FirmwareHandoffContext: set by Prepare */
     },
-    /* Result, SelectedInstallation, SelectedEspIndex, TextUi */
-    { 0 }, { 0 }, 0, NULL,
-    Rc95LdrUefiBootRc95Wim,
-    0,
-    Rc95LdrUefiImagePreparePlatform,
-    Rc95LdrUefiImageReleasePlatform,
-    &Rc95LdrUefiImagePlatformState
+    .BootMode = Rc95LdrUefiBootRc95Wim,
+    .PreparePlatform = Rc95LdrUefiImagePreparePlatform,
+    .ReleasePlatform = Rc95LdrUefiImageReleasePlatform,
+    .PlatformContext = &Rc95LdrUefiImagePlatformState
 };

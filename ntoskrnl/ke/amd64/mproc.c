@@ -199,8 +199,8 @@ KeStartAllProcessors(VOID)
         ProcessorState->ContextFrame.Rip = (ULONG64)KiSystemStartup;
         ProcessorState->ContextFrame.Rcx = (ULONG64)KeLoaderBlock;
         ProcessorState->ContextFrame.Rsp = (ULONG64)KernelStack - 0x28;
-        ProcessorState->ContextFrame.EFlags =
-            (ULONG)(__readeflags() & ~EFLAGS_INTERRUPT_MASK);
+        /* Do not inherit transient BSP flags (TF, DF, AC or IF). */
+        ProcessorState->ContextFrame.EFlags = 2;
 
         /* KiSystemStartup is non-returning. Reserve the x64 home space and
          * provide a harmless return slot for the initial entry stack.
@@ -229,14 +229,22 @@ KeStartAllProcessors(VOID)
             break;
         }
 
-        /* Wait until KiSystemStartupBootStack has consumed the loader block
-         * and acknowledged startup. As on i386, a HAL/AP startup timeout is
-         * still not available at this interface.
-         */
-        while (KeLoaderBlock->Prcb != 0)
+        /* HAL has observed the AP. It owns its stack and PCR even if the
+         * kernel acknowledgement times out; fail-stop rather than free them. */
         {
+            ULONG Wait;
+            for (Wait = 0; Wait < 100000; ++Wait)
+            {
+                KeMemoryBarrier();
+                if (!*(volatile ULONG_PTR *)&KeLoaderBlock->Prcb)
+                    break;
+                KeStallExecutionProcessor(100);
+            }
+            if (Wait == 100000)
+                KeBugCheckEx(HAL_INITIALIZATION_FAILED, ProcessorNumber,
+                             (ULONG_PTR)&APInfo->Pcr.Prcb,
+                             (ULONG_PTR)KernelStack, 0);
             KeMemoryBarrier();
-            YieldProcessor();
         }
 
         DPRINT("KeStartAllProcessors: processor %lu is online\n",

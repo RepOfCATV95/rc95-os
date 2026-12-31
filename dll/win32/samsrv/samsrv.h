@@ -329,7 +329,7 @@ SampRegSetValue(IN HANDLE KeyHandle,
 
 /* samspc.c */
 
-VOID
+NTSTATUS
 SampStartRpcServer(VOID);
 
 

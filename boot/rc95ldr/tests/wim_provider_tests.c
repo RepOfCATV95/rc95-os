@@ -29,6 +29,8 @@ static size_t MakeBootCatalogue(uint8_t *Image,uint32_t BootIndex)
     Resource(Image+48,100,210,0);
     Resource(Image+72,sizeof(Xml)-1,310,0);
     Put32(Image+120,BootIndex);
+    if(BootIndex>=1 && BootIndex<=2)
+        Resource(Image+96,1,207+BootIndex,WIM_RESOURCE_FLAG_METADATA);
     for(I=0;I<2;I++){
         uint8_t *Entry=Image+210+I*50;
         Resource(Entry,1,208+I,WIM_RESOURCE_FLAG_METADATA);
@@ -61,9 +63,8 @@ int main(void)
         CHECK(Rc95LdrWimFindBootImage(&C,&Count)==Rc95LdrSuccess && Count==0);
         Rc95LdrWimUnmount(&C);
         Size=MakeBootCatalogue(Image,3);
-        CHECK(Rc95LdrWimOpenMemory(&C,Image,Size,512,512,&A,&H)==Rc95LdrSuccess);
-        Count=99;
-        CHECK(Rc95LdrWimFindBootImage(&C,&Count)==Rc95LdrCorruptData && Count==99);
+        CHECK(Rc95LdrWimOpenMemory(&C,Image,Size,512,512,&A,&H)==Rc95LdrCorruptData);
+        CHECK(C.Reader==NULL);
         Rc95LdrWimUnmount(&C);
     }
     puts("RC95LDR WIM provider catalogue and negative-path tests passed");

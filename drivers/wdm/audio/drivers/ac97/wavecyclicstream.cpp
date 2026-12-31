@@ -124,8 +124,11 @@ STDMETHODIMP_(NTSTATUS) CMiniportWaveCyclicStream::SetFormat
 NTSTATUS CMiniportWaveCyclicStream::ResizeBuffer(void)
 {
     // calculate buffer size
-    DWORD nSamples = DataFormat->WaveFormatEx.nSamplesPerSec * BUFFERTIME / 1000;
-    DWORD bufferSize = DataFormat->WaveFormatEx.nBlockAlign * nSamples;
+    ULONGLONG nSamples = (ULONGLONG)DataFormat->WaveFormatEx.nSamplesPerSec * BUFFERTIME / 1000;
+    ULONGLONG bytes = DataFormat->WaveFormatEx.nBlockAlign * nSamples;
+    if (!bytes || (bytes & 1) || bytes / 2 > MAXUSHORT || bytes > MAXULONG / NBUFFERS)
+        return STATUS_INVALID_PARAMETER;
+    DWORD bufferSize = (DWORD)bytes;
     DWORD totalSize = bufferSize * NBUFFERS;
 
     // allocate buffer
@@ -144,11 +147,14 @@ NTSTATUS CMiniportWaveCyclicStream::ResizeBuffer(void)
     DmaChannel->SetBufferSize(totalSize);
 
     // initialize bdList
-    DWORD addr = DmaChannel->PhysicalAddress().LowPart;
+    PHYSICAL_ADDRESS physical = DmaChannel->PhysicalAddress();
+    if (physical.HighPart || physical.LowPart > MAXULONG - (totalSize - 1))
+        return STATUS_INVALID_ADDRESS;
+    DWORD addr = physical.LowPart;
     for (UINT loop = 0; loop < MAX_BDL_ENTRIES; loop++)
     {
         BDList[loop].dwPtrToPhyAddress = addr + bufferSize * (loop % NBUFFERS);
-        BDList[loop].wLength = (WORD)bufferSize/2;
+        BDList[loop].wLength = (WORD)(bufferSize / 2);
         BDList[loop].wPolicyBits = BUP_SET | IOC_ENABLE;
     }
 

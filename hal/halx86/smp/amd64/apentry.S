@@ -131,9 +131,19 @@ HalpAPEntry32:
     cli
     cld
 
+#ifdef _USE_ML
+    lea rbx, [HalpAPEntryData]
+#else
     lea rbx, [rip + HalpAPEntryData]
+#endif
     mov rsi, qword ptr [rbx + HEX(18)]                 /* KPROCESSOR_STATE */
     test rsi, rsi
+    jz HalpAPHalt
+
+    /* SIPI does not establish a usable stack. Install the already mapped
+     * private stack before descriptor loads, exceptions or any PUSH. */
+    mov rsp, qword ptr [rsi + PsContextFrame + CxRsp]
+    test rsp, rsp
     jz HalpAPHalt
 
     /* Load the AP's private descriptor tables. KDESCRIPTOR's hardware
@@ -161,7 +171,8 @@ HalpAPEntry32:
     mov cr4, rax
 
     mov rax, qword ptr [rsi + PsCr0]
-    or eax, HEX(80000001)
+    and eax, HEX(FFFFFFF3)                          /* clear EM and TS */
+    or eax, HEX(80000023)                          /* PG, PE, MP and NE */
     mov cr0, rax
 
     /* Restore the processor's debug registers. */
@@ -194,6 +205,7 @@ HalpAPEntry32:
     wrmsr
 
     /* Initialize the floating-point/SSE control state before entering C. */
+    fninit
     ldmxcsr dword ptr [rsi + PsMxCsr]
 
     /* Install the AP's task and local descriptor registers. */
@@ -205,7 +217,11 @@ HalpAPEntry32:
     /* Far return loads the AP's kernel code selector from its context. */
     movzx eax, word ptr [rsi + PsContextFrame + CxSegCs]
     push rax
+#ifdef _USE_ML
+    lea rax, [HalpAPSegmentsReady]
+#else
     lea rax, [rip + HalpAPSegmentsReady]
+#endif
     push rax
     AP_EMIT8 HEX(48), HEX(CB)                         /* retfq */
 
@@ -222,8 +238,15 @@ HalpAPSegmentsReady:
     mov ax, word ptr [rsi + PsContextFrame + CxSegSs]
     mov ss, ax
 
-    /* The C startup routine expects the standard x64 entry stack layout. */
-    mov rsp, qword ptr [rsi + PsContextFrame + CxRsp]
+    /* Loading GS can replace the hidden base. Restore the PCR address
+     * after loading the final selectors, before entering the C kernel. */
+    mov rax, qword ptr [rbx + HEX(28)]
+    mov ecx, HEX(C0000101)
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr
+
+    /* The far return consumed its temporary stack entries. */
     mov r11, qword ptr [rsi + PsContextFrame + CxRip]
     mov rcx, qword ptr [rsi + PsContextFrame + CxRcx]
 

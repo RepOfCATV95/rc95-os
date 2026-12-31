@@ -86,6 +86,8 @@ ApicRequestGlobalInterrupt(
     if (Wait == 100000)
     {
         DPRINT1("HAL: Timed out waiting for APIC ICR to become idle\n");
+        if (MessageType == APIC_MT_Fixed)
+            KeBugCheckEx(HAL_INITIALIZATION_FAILED, DestinationProcessor, Vector, 1, 0);
         if (Flags & EFLAGS_INTERRUPT_MASK) _enable();
         return;
     }
@@ -115,8 +117,12 @@ ApicRequestGlobalInterrupt(
             break;
     }
     if (Wait == 100000)
+    {
         DPRINT1("HAL: APIC IPI delivery timed out (destination %u, vector %u)\n",
                 DestinationProcessor, Vector);
+        if (MessageType == APIC_MT_Fixed)
+            KeBugCheckEx(HAL_INITIALIZATION_FAILED, DestinationProcessor, Vector, 2, 0);
+    }
 
     /* Finally, restore the original interrupt state */
     if (Flags & EFLAGS_INTERRUPT_MASK)
@@ -214,15 +220,11 @@ HalpBroadcastIpiSpecifyVector(
     _In_ UCHAR Vector,
     _In_ BOOLEAN IncludeSelf)
 {
-    APIC_DSH DestinationShortHand = IncludeSelf ?
-        APIC_DSH_AllIncludingSelf : APIC_DSH_AllExcludingSelf;
+    KAFFINITY TargetSet = KeQueryActiveProcessors();
 
-    /* Request the interrupt targeted at all processors */
-    ApicRequestGlobalInterrupt(0, // Ignored
-                               Vector,
-                               APIC_MT_Fixed,
-                               APIC_TGM_Edge,
-                               DestinationShortHand, FALSE);
+    if (!IncludeSelf)
+        TargetSet &= ~KeGetCurrentPrcb()->SetMember;
+    HalRequestIpiSpecifyVector(TargetSet, Vector);
 }
 
 /*!
@@ -239,42 +241,30 @@ HalRequestIpiSpecifyVector(
     _In_ KAFFINITY TargetSet,
     _In_ UCHAR Vector)
 {
-    KAFFINITY ActiveProcessors = HalpActiveProcessors;
+    KAFFINITY ActiveProcessors = KeQueryActiveProcessors() & HalpActiveProcessors;
     KAFFINITY RemainingSet, SetMember;
     ULONG ProcessorIndex;
     ULONG LApicId;
 
-    /* Sanitize the target set */
+    /* Hardware broadcast shorthand also targets CPUs that are not online,
+     * including APs still in the INIT/SIPI handshake. Address only the
+     * active CPU snapshot, and never broadcast an empty affinity mask. */
     TargetSet &= ActiveProcessors;
-
-    /* Check if all processors are requested */
-    if (TargetSet == ActiveProcessors)
-    {
-        /* Send an IPI to all processors, including this processor */
-        HalpBroadcastIpiSpecifyVector(Vector, TRUE);
-        return;
-    }
-
-    /* Check if all processors except the current one are requested */
-    if (TargetSet == (ActiveProcessors & ~KeGetCurrentPrcb()->SetMember))
-    {
-        /* Send an IPI to all processors, excluding this processor */
-        HalpBroadcastIpiSpecifyVector(Vector, FALSE);
-        return;
-    }
 
     /* Loop while we have more processors */
     RemainingSet = TargetSet;
     while (RemainingSet != 0)
     {
         NT_VERIFY(BitScanForwardAffinity(&ProcessorIndex, RemainingSet) != 0);
-        ASSERT(ProcessorIndex < KeNumberProcessors);
+        ASSERT(ProcessorIndex < MAXIMUM_PROCESSORS);
         SetMember = AFFINITY_MASK(ProcessorIndex);
         RemainingSet &= ~SetMember;
 
         /* Send the interrupt to the target processor */
         LApicId = HalpProcessorIdentity[ProcessorIndex].LapicId;
-        ApicRequestGlobalInterrupt(LApicId,
+        if (LApicId >= 0xFF)
+            KeBugCheckEx(HAL_INITIALIZATION_FAILED, ProcessorIndex, LApicId, Vector, 0);
+        ApicRequestGlobalInterrupt((UCHAR)LApicId,
                                    Vector,
                                    APIC_MT_Fixed,
                                    APIC_TGM_Edge,

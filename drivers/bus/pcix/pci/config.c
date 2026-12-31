@@ -62,6 +62,14 @@ PciReadWriteConfigSpace(IN PPCI_FDO_EXTENSION DeviceExtension,
     /* Only the root FDO can access configuration space */
     ASSERT(PCI_IS_ROOT_FDO(DeviceExtension->BusRootFdoExtension));
 
+    if (!Buffer || !Length || Offset >= PCI_EXTENDED_CONFIG_LENGTH ||
+        Length > PCI_EXTENDED_CONFIG_LENGTH - Offset)
+        return;
+
+    /* Failed/short reads must not expose uninitialized configuration data. */
+    if (Read)
+        RtlFillMemory(Buffer, Length, 0xFF);
+
     /* The legacy mechanism cannot reach extended configuration space */
     if (((Offset + Length) > PCI_LEGACY_CONFIG_LENGTH) &&
         (PciEcamReadWriteConfig(DeviceExtension->BaseBus,
@@ -112,6 +120,12 @@ PciReadWriteConfigSpace(IN PPCI_FDO_EXTENSION DeviceExtension,
     }
     else
     {
+        /* Legacy CF8/CFC has only 256 bytes per function. Never pass
+         * an extended offset (or a crossing request) to that mechanism. */
+        if (Offset >= PCI_LEGACY_CONFIG_LENGTH)
+            return;
+        Length = min(Length, PCI_LEGACY_CONFIG_LENGTH - Offset);
+
         /* Make sure there's a registered HAL bus handler */
         ASSERT(DeviceExtension->BusHandler);
 

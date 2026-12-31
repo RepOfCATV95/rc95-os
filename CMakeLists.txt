@@ -1,5 +1,5 @@
 
-cmake_minimum_required(VERSION 3.17.0)
+cmake_minimum_required(VERSION 3.21) # Same as UT99 469f SDK and Unreal 227k_15 SDK
 
 include(CMakeDependentOption)
 
@@ -11,6 +11,18 @@ cmake_policy(SET CMP0091 OLD)
 endif()
 
 project(REACTOS)
+
+# Host utilities may use the native host compiler; target binaries must use
+# the supported toolchain releases.
+if(CMAKE_CROSSCOMPILING)
+    include(sdk/cmake/toolchain-versions.cmake)
+    rc95_check_target_compiler(C)
+    rc95_check_target_compiler(CXX)
+    rc95_check_target_architecture()
+    if(NOT CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
+        message(FATAL_ERROR "Target C and C++ compilers must belong to the same compiler family.")
+    endif()
+endif()
 
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 set(CMAKE_INCLUDE_DIRECTORIES_PROJECT_BEFORE ON)
@@ -153,14 +165,10 @@ if(NOT CMAKE_CROSSCOMPILING)
             add_definitions(/DWIN32 /D_WINDOWS)
         elseif(ARCH STREQUAL "amd64")
             add_definitions(-D_AMD64_ -D__x86_64__ /DWIN32 -D_WINDOWS)
-        elseif(ARCH STREQUAL "arm")
-            add_definitions(-D__arm__)
         elseif(ARCH STREQUAL "arm64")
             add_definitions(-D__aarch64__)
         endif()
-        if(MSVC_VERSION GREATER 1699)
-            add_definitions(/D_ALLOW_KEYWORD_MACROS)
-        endif()
+        add_definitions(/D_ALLOW_KEYWORD_MACROS)
     endif()
     add_subdirectory(sdk/include/host)
 
@@ -335,6 +343,13 @@ Enable this if the module uses typeid or dynamic_cast. You will probably need to
         include(sdk/cmake/msvc.cmake)
     else()
         include(sdk/cmake/gcc.cmake)
+    endif()
+
+    # Clang 24 supplies its own MMX/SSE intrinsic implementations.
+    # Only the compiler resource headers (not host CRT headers) are needed.
+    if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND ARCH MATCHES "^(i386|amd64)$")
+        include(sdk/cmake/clang-resource-headers.cmake)
+        rc95_add_clang_resource_headers()
     endif()
 
     # Generic macros

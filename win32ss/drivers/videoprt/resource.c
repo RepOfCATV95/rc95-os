@@ -342,6 +342,7 @@ IntVideoPortMapMemory(
    PVOID MappedAddress;
    PLIST_ENTRY Entry;
    MEMORY_CACHING_TYPE CacheType;
+   BOOLEAN KernelMapping;
 
    INFO_(VIDEOPRT, "- IoAddress: %lx\n", IoAddress.u.LowPart);
    INFO_(VIDEOPRT, "- NumberOfUchars: %lx\n", NumberOfUchars);
@@ -407,8 +408,22 @@ IntVideoPortMapMemory(
       return (PVOID)(ULONG_PTR)TranslatedAddress.u.LowPart;
    }
 
-   if ((InIoSpace & VIDEO_MEMORY_SPACE_USER_MODE) == 0 &&
-       !IsListEmpty(&DeviceExtension->AddressMappingListHead))
+   KernelMapping = (InIoSpace & VIDEO_MEMORY_SPACE_USER_MODE) == 0;
+   if (KeGetCurrentIrql() > APC_LEVEL ||
+       (!KernelMapping && KeGetCurrentIrql() != PASSIVE_LEVEL) ||
+       TranslatedAddress.QuadPart < 0 ||
+       TranslatedAddress.QuadPart > MAXLONGLONG - (NumberOfUchars - 1))
+   {
+      if (Status)
+         *Status = ERROR_INVALID_PARAMETER;
+      return NULL;
+   }
+
+   if (KernelMapping)
+      KeWaitForSingleObject(&DeviceExtension->AddressMappingLock, Executive,
+                            KernelMode, FALSE, NULL);
+
+   if (KernelMapping && !IsListEmpty(&DeviceExtension->AddressMappingListHead))
    {
       Entry = DeviceExtension->AddressMappingListHead.Flink;
       while (Entry != &DeviceExtension->AddressMappingListHead)
@@ -421,10 +436,19 @@ IntVideoPortMapMemory(
              NumberOfUchars <= AddressMapping->NumberOfUchars &&
              CacheType == AddressMapping->CacheType)
          {
+            if (AddressMapping->MappingCount == MAXULONG)
+            {
+               KeReleaseMutex(&DeviceExtension->AddressMappingLock, FALSE);
+               if (Status)
+                  *Status = ERROR_BUSY;
+               return NULL;
+            }
             AddressMapping->MappingCount++;
+            MappedAddress = AddressMapping->MappedAddress;
+            KeReleaseMutex(&DeviceExtension->AddressMappingLock, FALSE);
             if (Status)
                *Status = NO_ERROR;
-            return AddressMapping->MappedAddress;
+            return MappedAddress;
          }
          Entry = Entry->Flink;
       }
@@ -478,6 +502,7 @@ IntVideoPortMapMemory(
          if (AddressMapping == NULL)
          {
             MmUnmapIoSpace(MappedAddress, NumberOfUchars);
+            KeReleaseMutex(&DeviceExtension->AddressMappingLock, FALSE);
             if (Status)
                *Status = ERROR_NOT_ENOUGH_MEMORY;
             return NULL;
@@ -493,10 +518,14 @@ IntVideoPortMapMemory(
          InsertHeadList(
             &DeviceExtension->AddressMappingListHead,
             &AddressMapping->List);
+         KeReleaseMutex(&DeviceExtension->AddressMappingLock, FALSE);
       }
 
       return MappedAddress;
    }
+
+   if (KernelMapping)
+      KeReleaseMutex(&DeviceExtension->AddressMappingLock, FALSE);
 
    ERR_(VIDEOPRT,
         "Couldn't map video memory. IoAddress: 0x%lx, NumberOfUchars: 0x%lx, InIoSpace: 0x%x\n",
@@ -507,15 +536,29 @@ IntVideoPortMapMemory(
    return NULL;
 }
 
-VOID NTAPI
+static VP_STATUS NTAPI
 IntVideoPortUnmapMemory(
    IN PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension,
-   IN PVOID MappedAddress)
+   IN PVOID MappedAddress,
+   IN HANDLE ProcessHandle)
 {
    PVIDEO_PORT_ADDRESS_MAPPING AddressMapping;
    PLIST_ENTRY Entry;
    NTSTATUS Status;
 
+   if (!MappedAddress || KeGetCurrentIrql() > APC_LEVEL)
+      return ERROR_INVALID_PARAMETER;
+
+   if (ProcessHandle)
+   {
+      if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+         return ERROR_INVALID_PARAMETER;
+      Status = ZwUnmapViewOfSection(ProcessHandle, MappedAddress);
+      return NT_SUCCESS(Status) ? NO_ERROR : ERROR_INVALID_PARAMETER;
+   }
+
+   KeWaitForSingleObject(&DeviceExtension->AddressMappingLock, Executive,
+                         KernelMode, FALSE, NULL);
    Entry = DeviceExtension->AddressMappingListHead.Flink;
    while (Entry != &DeviceExtension->AddressMappingListHead)
    {
@@ -525,7 +568,11 @@ IntVideoPortUnmapMemory(
          List);
       if (AddressMapping->MappedAddress == MappedAddress)
       {
-         ASSERT(AddressMapping->MappingCount > 0);
+         if (!AddressMapping->MappingCount)
+         {
+            KeReleaseMutex(&DeviceExtension->AddressMappingLock, FALSE);
+            return ERROR_INVALID_PARAMETER;
+         }
          AddressMapping->MappingCount--;
          if (AddressMapping->MappingCount == 0)
          {
@@ -535,11 +582,19 @@ IntVideoPortUnmapMemory(
             RemoveEntryList(Entry);
             ExFreePool(AddressMapping);
          }
-         return;
+         KeReleaseMutex(&DeviceExtension->AddressMappingLock, FALSE);
+         return NO_ERROR;
       }
 
       Entry = Entry->Flink;
    }
+   KeReleaseMutex(&DeviceExtension->AddressMappingLock, FALSE);
+
+   /* I/O port addresses are not mapped. */
+   if ((ULONG_PTR)MappedAddress <= 0xFFFF)
+      return NO_ERROR;
+   if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+      return ERROR_INVALID_PARAMETER;
 
    /* If there was no kernelmode mapping for the given address found we assume
     * that the given address is a usermode mapping and try to unmap it.
@@ -551,6 +606,7 @@ IntVideoPortUnmapMemory(
    {
       WARN_(VIDEOPRT, "Warning: Mapping for address 0x%p not found!\n", MappedAddress);
    }
+   return NT_SUCCESS(Status) ? NO_ERROR : ERROR_INVALID_PARAMETER;
 }
 
 /* PUBLIC FUNCTIONS ***********************************************************/
@@ -588,7 +644,7 @@ VideoPortFreeDeviceBase(
    TRACE_(VIDEOPRT, "VideoPortFreeDeviceBase\n");
    IntVideoPortUnmapMemory(
       VIDEO_PORT_GET_DEVICE_EXTENSION(HwDeviceExtension),
-      MappedAddress);
+      MappedAddress, NULL);
 }
 
 /*
@@ -626,9 +682,11 @@ VideoPortMapMemory(
    OUT PVOID *VirtualAddress)
 {
    PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension;
-   NTSTATUS Status;
+   VP_STATUS Status;
 
    TRACE_(VIDEOPRT, "VideoPortMapMemory\n");
+   if (!HwDeviceExtension || !Length || !InIoSpace || !VirtualAddress)
+      return ERROR_INVALID_PARAMETER;
    INFO_(VIDEOPRT, "- *VirtualAddress: %p\n", *VirtualAddress);
 
    DeviceExtension = VIDEO_PORT_GET_DEVICE_EXTENSION(HwDeviceExtension);
@@ -655,11 +713,11 @@ VideoPortUnmapMemory(
 {
    TRACE_(VIDEOPRT, "VideoPortFreeDeviceBase\n");
 
-   IntVideoPortUnmapMemory(
+   if (!HwDeviceExtension)
+      return ERROR_INVALID_PARAMETER;
+   return IntVideoPortUnmapMemory(
       VIDEO_PORT_GET_DEVICE_EXTENSION(HwDeviceExtension),
-      VirtualAddress);
-
-   return NO_ERROR;
+      VirtualAddress, ProcessHandle);
 }
 
 /**

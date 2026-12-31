@@ -8,6 +8,7 @@
  */
 
 #include "samsrv.h"
+#include <rpcdcep.h>
 
 /* GLOBALS *******************************************************************/
 
@@ -83,7 +84,7 @@ SampAddRelativeTimeToTime(IN LARGE_INTEGER AbsoluteTime,
 }
 
 
-VOID
+NTSTATUS
 SampStartRpcServer(VOID)
 {
     RPC_STATUS Status;
@@ -97,7 +98,7 @@ SampStartRpcServer(VOID)
     if (Status != RPC_S_OK)
     {
         WARN("RpcServerUseProtseqEpW() failed (Status %lx)\n", Status);
-        return;
+        return I_RpcMapWin32Status(Status);
     }
 
     Status = RpcServerRegisterIf(samr_v1_0_s_ifspec,
@@ -106,17 +107,18 @@ SampStartRpcServer(VOID)
     if (Status != RPC_S_OK)
     {
         WARN("RpcServerRegisterIf() failed (Status %lx)\n", Status);
-        return;
+        return I_RpcMapWin32Status(Status);
     }
 
     Status = RpcServerListen(1, 20, TRUE);
-    if (Status != RPC_S_OK)
+    if (Status != RPC_S_OK && Status != RPC_S_ALREADY_LISTENING)
     {
         WARN("RpcServerListen() failed (Status %lx)\n", Status);
-        return;
+        return I_RpcMapWin32Status(Status);
     }
 
     TRACE("SampStartRpcServer() done\n");
+    return STATUS_SUCCESS;
 }
 
 

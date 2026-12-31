@@ -70,7 +70,8 @@ GetEntryPointData(
     EntryPoint21 = (PSMBIOS21_ENTRY_POINT)EntryPointAddress;
     if (RtlEqualMemory(EntryPoint21->AnchorString, "_SM_", 4))
     {
-        if (EntryPoint21->Length > 32)
+        if (EntryPoint21->Length < 0x1f || EntryPoint21->Length > 32 ||
+            !RtlEqualMemory(EntryPoint21->AnchorString2, "_DMI_", 5))
             return FALSE;
 
         /* Calculate the checksum */
@@ -81,6 +82,12 @@ GetEntryPointData(
         }
 
         if (Checksum != 0)
+            return FALSE;
+
+        Checksum = 0;
+        for (i = 16; i < 31; i++)
+            Checksum += EntryPointAddress[i];
+        if (Checksum || !EntryPoint21->TableAddress || !EntryPoint21->TableLength)
             return FALSE;
 
         *TableAddress = EntryPoint21->TableAddress;
@@ -97,7 +104,7 @@ GetEntryPointData(
     EntryPoint30 = (PSMBIOS30_ENTRY_POINT)EntryPointAddress;
     if (RtlEqualMemory(EntryPoint30->AnchorString, "_SM3_", 5))
     {
-        if (EntryPoint30->Length > 32)
+        if (EntryPoint30->Length < 0x18 || EntryPoint30->Length > 32)
             return FALSE;
 
         /* Calculate the checksum */
@@ -108,6 +115,9 @@ GetEntryPointData(
         }
 
         if (Checksum != 0)
+            return FALSE;
+
+        if (!EntryPoint30->TableAddress || !EntryPoint30->TableMaxSize)
             return FALSE;
 
         *TableAddress = EntryPoint30->TableAddress;
@@ -136,8 +146,11 @@ WmipGetRawSMBiosTableData(
     PUCHAR EntryPointMapping;
     MSSmBios_RawSMBiosTables BiosTablesHeader;
     PVOID BiosTables, TableMapping;
-    ULONG Offset, TableSize;
+    ULONG Offset, TableSize = 0;
     ULONG64 TableAddress = 0;
+
+    *OutDataSize = 0;
+    if (OutTableData) *OutTableData = NULL;
 
     /* This is where the range for the entry point starts */
     PhysicalAddress.QuadPart = 0xF0000;
@@ -172,6 +185,10 @@ WmipGetRawSMBiosTableData(
         DPRINT1("Could not find the SMBIOS entry point\n");
         return STATUS_NOT_FOUND;
     }
+
+    if (TableSize > MAXULONG - HeaderSize ||
+        TableAddress > MAXLONGLONG || TableSize - 1 > MAXLONGLONG - TableAddress)
+        return STATUS_INTEGER_OVERFLOW;
 
     /* Check if the caller asked for the buffer */
     if (OutTableData != NULL)
@@ -234,21 +251,29 @@ WmipQueryRawSMBiosTables(
         return Status;
     }
 
+    if (TableSize > MAXULONG - sizeof(WNODE_ALL_DATA))
+    {
+        if (TableData) ExFreePoolWithTag(TableData, 'BTMS');
+        return STATUS_INTEGER_OVERFLOW;
+    }
     ResultSize = sizeof(WNODE_ALL_DATA) + TableSize;
 
     /* Check if the caller provided a buffer */
-    if ((OutBuffer != NULL) && (*InOutBufferSize != 0))
+    if (OutBuffer != NULL)
     {
         /* Check if the buffer is large enough */
         if (*InOutBufferSize < ResultSize)
         {
             DPRINT1("Buffer too small. Got %lu, need %lu\n",
                     *InOutBufferSize, ResultSize);
+            *InOutBufferSize = ResultSize;
+            ExFreePoolWithTag(TableData, 'BTMS');
             return STATUS_BUFFER_TOO_SMALL;
         }
 
         /// FIXME: most of this is fubar
         AllData = OutBuffer;
+        RtlZeroMemory(AllData, sizeof(*AllData));
         AllData->WnodeHeader.BufferSize = ResultSize;
         AllData->WnodeHeader.ProviderId = 0;
         AllData->WnodeHeader.Version = 0;

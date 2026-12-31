@@ -105,8 +105,7 @@ SamIInitialize(VOID)
 
     TRACE("SamIInitialize() called\n");
 
-    Status = RtlGetNtProductType(&SampProductType);
-    if (!NT_SUCCESS(Status))
+    if (!RtlGetNtProductType(&SampProductType))
         SampProductType = NtProductWinNt;
 
     Status = SampInitHashes();
@@ -132,9 +131,7 @@ SamIInitialize(VOID)
         return Status;
 
     /* Start the RPC server */
-    SampStartRpcServer();
-
-    return Status;
+    return SampStartRpcServer();
 }
 
 

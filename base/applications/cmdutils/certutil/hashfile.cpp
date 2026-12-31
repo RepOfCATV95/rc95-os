@@ -49,9 +49,10 @@ BOOL hash_file(LPCWSTR Filename)
             if (bSuccess)
             {
                 BYTE rgbHash[20];
-                DWORD cbHash, n;
+                DWORD cbHash = sizeof(rgbHash), n;
 
-                if (CryptGetHashParam(hHash, HP_HASHVAL, rgbHash, &cbHash, 0))
+                if (CryptGetHashParam(hHash, HP_HASHVAL, rgbHash, &cbHash, 0) &&
+                    cbHash == sizeof(rgbHash))
                 {
                     ConPrintf(StdOut, L"SHA1 hash of %s:\n", Filename);
                     for (n = 0; n < cbHash; ++n)

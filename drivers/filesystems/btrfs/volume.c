@@ -141,166 +141,136 @@ static NTSTATUS __stdcall vol_read_completion(PDEVICE_OBJECT DeviceObject, PIRP 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-NTSTATUS vol_read(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
+/* Transfer to a child outside the volume device stack. Completion stops at
+ * vol_read_completion, so neither the I/O manager nor the lower driver owns
+ * the child IRP or its buffered-I/O allocation after the wait. */
+static NTSTATUS vol_transfer(PDEVICE_OBJECT DeviceObject, PIRP Irp, bool write) {
     volume_device_extension* vde = DeviceObject->DeviceExtension;
     pdo_device_extension* pdode = vde->pdode;
     volume_child* vc;
     NTSTATUS Status;
-    PIRP Irp2;
+    PIRP Irp2 = NULL;
+    PVOID buffer = NULL, bounce = NULL;
     vol_read_context context;
-    PIO_STACK_LOCATION IrpSp, IrpSp2;
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp), IrpSp2;
+    ULONG length = write ? IrpSp->Parameters.Write.Length : IrpSp->Parameters.Read.Length;
 
-    TRACE("(%p, %p)\n", DeviceObject, Irp);
+    Irp->IoStatus.Information = 0;
+
+    if (!length) {
+        Status = STATUS_SUCCESS;
+        goto end;
+    }
+
+    /* The volume device itself uses direct I/O. Validate the borrowed MDL
+     * before forwarding it or using it as a mapped buffer. */
+    if (!Irp->MdlAddress || MmGetMdlByteCount(Irp->MdlAddress) < length) {
+        Status = STATUS_INVALID_USER_BUFFER;
+        goto end;
+    }
 
     ExAcquireResourceSharedLite(&pdode->child_lock, true);
 
     if (IsListEmpty(&pdode->children)) {
-        ExReleaseResourceLite(&pdode->child_lock);
         Status = STATUS_INVALID_DEVICE_REQUEST;
-        goto end;
+        goto unlock;
     }
 
     vc = CONTAINING_RECORD(pdode->children.Flink, volume_child, list_entry);
-
-    // We can't use IoSkipCurrentIrpStackLocation as the device isn't in our stack
-
-    Irp2 = IoAllocateIrp(vc->devobj->StackSize, false);
-
-    if (!Irp2) {
-        ERR("IoAllocateIrp failed\n");
-        ExReleaseResourceLite(&pdode->child_lock);
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto end;
+    if (write && vc->list_entry.Flink != &pdode->children) {
+        Status = STATUS_ACCESS_DENIED;
+        goto unlock;
     }
 
-    IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    IrpSp2 = IoGetNextIrpStackLocation(Irp2);
+    Irp2 = IoAllocateIrp(vc->devobj->StackSize, false);
+    if (!Irp2) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto unlock;
+    }
 
-    IrpSp2->MajorFunction = IRP_MJ_READ;
+    IrpSp2 = IoGetNextIrpStackLocation(Irp2);
+    IrpSp2->MajorFunction = write ? IRP_MJ_WRITE : IRP_MJ_READ;
     IrpSp2->FileObject = vc->fileobj;
+    IrpSp2->Flags = IrpSp->Flags;
+    IrpSp2->Parameters = IrpSp->Parameters;
+    Irp2->RequestorMode = KernelMode;
+    Irp2->Flags |= Irp->Flags & (IRP_NOCACHE | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
+    Irp2->Flags |= write ? IRP_WRITE_OPERATION : IRP_READ_OPERATION;
+
+    if ((vc->devobj->Flags & DO_BUFFERED_IO) || !(vc->devobj->Flags & DO_DIRECT_IO)) {
+        buffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+        if (!buffer) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto unlock;
+        }
+    }
 
     if (vc->devobj->Flags & DO_BUFFERED_IO) {
-        Irp2->AssociatedIrp.SystemBuffer = ExAllocatePoolWithTag(NonPagedPool, IrpSp->Parameters.Read.Length, ALLOC_TAG);
-        if (!Irp2->AssociatedIrp.SystemBuffer) {
-            ERR("out of memory\n");
-            ExReleaseResourceLite(&pdode->child_lock);
+        bounce = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+        if (!bounce) {
             Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto end;
+            goto unlock;
         }
 
-        Irp2->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
+        if (write)
+            RtlCopyMemory(bounce, buffer, length);
+        else
+            RtlZeroMemory(bounce, length);
 
-        Irp2->UserBuffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+        Irp2->AssociatedIrp.SystemBuffer = bounce;
+        Irp2->UserBuffer = buffer;
+        Irp2->Flags |= IRP_BUFFERED_IO;
+        if (!write)
+            Irp2->Flags |= IRP_INPUT_OPERATION;
     } else if (vc->devobj->Flags & DO_DIRECT_IO)
         Irp2->MdlAddress = Irp->MdlAddress;
     else
-        Irp2->UserBuffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-
-    IrpSp2->Parameters.Read.Length = IrpSp->Parameters.Read.Length;
-    IrpSp2->Parameters.Read.ByteOffset.QuadPart = IrpSp->Parameters.Read.ByteOffset.QuadPart;
+        Irp2->UserBuffer = buffer;
 
     KeInitializeEvent(&context.Event, NotificationEvent, false);
+    context.iosb.Status = STATUS_UNSUCCESSFUL;
+    context.iosb.Information = 0;
     Irp2->UserIosb = &context.iosb;
-
     IoSetCompletionRoutine(Irp2, vol_read_completion, &context, true, true, true);
 
-    Status = IoCallDriver(vc->devobj, Irp2);
+    IoCallDriver(vc->devobj, Irp2);
+    KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
+    Status = context.iosb.Status;
 
-    if (Status == STATUS_PENDING) {
-        KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
-        Status = context.iosb.Status;
+    if (NT_SUCCESS(Status)) {
+        if (context.iosb.Information > length)
+            Status = STATUS_DEVICE_DATA_ERROR;
+        else {
+            if (!write && bounce && context.iosb.Information)
+                RtlCopyMemory(buffer, bounce, context.iosb.Information);
+            Irp->IoStatus.Information = context.iosb.Information;
+        }
     }
 
+unlock:
+    if (Irp2) {
+        /* These buffers belong to this function or to the parent IRP. */
+        Irp2->MdlAddress = NULL;
+        Irp2->AssociatedIrp.SystemBuffer = NULL;
+        Irp2->UserBuffer = NULL;
+        IoFreeIrp(Irp2);
+    }
+    if (bounce)
+        ExFreePoolWithTag(bounce, ALLOC_TAG);
     ExReleaseResourceLite(&pdode->child_lock);
-
-    Irp->IoStatus.Information = context.iosb.Information;
 
 end:
     Irp->IoStatus.Status = Status;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
-
     return Status;
 }
 
+NTSTATUS vol_read(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
+    return vol_transfer(DeviceObject, Irp, false);
+}
+
 NTSTATUS vol_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
-    volume_device_extension* vde = DeviceObject->DeviceExtension;
-    pdo_device_extension* pdode = vde->pdode;
-    volume_child* vc;
-    NTSTATUS Status;
-    PIRP Irp2;
-    vol_read_context context;
-    PIO_STACK_LOCATION IrpSp, IrpSp2;
-
-    TRACE("(%p, %p)\n", DeviceObject, Irp);
-
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
-
-    if (IsListEmpty(&pdode->children)) {
-        ExReleaseResourceLite(&pdode->child_lock);
-        Status = STATUS_INVALID_DEVICE_REQUEST;
-        goto end;
-    }
-
-    vc = CONTAINING_RECORD(pdode->children.Flink, volume_child, list_entry);
-
-    if (vc->list_entry.Flink != &pdode->children) { // more than once device
-        ExReleaseResourceLite(&pdode->child_lock);
-        Status = STATUS_ACCESS_DENIED;
-        goto end;
-    }
-
-    // We can't use IoSkipCurrentIrpStackLocation as the device isn't in our stack
-
-    Irp2 = IoAllocateIrp(vc->devobj->StackSize, false);
-
-    if (!Irp2) {
-        ERR("IoAllocateIrp failed\n");
-        ExReleaseResourceLite(&pdode->child_lock);
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto end;
-    }
-
-    IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    IrpSp2 = IoGetNextIrpStackLocation(Irp2);
-
-    IrpSp2->MajorFunction = IRP_MJ_WRITE;
-    IrpSp2->FileObject = vc->fileobj;
-
-    if (vc->devobj->Flags & DO_BUFFERED_IO) {
-        Irp2->AssociatedIrp.SystemBuffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-
-        Irp2->Flags |= IRP_BUFFERED_IO;
-
-        Irp2->UserBuffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-    } else if (vc->devobj->Flags & DO_DIRECT_IO)
-        Irp2->MdlAddress = Irp->MdlAddress;
-    else
-        Irp2->UserBuffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-
-    IrpSp2->Parameters.Write.Length = IrpSp->Parameters.Write.Length;
-    IrpSp2->Parameters.Write.ByteOffset.QuadPart = IrpSp->Parameters.Write.ByteOffset.QuadPart;
-
-    KeInitializeEvent(&context.Event, NotificationEvent, false);
-    Irp2->UserIosb = &context.iosb;
-
-    IoSetCompletionRoutine(Irp2, vol_read_completion, &context, true, true, true);
-
-    Status = IoCallDriver(vc->devobj, Irp2);
-
-    if (Status == STATUS_PENDING) {
-        KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
-        Status = context.iosb.Status;
-    }
-
-    ExReleaseResourceLite(&pdode->child_lock);
-
-    Irp->IoStatus.Information = context.iosb.Information;
-
-end:
-    Irp->IoStatus.Status = Status;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-
-    return Status;
+    return vol_transfer(DeviceObject, Irp, true);
 }
 
 static NTSTATUS vol_query_device_name(volume_device_extension* vde, PIRP Irp) {

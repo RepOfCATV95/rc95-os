@@ -741,8 +741,8 @@ static void set_mxcsr( unsigned int val )
 }
 #endif
 
-#ifdef __REACTOS__
-__ATTRIBUTE_SSE__
+#if defined(__REACTOS__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse")))
 #endif
 static void _setfp_sse( unsigned int *cw, unsigned int cw_mask,
         unsigned int *sw, unsigned int sw_mask )

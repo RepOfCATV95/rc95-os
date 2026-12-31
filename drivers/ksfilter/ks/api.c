@@ -2572,6 +2572,7 @@ KsRegisterFilterWithNoKSPins(
         Size += PinCount * sizeof(GUID);
     }
 
+    (void)Size;
     /* FIXME generate filter data blob */
     UNIMPLEMENTED;
 

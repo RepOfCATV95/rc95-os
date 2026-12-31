@@ -41,42 +41,67 @@ BOOL TaskbarSettings::Save()
 
 BOOL TaskbarSettings::Load()
 {
-    DWORD dwRet, cbSize, dwValue = NULL;
+    DWORD dwRet, cbSize, dwValue = 0, dwType;
 
     cbSize = sizeof(dwValue);
-    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"TaskbarSizeMove", NULL, &dwValue, &cbSize);
+    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"TaskbarSizeMove", &dwType, &dwValue, &cbSize);
+    if (dwRet == ERROR_SUCCESS && (dwType != REG_DWORD || cbSize != sizeof(dwValue)))
+        dwRet = ERROR_INVALID_DATA;
     bLock = (dwRet == ERROR_SUCCESS) ? (dwValue == 0) : TRUE;
 
-    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"PreferDateOverWeekday", NULL, &dwValue, &cbSize);
+    cbSize = sizeof(dwValue);
+    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"PreferDateOverWeekday", &dwType, &dwValue, &cbSize);
+    if (dwRet == ERROR_SUCCESS && (dwType != REG_DWORD || cbSize != sizeof(dwValue)))
+        dwRet = ERROR_INVALID_DATA;
     bPreferDate = (dwRet == ERROR_SUCCESS) ? (dwValue != 0) : FALSE; /* This is opt-in setting */
 
-    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"ShowSeconds", NULL, &dwValue, &cbSize);
+    cbSize = sizeof(dwValue);
+    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"ShowSeconds", &dwType, &dwValue, &cbSize);
+    if (dwRet == ERROR_SUCCESS && (dwType != REG_DWORD || cbSize != sizeof(dwValue)))
+        dwRet = ERROR_INVALID_DATA;
     bShowSeconds = (dwRet == ERROR_SUCCESS) ? (dwValue != 0) : FALSE;
 
-    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"TaskbarGlomming", NULL, &dwValue, &cbSize);
+    cbSize = sizeof(dwValue);
+    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"TaskbarGlomming", &dwType, &dwValue, &cbSize);
+    if (dwRet == ERROR_SUCCESS && (dwType != REG_DWORD || cbSize != sizeof(dwValue)))
+        dwRet = ERROR_INVALID_DATA;
     bGroupButtons = (dwRet == ERROR_SUCCESS) ? (dwValue != 0) : FALSE;
 
-    dwRet = SHGetValueW(hkExplorer, NULL, L"EnableAutotray", NULL, &dwValue, &cbSize);
+    cbSize = sizeof(dwValue);
+    dwRet = SHGetValueW(hkExplorer, NULL, L"EnableAutotray", &dwType, &dwValue, &cbSize);
+    if (dwRet == ERROR_SUCCESS && (dwType != REG_DWORD || cbSize != sizeof(dwValue)))
+        dwRet = ERROR_INVALID_DATA;
     bHideInactiveIcons = (dwRet == ERROR_SUCCESS) ? (dwValue != 0) : FALSE;
 
-    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"TaskbarSmallIcons", NULL, &dwValue, &cbSize);
+    cbSize = sizeof(dwValue);
+    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"TaskbarSmallIcons", &dwType, &dwValue, &cbSize);
+    if (dwRet == ERROR_SUCCESS && (dwType != REG_DWORD || cbSize != sizeof(dwValue)))
+        dwRet = ERROR_INVALID_DATA;
     bSmallIcons = (dwRet == ERROR_SUCCESS) ? (dwValue != 0) : TRUE;
 
-    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"CompactTrayIcons", NULL, &dwValue, &cbSize);
+    cbSize = sizeof(dwValue);
+    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"CompactTrayIcons", &dwType, &dwValue, &cbSize);
+    if (dwRet == ERROR_SUCCESS && (dwType != REG_DWORD || cbSize != sizeof(dwValue)))
+        dwRet = ERROR_INVALID_DATA;
     if (dwRet == ERROR_SUCCESS && dwValue <= TIM_Max)
         eCompactTrayIcons = static_cast<TrayIconsMode>(dwValue);
     else
         eCompactTrayIcons = TIM_Default;
 
-    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"TaskbarSd", NULL, &dwValue, &cbSize);
+    cbSize = sizeof(dwValue);
+    dwRet = SHGetValueW(hkExplorer, L"Advanced", L"TaskbarSd", &dwType, &dwValue, &cbSize);
+    if (dwRet == ERROR_SUCCESS && (dwType != REG_DWORD || cbSize != sizeof(dwValue)))
+        dwRet = ERROR_INVALID_DATA;
     bShowDesktopButton = (dwRet == ERROR_SUCCESS) ? (dwValue != 0) : TRUE;
 
     cbSize = sizeof(sr);
-    dwRet = SHGetValueW(hkExplorer, L"StuckRects2", L"Settings", NULL, &sr, &cbSize);
+    dwRet = SHGetValueW(hkExplorer, L"StuckRects2", L"Settings", &dwType, &sr, &cbSize);
 
     /* Make sure we have correct values here */
-    if (dwRet != ERROR_SUCCESS || sr.cbSize != sizeof(sr) || cbSize != sizeof(sr))
+    if (dwRet != ERROR_SUCCESS || dwType != REG_BINARY || sr.cbSize != sizeof(sr) || cbSize != sizeof(sr))
     {
+        ZeroMemory(&sr, sizeof(sr));
+        sr.cbSize = sizeof(sr);
         sr.Position = ABE_BOTTOM;
         sr.AutoHide = FALSE;
         sr.AlwaysOnTop = TRUE;

@@ -7,6 +7,12 @@
 
 #pragma once
 
+#if defined(__clang__) && __clang_major__ >= 24
+
+#include_next <pmmintrin.h>
+
+#else
+
 #define _INCLUDED_PMM
 
 #include <emmintrin.h>
@@ -14,3 +20,5 @@
 #define _MM_DENORMALS_ZERO_MASK 0x0040
 #define _MM_DENORMALS_ZERO_ON   0x0040
 #define _MM_DENORMALS_ZERO_OFF  0x0000
+
+#endif /* Clang 24+ */

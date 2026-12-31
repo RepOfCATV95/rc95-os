@@ -1031,7 +1031,8 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
 #endif
 
     if ((hFont = get_button_font( hwnd ))) SelectObject( hDC, hFont );
-    GetCharWidthW( hDC, '0', '0', &text_offset );
+    if (!GetCharWidthW( hDC, '0', '0', &text_offset ))
+        text_offset = 0;
     text_offset /= 2;
 
     parent = GetParent(hwnd);

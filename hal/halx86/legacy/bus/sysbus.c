@@ -9,6 +9,9 @@
 /* INCLUDES *******************************************************************/
 
 #include <hal.h>
+#include <smp.h>
+
+extern HALP_APIC_INFO_TABLE HalpApicInfoTable;
 #define NDEBUG
 #include <debug.h>
 
@@ -121,11 +124,22 @@ HalpGetSystemInterruptVector(IN PBUS_HANDLER BusHandler,
 {
     ULONG Vector;
 
+    /* An ISA/EISA source number is not necessarily its IOAPIC input.
+     * PCI bus handlers pass already-resolved GSIs directly, not via ISA. */
+    if ((BusHandler->InterfaceType == Isa || BusHandler->InterfaceType == Eisa) &&
+        HalpApicInfoTable.ApicMode == HALP_APIC_MODE_LEGACY &&
+        BusInterruptLevel < HALP_ISA_IRQ_COUNT &&
+        HalpApicInfoTable.IsaIrqPolarity[BusInterruptLevel] != InterruptPolarityUnknown)
+        BusInterruptLevel = HalpApicInfoTable.IsaIrqGsi[BusInterruptLevel];
+
     /* Get the root vector */
     Vector = HalpGetRootInterruptVector(BusInterruptLevel,
                                         BusInterruptVector,
                                         Irql,
                                         Affinity);
+
+    if (!Vector)
+        return 0;
 
     /* Check if the vector is owned by the HAL and fail if it is */
     if (HalpIDTUsageFlags[Vector].Flags & IDT_REGISTERED) DPRINT1("Vector %lx is ALREADY IN USE!\n", Vector);

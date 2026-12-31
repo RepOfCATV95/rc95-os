@@ -127,6 +127,11 @@ ArbpWritePriority(
 
     if (Priority == ARBITER_PRIORITY_EXHAUSTED)
         return;
+    if (Alternative->Flags & ARBITER_ALTERNATIVE_FLAG_BADRANGE)
+    {
+        Alternative->Priority = ARBITER_PRIORITY_EXHAUSTED;
+        return;
+    }
 
     if (Priority == ARBITER_PRIORITY_RESERVED ||
         Priority == ARBITER_PRIORITY_PREFERRED_RESERVED)
@@ -138,6 +143,14 @@ ArbpWritePriority(
     }
 
     Preferred = (Alternative->Descriptor->Option & IO_RESOURCE_PREFERRED) != 0;
+
+    if (Arbiter->OrderingList.Count == 0)
+    {
+        Alternative->Reserved[0] = 0;
+        Alternative->Priority = Preferred ? ARBITER_PRIORITY_PREFERRED_RESERVED
+                                          : ARBITER_PRIORITY_RESERVED;
+        return;
+    }
 
     if (Priority == ARBITER_PRIORITY_NULL)
     {
@@ -177,7 +190,7 @@ ArbpWritePriority(
         Start = max(Alternative->Minimum, Ordering->Start);
         RangeEnd = min(Alternative->Maximum, Ordering->End);
 
-        if ((RangeEnd - Start + 1) >= Alternative->Length)
+        if (ArbpRangeFits(Start, RangeEnd, Alternative->Length))
         {
             INT32 NewPriority = (INT32)(Ordering - Arbiter->OrderingList.Orderings) + 1;
             Alternative->Priority = Preferred ? -NewPriority : NewPriority;
@@ -400,12 +413,14 @@ static
 BOOLEAN
 ArbpReuseOwnedInterrupt(
     _In_ PARBITER_INSTANCE Arbiter,
-    _Inout_ PARBITER_ALLOCATION_STATE ArbState)
+    _Inout_ PARBITER_ALLOCATION_STATE ArbState,
+    _In_ ULONG Flags)
 {
     PARBITER_LIST_ENTRY Entry = ArbState->Entry;
     PARBITER_ALTERNATIVE Alternative = ArbState->CurrentAlternative;
     RTL_RANGE_LIST_ITERATOR Iterator;
     PRTL_RANGE Range;
+    BOOLEAN Available;
 
     PAGED_CODE();
 
@@ -424,11 +439,21 @@ ArbpReuseOwnedInterrupt(
             Range->Start >= ArbState->CurrentMinimum &&
             Range->Start <= ArbState->CurrentMaximum &&
             Range->End <= ArbState->CurrentMaximum &&
-            (Range->End - Range->Start + 1) >= Alternative->Length)
+            ArbpRangeFits(Range->Start, Range->End, Alternative->Length) &&
+            (!Alternative->Alignment || Range->Start % Alternative->Alignment == 0))
         {
-            ArbState->Start = Range->Start;
-            ArbState->End = Range->Start + Alternative->Length - 1;
-            return TRUE;
+            if (NT_SUCCESS(RtlIsRangeAvailable(Arbiter->PossibleAllocation,
+                                               Range->Start,
+                                               Range->Start + Alternative->Length - 1,
+                                               Flags, ArbState->RangeAvailableAttributes,
+                                               Arbiter->ConflictCallbackContext,
+                                               Arbiter->ConflictCallback, &Available)) &&
+                Available)
+            {
+                ArbState->Start = Range->Start;
+                ArbState->End = Range->Start + Alternative->Length - 1;
+                return TRUE;
+            }
         }
 
         if (!NT_SUCCESS(RtlGetNextRange(&Iterator, &Range, TRUE)))
@@ -497,7 +522,7 @@ ArbpTakeReservedWindow(
 
         Lo = max(Alternative->Minimum, Window->Start);
         Hi = min(Alternative->Maximum, Window->End);
-        if ((Hi - Lo + 1) < Alternative->Length)
+        if (!ArbpRangeFits(Lo, Hi, Alternative->Length))
             continue;
 
         Alternative->Reserved[0] = Index + 1;
@@ -649,10 +674,8 @@ ArbiterLibGetNextAllocationRange(
             UINT64 LengthMinusOne = Lowest->Length - 1;
             UINT64 AlignedMax;
 
-            Minimum += Alignment - 1;
-            Minimum -= Minimum % Alignment;
-
-            if (Minimum > Maximum || LengthMinusOne > Maximum - Minimum)
+            if (!ArbpAlignMinimum(&Minimum, Alignment) ||
+                !ArbpRangeFits(Minimum, Maximum, Lowest->Length))
             {
                 ArbState->CurrentAlternative = Lowest;  /* consume this priority */
                 continue;
@@ -724,10 +747,11 @@ ArbiterLibFindSuitableRange(
 
     PAGED_CODE();
 
-    if (Alternative == NULL)
+    if (Alternative == NULL ||
+        (Alternative->Flags & ARBITER_ALTERNATIVE_FLAG_BADRANGE))
         return FALSE;
 
-    if (ArbState->CurrentMinimum > ArbState->CurrentMaximum)
+    if (!ArbpRangeFits(ArbState->CurrentMinimum, ArbState->CurrentMaximum, Alternative->Length))
         return FALSE;
 
     if (Alternative->Length == 0)
@@ -741,8 +765,6 @@ ArbiterLibFindSuitableRange(
      * Interrupt retention: give the device back its firmware-routed vector rather
      * than letting the top-down search pick an untranslatable one
      */
-    if (ArbpReuseOwnedInterrupt(Arbiter, ArbState))
-        return TRUE;
 
     /* Legacy requests consider preallocated (boot) ranges available. */
     if (ArbState->Entry != NULL &&
@@ -756,8 +778,12 @@ ArbiterLibFindSuitableRange(
         Flags |= RTL_RANGE_LIST_NULL_CONFLICT_OK;
     if (Alternative->Flags & ARBITER_ALTERNATIVE_FLAG_SHARED)
         Flags |= RTL_RANGE_LIST_SHARED_OK;
+    ArbState->RangeAvailableAttributes &= ~ARBITER_RANGE_INACCESSIBLE;
     if (Alternative->Flags & ARBITER_ALTERNATIVE_FLAG_INACCESSIBLE_OK)
         ArbState->RangeAvailableAttributes |= ARBITER_RANGE_INACCESSIBLE;
+
+    if (ArbpReuseOwnedInterrupt(Arbiter, ArbState, Flags))
+        return TRUE;
 
     Status = RtlFindRange(Arbiter->PossibleAllocation,
                           ArbState->CurrentMinimum,
@@ -839,13 +865,14 @@ ArbiterLibAddAllocation(
         Flags |= RTL_RANGE_LIST_ADD_SHARED;
     }
 
-    RtlAddRange(Arbiter->PossibleAllocation,
-                ArbState->Start,
-                ArbState->End,
-                ArbState->RangeAttributes,
-                Flags,
-                NULL,
-                ArbState->Entry ? ArbState->Entry->PhysicalDeviceObject : NULL);
+    if (!NT_SUCCESS(RtlAddRange(Arbiter->PossibleAllocation,
+                                ArbState->Start,
+                                ArbState->End,
+                                ArbState->RangeAttributes,
+                                Flags,
+                                NULL,
+                                ArbState->Entry ? ArbState->Entry->PhysicalDeviceObject : NULL)))
+        ArbState->Flags |= ARBITER_STATE_FLAG_ALLOCATION_FAILED;
 }
 
 /**

@@ -398,6 +398,14 @@ REPFbStartIO(
                 return TRUE;
             }
             VideoPortZeroMemory(MemoryInformation, sizeof(*MemoryInformation));
+            if (DeviceExtension->FrameBufferOffset > MAXULONG - DeviceExtension->FrameBufferLength ||
+                DeviceExtension->FrameBufferOffset + DeviceExtension->FrameBufferLength >
+                    DeviceExtension->VideoRamLength)
+            {
+                KeReleaseMutex(&DeviceExtension->MappingLock, FALSE);
+                RequestPacket->StatusBlock->Status = ERROR_INVALID_PARAMETER;
+                return TRUE;
+            }
             MappingLength = DeviceExtension->FrameBufferOffset +
                             DeviceExtension->FrameBufferLength;
             InIoSpace = VIDEO_MEMORY_SPACE_MEMORY;

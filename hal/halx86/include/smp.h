@@ -33,6 +33,16 @@ HalpInitializeLowStub(_In_ PLOADER_PARAMETER_BLOCK LoaderBlock);
 #define HALP_MPS_MAX_EXT_ADDRESS_RANGES 32
 #define HALP_MPS_MAX_BUS_HIERARCHIES 32
 #define HALP_MPS_MAX_COMPATIBILITY_RANGES 32
+#define HALP_MAX_LOCAL_NMI_ROUTES (2 * MAXIMUM_PROCESSORS + 2)
+
+typedef struct _HALP_LOCAL_NMI_ROUTE
+{
+    ULONG ProcessorId;
+    USHORT Flags;
+    UCHAR Lint;
+    BOOLEAN AllProcessors;
+    BOOLEAN MatchApicId;
+} HALP_LOCAL_NMI_ROUTE;
 
 typedef struct _HALP_MPS_INTERRUPT_ROUTE
 {
@@ -90,6 +100,8 @@ typedef struct _HALP_APIC_INFO_TABLE
     ULONG MpsCompatibilityRangeCount;
     HALP_MPS_COMPATIBILITY_RANGE MpsCompatibilityRanges[HALP_MPS_MAX_COMPATIBILITY_RANGES];
     BOOLEAN MpsImcrPresent;
+    ULONG LocalNmiRouteCount;
+    HALP_LOCAL_NMI_ROUTE LocalNmiRoutes[HALP_MAX_LOCAL_NMI_ROUTES];
 } HALP_APIC_INFO_TABLE, *PHALP_APIC_INFO_TABLE;
 
 /* HALP_APIC_INFO_TABLE.ApicMode values */

@@ -8,6 +8,12 @@
  */
 
 #pragma once
+
+#if defined(__clang__) && __clang_major__ >= 24
+
+#include_next <emmintrin.h>
+
+#else
 #ifndef _INCLUDED_EMM
 #define _INCLUDED_EMM
 
@@ -1977,3 +1983,5 @@ void _mm_pause(void);
 #endif
 
 #endif /* _INCLUDED_EMM */
+
+#endif /* Clang 24+ */

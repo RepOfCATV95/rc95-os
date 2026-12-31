@@ -465,7 +465,12 @@ _pei386_runtime_relocator (void)
   ++was_init;
 #ifdef __MINGW64_VERSION_MAJOR
   mSecs = __mingw_GetSectionCount ();
-  the_secs = (sSecInfo *) _alloca (sizeof (sSecInfo) * (size_t) mSecs);
+  if (mSecs < 0 || (size_t)mSecs > (size_t)-1 / sizeof (sSecInfo))
+    __report_error ("Invalid PE section count");
+  the_secs = (sSecInfo *) HeapAlloc (GetProcessHeap (), 0,
+                                   sizeof (sSecInfo) * (size_t) mSecs);
+  if (!the_secs)
+    __report_error ("Unable to allocate pseudo-relocation section table");
   maxSections = 0;
 #endif /* __MINGW64_VERSION_MAJOR */
 
@@ -479,5 +484,7 @@ _pei386_runtime_relocator (void)
 		   );
 #ifdef __MINGW64_VERSION_MAJOR
   restore_modified_sections ();
+  HeapFree (GetProcessHeap (), 0, the_secs);
+  the_secs = NULL;
 #endif /* __MINGW64_VERSION_MAJOR */
 }

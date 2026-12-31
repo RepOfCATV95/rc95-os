@@ -44,6 +44,7 @@ extern void Rc95LdrAmd64TransferValidated(
     const RC95LDR_AMD64_REGISTER_FRAME *Frame,
     uint64_t PageTableRoot, uint32_t EnableNx, uint32_t TextTrace);
 extern void Rc95LdrAmd64HaltForever(void);
+extern const unsigned char Rc95LdrAmd64TransferEnd;
 
 /* The native baseline builder keeps all paging structures in one contiguous
  * LoaderMemoryData allocation. Check the actual inactive root before
@@ -101,6 +102,8 @@ Rc95Amd64ValidateNativeMappings(const RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff,
         (const RC95LDR_RC95_NATIVE_LOADER_BLOCK *)(uintptr_t)Handoff->LoaderBlockAddress;
     const void *KernelBlock;
     uintptr_t Link;
+    uintptr_t TransferStart = (uintptr_t)Rc95LdrAmd64TransferValidated;
+    uintptr_t TransferEnd = (uintptr_t)&Rc95LdrAmd64TransferEnd;
     uint64_t Root = Handoff->PageTableRoot, Base = 0, End = 0;
     uint64_t Bias = RC95LDR_RC95_AMD64_BOOT_BASE;
     uint32_t i;
@@ -162,10 +165,10 @@ Rc95Amd64ValidateNativeMappings(const RC95LDR_KERNEL_HANDOFF_CONTEXT *Handoff,
                 return 0;
         }
     }
-    return CHECK((uintptr_t)Rc95LdrAmd64TransferValidated,
-                 (uintptr_t)Rc95LdrAmd64TransferValidated, 1, 0, 1) &&
-           CHECK((uintptr_t)Rc95LdrAmd64HaltForever,
-                 (uintptr_t)Rc95LdrAmd64HaltForever, 4, 0, 1) &&
+    /* CR3 can change on any instruction boundary, including a page split.
+       Validate every byte of the transition and fatal return code. */
+    return TransferEnd > TransferStart &&
+           CHECK(TransferStart, TransferStart, TransferEnd - TransferStart, 0, 1) &&
            CHECK((uintptr_t)Frame, (uintptr_t)Frame, sizeof(*Frame), 1, 0) &&
            CHECK(Bias + Handoff->StackBase, Handoff->StackBase,
                  Handoff->StackSize, 1, 0) &&
@@ -339,7 +342,8 @@ Rc95LdrAmd64TransferInternal(
                 (void *)(uintptr_t)Handoff->LoaderBlockAddress,
                 Handoff->LoaderBlockSize, &Alias))
             return Rc95LdrInvalidImage;
-        TextTrace = (((const RC95LDR_RC95_NATIVE_LOADER_BLOCK *)(uintptr_t)
+        TextTrace = Handoff->Firmware == Rc95LdrFirmwareBios &&
+            (((const RC95LDR_RC95_NATIVE_LOADER_BLOCK *)(uintptr_t)
             Handoff->LoaderBlockAddress)->Flags &
             RC95LDR_RC95_LOADER_BLOCK_BIOS_TEXT_TRACE) != 0;
         /* No failure or return is permitted after committing the graph.

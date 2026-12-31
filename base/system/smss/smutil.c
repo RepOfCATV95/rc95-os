@@ -151,75 +151,55 @@ SmpParseToken(IN PUNICODE_STRING Input,
               IN BOOLEAN SecondPass,
               OUT PUNICODE_STRING Token)
 {
-    PWCHAR p, pp;
-    ULONG Length, TokenLength, InputLength;
+    PWCHAR Start, End, Cursor, TokenEnd;
+    ULONG TokenLength;
 
-    /* Initialize to NULL to start with */
     RtlInitUnicodeString(Token, NULL);
+    if (!Input->Length) return STATUS_SUCCESS;
+    if (!Input->Buffer || (Input->Length % sizeof(WCHAR)))
+        return STATUS_INVALID_PARAMETER;
 
-    /* Save the input length */
-    InputLength = Input->Length;
+    Cursor = Input->Buffer;
+    End = Cursor + Input->Length / sizeof(WCHAR);
+    while (Cursor < End && *Cursor <= L' ') ++Cursor;
+    Start = Cursor;
 
-    /* If the input string is empty, just return */
-    if (InputLength == 0) return STATUS_SUCCESS;
-
-    /* Parse the buffer until the first character */
-    p = Input->Buffer;
-    Length = 0;
-    while (Length < InputLength)
-    {
-        if (*p > L' ') break;
-        ++p;
-        Length += sizeof(WCHAR);
-    }
-
-    /* Are we being called for argument pick-up? */
     if (SecondPass)
     {
-        /* Then assume everything else is an argument */
-        TokenLength = InputLength - Length * sizeof(WCHAR);
-        pp = (PWSTR)((ULONG_PTR)p + TokenLength);
+        /* The remaining count is already in WCHARs, not bytes. */
+        TokenEnd = Cursor = End;
+    }
+    else if (Cursor < End && *Cursor == L'"')
+    {
+        Start = ++Cursor;
+        while (Cursor < End && *Cursor != L'"') ++Cursor;
+        if (Cursor == End) return STATUS_INVALID_PARAMETER;
+        TokenEnd = Cursor++;
+        if (Cursor < End && *Cursor > L' ') return STATUS_INVALID_PARAMETER;
     }
     else
     {
-        /* No -- so loop until the next space */
-        pp = p;
-        while (Length < InputLength)
-        {
-            if (*pp <= L' ') break;
-            ++pp;
-            Length += sizeof(WCHAR);
-        }
-
-        /* Now compute how long this token is, and loop until the next char */
-        TokenLength = (ULONG_PTR)pp - (ULONG_PTR)p;
-        while (Length < InputLength)
-        {
-            if (*pp > L' ') break;
-            ++pp;
-            Length += sizeof(WCHAR);
-        }
+        while (Cursor < End && *Cursor > L' ') ++Cursor;
+        TokenEnd = Cursor;
     }
 
-    /* Did we find a token? */
+    while (Cursor < End && *Cursor <= L' ') ++Cursor;
+    TokenLength = (ULONG)((TokenEnd - Start) * sizeof(WCHAR));
     if (TokenLength)
     {
-        /* Allocate a buffer for it */
-        Token->Buffer = RtlAllocateHeap(SmpHeap,
-                                        SmBaseTag,
-                                        TokenLength + sizeof(UNICODE_NULL));
+        if (TokenLength > MAXUSHORT - sizeof(WCHAR))
+            return STATUS_NAME_TOO_LONG;
+        Token->Buffer = RtlAllocateHeap(SmpHeap, SmBaseTag, TokenLength + sizeof(WCHAR));
         if (!Token->Buffer) return STATUS_NO_MEMORY;
-
-        /* Fill in the unicode string to hold it */
-        Token->MaximumLength = (USHORT)(TokenLength + sizeof(UNICODE_NULL));
         Token->Length = (USHORT)TokenLength;
-        RtlCopyMemory(Token->Buffer, p, TokenLength);
+        Token->MaximumLength = (USHORT)(TokenLength + sizeof(WCHAR));
+        RtlCopyMemory(Token->Buffer, Start, TokenLength);
         Token->Buffer[TokenLength / sizeof(WCHAR)] = UNICODE_NULL;
     }
 
-    /* Modify the input string with the position of where the next token begins */
-    Input->Length -= (USHORT)((ULONG_PTR)pp - (ULONG_PTR)Input->Buffer);
-    Input->Buffer = pp;
+    Input->Length = (USHORT)((End - Cursor) * sizeof(WCHAR));
+    Input->MaximumLength = Input->Length;
+    Input->Buffer = Cursor;
     return STATUS_SUCCESS;
 }
 
@@ -234,7 +214,7 @@ SmpParseCommandLine(IN PUNICODE_STRING CommandLine,
     ULONG Length;
     UNICODE_STRING EnvString, PathString, CmdLineCopy, Token;
     WCHAR PathBuffer[MAX_PATH];
-    PWCHAR FilePart;
+    PWCHAR FilePart = NULL;
     NTSTATUS Status;
     UNICODE_STRING FullPathString;
 
@@ -252,6 +232,7 @@ SmpParseCommandLine(IN PUNICODE_STRING CommandLine,
         /* Allocate an empty string for the path */
         Length = SmpDefaultLibPath.MaximumLength + SmpSystemRoot.MaximumLength +
                  sizeof(L"\\system32;");
+        if (Length > MAXUSHORT) return STATUS_NAME_TOO_LONG;
         RtlInitEmptyUnicodeString(&FullPathString,
                                   RtlAllocateHeap(SmpHeap, SmBaseTag, Length),
                                   (USHORT)Length);
@@ -272,7 +253,8 @@ SmpParseCommandLine(IN PUNICODE_STRING CommandLine,
     {
         /* Parse the first token and check for modifiers/specifiers */
         Status = SmpParseToken(&CmdLineCopy, FALSE, &Token);
-        if (!(NT_SUCCESS(Status)) || !(Token.Buffer)) return STATUS_UNSUCCESSFUL;
+        if (!NT_SUCCESS(Status)) return Status;
+        if (!Token.Buffer) return STATUS_INVALID_PARAMETER;
         if (!Flags) break;
 
         /* Debug requested? */
@@ -325,6 +307,11 @@ SmpParseCommandLine(IN PUNICODE_STRING CommandLine,
 
         /* And allocate one big enough */
         Length = PathString.Length + sizeof(UNICODE_NULL);
+        if (Length > MAXUSHORT)
+        {
+            RtlFreeHeap(SmpHeap, 0, Token.Buffer);
+            return STATUS_NAME_TOO_LONG;
+        }
         RtlInitEmptyUnicodeString(&PathString,
                                   RtlAllocateHeap(SmpHeap, SmBaseTag, Length),
                                   (USHORT)Length);
@@ -352,18 +339,16 @@ SmpParseCommandLine(IN PUNICODE_STRING CommandLine,
         if (Flags)
         {
             /* We can return the image not found flag -- so does the image exist */
-            if (!(RtlDosSearchPath_U(PathString.Buffer,
-                                     Token.Buffer,
-                                     L".exe",
-                                     sizeof(PathBuffer),
-                                     PathBuffer,
-                                     &FilePart)) &&
-                !(RtlDosSearchPath_U(SmpDefaultLibPath.Buffer,
-                                     Token.Buffer,
-                                     L".exe",
-                                     sizeof(PathBuffer),
-                                     PathBuffer,
-                                     &FilePart)))
+            ULONG PathLength = RtlDosSearchPath_U(PathString.Buffer, Token.Buffer,
+                                                   L".exe", sizeof(PathBuffer),
+                                                   PathBuffer, &FilePart);
+            if (!PathLength)
+                PathLength = RtlDosSearchPath_U(SmpDefaultLibPath.Buffer, Token.Buffer,
+                                                L".exe", sizeof(PathBuffer),
+                                                PathBuffer, &FilePart);
+            if (PathLength >= sizeof(PathBuffer))
+                Status = STATUS_NAME_TOO_LONG;
+            else if (!PathLength)
             {
                 /* It doesn't, let the caller know about it and exit */
                 *Flags |= SMP_INVALID_PATH;
@@ -375,7 +360,12 @@ SmpParseCommandLine(IN PUNICODE_STRING CommandLine,
         else
         {
             /* Caller doesn't want flags, probably wants the image itself */
-            RtlStringCbCopyW(PathBuffer, sizeof(PathBuffer), Token.Buffer);
+            Status = RtlStringCbCopyW(PathBuffer, sizeof(PathBuffer), Token.Buffer);
+            if (NT_SUCCESS(Status))
+            {
+                FilePart = wcsrchr(PathBuffer, L'\\');
+                if (FilePart) ++FilePart;
+            }
         }
     }
 
@@ -397,7 +387,7 @@ SmpParseCommandLine(IN PUNICODE_STRING CommandLine,
     if (Directory)
     {
         /* Is the file a relative name with no directory? */
-        if (FilePart <= PathBuffer)
+        if (!FilePart || FilePart <= PathBuffer)
         {
             /* Clear it */
             RtlInitUnicodeString(Directory, NULL);
@@ -405,13 +395,34 @@ SmpParseCommandLine(IN PUNICODE_STRING CommandLine,
         else
         {
             /* There is a directory, and a filename -- separate those two */
-            *--FilePart = UNICODE_NULL;
-            RtlCreateUnicodeString(Directory, PathBuffer);
+            /* Retain the separator of a drive or current-drive root. */
+            if (FilePart == PathBuffer + 1 ||
+                (FilePart == PathBuffer + 3 && PathBuffer[1] == L':'))
+                *FilePart = UNICODE_NULL;
+            else
+                *--FilePart = UNICODE_NULL;
+            if (!RtlCreateUnicodeString(Directory, PathBuffer))
+            {
+                RtlFreeUnicodeString(FileName);
+                RtlInitUnicodeString(FileName, NULL);
+                return STATUS_NO_MEMORY;
+            }
         }
     }
 
     /* We are done -- move on to the second pass to get the arguments */
-    return SmpParseToken(&CmdLineCopy, TRUE, Arguments);
+    Status = SmpParseToken(&CmdLineCopy, TRUE, Arguments);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeUnicodeString(FileName);
+        RtlInitUnicodeString(FileName, NULL);
+        if (Directory)
+        {
+            RtlFreeUnicodeString(Directory);
+            RtlInitUnicodeString(Directory, NULL);
+        }
+    }
+    return Status;
 }
 
 BOOLEAN

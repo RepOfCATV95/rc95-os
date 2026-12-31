@@ -481,7 +481,8 @@ RtlFindRange(IN PRTL_RANGE_LIST RangeList,
         return STATUS_RANGE_NOT_FOUND;
     }
 
-    Candidate = (Maximum - (Length - 1)) & ~(Alignment - 1);
+    Candidate = Maximum - (Length - 1);
+    Candidate -= Candidate % Alignment;
 
     for (;;)
     {
@@ -521,7 +522,8 @@ RtlFindRange(IN PRTL_RANGE_LIST RangeList,
             return STATUS_RANGE_NOT_FOUND;
         }
 
-        Candidate = ((ConflictStart - 1) - (Length - 1)) & ~(Alignment - 1);
+        Candidate = (ConflictStart - 1) - (Length - 1);
+        Candidate -= Candidate % Alignment;
     }
 }
 

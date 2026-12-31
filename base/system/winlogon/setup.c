@@ -142,19 +142,23 @@ RunSetupThreadProc(
     }
 
     /* Wait for process termination */
-    WaitForSingleObject(ProcessInformation.hProcess, INFINITE);
-
-    GetExitCodeProcess(ProcessInformation.hProcess, &dwExitCode);
+    Result = WaitForSingleObject(ProcessInformation.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+             GetExitCodeProcess(ProcessInformation.hProcess, &dwExitCode) &&
+             dwExitCode == ERROR_SUCCESS;
 
     /* Close handles */
     CloseHandle(ProcessInformation.hThread);
     CloseHandle(ProcessInformation.hProcess);
 
-    // SwitchDesktop(WLSession->WinlogonDesktop);
+    if (!Result)
+    {
+        ERR("Setup process did not complete successfully\n");
+        SwitchDesktop(WLSession->WinlogonDesktop);
+    }
 
     TRACE ("RunSetup() done\n");
 
-    return TRUE;
+    return Result;
 }
 
 

@@ -324,13 +324,11 @@ PortPdoIssueRequest(
     _In_ PPDO_DEVICE_EXTENSION PdoExtension,
     _In_ PQUEUED_REQUEST_REFERENCE RequestReference)
 {
-    PIRP Irp;
     NTSTATUS Status;
     PFDO_DEVICE_EXTENSION FdoExtension;
     PHW_INITIALIZATION_DATA HwInitData;
     KIRQL OldIrql;
 
-    Irp = RequestReference->Irp;
     FdoExtension = PdoExtension->FdoExtension;
     HwInitData = FdoExtension->Miniport.InitData;
 

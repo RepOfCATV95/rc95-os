@@ -158,6 +158,10 @@ Rc95LdrAmd64HaltForever:
 Amd64HaltLoop:
     hlt
     jmp Amd64HaltLoop
+
+/* Exclusive end of the identity-mapped transition and fatal return code. */
+PUBLIC Rc95LdrAmd64TransferEnd
+Rc95LdrAmd64TransferEnd:
 END
 
 

@@ -1933,7 +1933,7 @@ BOOL WINAPI ReadCabinetState(CABINETSTATE *cs, int length)
 	}
 
 	/* if we can't read from the registry, create default values */
-	if ( (r != ERROR_SUCCESS) || (cs->cLength < sizeof(*cs)) ||
+	if ( (r != ERROR_SUCCESS) || (type != REG_BINARY) || (cs->cLength < sizeof(*cs)) ||
 		(cs->cLength != length) )
 	{
 		SHELLSTATE shellstate;

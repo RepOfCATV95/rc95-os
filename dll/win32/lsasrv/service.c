@@ -167,20 +167,34 @@ NTSTATUS
 WINAPI
 ServiceInit(VOID)
 {
-    HANDLE hThread;
-    DWORD dwThreadId;
+    HANDLE hThread, ReadyEvent;
+    DWORD dwError;
 
     TRACE("ServiceInit()\n");
 
-    hThread = CreateThread(NULL,
-                           0,
-                           DispatcherThread,
-                           NULL,
-                           0,
-                           &dwThreadId);
-    if (hThread == NULL)
-       return (NTSTATUS)GetLastError();
+    /* The SCM and secondary Winlogon instances must not observe readiness
+     * until LSA, SAM and the security dispatcher have all initialized. */
+    ReadyEvent = CreateEventW(NULL, TRUE, FALSE, L"Global\\LSA_RPC_SERVER_ACTIVE");
+    if (!ReadyEvent)
+        return NTSTATUS_FROM_WIN32(GetLastError());
 
+    hThread = CreateThread(NULL, 0, DispatcherThread, NULL, 0, NULL);
+    if (!hThread)
+    {
+        dwError = GetLastError();
+        CloseHandle(ReadyEvent);
+        return NTSTATUS_FROM_WIN32(dwError);
+    }
+    CloseHandle(hThread);
+
+    if (!SetEvent(ReadyEvent))
+    {
+        dwError = GetLastError();
+        CloseHandle(ReadyEvent);
+        return NTSTATUS_FROM_WIN32(dwError);
+    }
+
+    /* Keep the event alive for later interactive sessions. */
     return STATUS_SUCCESS;
 }
 

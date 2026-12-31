@@ -101,7 +101,8 @@ IsExplorerSystemShell()
     BOOL bIsSystemShell = TRUE; // Assume we are the system shell by default.
     WCHAR szPath[MAX_PATH];
 
-    if (!GetModuleFileNameW(NULL, szPath, _countof(szPath)))
+    DWORD Length = GetModuleFileNameW(NULL, szPath, _countof(szPath));
+    if (!Length || Length >= _countof(szPath))
         return FALSE;
 
     LPWSTR szExplorer = PathFindFileNameW(szPath);
@@ -113,14 +114,15 @@ IsExplorerSystemShell()
     {
         LSTATUS Status;
         DWORD dwType;
-        WCHAR szShell[MAX_PATH];
-        DWORD cbShell = sizeof(szShell);
+        WCHAR szShell[MAX_PATH] = {0};
+        DWORD cbShell = sizeof(szShell) - sizeof(WCHAR);
 
         // TODO: Add support for paths longer than MAX_PATH
         Status = RegQueryValueExW(hKeyWinlogon, L"Shell", 0, &dwType, (LPBYTE)szShell, &cbShell);
         if (Status == ERROR_SUCCESS)
         {
-            if ((dwType != REG_SZ && dwType != REG_EXPAND_SZ) || !StrStrIW(szShell, szExplorer))
+            if ((dwType != REG_SZ && dwType != REG_EXPAND_SZ) ||
+                (cbShell % sizeof(WCHAR)) || !StrStrIW(szShell, szExplorer))
                 bIsSystemShell = FALSE;
         }
 
@@ -158,13 +160,15 @@ StartWithDesktop(IN HINSTANCE hInstance)
 {
     InitializeAtlModule(hInstance, TRUE);
 
-    if (RegOpenKeyW(HKEY_CURRENT_USER,
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
-        &hkExplorer) != ERROR_SUCCESS)
+        0, NULL, REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE, NULL,
+        &hkExplorer, NULL) != ERROR_SUCCESS)
     {
-        WCHAR Message[256];
+        WCHAR Message[256] = L"Explorer startup failed.";
         LoadStringW(hInstance, IDS_STARTUP_ERROR, Message, _countof(Message));
         MessageBox(NULL, Message, NULL, MB_ICONERROR);
+        InitializeAtlModule(hInstance, FALSE);
         return 1;
     }
 
@@ -174,7 +178,15 @@ StartWithDesktop(IN HINSTANCE hInstance)
     g_TaskbarSettings.Load();
 
     InitCommonControls();
-    OleInitialize(NULL);
+    HRESULT hr = OleInitialize(NULL);
+    if (FAILED(hr))
+    {
+        ERR("OleInitialize failed: %lx\n", hr);
+        RegCloseKey(hkExplorer);
+        hkExplorer = NULL;
+        InitializeAtlModule(hInstance, FALSE);
+        return 1;
+    }
 
 #if !WIN7_COMPAT_MODE
     /* Initialize shell dde support */
@@ -191,6 +203,14 @@ StartWithDesktop(IN HINSTANCE hInstance)
 
     CComPtr<ITrayWindow> Tray;
     CreateTrayWindow(&Tray);
+    if (!Tray)
+    {
+        OleUninitialize();
+        RegCloseKey(hkExplorer);
+        hkExplorer = NULL;
+        InitializeAtlModule(hInstance, FALSE);
+        return 1;
+    }
 
 #if !WIN7_DEBUG_MODE
     /* This not only hides the minimized window captions in the bottom
@@ -226,6 +246,7 @@ StartWithDesktop(IN HINSTANCE hInstance)
         DesktopDestroyShellWindow(hShellDesktop);
 #endif
 
+    Tray.Release();
     OleUninitialize();
 
     RegCloseKey(hkExplorer);

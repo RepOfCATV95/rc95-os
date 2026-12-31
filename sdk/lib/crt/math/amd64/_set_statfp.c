@@ -7,7 +7,9 @@
 
 #include <xmmintrin.h>
 
-__ATTRIBUTE_SSE__
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("sse")))
+#endif
 void _set_statfp(uintptr_t mask)
 {
     unsigned int csr = _mm_getcsr();

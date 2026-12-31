@@ -3164,6 +3164,8 @@ ProcessDlgProc(
                     {
                         /* Show the hourglass cursor */
                         HCURSOR hOldCursor;
+                        BOOL QuitSeen = FALSE;
+                        INT QuitCode = 0;
                         hWaitCursor = LoadCursor(NULL, IDC_WAIT);
                         hOldCursor = SetCursor(hWaitCursor);
                         ShowCursor(TRUE);
@@ -3180,6 +3182,14 @@ ProcessDlgProc(
                             /* We still need to process main window messages to avoid freeze */
                             while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
                             {
+                                /* Preserve WM_QUIT for the outer message loop,
+                                 * but do not repost it until the worker exits. */
+                                if (msg.message == WM_QUIT)
+                                {
+                                    QuitSeen = TRUE;
+                                    QuitCode = (INT)msg.wParam;
+                                    continue;
+                                }
                                 TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
                             }
@@ -3189,6 +3199,7 @@ ProcessDlgProc(
                         ShowCursor(FALSE);
                         SetCursor(hOldCursor);
                         hWaitCursor = NULL;
+                        if (QuitSeen) PostQuitMessage(QuitCode);
                     }
 #if 0 && DBG
                     if (dwStatus == WAIT_OBJECT_0)

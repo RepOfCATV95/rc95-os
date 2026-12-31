@@ -83,6 +83,9 @@ if(ARCH STREQUAL "i386")
     list(APPEND CRT_MATH_SOURCE
         math/_hypotf.c
     )
+    if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        list(APPEND CRT_MATH_SOURCE math/i386/sqrtf.c)
+    endif()
 elseif(ARCH STREQUAL "amd64")
     list(APPEND LIBCNTPR_MATH_SOURCE
         math/amd64/_set_statfp.c

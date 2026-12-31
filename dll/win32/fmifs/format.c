@@ -45,7 +45,7 @@ FormatEx(
     IN ULONG ClusterSize,
     IN PFMIFSCALLBACK Callback)
 {
-    PIFS_PROVIDER Provider;
+    PIFS_PROVIDER Provider = NULL;
     UNICODE_STRING usDriveRoot;
     UNICODE_STRING usLabel;
     BOOLEAN Success = FALSE;
@@ -57,6 +57,12 @@ FormatEx(
 //
 // TODO: Convert filesystem Format into ULIB format string.
 //
+
+    if (!Callback)
+        return;
+
+    if (!DriveRoot || !*DriveRoot || !Format || !*Format)
+        goto Quit;
 
     Provider = LoadProvider(Format);
     if (!Provider)
@@ -86,7 +92,12 @@ FormatEx(
         goto Quit;
 
     /* Trim the trailing backslash since we will work with a device object */
-    usDriveRoot.Length -= sizeof(WCHAR);
+    if (usDriveRoot.Length >= sizeof(WCHAR) &&
+        usDriveRoot.Buffer[usDriveRoot.Length / sizeof(WCHAR) - 1] == L'\\')
+    {
+        usDriveRoot.Length -= sizeof(WCHAR);
+        usDriveRoot.Buffer[usDriveRoot.Length / sizeof(WCHAR)] = UNICODE_NULL;
+    }
 
     RtlInitUnicodeString(&usLabel, Label);
 

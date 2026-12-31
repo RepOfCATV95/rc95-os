@@ -211,7 +211,7 @@ InstallEventSource(
      * - In case of failure, use a default path.
      */
     PathSize = GetModuleFileNameW(NULL, ExePath, ARRAYSIZE(ExePath));
-    if ((PathSize == 0) || (GetLastError() == ERROR_INSUFFICIENT_BUFFER))
+    if (!PathSize || PathSize >= ARRAYSIZE(ExePath))
     {
         /* We failed, copy the default value */
         StringCchCopyW(ExePath, ARRAYSIZE(ExePath),
@@ -222,7 +222,9 @@ InstallEventSource(
         /* Alternatively one can use SharedUserData->NtSystemRoot */
         WCHAR TmpDir[ARRAYSIZE(ExePath)];
         PathSize = GetSystemWindowsDirectoryW(TmpDir, ARRAYSIZE(TmpDir));
-        if ((PathSize > 0) && (_wcsnicmp(ExePath, TmpDir, PathSize) == 0))
+        if (PathSize > 0 && PathSize < ARRAYSIZE(TmpDir) &&
+            PathSize < wcslen(ExePath) && ExePath[PathSize] == L'\\' &&
+            _wcsnicmp(ExePath, TmpDir, PathSize) == 0)
         {
             StringCchCopyW(TmpDir, ARRAYSIZE(TmpDir), L"%SystemRoot%");
             StringCchCatW(TmpDir, ARRAYSIZE(TmpDir), ExePath + PathSize);

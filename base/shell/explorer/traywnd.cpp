@@ -2541,11 +2541,17 @@ ChangePos:
         return TRUE;
     }
 
+    LRESULT OnTimeChanged(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
+    {
+        SendMessage(m_TrayNotify, uMsg, wParam, lParam);
+        return 0;
+    }
+
     LRESULT OnSettingChanged(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
     {
+        SendMessage(m_TrayNotify, uMsg, wParam, lParam);
         if (wParam == SPI_SETNONCLIENTMETRICS)
         {
-            SendMessage(m_TrayNotify, uMsg, wParam, lParam);
             SendMessage(m_TaskSwitch, uMsg, wParam, lParam);
             UpdateFonts();
             AlignControls(NULL);
@@ -2556,7 +2562,7 @@ ChangePos:
         if (m_DesktopWnd)
             ::SendMessageW(m_DesktopWnd, uMsg, wParam, lParam);
 
-        if (m_StartMenuPopup && lstrcmpiW((LPCWSTR)lParam, L"TraySettings") == 0)
+        if (m_StartMenuPopup && lParam && lstrcmpiW((LPCWSTR)lParam, L"TraySettings") == 0)
         {
             HideStartMenu();
 
@@ -3495,6 +3501,7 @@ HandleTrayContextMenu:
         }
         MESSAGE_HANDLER(WM_THEMECHANGED, OnThemeChanged)
         MESSAGE_HANDLER(WM_SETTINGCHANGE, OnSettingChanged)
+        MESSAGE_HANDLER(WM_TIMECHANGE, OnTimeChanged)
         NOTIFY_CODE_HANDLER(RBN_AUTOSIZE, OnRebarAutoSize) // Doesn't quite work ;P
         MESSAGE_HANDLER(WM_ERASEBKGND, OnEraseBackground)
         MESSAGE_HANDLER(WM_SIZE, OnSize)

@@ -51,6 +51,7 @@ class CTrayClockWnd :
     public IOleWindow
 {
     HFONT hFont;
+    HFONT hThemeFont; // Owned by the clock; WM_SETFONT fonts are borrowed.
     COLORREF textColor;
     RECT rcText;
     SYSTEMTIME LocalTime;
@@ -73,7 +74,7 @@ class CTrayClockWnd :
     SIZE CurrentSize;
     WORD VisibleLines;
     SIZE LineSizes[CLOCKWND_FORMAT_COUNT];
-    WCHAR szLines[CLOCKWND_FORMAT_COUNT][48];
+    WCHAR szLines[CLOCKWND_FORMAT_COUNT][128];
 
 public:
     CTrayClockWnd();
@@ -95,6 +96,7 @@ private:
     VOID SetFont(IN HFONT hNewFont, IN BOOL bRedraw);
     LRESULT DrawBackground(HDC hdc);
     LRESULT OnEraseBackground(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
+    LRESULT OnTimeChange(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
     LRESULT OnTimer(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
     LRESULT OnGetMinimumSize(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
     LRESULT OnContextMenu(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
@@ -104,7 +106,7 @@ private:
     LRESULT OnTaskbarSettingsChanged(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
     LRESULT OnLButtonDblClick(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
     LRESULT OnLButtonUp(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
-    VOID PaintLine(IN HDC hDC, IN OUT RECT *rcClient, IN UINT LineNumber, IN UINT szLinesIndex);
+    VOID PaintLine(IN HDC hDC, IN OUT RECT *rcClient, IN UINT szLinesIndex);
 
 public:
     // *** IOleWindow methods ***
@@ -142,6 +144,8 @@ public:
         MESSAGE_HANDLER(WM_PRINTCLIENT, OnPaint)
         MESSAGE_HANDLER(WM_THEMECHANGED, OnThemeChanged)
         MESSAGE_HANDLER(WM_TIMER, OnTimer)
+        MESSAGE_HANDLER(WM_TIMECHANGE, OnTimeChange)
+        MESSAGE_HANDLER(WM_SETTINGCHANGE, OnTimeChange)
         MESSAGE_HANDLER(WM_CONTEXTMENU, OnContextMenu)
         MESSAGE_HANDLER(WM_SETFONT, OnSetFont)
         MESSAGE_HANDLER(TNWM_GETMINIMUMSIZE, OnGetMinimumSize)
@@ -153,7 +157,7 @@ public:
     HRESULT Initialize(IN HWND hWndParent);
 };
 
-#define ID_TRAYCLOCK_TIMER  0
+#define ID_TRAYCLOCK_TIMER  2
 #define ID_TRAYCLOCK_TIMER_INIT 1
 
 #define TRAY_CLOCK_WND_SPACING_X    5
@@ -161,6 +165,7 @@ public:
 
 CTrayClockWnd::CTrayClockWnd() :
         hFont(NULL),
+        hThemeFont(NULL),
         textColor(0),
         m_hwndClockFlyout(NULL),
         dwFlags(0),
@@ -173,31 +178,35 @@ CTrayClockWnd::CTrayClockWnd() :
     ZeroMemory(LineSizes, sizeof(LineSizes));
     ZeroMemory(szLines, sizeof(szLines));
 }
-CTrayClockWnd::~CTrayClockWnd() { }
+CTrayClockWnd::~CTrayClockWnd()
+{
+    if (hThemeFont)
+        DeleteObject(hThemeFont);
+}
 
 LRESULT CTrayClockWnd::OnThemeChanged()
 {
     LOGFONTW clockFont;
-    HTHEME clockTheme;
-    HFONT hFont;
-
-    clockTheme = OpenThemeData(m_hWnd, L"Clock");
+    HTHEME clockTheme = OpenThemeData(m_hWnd, L"Clock");
+    HFONT newFont = NULL;
+    textColor = ::GetSysColor(COLOR_BTNTEXT);
 
     if (clockTheme)
     {
-        GetThemeFont(clockTheme, NULL, CLP_TIME, 0, TMT_FONT, &clockFont);
-
-        hFont = CreateFontIndirectW(&clockFont);
-
+        if (SUCCEEDED(GetThemeFont(clockTheme, NULL, CLP_TIME, 0, TMT_FONT, &clockFont)))
+            newFont = CreateFontIndirectW(&clockFont);
         GetThemeColor(clockTheme, CLP_TIME, 0, TMT_TEXTCOLOR, &textColor);
-
-        if (this->hFont != NULL)
-            DeleteObject(this->hFont);
-
-        SetFont(hFont, FALSE);
-
         CloseThemeData(clockTheme);
     }
+
+    // Never delete a font supplied by the parent with WM_SETFONT.
+    HFONT oldThemeFont = hThemeFont;
+    hThemeFont = newFont;
+    if (newFont || hFont == oldThemeFont)
+        SetFont(newFont ? newFont : (HFONT)GetStockObject(DEFAULT_GUI_FONT), FALSE);
+    if (oldThemeFont)
+        DeleteObject(oldThemeFont);
+    UpdateWnd();
 
     return TRUE;
 }
@@ -210,7 +219,7 @@ LRESULT CTrayClockWnd::OnThemeChanged(UINT uMsg, WPARAM wParam, LPARAM lParam, B
 BOOL CTrayClockWnd::MeasureLines()
 {
     HDC hDC;
-    HFONT hPrevFont;
+    HFONT hPrevFont = NULL;
     UINT c, i;
     BOOL bRet = TRUE;
 
@@ -222,6 +231,7 @@ BOOL CTrayClockWnd::MeasureLines()
 
         for (i = 0; i < CLOCKWND_FORMAT_COUNT && bRet; i++)
         {
+            LineSizes[i].cx = LineSizes[i].cy = 0;
             if (szLines[i][0] != L'\0' &&
                 !GetTextExtentPointW(hDC, szLines[i], wcslen(szLines[i]),
                                         &LineSizes[i]))
@@ -231,7 +241,7 @@ BOOL CTrayClockWnd::MeasureLines()
             }
         }
 
-        if (hFont)
+        if (hPrevFont)
             SelectObject(hDC, hPrevFont);
 
         ReleaseDC(hDC);
@@ -263,61 +273,56 @@ BOOL CTrayClockWnd::MeasureLines()
     return FALSE;
 }
 
-WORD CTrayClockWnd::GetMinimumSize(IN BOOL Horizontal, IN OUT PSIZE pSize)
+static WORD ComputeClockLayout(BOOL horizontal, BOOL preferDate, DWORD spacing,
+                               const SIZE *sizes, const SIZE *available, SIZE *result)
 {
     WORD iLinesVisible = 0;
     UINT i;
     SIZE szMax = { 0, 0 };
-
-    if (!LinesMeasured)
-        LinesMeasured = MeasureLines();
-
-    if (!LinesMeasured)
-        return 0;
-
-    /* Prevents the date from being cut off when the day of the week is shorter than the date. */
-    if (VisibleLines > 1 && g_TaskbarSettings.bPreferDate)
-        szMax.cx = LineSizes[CLOCKWND_FORMAT_DATE].cx;
+    // Measure the same order used for painting. If all three fit,
+    // keep the normal time/weekday/date order; otherwise prefer the date.
+    UINT order[CLOCKWND_FORMAT_COUNT] = { CLOCKWND_FORMAT_TIME,
+        preferDate ? CLOCKWND_FORMAT_DATE : CLOCKWND_FORMAT_DAY,
+        preferDate ? CLOCKWND_FORMAT_DAY : CLOCKWND_FORMAT_DATE };
 
     for (i = 0; i < CLOCKWND_FORMAT_COUNT; i++)
     {
-        if (LineSizes[i].cx != 0)
+        const SIZE size = sizes[order[i]];
+        if (!size.cx)
+            continue;
+        if (iLinesVisible > 0)
         {
-            if (iLinesVisible > 0)
+            if (horizontal)
             {
-                if (Horizontal)
-                {
-                    if (szMax.cy + LineSizes[i].cy + (LONG) LineSpacing >
-                        pSize->cy - (2 * TRAY_CLOCK_WND_SPACING_Y))
-                    {
-                        break;
-                    }
-                }
-                else
-                {
-                    if (LineSizes[i].cx > pSize->cx - (2 * TRAY_CLOCK_WND_SPACING_X))
-                        break;
-                }
-
-                /* Add line spacing */
-                szMax.cy += LineSpacing;
+                if (szMax.cy + size.cy + (LONG)spacing >
+                    available->cy - 2 * TRAY_CLOCK_WND_SPACING_Y)
+                    break;
             }
-
-            iLinesVisible++;
-
-            /* Increase maximum rectangle */
-            szMax.cy += LineSizes[i].cy;
-            if (LineSizes[i].cx > szMax.cx)
-                szMax.cx = LineSizes[i].cx;
+            else if (size.cx > available->cx - 2 * TRAY_CLOCK_WND_SPACING_X)
+                break;
+            szMax.cy += spacing;
         }
+        ++iLinesVisible;
+        szMax.cy += size.cy;
+        if (size.cx > szMax.cx)
+            szMax.cx = size.cx;
     }
 
     szMax.cx += 2 * TRAY_CLOCK_WND_SPACING_X;
     szMax.cy += 2 * TRAY_CLOCK_WND_SPACING_Y;
 
-    *pSize = szMax;
-
+    *result = szMax;
     return iLinesVisible;
+}
+
+WORD CTrayClockWnd::GetMinimumSize(IN BOOL Horizontal, IN OUT PSIZE pSize)
+{
+    if (!LinesMeasured)
+        LinesMeasured = MeasureLines();
+    if (!LinesMeasured)
+        return 0;
+    return ComputeClockLayout(Horizontal, g_TaskbarSettings.bPreferDate,
+                              LineSpacing, LineSizes, pSize, pSize);
 }
 
 VOID CTrayClockWnd::UpdateWnd()
@@ -355,7 +360,21 @@ VOID CTrayClockWnd::UpdateWnd()
                 BufSize);
         }
 
-        if (iRet != 0 && i == 0)
+        if (!iRet)
+        {
+            szLines[i][0] = 0;
+            if (i == CLOCKWND_FORMAT_TIME)
+            {
+                if (g_TaskbarSettings.bShowSeconds)
+                    StringCchPrintfW(szLines[i], BufSize, L"%02u:%02u:%02u",
+                                     LocalTime.wHour, LocalTime.wMinute, LocalTime.wSecond);
+                else
+                    StringCchPrintfW(szLines[i], BufSize, L"%02u:%02u",
+                                     LocalTime.wHour, LocalTime.wMinute);
+            }
+        }
+
+        if (i == 0)
         {
             /* Set the window text to the time only */
             SetWindowText(szLines[i]);
@@ -400,7 +419,9 @@ VOID CTrayClockWnd::UpdateWnd()
         return;
     }
 
-    WCHAR* szDate = new WCHAR[iDateLength];
+    CComHeapPtr<WCHAR> szDate;
+    if (!szDate.Allocate(iDateLength))
+        return;
     if (GetDateFormat(LOCALE_USER_DEFAULT,
                       DATE_LONGDATE,
                       &LocalTime,
@@ -412,7 +433,6 @@ VOID CTrayClockWnd::UpdateWnd()
                                 reinterpret_cast<UINT_PTR>(m_hWnd),
                                 szDate);
     }
-    delete[] szDate;
 }
 
 VOID CTrayClockWnd::Update()
@@ -444,9 +464,10 @@ BOOL CTrayClockWnd::ResetTime()
         KillTimer(ID_TRAYCLOCK_TIMER);
         IsTimerEnabled = FALSE;
     }
-    else if (IsInitTimerEnabled)
+    if (IsInitTimerEnabled)
     {
         KillTimer(ID_TRAYCLOCK_TIMER_INIT);
+        IsInitTimerEnabled = FALSE;
     }
 
     uiDueTime = CalculateDueTime();
@@ -507,12 +528,15 @@ LRESULT CTrayClockWnd::OnDestroy(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& 
     {
         KillTimer(ID_TRAYCLOCK_TIMER);
     }
-    else if (IsInitTimerEnabled)
+    if (IsInitTimerEnabled)
     {
         KillTimer(ID_TRAYCLOCK_TIMER_INIT);
+        IsInitTimerEnabled = FALSE;
     }
 
     CTrayClockFlyout_Hide(m_hwndClockFlyout);
+    if (::IsWindow(m_hwndClockFlyout))
+        ::DestroyWindow(m_hwndClockFlyout);
     m_clockFlyout.Release();
     m_hwndClockFlyout = NULL;
 
@@ -544,7 +568,7 @@ LRESULT CTrayClockWnd::OnPaint(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bH
 
         ::SetTextColor(hDC, textColor);
 
-        hPrevFont = (HFONT) SelectObject(hDC, hFont);
+        hPrevFont = hFont ? (HFONT) SelectObject(hDC, hFont) : NULL;
 
         rcClient.top = (rcClient.bottom - CurrentSize.cy) / 2;
         rcClient.bottom = rcClient.top + CurrentSize.cy;
@@ -552,9 +576,10 @@ LRESULT CTrayClockWnd::OnPaint(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bH
         if (VisibleLines == 2)
         {
             /* Display either time and weekday (by default), or time and date (opt-in) */
-            PaintLine(hDC, &rcClient, 0, CLOCKWND_FORMAT_TIME);
-            PaintLine(hDC, &rcClient, 1,
-                      g_TaskbarSettings.bPreferDate ? CLOCKWND_FORMAT_DATE : CLOCKWND_FORMAT_DAY);
+            PaintLine(hDC, &rcClient, CLOCKWND_FORMAT_TIME);
+            PaintLine(hDC, &rcClient,
+                      (g_TaskbarSettings.bPreferDate || !LineSizes[CLOCKWND_FORMAT_DAY].cx) &&
+                      LineSizes[CLOCKWND_FORMAT_DATE].cx ? CLOCKWND_FORMAT_DATE : CLOCKWND_FORMAT_DAY);
         }
         else
         {
@@ -562,12 +587,16 @@ LRESULT CTrayClockWnd::OnPaint(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bH
                  i < CLOCKWND_FORMAT_COUNT && line < VisibleLines;
                  i++)
             {
-                PaintLine(hDC, &rcClient, i, i);
-                line++;
+                if (LineSizes[i].cx)
+                {
+                    PaintLine(hDC, &rcClient, i);
+                    line++;
+                }
             }
         }
 
-        SelectObject(hDC, hPrevFont);
+        if (hPrevFont)
+            SelectObject(hDC, hPrevFont);
 
         SetBkMode(hDC, iPrevBkMode);
     }
@@ -578,9 +607,9 @@ LRESULT CTrayClockWnd::OnPaint(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bH
     return TRUE;
 }
 
-VOID CTrayClockWnd::PaintLine(IN HDC hDC, IN OUT RECT *rcClient, IN UINT LineNumber, IN UINT szLinesIndex)
+VOID CTrayClockWnd::PaintLine(IN HDC hDC, IN OUT RECT *rcClient, IN UINT szLinesIndex)
 {
-    if (LineSizes[LineNumber].cx == 0)
+    if (LineSizes[szLinesIndex].cx == 0)
         return;
 
     INT HShift = ((IsHorizontal && (VisibleLines <= 1 ||
@@ -592,7 +621,7 @@ VOID CTrayClockWnd::PaintLine(IN HDC hDC, IN OUT RECT *rcClient, IN UINT LineNum
             szLines[szLinesIndex],
             wcslen(szLines[szLinesIndex]));
 
-    rcClient->top += LineSizes[LineNumber].cy + LineSpacing;
+    rcClient->top += LineSizes[szLinesIndex].cy + LineSpacing;
 }
 
 VOID CTrayClockWnd::SetFont(IN HFONT hNewFont, IN BOOL bRedraw)
@@ -628,16 +657,28 @@ LRESULT CTrayClockWnd::OnEraseBackground(UINT uMsg, WPARAM wParam, LPARAM lParam
     return DrawBackground(hdc);
 }
 
+LRESULT CTrayClockWnd::OnTimeChange(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
+{
+    if (!GetHideClock())
+    {
+        ResetTime();
+        Update();
+    }
+    return 0;
+}
+
 LRESULT CTrayClockWnd::OnTimer(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
 {
     switch (wParam)
     {
     case ID_TRAYCLOCK_TIMER:
-        Update();
+        if (IsTimerEnabled && !GetHideClock())
+            Update();
         break;
 
     case ID_TRAYCLOCK_TIMER_INIT:
-        CalibrateTimer();
+        if (IsInitTimerEnabled && !GetHideClock())
+            CalibrateTimer();
         break;
     }
     return TRUE;
@@ -719,13 +760,14 @@ LRESULT CTrayClockWnd::OnTaskbarSettingsChanged(UINT uMsg, WPARAM wParam, LPARAM
 
         if (bHideClock)
         {
+            CTrayClockFlyout_Hide(m_hwndClockFlyout);
             /* Disable all timers */
             if (IsTimerEnabled)
             {
                 KillTimer(ID_TRAYCLOCK_TIMER);
                 IsTimerEnabled = FALSE;
             }
-            else if (IsInitTimerEnabled)
+            if (IsInitTimerEnabled)
             {
                 KillTimer(ID_TRAYCLOCK_TIMER_INIT);
                 IsInitTimerEnabled = FALSE;

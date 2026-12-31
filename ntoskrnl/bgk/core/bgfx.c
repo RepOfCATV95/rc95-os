@@ -96,7 +96,11 @@ BgfxQueryBootResOwnerMarker(
                                &ResourceSize);
     if (!NT_SUCCESS(Status) ||
         ResourceData == NULL ||
-        ResourceSize != sizeof(RC95_BOOTRES_OWNER_MARKER))
+        ResourceSize != sizeof(RC95_BOOTRES_OWNER_MARKER) ||
+        ResourceSize > LdrEntry->SizeOfImage ||
+        (ULONG_PTR)ResourceData < (ULONG_PTR)LdrEntry->DllBase ||
+        (ULONG_PTR)ResourceData - (ULONG_PTR)LdrEntry->DllBase >
+            LdrEntry->SizeOfImage - ResourceSize)
     {
         return FALSE;
     }

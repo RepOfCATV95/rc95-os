@@ -27,8 +27,18 @@ KsiCreateObjectType( HANDLE hHandle,
     OBJECT_ATTRIBUTES ObjectAttributes;
     IO_STATUS_BLOCK IoStatusBlock;
 
+    if (!phHandle)
+        return ERROR_INVALID_PARAMETER;
+    *phHandle = INVALID_HANDLE_VALUE;
+    if (!ObjectType || (BufferSize && !Buffer))
+        return ERROR_INVALID_PARAMETER;
+
     /* get length of object type */
     Length = wcslen(ObjectType);
+
+    if (Length >= MAXUSHORT / sizeof(WCHAR) ||
+        BufferSize > MAXUSHORT - (Length + 1) * sizeof(WCHAR))
+        return ERROR_INVALID_PARAMETER;
 
     /* get length for request */
     TotalSize = (Length * sizeof(WCHAR)) + BufferSize;
@@ -51,11 +61,12 @@ KsiCreateObjectType( HANDLE hHandle,
     pStr[Length] = L'\\';
 
     /* append parameters */
-    memcpy(&pStr[Length+1], Buffer, BufferSize);
+    if (BufferSize)
+        memcpy(&pStr[Length+1], Buffer, BufferSize);
 
     /* initialize object name */
     ObjectName.Buffer = pStr;
-    ObjectName.Length = ObjectName.MaximumLength = TotalSize;
+    ObjectName.Length = ObjectName.MaximumLength = (USHORT)TotalSize;
 
     /* initialize object attributes */
     InitializeObjectAttributes(&ObjectAttributes, &ObjectName, OBJ_CASE_INSENSITIVE, hHandle, NULL);
@@ -195,8 +206,18 @@ KsCreatePin(HANDLE FilterHandle,
             PHANDLE  ConnectionHandle)
 {
     ULONG BufferSize = sizeof(KSPIN_CONNECT);
-    PKSDATAFORMAT DataFormat = (PKSDATAFORMAT)(Connect + 1);
+    PKSDATAFORMAT DataFormat;
 
+    if (!ConnectionHandle)
+        return ERROR_INVALID_PARAMETER;
+    *ConnectionHandle = INVALID_HANDLE_VALUE;
+    if (!Connect)
+        return ERROR_INVALID_PARAMETER;
+
+    DataFormat = (PKSDATAFORMAT)(Connect + 1);
+    if (DataFormat->FormatSize < sizeof(KSDATAFORMAT) ||
+        DataFormat->FormatSize > MAXUSHORT - BufferSize)
+        return ERROR_INVALID_PARAMETER;
     BufferSize += DataFormat->FormatSize;
 
     return KsiCreateObjectType(FilterHandle,

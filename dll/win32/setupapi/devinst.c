@@ -20,8 +20,13 @@
  */
 
 #include "setupapi_private.h"
+#include <limits.h>
 
 #include <pseh/pseh2.h>
+
+static BOOL
+IsDeviceInfoInDeviceInfoSet(struct DeviceInfoSet *deviceInfoSet,
+                           struct DeviceInfo *deviceInfo);
 
 /* Unicode constants */
 static const WCHAR BackSlash[] = {'\\',0};
@@ -3434,77 +3439,100 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyA(
         DWORD   PropertyBufferSize,
         PDWORD  RequiredSize)
 {
-    BOOL ret;
-    BOOL bIsStringProperty;
-    DWORD RegType;
-    DWORD RequiredSizeA, RequiredSizeW;
-    DWORD PropertyBufferSizeW = 0;
-    PBYTE PropertyBufferW = NULL;
+    DWORD RegType = 0, RequiredSizeA = 0, RequiredSizeW = 0;
+    DWORD Capacity = 0, Error = ERROR_SUCCESS;
+    PBYTE Wide = NULL;
+    unsigned Attempt;
+    BOOL IsString;
 
     TRACE("%s(%p %p %d %p %p %d %p)\n", __FUNCTION__, DeviceInfoSet, DeviceInfoData,
         Property, PropertyRegDataType, PropertyBuffer, PropertyBufferSize,
         RequiredSize);
 
-    if (PropertyBufferSize != 0)
+    if (!PropertyBuffer && PropertyBufferSize)
     {
-        PropertyBufferSizeW = PropertyBufferSize * 2;
-        PropertyBufferW = HeapAlloc(GetProcessHeap(), 0, PropertyBufferSizeW);
-        if (!PropertyBufferW)
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    /* Obtain the complete Unicode value even for a size-only query.
+     * Bytes in an ANSI code page do not necessarily equal WCHAR count. */
+    for (Attempt = 0; Attempt < 4; ++Attempt)
+    {
+        if (SetupDiGetDeviceRegistryPropertyW(DeviceInfoSet, DeviceInfoData,
+                Property, &RegType, Wide, Capacity, &RequiredSizeW))
         {
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-    }
-
-    ret = SetupDiGetDeviceRegistryPropertyW(DeviceInfoSet,
-                                            DeviceInfoData,
-                                            Property,
-                                            &RegType,
-                                            PropertyBufferW,
-                                            PropertyBufferSizeW,
-                                            &RequiredSizeW);
-
-    if (ret || GetLastError() == ERROR_INSUFFICIENT_BUFFER)
-    {
-        bIsStringProperty = (RegType == REG_SZ || RegType == REG_MULTI_SZ || RegType == REG_EXPAND_SZ);
-
-        if (bIsStringProperty)
-           RequiredSizeA = RequiredSizeW / sizeof(WCHAR);
-        else
-            RequiredSizeA = RequiredSizeW;
-        if (RequiredSize)
-            *RequiredSize = RequiredSizeA;
-        if (PropertyRegDataType)
-            *PropertyRegDataType = RegType;
-    }
-
-    if (!ret)
-    {
-        HeapFree(GetProcessHeap(), 0, PropertyBufferW);
-        return ret;
-    }
-
-    if (RequiredSizeA <= PropertyBufferSize)
-    {
-        if (bIsStringProperty && PropertyBufferSize > 0)
-        {
-            if (WideCharToMultiByte(CP_ACP, 0, (LPWSTR)PropertyBufferW, RequiredSizeW / sizeof(WCHAR), (LPSTR)PropertyBuffer, PropertyBufferSize, NULL, NULL) == 0)
-            {
-                /* Last error is already set by WideCharToMultiByte */
-                ret = FALSE;
-            }
+            if (RequiredSizeW <= Capacity)
+                break;
+            Error = ERROR_INSUFFICIENT_BUFFER;
         }
         else
-            memcpy(PropertyBuffer, PropertyBufferW, RequiredSizeA);
+            Error = GetLastError();
+        if (Error != ERROR_INSUFFICIENT_BUFFER || RequiredSizeW <= Capacity)
+            goto Done;
+
+        if (Wide) HeapFree(GetProcessHeap(), 0, Wide);
+        Capacity = RequiredSizeW;
+        Wide = HeapAlloc(GetProcessHeap(), 0, Capacity);
+        if (!Wide)
+        {
+            Error = ERROR_NOT_ENOUGH_MEMORY;
+            goto Done;
+        }
+    }
+    if (Attempt == 4)
+    {
+        Error = ERROR_INSUFFICIENT_BUFFER;
+        goto Done;
+    }
+
+    IsString = RegType == REG_SZ || RegType == REG_MULTI_SZ ||
+               RegType == REG_EXPAND_SZ;
+    if (IsString && RequiredSizeW)
+    {
+        INT Size;
+        if ((RequiredSizeW % sizeof(WCHAR)) ||
+            RequiredSizeW / sizeof(WCHAR) > INT_MAX)
+        {
+            Error = ERROR_INVALID_DATA;
+            goto Done;
+        }
+        Size = WideCharToMultiByte(CP_ACP, 0, (LPCWSTR)Wide,
+                    RequiredSizeW / sizeof(WCHAR), NULL, 0, NULL, NULL);
+        if (!Size)
+        {
+            Error = GetLastError();
+            goto Done;
+        }
+        RequiredSizeA = Size;
     }
     else
+        RequiredSizeA = RequiredSizeW;
+
+    if (RequiredSize) *RequiredSize = RequiredSizeA;
+    if (PropertyRegDataType) *PropertyRegDataType = RegType;
+
+    if (RequiredSizeA > PropertyBufferSize || (!PropertyBuffer && RequiredSizeA))
     {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        ret = FALSE;
+        Error = ERROR_INSUFFICIENT_BUFFER;
+        goto Done;
     }
 
-    HeapFree(GetProcessHeap(), 0, PropertyBufferW);
-    return ret;
+    Error = ERROR_SUCCESS;
+    if (RequiredSizeA && IsString)
+    {
+        if (!WideCharToMultiByte(CP_ACP, 0, (LPCWSTR)Wide,
+                RequiredSizeW / sizeof(WCHAR), (LPSTR)PropertyBuffer,
+                RequiredSizeA, NULL, NULL))
+            Error = GetLastError();
+    }
+    else if (RequiredSizeA)
+        memcpy(PropertyBuffer, Wide, RequiredSizeA);
+
+Done:
+    if (Wide) HeapFree(GetProcessHeap(), 0, Wide);
+    SetLastError(Error);
+    return Error == ERROR_SUCCESS;
 }
 
 /***********************************************************************
@@ -3553,6 +3581,13 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyW(
     }
 
     devInfo = (struct DeviceInfo *)DeviceInfoData->Reserved;
+    if (!IsDeviceInfoInDeviceInfoSet(set, devInfo) ||
+        (!PropertyBuffer && PropertyBufferSize))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
 
     if (Property < sizeof(PropertyMap) / sizeof(PropertyMap[0])
         && PropertyMap[Property].nameW)
@@ -3590,9 +3625,9 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyW(
             *PropertyRegDataType = REG_SZ;
         if (RequiredSize)
             *RequiredSize = size;
-        if (PropertyBufferSize >= size)
+        if (PropertyBuffer && PropertyBufferSize >= size)
         {
-            strcpyW((LPWSTR)PropertyBuffer, devInfo->Data);
+            memcpy(PropertyBuffer, devInfo->Data, size);
         }
         else
             lError = ERROR_INSUFFICIENT_BUFFER;
@@ -3677,6 +3712,13 @@ BOOL WINAPI IntSetupDiSetDeviceRegistryPropertyAW(
     }
 
     deviceInfo = (struct DeviceInfo *)DeviceInfoData->Reserved;
+    if (!IsDeviceInfoInDeviceInfoSet(set, deviceInfo) ||
+        (!PropertyBuffer && PropertyBufferSize))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
 
     if (Property < sizeof(PropertyMap) / sizeof(PropertyMap[0])
         && PropertyMap[Property].nameW

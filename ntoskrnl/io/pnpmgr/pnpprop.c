@@ -947,6 +947,11 @@ PiPropCaptureString(
     BOOLEAN InEntry = FALSE;
     PWCHAR String;
 
+    *Blob = NULL;
+    *BlobSize = 0;
+    if (RawSize % sizeof(WCHAR) || RawSize > MAXULONG - 2 * sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+
     String = ExAllocatePoolWithTag(PagedPool, (RawChars + 2) * sizeof(WCHAR), TAG_PNP_PROPERTY);
     if (!String)
         return STATUS_INSUFFICIENT_RESOURCES;

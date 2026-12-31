@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 
 #define MAXRECORDS 65536 /* maximum number of records that can be sorted */
 #define MAXLEN 4095 /* maximum record length */
@@ -34,7 +36,7 @@ int cmpr(const void *a, const void *b)
 
     if (sortcol > 0)
     {
-        if (strlen(A) > sortcol)
+        if (strlen(A) > (size_t)sortcol)
         {
             A += sortcol;
         }
@@ -42,7 +44,7 @@ int cmpr(const void *a, const void *b)
         {
             A = "";
         }
-        if (strlen(B) > sortcol)
+        if (strlen(B) > (size_t)sortcol)
         {
             B += sortcol;
         }
@@ -112,23 +114,30 @@ int main(int argc, char **argv)
                     break;
 
                 case '+':
-                    sortcol = atoi(cp + 1);
-                    if (sortcol)
-                    {
-                        sortcol--;
-                    }
+                {
+                    char *end;
+                    long column;
+                    errno = 0;
+                    column = strtol(cp + 2, &end, 10);
+                    if (errno || end == cp + 2 || *end || column < 1 || column > INT_MAX)
+                        ++err;
+                    else
+                        sortcol = (int)(column - 1);
                     break;
+                }
 
                 default:
                     err++;
             }
         }
+        else
+            ++err;
     }
 
     if (err || help)
     {
         usage();
-        exit(1);
+        return err ? 1 : 0;
     }
 
     list = (char **) malloc(MAXRECORDS * sizeof(char *));
@@ -140,14 +149,24 @@ int main(int argc, char **argv)
 
     for (nr = 0; nr < MAXRECORDS; nr++)
     {
-        if (fgets(temp, MAXLEN, stdin) == NULL)
-        {
+        size_t len;
+        if (fgets(temp, sizeof(temp), stdin) == NULL)
             break;
-        }
 
-        if(strlen(temp))
+        len = strlen(temp);
+        if (len && temp[len - 1] == '\n')
+            temp[--len] = '\0';
+        else if (len == MAXLEN)
         {
-            temp[strlen(temp) - 1] = '\0';
+            int next = fgetc(stdin);
+            if (next != '\n' && next != EOF)
+            {
+                fputs("SORT: record exceeds maximum length\n", stderr);
+                for (i = 0; i < nr; ++i)
+                    free(list[i]);
+                free(list);
+                return 4;
+            }
         }
 
         list[nr] = (char *) malloc(strlen(temp) + 1);
@@ -167,9 +186,10 @@ int main(int argc, char **argv)
         strcpy(list[nr], temp);
     }
 
-    if (nr == MAXRECORDS)
+    if ((nr == MAXRECORDS && fgetc(stdin) != EOF) || ferror(stdin))
     {
-        fputs("SORT: number of records exceeds maximum\n", stderr);
+        fputs(ferror(stdin) ? "SORT: input error\n" :
+                             "SORT: number of records exceeds maximum\n", stderr);
 
         /* Cleanup memory */
         for (i = 0; i < nr; i++)
@@ -196,6 +216,6 @@ int main(int argc, char **argv)
         free(list[i]);
     }
     free(list);
-    return 0;
+    return fflush(stdout) == EOF || ferror(stdout) ? 1 : 0;
 }
 /* EOF */

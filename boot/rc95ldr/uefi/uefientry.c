@@ -30,6 +30,7 @@ static int ValidDevicePath(const EFI_DEVICE_PATH_PROTOCOL *Path,
 {
     const UINT8 *Bytes = (const UINT8 *)Path;
     UINTN Offset = 0;
+    int HasNode = 0, MultiInstance = 0;
 
     if (!Path || PathBytes < sizeof(EFI_DEVICE_PATH_PROTOCOL))
         return 0;
@@ -52,10 +53,17 @@ static int ValidDevicePath(const EFI_DEVICE_PATH_PROTOCOL *Path,
         Offset += NodeLength;
         if (Type == 0x7fu)
         {
-            if (NodeLength != 4u || SubType != 0xffu)
+            if (NodeLength != 4u)
                 return 0;
-            return Offset == PathBytes;
+            if (SubType == 0xffu)
+                return Offset == PathBytes && (!MultiInstance || HasNode);
+            if (SubType != 0x01u || !HasNode || Offset == PathBytes)
+                return 0;
+            MultiInstance = 1;
+            HasNode = 0;
         }
+        else
+            HasNode = 1;
     }
     return 0;
 }

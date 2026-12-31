@@ -63,19 +63,22 @@ FltLoadFilter(_In_ PCUNICODE_STRING FilterName)
 {
     UNICODE_STRING DriverServiceName;
     UNICODE_STRING ServicesKey;
-    CHAR Buffer[MAX_KEY_LENGTH];
+    WCHAR Buffer[MAX_KEY_LENGTH / sizeof(WCHAR)];
+    NTSTATUS Status;
 
     /* Setup the base services key */
     RtlInitUnicodeString(&ServicesKey, SERVICES_KEY);
 
     /* Initialize the string data */
     DriverServiceName.Length = 0;
-    DriverServiceName.Buffer = (PWCH)Buffer;
+    DriverServiceName.Buffer = Buffer;
     DriverServiceName.MaximumLength = MAX_KEY_LENGTH;
 
     /* Create the full service key for this filter */
     RtlCopyUnicodeString(&DriverServiceName, &ServicesKey);
-    RtlAppendUnicodeStringToString(&DriverServiceName, FilterName);
+    Status = RtlAppendUnicodeStringToString(&DriverServiceName, FilterName);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     /* Ask the kernel to load it for us */
     return ZwLoadDriver(&DriverServiceName);
@@ -91,19 +94,22 @@ FltUnloadFilter(_In_ PCUNICODE_STRING FilterName)
 
     UNICODE_STRING DriverServiceName;
     UNICODE_STRING ServicesKey;
-    CHAR Buffer[MAX_KEY_LENGTH];
+    WCHAR Buffer[MAX_KEY_LENGTH / sizeof(WCHAR)];
+    NTSTATUS Status;
 
     /* Setup the base services key */
     RtlInitUnicodeString(&ServicesKey, SERVICES_KEY);
 
     /* Initialize the string data */
     DriverServiceName.Length = 0;
-    DriverServiceName.Buffer = (PWCH)Buffer;
+    DriverServiceName.Buffer = Buffer;
     DriverServiceName.MaximumLength = MAX_KEY_LENGTH;
 
     /* Create the full service key for this filter */
     RtlCopyUnicodeString(&DriverServiceName, &ServicesKey);
-    RtlAppendUnicodeStringToString(&DriverServiceName, FilterName);
+    Status = RtlAppendUnicodeStringToString(&DriverServiceName, FilterName);
+    if (!NT_SUCCESS(Status))
+        return Status;
     return ZwUnloadDriver(&DriverServiceName);
 }
 
@@ -123,6 +129,9 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
     NTSTATUS Status;
 
     *RetFilter = NULL;
+    if (Registration->Size < FIELD_OFFSET(FLT_REGISTRATION, NormalizeContextCleanupCallback) +
+                             sizeof(Registration->NormalizeContextCleanupCallback))
+        return STATUS_INVALID_PARAMETER;
 
     /* Make sure we're targeting the correct major revision */
     if ((Registration->Version & 0xFF00) != FLT_MAJOR_VERSION)
@@ -212,7 +221,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
     {
         /* Register the contexts for this filter */
         Status = FltpRegisterContexts(Filter, Registration->ContextRegistration);
-        if (NT_SUCCESS(Status))
+        if (!NT_SUCCESS(Status))
         {
             goto Quit;
         }
@@ -264,9 +273,6 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
     Status = GetFilterFrame(Filter, &Filter->DefaultAltitude, &Frame);
     if (Status == STATUS_NOT_FOUND)
     {
-        /* Store the frame this mini-filter's main struct */
-        Filter->Frame = Frame;
-
         Status = FltpAttachFrame(&Filter->DefaultAltitude, &Frame);
     }
 
@@ -274,6 +280,8 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
     {
         goto Quit;
     }
+
+    Filter->Frame = Frame;
 
     //
     // - Slot the filter into the correct altitude location
@@ -284,7 +292,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
     Filter->OldDriverUnload = (PFLT_FILTER_UNLOAD_CALLBACK)DriverObject->DriverUnload;
 
     /* Check we opted not to have an unload routine, or if we want to stop the driver from being unloaded */
-    if (Registration->FilterUnloadCallback && !FlagOn(Filter->Flags, FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP))
+    if (Registration->FilterUnloadCallback && !FlagOn(Registration->Flags, FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP))
     {
         DriverObject->DriverUnload = (PDRIVER_UNLOAD)FltpMiniFilterDriverUnload;
     }
@@ -305,7 +313,10 @@ Quit:
     {
         DPRINT1("Failed to load FS mini-filter %wZ : 0x%X\n", &DriverObject->DriverExtension->ServiceKeyName, Status);
 
-        // Add cleanup for context resources
+        if (Filter->DefaultAltitude.Buffer)
+            ExFreePoolWithTag(Filter->DefaultAltitude.Buffer, FM_TAG_UNICODE_STRING);
+        if (Filter->SupportedContextsListHead)
+            ExFreePoolWithTag(Filter->SupportedContextsListHead, FM_TAG_CONTEXT_REGISTA);
 
         ExDeleteResourceLite(&Filter->InstanceList.rLock);
         ExFreePoolWithTag(Filter, FM_TAG_FILTER);

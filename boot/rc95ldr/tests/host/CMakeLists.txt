@@ -420,7 +420,7 @@ add_executable(rc95ldr_bios_amd64_provider_tests
     ../bios_amd64_provider_tests.c
     ../../bios/platform_provider.c)
 target_compile_definitions(rc95ldr_bios_amd64_provider_tests PRIVATE
-    RC95LDR_BIOS_NATIVE_AMD64=1)
+    RC95LDR_BIOS_NATIVE_AMD64=1 RC95LDR_BIOS_HOST_TEST=1)
 target_link_libraries(rc95ldr_bios_amd64_provider_tests PRIVATE
     rc95ldr_bios_platform)
 target_include_directories(rc95ldr_bios_amd64_provider_tests PRIVATE

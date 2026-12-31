@@ -26,6 +26,9 @@ void Rc95LdrAmd64TransferValidated(const RC95LDR_AMD64_REGISTER_FRAME *Frame,
     abort();
 }
 
+/* The rejection tests never reach the native executable mapping check. */
+const unsigned char Rc95LdrAmd64TransferEnd = 0;
+
 void Rc95LdrAmd64HaltForever(void)
 {
     abort();

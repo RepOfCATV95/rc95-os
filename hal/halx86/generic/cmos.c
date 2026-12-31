@@ -328,6 +328,7 @@ HalGetEnvironmentVariable(
     if (HalpNativeEfiBoot) return ENOENT;
 #endif
     /* Only variable supported on x86 */
+    if (!Name || !Value || !ValueLength) return EINVAL;
     if (_stricmp(Name, "LastKnownGood")) return ENOENT;
 
     /* Acquire CMOS Lock */
@@ -343,12 +344,14 @@ HalGetEnvironmentVariable(
     if (Val)
     {
         /* Return false */
-        strncpy(Value, "FALSE", ValueLength);
+        if (ValueLength < sizeof("FALSE")) return ENOSPC;
+        memcpy(Value, "FALSE", sizeof("FALSE"));
     }
     else
     {
         /* Return true */
-        strncpy(Value, "TRUE", ValueLength);
+        if (ValueLength < sizeof("TRUE")) return ENOSPC;
+        memcpy(Value, "TRUE", sizeof("TRUE"));
     }
 
     /* Return success */
@@ -369,6 +372,7 @@ HalSetEnvironmentVariable(IN PCH Name,
     if (HalpNativeEfiBoot) return ENOENT;
 #endif
     /* Only variable supported on x86 */
+    if (!Name || !Value) return EINVAL;
     if (_stricmp(Name, "LastKnownGood")) return ENOMEM;
 
     /* Check if this is true or false */

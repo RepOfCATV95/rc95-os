@@ -890,6 +890,7 @@ static NTSTATUS ReadDisk(PDEVICE_OBJECT Disk, PVOID Buffer, ULONG Length, LONGLO
     PIRP Request;
     NTSTATUS Status;
     Offset.QuadPart = Position;
+    RtlZeroMemory(&Io, sizeof(Io));
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
     Request = IoBuildSynchronousFsdRequest(IRP_MJ_READ, Disk, Buffer, Length,
                                            &Offset, &Event, &Io);
@@ -912,7 +913,9 @@ static WIM_READER_STATUS ReadArchive(void *Context, uint64_t Offset, void *Buffe
     ULONG Sector = Ext->Sector;
     PUCHAR Bounce, Out = Buffer;
     NTSTATUS Status = STATUS_SUCCESS;
-    if (Offset > Ext->Mount.Length || Length > Ext->Mount.Length - Offset)
+    if ((Length && !Buffer) || Sector < 512 || Sector > 4096 ||
+        (Sector & (Sector - 1)) || Offset > Ext->Mount.Length ||
+        Length > Ext->Mount.Length - Offset)
         return WIM_READER_BAD_RESOURCE;
     /* All archive reads are serialized by the volume lock, or mount-private. */
     Bounce = Ext->ReadReserve;
@@ -1049,6 +1052,8 @@ static NTSTATUS MountDiskInternal(PDEVICE_OBJECT Control, PIO_STACK_LOCATION Sta
         ULONG ImageIndex = 1, Selected = 0;
         KIRQL Irql;
         KeInitializeEvent(&Event, NotificationEvent, FALSE);
+        RtlZeroMemory(&Length, sizeof(Length));
+        RtlZeroMemory(&Io, sizeof(Io));
         Request = IoBuildDeviceIoControlRequest(IOCTL_DISK_GET_LENGTH_INFO,
             Disk, NULL, 0, &Length, sizeof(Length), FALSE, &Event, &Io);
         if (!Request) return STATUS_INSUFFICIENT_RESOURCES;
@@ -1058,11 +1063,12 @@ static NTSTATUS MountDiskInternal(PDEVICE_OBJECT Control, PIO_STACK_LOCATION Sta
             Status = Io.Status;
         }
         if (!NT_SUCCESS(Status)) return Status;
-        if (Io.Information < sizeof(Length) || Length.Length.QuadPart < Sector ||
+        if (Io.Information != sizeof(Length) || Length.Length.QuadPart < Sector ||
             Length.Length.QuadPart > 1024LL * 1024 * 1024 ||
             (Length.Length.QuadPart & (Sector - 1)))
             return STATUS_UNRECOGNIZED_VOLUME;
         KeClearEvent(&Event);
+        RtlZeroMemory(&Io, sizeof(Io));
         Request = IoBuildDeviceIoControlRequest(IOCTL_WIMFS_QUERY_IMAGE,
             Disk, NULL, 0, &Selected, sizeof(Selected), FALSE, &Event, &Io);
         if (!Request) return STATUS_INSUFFICIENT_RESOURCES;
@@ -1964,6 +1970,7 @@ static NTSTATUS NTAPI DispatchInternal(PDEVICE_OBJECT Device, PIRP Irp)
             STORAGE_DEVICE_NUMBER Number;
             KeInitializeEvent(&Event, NotificationEvent, FALSE);
             RtlZeroMemory(&Number, sizeof(Number));
+            RtlZeroMemory(&Io, sizeof(Io));
             Request = IoBuildDeviceIoControlRequest(IOCTL_STORAGE_GET_DEVICE_NUMBER,
                 Ext->StorageDevice, NULL, 0, &Number, sizeof(Number), FALSE, &Event, &Io);
             if (!Request) { Status = STATUS_INSUFFICIENT_RESOURCES; break; }
@@ -1973,7 +1980,7 @@ static NTSTATUS NTAPI DispatchInternal(PDEVICE_OBJECT Device, PIRP Irp)
                 Status = Io.Status;
             }
             if (NT_SUCCESS(Status)) {
-                if (Io.Information < sizeof(Number) ||
+                if (Io.Information != sizeof(Number) ||
                     Number.DeviceType != FILE_DEVICE_DISK || Number.DeviceNumber == MAXULONG)
                     Status = STATUS_NOT_SUPPORTED;
                 else {

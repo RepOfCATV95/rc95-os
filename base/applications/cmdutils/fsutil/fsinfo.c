@@ -342,17 +342,12 @@ DumpNtfs(PVOID Statistics, PVOID Specific)
 static inline int
 ValidateSizes(ULONG Length, DWORD ProcCount, DWORD BytesRead, DWORD SpecificSize)
 {
-    /* Check whether we could read our base length for every processor */
-    if (Length * ProcCount > BytesRead)
+    /* Validate the actual stride, not just the sum of the minimum sizes. */
+    if (!ProcCount || Length < sizeof(FILESYSTEM_STATISTICS) ||
+        SpecificSize > Length - sizeof(FILESYSTEM_STATISTICS) ||
+        ProcCount > BytesRead / Length)
     {
-        _ftprintf(stderr, _T("Only performed a partial read: %lu (expected: %lu)\n"), BytesRead, Length * ProcCount);
-        return 1;
-    }
-
-    /* Check whether this covers a specific entry and a generic entry for every processor */
-    if ((sizeof(FILESYSTEM_STATISTICS) + SpecificSize) * ProcCount > BytesRead)
-    {
-        _ftprintf(stderr, _T("Only performed a partial read: %lu (expected: %Iu)\n"), BytesRead, (sizeof(FILESYSTEM_STATISTICS) + SpecificSize));
+        _ftprintf(stderr, _T("Invalid or truncated filesystem statistics response\n"));
         return 1;
     }
 
@@ -548,8 +543,10 @@ StatisticsMain(int argc, const TCHAR *argv[])
     }
 
     /* And query the statistics status - this call is expected to fail */
+    ZeroMemory(&Buffer, sizeof(Buffer));
     Statistics = &Buffer;
     Length = sizeof(Buffer);
+    BytesRead = 0;
     /* Assume we have a single proc for now */
     ProcCount = 1;
     if (DeviceIoControl(Volume, FSCTL_FILESYSTEM_GET_STATISTICS, NULL, 0, Statistics,
@@ -565,6 +562,14 @@ StatisticsMain(int argc, const TCHAR *argv[])
             GetSystemInfo(&SystemInfo);
             ProcCount = SystemInfo.dwNumberOfProcessors;
             /* Get the maximum size to allocate: it's the total size (generic + specific) for every proc */
+            if (BytesRead < sizeof(Buffer) || BytesRead > Length || !ProcCount ||
+                Statistics->SizeOfCompleteStructure < sizeof(Buffer) ||
+                Statistics->SizeOfCompleteStructure > 64 * 1024 * 1024 / ProcCount)
+            {
+                PrintErrorMessage(ERROR_INVALID_DATA);
+                CloseHandle(Volume);
+                return 1;
+            }
             Length = Statistics->SizeOfCompleteStructure * ProcCount;
 
             Statistics = LocalAlloc(LPTR, Length);
@@ -595,6 +600,14 @@ StatisticsMain(int argc, const TCHAR *argv[])
 
     /* No need to deal with the volume any longer */
     CloseHandle(Volume);
+
+    if (BytesRead < sizeof(FILESYSTEM_STATISTICS) || BytesRead > Length)
+    {
+        PrintErrorMessage(ERROR_INVALID_DATA);
+        if (Statistics != &Buffer)
+            LocalFree(Statistics);
+        return 1;
+    }
 
     /* We only support FAT, EXFAT and NTFS for now */
     if (Statistics->FileSystemType > FILESYSTEM_STATISTICS_TYPE_EXFAT || Statistics->FileSystemType < FILESYSTEM_STATISTICS_TYPE_NTFS)

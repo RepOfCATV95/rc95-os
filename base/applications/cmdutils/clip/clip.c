@@ -7,6 +7,7 @@
  */
 
 #include <stdio.h>
+#include <limits.h>
 
 #include <windef.h>
 #include <winbase.h>
@@ -25,13 +26,15 @@ VOID PrintError(DWORD dwError)
                NULL, dwError, LANG_USER_DEFAULT);
 }
 
-static BOOL IsDataUnicode(HGLOBAL hGlobal)
+static BOOL IsDataUnicode(HGLOBAL hGlobal, SIZE_T Length)
 {
     BOOL bReturn;
     LPVOID lpBuffer;
 
     lpBuffer = GlobalLock(hGlobal);
-    bReturn = IsTextUnicode(lpBuffer, GlobalSize(hGlobal), NULL);
+    if (!lpBuffer)
+        return FALSE;
+    bReturn = IsTextUnicode(lpBuffer, (int)Length, NULL);
     GlobalUnlock(hGlobal);
 
     return bReturn;
@@ -40,12 +43,13 @@ static BOOL IsDataUnicode(HGLOBAL hGlobal)
 int wmain(int argc, wchar_t** argv)
 {
     HANDLE hInput;
-    DWORD dwBytesRead;
+    DWORD dwBytesRead, Error = ERROR_SUCCESS;
     BOOL bStatus;
-    HGLOBAL hBuffer;
+    HGLOBAL hBuffer = NULL;
     HGLOBAL hTemp;
     LPBYTE lpBuffer;
     SIZE_T dwSize = 0;
+    HWND Owner = NULL;
 
     /* Initialize the Console Standard Streams */
     hInput = GetStdHandle(STD_INPUT_HANDLE);
@@ -79,11 +83,25 @@ int wmain(int argc, wchar_t** argv)
         if (!lpBuffer)
             goto Failure;
 
+        dwBytesRead = 0;
         bStatus = ReadFile(hInput, lpBuffer + dwSize, 4096, &dwBytesRead, NULL);
-        dwSize += dwBytesRead;
+        Error = bStatus ? ERROR_SUCCESS : GetLastError();
         GlobalUnlock(hBuffer);
+        if (!bStatus && Error != ERROR_BROKEN_PIPE && Error != ERROR_HANDLE_EOF)
+            goto Failure;
+        if (!bStatus || !dwBytesRead)
+        {
+            Error = ERROR_SUCCESS;
+            break;
+        }
+        dwSize += dwBytesRead;
+        if (dwSize > INT_MAX - 4096 - sizeof(WCHAR))
+        {
+            Error = ERROR_BUFFER_OVERFLOW;
+            goto Failure;
+        }
 
-        hTemp = GlobalReAlloc(hBuffer, GlobalSize(hBuffer) + 4096, GMEM_ZEROINIT);
+        hTemp = GlobalReAlloc(hBuffer, dwSize + 4096 + sizeof(WCHAR), GMEM_ZEROINIT);
         if (!hTemp)
             goto Failure;
 
@@ -102,29 +120,29 @@ int wmain(int argc, wchar_t** argv)
         hBuffer = hTemp;
 
     /* Attempt to open the clipboard */
-    if (!OpenClipboard(NULL))
+    Owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0,
+                            HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    if (!Owner || !OpenClipboard(Owner))
         goto Failure;
 
     /* Empty it, copy our data, then close it */
 
-    EmptyClipboard();
-
-    if (IsDataUnicode(hBuffer))
+    if (!EmptyClipboard() ||
+        !SetClipboardData(IsDataUnicode(hBuffer, dwSize) ? CF_UNICODETEXT : CF_OEMTEXT, hBuffer))
     {
-        SetClipboardData(CF_UNICODETEXT, hBuffer);
-    }
-    else
-    {
-        // TODO: Convert text from current console page to standard ANSI.
-        // Alternatively one can use CF_OEMTEXT as done here.
-        SetClipboardData(CF_OEMTEXT, hBuffer);
+        Error = GetLastError();
+        CloseClipboard();
+        goto Failure;
     }
 
     CloseClipboard();
+    DestroyWindow(Owner);
     return 0;
 
 Failure:
+    if (!Error) Error = GetLastError();
+    if (Owner) DestroyWindow(Owner);
     if (hBuffer) GlobalFree(hBuffer);
-    PrintError(GetLastError());
+    PrintError(Error);
     return -1;
 }

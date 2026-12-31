@@ -25,6 +25,7 @@ if(NOT EXISTS "${_rc95ldr_boot_images}")
     message(FATAL_ERROR "RC95LDR boot image rules are missing: ${_rc95ldr_boot_images}")
 endif()
 file(READ "${_rc95ldr_boot_images}" _rc95ldr_contents)
+file(READ "${_boot_source_dir}/create_efisys.cmake" _efisys_contents)
 
 if(NOT _contents MATCHES "TARGET rc95ldr_bios_cd_image")
     message(FATAL_ERROR "ISO rules do not require the complete RC95LDR BIOS CD image target")
@@ -64,7 +65,7 @@ endif()
 if(NOT _rc95ldr_contents MATCHES "DESTINATION boot NAME_ON_CD etfsboot\\.com")
     message(FATAL_ERROR "boot/etfsboot.com is not staged on the ISO")
 endif()
-if(NOT _contents MATCHES "EFI/catv95/Boot/BCD")
+if(NOT _efisys_contents MATCHES "EFI/catv95/Boot/BCD")
     message(FATAL_ERROR "efisys.bin must carry EFI/catv95/Boot/BCD")
 endif()
 if(_rc95ldr_contents MATCHES "TARGET mkbtrfs_bios")
@@ -75,7 +76,7 @@ if(NOT _rc95ldr_contents MATCHES "TARGET mkbtrfs[ \t\r\n]+DESTINATION boot NO_CA
 endif()
 
 if(NOT _contents MATCHES "-eltorito-boot boot/efisys\\.bin" OR
-   NOT _contents MATCHES "EFI/catv95/Boot/rc95ldr\\.efi" OR
+   NOT _efisys_contents MATCHES "EFI/catv95/Boot/rc95ldr\\.efi" OR
    NOT _rc95ldr_contents MATCHES "DESTINATION efi/catv95/Boot NO_CAB NAME_ON_CD rc95ldr\\.efi")
     message(FATAL_ERROR "ISO and El Torito FAT image must publish canonical EFI paths")
 endif()

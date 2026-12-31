@@ -124,6 +124,8 @@ CmpFileWrite(IN PHHIVE RegistryHive,
     if (CmpNoWrite)
         return TRUE;
 
+    if (BufferLength > MAXULONG) return FALSE;
+
     _FileOffset.QuadPart = *FileOffset;
     Status = ZwWriteFile(HiveHandle, NULL, NULL, NULL, &IoStatusBlock,
                          Buffer, (ULONG)BufferLength, &_FileOffset, NULL);
@@ -132,7 +134,7 @@ CmpFileWrite(IN PHHIVE RegistryHive,
      * then waiting for all writes to complete at once.
      */
     ASSERT(Status != STATUS_PENDING);
-    return NT_SUCCESS(Status) ? TRUE : FALSE;
+    return NT_SUCCESS(Status) && IoStatusBlock.Information == BufferLength;
 }
 
 BOOLEAN

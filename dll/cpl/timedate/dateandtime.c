@@ -51,27 +51,36 @@ static VOID RefreshPage(HWND hwnd, DATE_STATE *state)
     InvalidateRect(GetDlgItem(hwnd, IDC_CLOCK), NULL, FALSE);
 }
 
-static BOOL ApplyTime(HWND hwnd, const SYSTEMTIME *time)
+static BOOL ConvertEditedTime(HWND hwnd, const TD_ZONE *zone,
+                              const SYSTEMTIME *time, SYSTEMTIME *utc)
 {
-    HANDLE token;
-    TOKEN_PRIVILEGES previous;
-    SYSTEMTIME utc, check;
-    BOOL ok;
-    if (!TzSpecificLocalTimeToSystemTime(NULL, time, &utc) ||
-        !SystemTimeToTzSpecificLocalTime(NULL, &utc, &check) ||
+    SYSTEMTIME check;
+    if (!(zone ? TdZoneUtcTime(zone, time, utc) :
+                 TzSpecificLocalTimeToSystemTime(NULL, time, utc)) ||
+        !(zone ? TdZoneLocalTime(zone, utc, &check) :
+                 SystemTimeToTzSpecificLocalTime(NULL, utc, &check)) ||
         check.wYear != time->wYear || check.wMonth != time->wMonth ||
         check.wDay != time->wDay || check.wHour != time->wHour ||
-        check.wMinute != time->wMinute || check.wSecond != time->wSecond)
+        check.wMinute != time->wMinute || check.wSecond != time->wSecond ||
+        check.wMilliseconds != time->wMilliseconds)
     {
         TdMessage(hwnd, IDS_INVALID_DATE, MB_OK | MB_ICONERROR);
         return FALSE;
     }
+    return TRUE;
+}
+
+static BOOL ApplyTime(HWND hwnd, const SYSTEMTIME *utc)
+{
+    HANDLE token;
+    TOKEN_PRIVILEGES previous;
+    BOOL ok;
     if (!TdEnablePrivilege(SE_SYSTEMTIME_NAME, &token, &previous))
     {
         TdError(hwnd, GetLastError());
         return FALSE;
     }
-    ok = SetSystemTime(&utc);
+    ok = SetSystemTime(utc);
     TdRestorePrivilege(token, &previous);
     if (!ok) TdError(hwnd, GetLastError());
     return ok;
@@ -83,14 +92,26 @@ INT_PTR CALLBACK DateTimePageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_INITDIALOG)
     {
         state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
-        if (!state) return FALSE;
+        if (!state)
+        {
+            TdError(hwnd, ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         SetWindowLongPtrW(hwnd, DWLP_USER, (LONG_PTR)state);
         state->ZoneValid = TdCurrentZone(&state->Zone);
         RefreshPage(hwnd, state);
         SetTimer(hwnd, TD_TIMER, 1000, NULL);
         return TRUE;
     }
-    if (!state) return FALSE;
+    if (!state)
+    {
+        if (msg == WM_NOTIFY && ((NMHDR *)lp)->code == PSN_APPLY)
+        {
+            SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, PSNRET_INVALID_NOCHANGEPAGE);
+            return TRUE;
+        }
+        return FALSE;
+    }
     switch (msg)
     {
         case WM_TIMECHANGE:
@@ -139,23 +160,39 @@ INT_PTR CALLBACK DateTimePageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_NOTIFY:
             if (((NMHDR *)lp)->code == PSN_APPLY)
             {
-                BOOL ok = TRUE;
-                if (state->ZoneDirty)
+                SYSTEMTIME utc;
+                BOOL changed = FALSE;
+                // Reject nonexistent local times (e.g. spring DST gaps)
+                // before modifying the machine time zone.
+                BOOL ok = !state->TimeDirty ||
+                    ConvertEditedTime(hwnd, state->ZoneDirty ? &state->Zone : NULL,
+                                      &state->EditedTime, &utc);
+                if (ok && state->ZoneDirty)
                 {
                     ok = TdApplyZone(&state->Zone);
-                    if (ok) state->ZoneDirty = FALSE;
+                    if (ok)
+                    {
+                        state->ZoneDirty = FALSE;
+                        changed = TRUE;
+                    }
                     else TdError(hwnd, GetLastError());
                 }
                 if (ok && state->TimeDirty)
                 {
-                    ok = ApplyTime(hwnd, &state->EditedTime);
-                    if (ok) state->TimeDirty = FALSE;
+                    ok = ApplyTime(hwnd, &utc);
+                    if (ok)
+                    {
+                        state->TimeDirty = FALSE;
+                        changed = TRUE;
+                    }
                 }
                 if (ok)
                 {
                     state->ZoneValid = TdCurrentZone(&state->Zone);
                     RefreshPage(hwnd, state);
                 }
+                if (changed)
+                    SendNotifyMessageW(HWND_BROADCAST, WM_TIMECHANGE, 0, 0);
                 SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, ok ? PSNRET_NOERROR : PSNRET_INVALID_NOCHANGEPAGE);
                 return TRUE;
             }

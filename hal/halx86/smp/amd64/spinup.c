@@ -27,6 +27,8 @@ static ULONG HalpStartedProcessorCount = 1;
 
 #define HALP_CR4_PAE  0x20ULL
 #define HALP_CR4_LA57 0x1000ULL
+#define HALP_AP_STARTUP_TIMEOUT_US 5000000
+#define HALP_AP_POLL_INTERVAL_US   100
 
 /* The data layout is shared with HalpAPEntry16 in apentry.S. */
 typedef struct _HALP_AP_ENTRY_DATA
@@ -199,6 +201,7 @@ HalStartNextProcessor(
     ULONG PageTableRoot;
     ULONG ProcessorNumber;
     ULONG StubSize;
+    ULONG_PTR DataOffset, EntryOffset;
     ULONG Wait;
 
     if (LoaderBlock == NULL || ProcessorState == NULL ||
@@ -240,7 +243,11 @@ HalStartNextProcessor(
     /* The trampoline and its page tables must fit in the reserved low pages. */
     StubSize = (ULONG)((ULONG_PTR)HalpAPEntry16End -
                        (ULONG_PTR)HalpAPEntry16);
+    DataOffset = (ULONG_PTR)HalpAPEntryData - (ULONG_PTR)HalpAPEntry16;
+    EntryOffset = (ULONG_PTR)HalpAPEntry32 - (ULONG_PTR)HalpAPEntry16;
     if (StubSize == 0 || StubSize > PAGE_SIZE ||
+        DataOffset > StubSize || sizeof(*EntryData) > StubSize - DataOffset ||
+        EntryOffset < DataOffset + sizeof(*EntryData) || EntryOffset >= StubSize ||
         HalpLowStubPhysicalAddress.QuadPart +
             (HALP_LOW_STUB_SIZE_IN_PAGES * PAGE_SIZE) > 0x100000)
     {
@@ -261,11 +268,14 @@ HalStartNextProcessor(
 
     EntryData = (PHALP_AP_ENTRY_DATA)Add2Ptr(
         HalpLowStub,
-        (ULONG_PTR)HalpAPEntryData - (ULONG_PTR)HalpAPEntry16);
+        DataOffset);
 
     Prcb = CONTAINING_RECORD(ProcessorState, KPRCB, ProcessorState);
     if ((PKPRCB)LoaderBlock->Prcb != Prcb ||
-        ProcessorState->ContextFrame.Rip == 0)
+        ProcessorState->ContextFrame.Rip == 0 ||
+        ProcessorState->ContextFrame.Rsp == 0 ||
+        (ProcessorState->ContextFrame.Rsp & 15) != 8 ||
+        ProcessorState->SpecialRegisters.Cr3 != __readcr3())
     {
         DPRINT1("HAL: inconsistent AMD64 AP loader/processor state for CPU %lu\n",
                 ProcessorNumber);
@@ -282,7 +292,7 @@ HalStartNextProcessor(
 
     EntryData->Jump64Offset =
         (ULONG)(HalpLowStubPhysicalAddress.QuadPart +
-                ((ULONG_PTR)HalpAPEntry32 - (ULONG_PTR)HalpAPEntry16));
+                EntryOffset);
     EntryData->Jump64Selector = 8;
     EntryData->PageTableRoot = PageTableRoot;
     EntryData->GdtrLimit = sizeof(EntryData->Gdt) - 1;
@@ -312,7 +322,9 @@ HalStartNextProcessor(
 
     ApicStartApplicationProcessor(ProcessorNumber, StartupAddress);
 
-    for (Wait = 0; Wait < 1000; ++Wait)
+    for (Wait = 0;
+         Wait < HALP_AP_STARTUP_TIMEOUT_US / HALP_AP_POLL_INTERVAL_US;
+         ++Wait)
     {
         KeMemoryBarrier();
         if (HalpProcessorIdentity[ProcessorNumber].ProcessorStarted)
@@ -322,11 +334,18 @@ HalStartNextProcessor(
             return TRUE;
         }
 
-        KeStallExecutionProcessor(100);
+        KeStallExecutionProcessor(HALP_AP_POLL_INTERVAL_US);
     }
 
     DPRINT1("HAL: AMD64 AP %lu (APIC ID %lu) did not complete startup handshake\n",
             ProcessorNumber,
             HalpProcessorIdentity[ProcessorNumber].LapicId);
+
+    /* A late AP might already be using its private PCR and stack. Never
+     * return failure to the caller that would free these live objects. */
+    ApicStopApplicationProcessor(ProcessorNumber);
+    KeBugCheckEx(HAL_INITIALIZATION_FAILED, ProcessorNumber,
+                 HalpProcessorIdentity[ProcessorNumber].LapicId,
+                 PageTableRoot, 0);
     return FALSE;
 }

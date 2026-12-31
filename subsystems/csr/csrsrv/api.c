@@ -417,10 +417,12 @@ CsrApiRequestThread(
         }
 #endif
 
-        /* Wait for a message to come through */
+        /* A null pending reply is valid. Do not form a member pointer
+         * through NULL (undefined in C and optimized differently by Clang). */
+        PortContext = NULL;
         Status = NtReplyWaitReceivePort(ReplyPort,
                                         &PortContext,
-                                        &ReplyMsg->Header,
+                                        ReplyMsg ? &ReplyMsg->Header : NULL,
                                         &ReceiveMsg.Header);
 
         /* Check if we didn't get success */
@@ -450,6 +452,8 @@ CsrApiRequestThread(
             {
                 /* A strange "success" code, just try again */
                 DPRINT1("NtReplyWaitReceivePort returned \"success\" status 0x%x\n", Status);
+                ReplyMsg = NULL;
+                ReplyPort = CsrApiPort;
                 continue;
             }
         }

@@ -107,6 +107,9 @@ CDmaChannelInit::AllocateBuffer(
 {
     PC_ASSERT_IRQL_EQUAL(PASSIVE_LEVEL);
 
+    if (!m_pAdapter || !BufferSize || BufferSize > m_MaximumBufferSize)
+        return STATUS_INVALID_PARAMETER;
+
     // Did the caller already allocate a buffer ?*/
     if (m_Buffer)
     {
@@ -178,6 +181,7 @@ CDmaChannelInit::FreeBuffer()
     m_pAdapter->DmaOperations->FreeCommonBuffer(m_pAdapter, m_AllocatedBufferSize, m_Address, m_Buffer, FALSE);
     m_Buffer = NULL;
     m_AllocatedBufferSize = 0;
+    m_BufferSize = 0;
     m_Address.QuadPart = 0LL;
 
     if (m_Mdl)
@@ -238,7 +242,8 @@ CDmaChannelInit::SetBufferSize(
     IN ULONG BufferSize)
 {
     DPRINT("CDmaChannelInit_SetBufferSize: this %p\n", this);
-    m_BufferSize = BufferSize;
+    if (BufferSize <= m_AllocatedBufferSize && !m_DmaStarted)
+        m_BufferSize = BufferSize;
 
 }
 
@@ -331,9 +336,17 @@ CDmaChannelInit::Start(
     if (m_DmaStarted)
         return STATUS_UNSUCCESSFUL;
 
+    if (!m_Buffer || !MapSize || MapSize > m_BufferSize ||
+        MapSize > m_AllocatedBufferSize)
+        return STATUS_INVALID_PARAMETER;
+
+    MapRegisters = ADDRESS_AND_SIZE_TO_SPAN_PAGES(m_Buffer, MapSize);
+    if (MapRegisters > m_MaxMapRegisters)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
     if (!m_Mdl)
     {
-        m_Mdl = IoAllocateMdl(m_Buffer, m_MaximumBufferSize, FALSE, FALSE, NULL);
+        m_Mdl = IoAllocateMdl(m_Buffer, m_AllocatedBufferSize, FALSE, FALSE, NULL);
         if (!m_Mdl)
         {
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -350,7 +363,6 @@ CDmaChannelInit::Start(
     //
     KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
 
-    MapRegisters = ADDRESS_AND_SIZE_TO_SPAN_PAGES(m_Buffer, MapSize);
     Status = m_pAdapter->DmaOperations->AllocateAdapterChannel(m_pAdapter, m_pDeviceObject, MapRegisters, AdapterControl, (PVOID)this);
     KeLowerIrql(OldIrql);
 

@@ -165,7 +165,7 @@ VolumeGeometry(HANDLE Handle, unsigned *BytesPerSector,
     if (!DeviceIoControl(Handle, IOCTL_DISK_GET_DRIVE_GEOMETRY,
                          NULL, 0, &Geometry, sizeof(Geometry), &Returned, NULL))
         return FALSE;
-    if (Returned < sizeof(Geometry))
+    if (Returned != sizeof(Geometry))
         goto Invalid;
 
     *BytesPerSector = Geometry.BytesPerSector;
@@ -186,7 +186,7 @@ VolumeGeometry(HANDLE Handle, unsigned *BytesPerSector,
         if (!DeviceIoControl(Handle, IOCTL_DISK_GET_PARTITION_INFO,
                              NULL, 0, &Legacy, sizeof(Legacy), &Returned, NULL))
             return FALSE;
-        if (Returned < sizeof(Legacy))
+        if (Returned != sizeof(Legacy))
             goto Invalid;
         ZeroMemory(&Partition, sizeof(Partition));
         Partition.PartitionStyle = PARTITION_STYLE_MBR;
@@ -194,7 +194,7 @@ VolumeGeometry(HANDLE Handle, unsigned *BytesPerSector,
         Partition.PartitionLength = Legacy.PartitionLength;
         Partition.PartitionNumber = Legacy.PartitionNumber;
     }
-    else if (Returned < sizeof(Partition))
+    else if (Returned != sizeof(Partition))
         goto Invalid;
 
     if ((Partition.PartitionStyle != PARTITION_STYLE_MBR &&
@@ -208,7 +208,7 @@ VolumeGeometry(HANDLE Handle, unsigned *BytesPerSector,
     if (DeviceIoControl(Handle, IOCTL_DISK_GET_LENGTH_INFO,
                         NULL, 0, &Length, sizeof(Length), &Returned, NULL))
     {
-        if (Returned < sizeof(Length) ||
+        if (Returned != sizeof(Length) ||
             Length.Length.QuadPart != Partition.PartitionLength.QuadPart)
             goto Invalid;
     }
@@ -221,7 +221,7 @@ VolumeGeometry(HANDLE Handle, unsigned *BytesPerSector,
         if (!DeviceIoControl(Handle, IOCTL_STORAGE_GET_DEVICE_NUMBER,
                              NULL, 0, &Number, sizeof(Number), &Returned, NULL))
             return FALSE;
-        if (Returned < sizeof(Number) || Number.DeviceType != FILE_DEVICE_DISK ||
+        if (Returned != sizeof(Number) || Number.DeviceType != FILE_DEVICE_DISK ||
             Number.DeviceNumber != Expected->DiskNumber ||
             Number.PartitionNumber != Expected->PartitionNumber ||
             Partition.PartitionNumber != Expected->PartitionNumber ||

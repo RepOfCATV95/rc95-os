@@ -57,23 +57,12 @@ function(setup_host_tools)
     elseif(MSVC AND CMAKE_HOST_WIN32)
         message("Compiling on ${HOST_ARCH} for ${ARCH} (MSVC)")
         set(HOST_TOOLS_CMAKE_COMMAND "${REACTOS_BINARY_DIR}/host-tools/cmake_shim.cmd")
-        if(MSVC_VERSION EQUAL 1900)
-            file(WRITE ${HOST_TOOLS_CMAKE_COMMAND}
-                "set VSCMD_SKIP_SENDTELEMETRY=1\n"
-                "@call \"$ENV{VCINSTALLDIR}\\vcvarsall.bat\" ${VCVARSALL_ARCH}\n"
-                "\"${CMAKE_COMMAND}\" %*"
-            )
-        elseif(MSVC_VERSION GREATER_EQUAL 1910)
-            # 2017 and 2019 use the same folder structure
-            file(WRITE ${HOST_TOOLS_CMAKE_COMMAND}
-                "@set VSCMD_ARG_no_logo=1\n"
-                "@call \"$ENV{VCINSTALLDIR}\\Auxiliary\\Build\\vcvarsall.bat\" /clean_env\n"
-                "@call \"$ENV{VCINSTALLDIR}\\Auxiliary\\Build\\vcvarsall.bat\" ${VCVARSALL_ARCH}\n"
-                "\"${CMAKE_COMMAND}\" %*"
-            )
-        else()
-            message(FATAL "Unable to figure out vcvarsall path")
-        endif()
+        file(WRITE ${HOST_TOOLS_CMAKE_COMMAND}
+            "@set VSCMD_ARG_no_logo=1\n"
+            "@call \"$ENV{VCINSTALLDIR}\\Auxiliary\\Build\\vcvarsall.bat\" /clean_env\n"
+            "@call \"$ENV{VCINSTALLDIR}\\Auxiliary\\Build\\vcvarsall.bat\" ${VCVARSALL_ARCH}\n"
+            "\"${CMAKE_COMMAND}\" %*"
+        )
     else()
         set(HOST_TOOLS_CMAKE_COMMAND "${CMAKE_COMMAND}")
         message("Cross-compiling on non-msvc, no special host-tools cmake command")

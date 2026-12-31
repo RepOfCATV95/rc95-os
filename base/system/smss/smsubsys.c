@@ -149,8 +149,11 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
 {
     PSMP_SUBSYSTEM Subsystem, NewSubsystem, KnownSubsystem = NULL;
     HANDLE SubSysProcessId;
+    ULONG InternalSessionId = 0;
+    HANDLE RemoteProcess = NULL, RemoteThread = NULL;
+    BOOLEAN SessionRequestSent = FALSE;
     NTSTATUS Status = STATUS_SUCCESS;
-    SB_API_MSG SbApiMsg;
+    SB_API_MSG SbApiMsg = {0};
     RTL_USER_PROCESS_INFORMATION ProcessInformation;
     LARGE_INTEGER Timeout;
     PSB_CREATE_PROCESS_MSG CreateProcess = &SbApiMsg.u.CreateProcess;
@@ -175,12 +178,20 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         if (!Subsystem) break;
         RtlLeaveCriticalSection(&SmpKnownSubSysLock);
 
-        /* Wait on it to initialize */
-        NtWaitForSingleObject(Subsystem->Event, FALSE, NULL);
+        /* A different session loader may be responsible for initialization.
+         * Bound this wait too, and do not retry on a failed wait. */
+        Timeout.QuadPart = -1200000000LL;
+        Status = NtWaitForSingleObject(Subsystem->Event, FALSE, &Timeout);
 
-        /* Dereference it and try the next one */
         RtlEnterCriticalSection(&SmpKnownSubSysLock);
         SmpDereferenceSubsystem(Subsystem);
+        if (Status != STATUS_WAIT_0)
+        {
+            RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+            if (ProcessId) *ProcessId = NULL;
+            return Status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT :
+                   (NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status);
+        }
     }
 
     /* Check if this is a POSIX subsystem */
@@ -251,7 +262,8 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         /* Locate the Windows subsystem for this session */
         KnownSubsystem = SmpLocateKnownSubSysByType(MuSessionId,
                                                     IMAGE_SUBSYSTEM_WINDOWS_GUI);
-        if (!KnownSubsystem)
+        if (!KnownSubsystem || KnownSubsystem->ConnectionStatus != STATUS_SUCCESS ||
+            !KnownSubsystem->SbApiPort)
         {
             DPRINT1("SMSS: SmpLoadSubSystem - SmpLocateKnownSubSysByType Failed\n");
             Status = STATUS_NOT_FOUND;
@@ -327,7 +339,7 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         CreateSession->ProcessInfo = ProcessInformation;
 
         CreateSession->DbgSessionId = 0;
-        *(PULONGLONG)&CreateSession->DbgUiClientId = 0;
+        RtlZeroMemory(&CreateSession->DbgUiClientId, sizeof(CreateSession->DbgUiClientId));
 
         /* This should find CSRSS because they are POSIX or OS/2 subsystems */
         Subsystem = SmpLocateKnownSubSysByType(MuSessionId,
@@ -342,11 +354,20 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
             goto Quickie;
         }
 
+        if (Subsystem->ConnectionStatus != STATUS_SUCCESS || !Subsystem->SbApiPort)
+        {
+            Status = STATUS_DEVICE_NOT_READY;
+            goto Quickie;
+        }
+        Status = SmpAllocateSessionId(Subsystem, NULL, &InternalSessionId);
+        if (!NT_SUCCESS(Status)) goto Quickie;
+        CreateSession->SessionId = InternalSessionId;
+
         /* Duplicate the parent process handle for the subsystem to have */
         Status = NtDuplicateObject(NtCurrentProcess(),
                                    ProcessInformation.ProcessHandle,
                                    Subsystem->ProcessHandle,
-                                   &CreateSession->ProcessInfo.ProcessHandle,
+                                   &RemoteProcess,
                                    PROCESS_ALL_ACCESS,
                                    0,
                                    0);
@@ -363,7 +384,7 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         Status = NtDuplicateObject(NtCurrentProcess(),
                                    ProcessInformation.ThreadHandle,
                                    Subsystem->ProcessHandle,
-                                   &CreateSession->ProcessInfo.ThreadHandle,
+                                   &RemoteThread,
                                    THREAD_ALL_ACCESS,
                                    0,
                                    0);
@@ -376,8 +397,8 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
             goto Quickie;
         }
 
-        /* Allocate an internal Session ID for this subsystem */
-        CreateSession->SessionId = SmpAllocateSessionId(Subsystem, NULL);
+        CreateSession->ProcessInfo.ProcessHandle = RemoteProcess;
+        CreateSession->ProcessInfo.ThreadHandle = RemoteThread;
 
         /* Send the create session message to the subsystem */
         SbApiMsg.ReturnValue = STATUS_SUCCESS;
@@ -385,6 +406,7 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         SbApiMsg.h.u1.s1.DataLength = sizeof(SB_CREATE_SESSION_MSG) + 8;
         SbApiMsg.h.u1.s1.TotalLength = sizeof(SB_API_MSG);
         SbApiMsg.ApiNumber = SbpCreateSession;
+        SessionRequestSent = TRUE;
         Status = NtRequestWaitReplyPort(Subsystem->SbApiPort,
                                         &SbApiMsg.h,
                                         &SbApiMsg.h);
@@ -392,7 +414,6 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         if (!NT_SUCCESS(Status))
         {
             /* Delete the session and handle failure if the LPC call failed */
-            SmpDeleteSession(CreateSession->SessionId);
             DPRINT1("SMSS: SmpLoadSubSystem - NtRequestWaitReplyPort Failed with  Status %lx for sessionid %lu\n",
                     Status,
                     MuSessionId);
@@ -409,38 +430,27 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         goto Quickie;
     }
 
-    /* Check if this was the subsystem for a different session */
-    if (MuSessionId)
+    /* Watch the process as well as its readiness event, so an early exit
+     * does not leave a boot or interactive session waiting indefinitely. */
     {
-        /* Wait up to 60 seconds for it to initialize */
-        Timeout.QuadPart = -600000000;
-        Status = NtWaitForSingleObject(NewSubsystem->Event, FALSE, &Timeout);
-
-        /* Timeout is done -- does this session still exist? */
-        if (!SmpCheckDuplicateMuSessionId(MuSessionId))
-        {
-            /* Nope, it died. Cleanup should've ocurred in a different path. */
-            DPRINT1("SMSS: SmpLoadSubSystem - session deleted\n");
-            NtClose(ProcessInformation.ThreadHandle);
-            return STATUS_DELETE_PENDING;
-        }
-
-        /* Check if we timed our or there was another error with the wait */
+        HANDLE WaitHandles[2] = {NewSubsystem->Event, ProcessInformation.ProcessHandle};
+        Timeout.QuadPart = -1200000000LL;
+        Status = NtWaitForMultipleObjects(RTL_NUMBER_OF(WaitHandles), WaitHandles,
+                                          WaitAny, FALSE, &Timeout);
         if (Status != STATUS_WAIT_0)
         {
-            /* Something is wrong with the subsystem, so back out of everything */
-            DPRINT1("SMSS: SmpLoadSubSystem - Timeout waiting for subsystem connect with Status %lx for sessionid %lu\n",
-                    Status,
-                    MuSessionId);
             if (Status == STATUS_TIMEOUT) Status = STATUS_IO_TIMEOUT;
+            else if (Status == STATUS_WAIT_1) Status = STATUS_PROCESS_IS_TERMINATING;
+            else if (NT_SUCCESS(Status)) Status = STATUS_UNSUCCESSFUL;
             goto Quickie;
         }
-    }
-    else
-    {
-        /* Session zero also needs a successful callback connection. */
-        Status = NtWaitForSingleObject(NewSubsystem->Event, FALSE, NULL);
-        if (Status != STATUS_WAIT_0) goto Quickie;
+        Timeout.QuadPart = 0;
+        Status = NtWaitForSingleObject(ProcessInformation.ProcessHandle, FALSE, &Timeout);
+        if (Status != STATUS_TIMEOUT)
+        {
+            if (NT_SUCCESS(Status)) Status = STATUS_PROCESS_IS_TERMINATING;
+            goto Quickie;
+        }
     }
 
     Status = NewSubsystem->ConnectionStatus;
@@ -456,6 +466,16 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
     goto Quickie2;
 
 Quickie:
+    if (Subsystem && !SessionRequestSent)
+    {
+        if (RemoteThread)
+            NtDuplicateObject(Subsystem->ProcessHandle, RemoteThread,
+                              NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
+        if (RemoteProcess)
+            NtDuplicateObject(Subsystem->ProcessHandle, RemoteProcess,
+                              NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
+    }
+    if (InternalSessionId) SmpDeleteSession(InternalSessionId);
     /* Only the startup transaction that created the leader mapping may
      * detach it. A subsystem failure must not detach another session. */
     /* Since this is the failure path, terminate the subsystem process */

@@ -21,13 +21,16 @@ else()
     message(FATAL_ERROR "Unsupported ARCH: ${ARCH}")
 endif()
 
-if (DEFINED CLANG_VERSION)
-    set(CLANG_SUFFIX "-${CLANG_VERSION}")
-else()
-    set(CLANG_SUFFIX "")
-endif()
-
 # Which tools to use
+include("${CMAKE_CURRENT_LIST_DIR}/sdk/cmake/toolchain-versions.cmake")
+string(REGEX MATCH "^[0-9]+" _llvm_major "${RC95_LLVM_VERSION}")
+if(DEFINED CLANG_VERSION AND NOT CLANG_VERSION STREQUAL "")
+    set(_clang_names clang-${CLANG_VERSION})
+    set(_clangxx_names clang++-${CLANG_VERSION})
+else()
+    set(_clang_names clang-${_llvm_major} clang)
+    set(_clangxx_names clang++-${_llvm_major} clang++)
+endif()
 set(triplet ${CMAKE_SYSTEM_PROCESSOR}-w64-mingw32)
 if(NOT DEFINED MINGW_TOOLCHAIN_PREFIX)
     if(CMAKE_HOST_WIN32)
@@ -40,9 +43,12 @@ if(NOT DEFINED MINGW_TOOLCHAIN_SUFFIX)
     set(MINGW_TOOLCHAIN_SUFFIX "" CACHE STRING "MinGW compiler suffix")
 endif()
 
-set(CMAKE_C_COMPILER clang${CLANG_SUFFIX})
+find_program(CMAKE_C_COMPILER NAMES ${_clang_names} NO_CMAKE_FIND_ROOT_PATH)
+find_program(CMAKE_CXX_COMPILER NAMES ${_clangxx_names} NO_CMAKE_FIND_ROOT_PATH)
+if(NOT CMAKE_C_COMPILER OR NOT CMAKE_CXX_COMPILER)
+    message(FATAL_ERROR "LLVM ${RC95_LLVM_VERSION} clang and clang++ are required.")
+endif()
 set(CMAKE_C_COMPILER_TARGET ${triplet})
-set(CMAKE_CXX_COMPILER clang++${CLANG_SUFFIX})
 set(CMAKE_CXX_COMPILER_TARGET ${triplet})
 
 # Clang uses GNU PE binutils and the matching MinGW runtime in this build.
@@ -56,6 +62,8 @@ find_program(RC95_CLANG_GXX NAMES
 if(NOT CMAKE_ASM_COMPILER OR NOT RC95_CLANG_GXX)
     message(FATAL_ERROR "Clang requires matching MinGW GCC and G++ tools for ${triplet}")
 endif()
+rc95_check_gcc_version("${CMAKE_ASM_COMPILER}")
+rc95_check_gcc_version("${RC95_CLANG_GXX}")
 get_filename_component(_mingw_bin "${CMAKE_ASM_COMPILER}" DIRECTORY)
 execute_process(COMMAND "${CMAKE_ASM_COMPILER}" -dumpmachine
     OUTPUT_VARIABLE _mingw_machine OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -63,10 +71,11 @@ execute_process(COMMAND "${CMAKE_ASM_COMPILER}" -dumpmachine
 execute_process(COMMAND "${RC95_CLANG_GXX}" -dumpmachine
     OUTPUT_VARIABLE _mingw_cxx_machine OUTPUT_STRIP_TRAILING_WHITESPACE
     RESULT_VARIABLE _mingw_cxx_result)
-if(NOT _mingw_result EQUAL 0 OR NOT _mingw_cxx_result EQUAL 0 OR
+if(NOT _mingw_result STREQUAL "0" OR NOT _mingw_cxx_result STREQUAL "0" OR
    NOT _mingw_machine STREQUAL _mingw_cxx_machine OR
    (ARCH STREQUAL "i386" AND NOT _mingw_machine MATCHES "^i[3-6]86-.*mingw") OR
-   (ARCH STREQUAL "amd64" AND NOT _mingw_machine MATCHES "^x86_64-.*mingw"))
+   (ARCH STREQUAL "amd64" AND NOT _mingw_machine MATCHES "^x86_64-.*mingw") OR
+   (ARCH STREQUAL "arm" AND NOT _mingw_machine MATCHES "^arm.*mingw"))
     message(FATAL_ERROR "MinGW tools target ${_mingw_machine}/${_mingw_cxx_machine}, expected ${triplet}")
 endif()
 
@@ -86,6 +95,9 @@ endfunction()
 
 set(CMAKE_ASM_COMPILER_ID GNU)
 set(CMAKE_MC_COMPILER native-windmc)
+rc95_require_clang_binutil(CMAKE_AR ar)
+rc95_require_clang_binutil(CMAKE_RANLIB ranlib)
+rc95_require_clang_binutil(CMAKE_NM nm)
 rc95_require_clang_binutil(CMAKE_RC_COMPILER windres)
 rc95_require_clang_binutil(CMAKE_DLLTOOL dlltool)
 rc95_require_clang_binutil(CMAKE_OBJCOPY objcopy)
@@ -96,7 +108,15 @@ set(CMAKE_LINKER "${LD_EXECUTABLE}")
 # This allows to have CMake test the compiler without linking
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 
-set(CMAKE_C_CREATE_STATIC_LIBRARY "<CMAKE_AR> crT <TARGET> <LINK_FLAGS> <OBJECTS>")
+# CMake copies the compiler ABI probe archive out of its scratch tree.
+# A thin archive references external objects and loses its ABI metadata.
+get_property(_rc95_in_try_compile GLOBAL PROPERTY IN_TRY_COMPILE)
+if(_rc95_in_try_compile)
+    set(_rc95_archive_mode cr)
+else()
+    set(_rc95_archive_mode crT)
+endif()
+set(CMAKE_C_CREATE_STATIC_LIBRARY "<CMAKE_AR> ${_rc95_archive_mode} <TARGET> <LINK_FLAGS> <OBJECTS>")
 set(CMAKE_CXX_CREATE_STATIC_LIBRARY ${CMAKE_C_CREATE_STATIC_LIBRARY})
 set(CMAKE_ASM_CREATE_STATIC_LIBRARY ${CMAKE_C_CREATE_STATIC_LIBRARY})
 

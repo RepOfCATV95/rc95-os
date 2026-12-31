@@ -190,11 +190,20 @@ SmpDeleteSession(
     IN ULONG SessionId
 );
 
-ULONG
+NTSTATUS
 NTAPI
 SmpAllocateSessionId(
     IN PSMP_SUBSYSTEM Subsystem,
-    IN PSMP_SUBSYSTEM OtherSubsystem
+    IN PSMP_SUBSYSTEM OtherSubsystem,
+    OUT PULONG Result
+);
+
+NTSTATUS
+NTAPI
+SmpCompleteSession(
+    IN ULONG SessionId,
+    IN PSMP_SUBSYSTEM Owner,
+    IN HANDLE ClientPid
 );
 
 NTSTATUS

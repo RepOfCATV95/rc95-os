@@ -189,6 +189,8 @@ KeStartAllProcessors(VOID)
         KeLoaderBlock->KernelStack = (ULONG_PTR)KernelStack;
         KeLoaderBlock->Prcb = (ULONG_PTR)APInfo->Pcr.Prcb;
         KeLoaderBlock->Thread = (ULONG_PTR)&APInfo->Thread;
+        /* Publish the complete PCR, stack and loader handoff before HAL releases the AP. */
+        KeMemoryBarrier();
 
 
         // Start the CPU
@@ -206,7 +208,7 @@ KeStartAllProcessors(VOID)
             for (Wait = 0; Wait < 100000; ++Wait)
             {
                 KeMemoryBarrier();
-                if (!*(volatile ULONG_PTR *)&KeLoaderBlock->Prcb)
+                if (!InterlockedCompareExchange((PLONG)&KeLoaderBlock->Prcb, 0, 0))
                     break;
                 KeStallExecutionProcessor(100);
             }

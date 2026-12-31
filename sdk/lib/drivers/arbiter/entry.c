@@ -326,7 +326,14 @@ ArbiterLibAllocateEntry(
         if (Found)
         {
             if (Current->CurrentAlternative->Length != 0)
+            {
                 Arbiter->AddAllocation(Arbiter, Current);
+                if (Current->Flags & ARBITER_STATE_FLAG_ALLOCATION_FAILED)
+                {
+                    ArbpFreeAllocationWorkSpaces(ArbState);
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+            }
             else
                 Current->Entry->Result = ArbiterResultNullRequest;
 

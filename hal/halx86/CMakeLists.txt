@@ -58,7 +58,7 @@ if(ARCH STREQUAL "i386")
     add_hal(hal SOURCES pic/halpic.rc COMPONENTS generic legacy pcibus up pic)
     add_hal(halacpi SOURCES acpi/halacpi.rc COMPONENTS generic acpi up pic)
     add_hal(halaacpi SOURCES apic/halaacpi.rc COMPONENTS generic acpi up apic)
-    add_hal(halapic SOURCES apic/halapic.rc COMPONENTS generic legacy pcibus up apic mps)
+    add_hal(halapic SOURCES apic/halapic.rc COMPONENTS generic legacy pcibus_mps up apic mps)
     add_hal(halxbox SOURCES xbox/halxbox.rc COMPONENTS xbox up)
     add_hal(halpc98 SOURCES pc98/halpc98.rc COMPONENTS pc98 up)
 

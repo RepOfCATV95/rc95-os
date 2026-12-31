@@ -486,7 +486,8 @@ SetOfflineElement(PCWSTR Path, const BYTE *Original, SIZE_T Size,
     WCHAR Full[MAX_PATH], Temp[MAX_PATH], *FilePart;
     BYTE *Image = NULL, *Scratch = NULL, *Current = NULL;
     SIZE_T Capacity = Size + 0x10000u, ScratchSize = Capacity * 2u;
-    SIZE_T NewSize = Size, CurrentSize;
+    size_t NewSize = Size;
+    SIZE_T CurrentSize;
     RC95BCD_HIVE Hive;
     RC95BCD_VALUE Value;
     RC95BCD_ELEMENT_VIEW View;

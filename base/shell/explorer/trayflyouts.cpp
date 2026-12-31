@@ -29,6 +29,7 @@ static const INT ADDITIONAL_CLOCK_RADIUS = 35;
 #define CALHIT_TITLE     102
 #define CALHIT_NEXTMONTH 103
 #define CALHIT_NEXTYEAR  104
+#define CALHIT_SETTINGS  105
 static const INT CALENDAR_MIN_YEAR = 1601;
 static const INT CALENDAR_MAX_YEAR = 9999;
 
@@ -49,7 +50,7 @@ static INT FirstDayOfWeek()
     {
         setting = StrToIntW(szFirstDay);
     }
-    return (setting + 1) % 7; /* 0 is Sunday */
+    return setting >= 0 && setting <= 6 ? (setting + 1) % 7 : 1; /* 0 is Sunday */
 }
 
 /* Moves a date by a number of days; also fills in wDayOfWeek. */
@@ -88,7 +89,7 @@ static BOOL CalendarCellDate(WORD Year, WORD Month, INT Cell, SYSTEMTIME& Date)
 }
 
 
-/* Storage contract shared with timedate_new's Additional Clocks page. */
+/* Storage contract shared with timedate.cpl's Additional Clocks page. */
 struct TRAY_CLOCK_REG_TZI
 {
     LONG Bias;
@@ -332,10 +333,7 @@ class CTrayClockFlyout :
 
     static VOID GetToday(SYSTEMTIME& st)
     {
-        SYSTEMTIME utc;
-        GetSystemTime(&utc);
-        if (!SystemTimeToTzSpecificLocalTime(NULL, &utc, &st))
-            GetLocalTime(&st);
+        GetLocalTime(&st);
     }
 
     VOID GetViewMonth(WORD& year, WORD& month) const
@@ -556,7 +554,7 @@ class CTrayClockFlyout :
                            LOCALE_SABBREVDAYNAME1 + ((dayOfWeek + 6) % 7),
                            szWeekday, _countof(szWeekday));
             DrawTextW(hDC, szWeekday, -1, &rcCell,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
 
         const COLORREF clrHighlight = GetSysColor(COLOR_HIGHLIGHT);
@@ -609,7 +607,7 @@ class CTrayClockFlyout :
             WCHAR szDay[8];
             StringCchPrintfW(szDay, _countof(szDay), L"%u", date.wDay);
             DrawTextW(hDC, szDay, -1, &rcCell,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
 
         DeleteObject(hHighlightPen);
@@ -721,21 +719,21 @@ class CTrayClockFlyout :
         const INT centerY = ScaleForDpi(78, m_dpi);
         const INT radius = ScaleForDpi(55, m_dpi);
 
+        const INT savedDC = SaveDC(hDC);
         UpdateLayout();
         GetSystemTime(&utc);
-        if (!SystemTimeToTzSpecificLocalTime(NULL, &utc, &st))
-            GetLocalTime(&st);
+        GetLocalTime(&st);
 
         FillRect(hDC, &rcClient, GetSysColorBrush(COLOR_3DFACE));
         SetBkMode(hDC, TRANSPARENT);
 
         /* The flyout's main clock always shows seconds. */
-        GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &st, NULL,
-                       szTime, _countof(szTime));
+        if (!GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &st, NULL, szTime, _countof(szTime)))
+            StringCchPrintfW(szTime, _countof(szTime), L"%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
         GetDateFormatW(LOCALE_USER_DEFAULT, 0, &st, L"dddd",
                        szWeekday, _countof(szWeekday));
-        GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &st, NULL,
-                       szDate, _countof(szDate));
+        if (!GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &st, NULL, szDate, _countof(szDate)))
+            StringCchPrintfW(szDate, _countof(szDate), L"%04u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
 
         DrawAnalogClock(hDC, st, centerX, centerY, radius);
 
@@ -748,13 +746,13 @@ class CTrayClockFlyout :
         rcText.top = ScaleForDpi(143, m_dpi);
         rcText.bottom = ScaleForDpi(173, m_dpi);
         DrawTextW(hDC, szTime, -1, &rcText,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         SelectObject(hDC, NormalFont());
         rcText.top = ScaleForDpi(175, m_dpi);
         rcText.bottom = ScaleForDpi(201, m_dpi);
         DrawTextW(hDC, szWeekday, -1, &rcText,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         GetCalendarRect(rcClient, rcCalendar);
         DrawCalendar(hDC, st, rcCalendar);
@@ -767,11 +765,13 @@ class CTrayClockFlyout :
         /* Show the selected day's full date, if a day was picked. */
         if (m_Selected.wYear)
         {
-            GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &m_Selected, NULL,
-                           szDate, _countof(szDate));
+            if (!GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &m_Selected, NULL,
+                                szDate, _countof(szDate)))
+                StringCchPrintfW(szDate, _countof(szDate), L"%04u-%02u-%02u",
+                                 m_Selected.wYear, m_Selected.wMonth, m_Selected.wDay);
         }
         DrawTextW(hDC, szDate, -1, &rcText,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         rcSeparator.left = ScaleForDpi(180, m_dpi);
         rcSeparator.top = ScaleForDpi(24, m_dpi);
@@ -795,9 +795,11 @@ class CTrayClockFlyout :
         SetTextColor(hDC, clrLink);
         SelectObject(hDC, LinkFont());
         DrawTextW(hDC, m_szSettingsLink, -1, &m_rcControlPanelLink,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         SelectObject(hDC, hOldFont);
+        if (savedDC)
+            RestoreDC(hDC, savedDC);
     }
 
     BOOL PositionFlyout()
@@ -856,7 +858,8 @@ class CTrayClockFlyout :
         ResetCalendar();
         if (!PositionFlyout())
             return;
-        SetTimer(TCFM_TIMER, 1000, NULL);
+        if (!SetTimer(TCFM_TIMER, 1000, NULL))
+            return;
         Invalidate(FALSE);
         ShowWindow(SW_SHOWNOACTIVATE);
         SetForegroundWindow(m_hWnd);
@@ -869,6 +872,14 @@ class CTrayClockFlyout :
             return;
 
         m_bHiding = TRUE;
+        if (::GetCapture() == m_hWnd)
+            ReleaseCapture();
+        if (m_bMouseTracking)
+        {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_CANCEL | TME_LEAVE, m_hWnd, 0 };
+            TrackMouseEvent(&tme);
+            m_bMouseTracking = FALSE;
+        }
         KillTimer(TCFM_TIMER);
         if (IsWindowVisible())
             ShowWindow(SW_HIDE);
@@ -1028,10 +1039,13 @@ public:
 
     LRESULT OnSettingChange(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
     {
-        if (wParam == SPI_SETNONCLIENTMETRICS)
-        {
+        if (uMsg == WM_SETTINGCHANGE && wParam == SPI_SETNONCLIENTMETRICS)
             RecreateFonts();
-            Invalidate(FALSE);
+        if (IsWindowVisible())
+        {
+            OnTimer(WM_TIMER, TCFM_TIMER, 0, bHandled);
+            if (!PositionFlyout())
+                Hide();
         }
         bHandled = FALSE;
         return 0;
@@ -1121,7 +1135,9 @@ public:
     LRESULT OnLButtonDown(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
     {
         POINT pt = { (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam) };
-        m_PressedHit = HitTestCalendar(pt);
+        m_PressedHit = PtInRect(&m_rcControlPanelLink, pt) ? CALHIT_SETTINGS : HitTestCalendar(pt);
+        if (m_PressedHit != CALHIT_NONE)
+            SetCapture();
         return 0;
     }
 
@@ -1141,6 +1157,12 @@ public:
             m_bLinkHover = FALSE;
         }
         Invalidate(FALSE);
+        return 0;
+    }
+
+    LRESULT OnCaptureChanged(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
+    {
+        m_PressedHit = CALHIT_NONE;
         return 0;
     }
 
@@ -1207,16 +1229,18 @@ public:
     LRESULT OnLButtonUp(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
     {
         POINT pt = { (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam) };
-        if (PtInRect(&m_rcControlPanelLink, pt))
-            OpenDateTimeSettings();
-        else
+        const INT pressed = m_PressedHit;
+        m_PressedHit = CALHIT_NONE;
+        if (::GetCapture() == m_hWnd)
+            ReleaseCapture();
+        const INT hit = PtInRect(&m_rcControlPanelLink, pt) ? CALHIT_SETTINGS : HitTestCalendar(pt);
+        if (hit != CALHIT_NONE && hit == pressed)
         {
-            /* Acts only if pressed and released on the same target. */
-            const INT hit = HitTestCalendar(pt);
-            if (hit != CALHIT_NONE && hit == m_PressedHit)
+            if (hit == CALHIT_SETTINGS)
+                OpenDateTimeSettings();
+            else
                 ActivateCalendarHit(hit);
         }
-        m_PressedHit = CALHIT_NONE;
         return 0;
     }
 
@@ -1237,12 +1261,15 @@ public:
         MESSAGE_HANDLER(WM_PRINTCLIENT, OnPaint)
         MESSAGE_HANDLER(WM_THEMECHANGED, OnThemeChanged)
         MESSAGE_HANDLER(WM_SETTINGCHANGE, OnSettingChange)
+        MESSAGE_HANDLER(WM_TIMECHANGE, OnSettingChange)
+        MESSAGE_HANDLER(WM_DISPLAYCHANGE, OnSettingChange)
         MESSAGE_HANDLER(WM_KILLFOCUS, OnKillFocus)
         MESSAGE_HANDLER(WM_ACTIVATE, OnActivate)
         MESSAGE_HANDLER(WM_ACTIVATEAPP, OnActivateApp)
         MESSAGE_HANDLER(WM_KEYDOWN, OnKeyDown)
         MESSAGE_HANDLER(WM_TIMER, OnTimer)
         MESSAGE_HANDLER(WM_MOUSEMOVE, OnMouseMove)
+        MESSAGE_HANDLER(WM_CAPTURECHANGED, OnCaptureChanged)
         MESSAGE_HANDLER(WM_MOUSELEAVE, OnMouseLeave)
         MESSAGE_HANDLER(WM_SETCURSOR, OnSetCursor)
         MESSAGE_HANDLER(WM_MOUSEWHEEL, OnMouseWheel)

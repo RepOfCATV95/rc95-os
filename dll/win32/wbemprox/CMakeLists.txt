@@ -21,6 +21,11 @@ list(APPEND SOURCE
     wbemlocator.c)
 
 BISON_TARGET(wql wql.y ${CMAKE_CURRENT_BINARY_DIR}/wql.tab.c COMPILE_FLAGS "-p wql_")
+# Bison's generated error counter is not read by this grammar.
+if(NOT MSVC)
+    set_source_files_properties(${BISON_wql_OUTPUT_SOURCE} PROPERTIES
+        COMPILE_OPTIONS "-Wno-unused-but-set-variable")
+endif()
 
 list(APPEND PCH_SKIP_SOURCE
     guid.c

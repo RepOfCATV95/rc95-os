@@ -94,15 +94,25 @@ VOID
 HalpMadtAddIoApic(
     _In_ ACPI_MADT_IO_APIC *IoApic)
 {
+    ULONG Index;
+
     C_ASSERT(RTL_FIELD_SIZE(ACPI_MADT_IO_APIC, Id) == 1 &&
              RTL_NUMBER_OF_FIELD(HALP_APIC_INFO_TABLE, IoApicPA) >= 256);
 
     /* Keep the first unit when an ID is duplicated, because apparently this happens on Dell PowerEdge's sometimes. */
-    if ((IoApic->Address == 0) || (HalpApicInfoTable.IoApicPA[IoApic->Id] != 0))
+    if (!IoApic->Address || (IoApic->Address & (PAGE_SIZE - 1)) ||
+        IoApic->Id == 0xFF || HalpApicInfoTable.IoApicPA[IoApic->Id] != 0)
     {
         HalpMadtIgnoredEntries++;
         return;
     }
+
+    for (Index = 0; Index < HALP_APIC_INFO_TABLE_IOAPIC_NUMBER; ++Index)
+        if (HalpApicInfoTable.IoApicPA[Index] == IoApic->Address)
+        {
+            HalpMadtIgnoredEntries++;
+            return;
+        }
 
     HalpApicInfoTable.IoApicPA[IoApic->Id] = IoApic->Address;
     HalpApicInfoTable.IoApicIrqBase[IoApic->Id] = IoApic->GlobalIrqBase;
@@ -131,7 +141,9 @@ HalpMadtAddInterruptOverride(
     }
 
     /* Reserved polarity/trigger encodings cannot describe a reliable route. */
-    if ((Override->IntiFlags & 3) == 2 || ((Override->IntiFlags >> 2) & 3) == 2)
+    if ((Override->IntiFlags & 0xFFF0) || (Override->IntiFlags & 3) == 2 ||
+        ((Override->IntiFlags >> 2) & 3) == 2 ||
+        HalpApicInfoTable.IsaIrqPolarity[Irq] != InterruptPolarityUnknown)
     {
         HalpMadtIgnoredEntries++;
         return;
@@ -154,9 +166,47 @@ HalpMadtAddInterruptOverride(
             break;
 
         default:
-            HalpApicInfoTable.IsaIrqPolarity[Irq] = InterruptPolarityUnknown;
+            /* ISA conforms to active-high, edge-triggered signalling. */
+            HalpApicInfoTable.IsaIrqPolarity[Irq] = InterruptActiveHigh;
             break;
     }
+}
+
+static VOID
+HalpMadtAddLocalNmi(ULONG ProcessorId, BOOLEAN All, USHORT Flags, UCHAR Lint)
+{
+    HALP_LOCAL_NMI_ROUTE *Route;
+    ULONG Count = HalpApicInfoTable.LocalNmiRouteCount;
+    if (Lint > 1 || (Flags & 0xFFF0) || (Flags & 3) == 2 ||
+        ((Flags >> 2) & 3) == 2 || Count >= HALP_MAX_LOCAL_NMI_ROUTES)
+    {
+        HalpMadtIgnoredEntries++;
+        return;
+    }
+    Route = &HalpApicInfoTable.LocalNmiRoutes[Count];
+    Route->ProcessorId = ProcessorId;
+    Route->AllProcessors = All;
+    Route->MatchApicId = FALSE;
+    Route->Flags = Flags;
+    Route->Lint = Lint;
+    HalpApicInfoTable.LocalNmiRouteCount++;
+}
+
+/* Validate the complete entry stream before publishing any topology. */
+static BOOLEAN
+HalpMadtEntriesValid(const ACPI_TABLE_MADT *Table)
+{
+    ULONG Offset = sizeof(*Table);
+    while (Offset < Table->Header.Length)
+    {
+        const ACPI_SUBTABLE_HEADER *Entry;
+        ULONG Remaining = Table->Header.Length - Offset;
+        if (Remaining < sizeof(*Entry)) return FALSE;
+        Entry = (const ACPI_SUBTABLE_HEADER *)((const UCHAR *)Table + Offset);
+        if (Entry->Length < sizeof(*Entry) || Entry->Length > Remaining) return FALSE;
+        Offset += Entry->Length;
+    }
+    return TRUE;
 }
 
 /**
@@ -245,6 +295,25 @@ HalpMadtParseEntries(
                 break;
             }
 
+            case ACPI_MADT_TYPE_LOCAL_APIC_NMI:
+            {
+                ACPI_MADT_LOCAL_APIC_NMI *Nmi = (ACPI_MADT_LOCAL_APIC_NMI *)Entry;
+                if (Entry->Length >= sizeof(*Nmi))
+                    HalpMadtAddLocalNmi(Nmi->ProcessorId, Nmi->ProcessorId == 0xFF, Nmi->IntiFlags, Nmi->Lint);
+                else
+                    HalpMadtIgnoredEntries++;
+                break;
+            }
+            case ACPI_MADT_TYPE_LOCAL_X2APIC_NMI:
+            {
+                ACPI_MADT_LOCAL_X2APIC_NMI *Nmi = (ACPI_MADT_LOCAL_X2APIC_NMI *)Entry;
+                if (Entry->Length >= sizeof(*Nmi) && !Nmi->Reserved[0] &&
+                    !Nmi->Reserved[1] && !Nmi->Reserved[2])
+                    HalpMadtAddLocalNmi(Nmi->Uid, Nmi->Uid == MAXULONG, Nmi->IntiFlags, Nmi->Lint);
+                else
+                    HalpMadtIgnoredEntries++;
+                break;
+            }
             /* Other types, including reserved and OEM ones, are skipped */
             default:
                 break;
@@ -307,7 +376,9 @@ HalpParseApicTables(
     ACPI_TABLE_MADT *MadtTable;
 
     MadtTable = HalAcpiGetTable(LoaderBlock, APIC_SIGNATURE);
-    if (MadtTable && (MadtTable->Header.Length >= sizeof(*MadtTable)))
+    if (MadtTable && (MadtTable->Header.Length >= sizeof(*MadtTable)) &&
+        MadtTable->Header.Length <= MAXULONG_PTR - (ULONG_PTR)MadtTable &&
+        HalpMadtEntriesValid(MadtTable))
     {
         HalpApicInfoTable.LocalApicPA = MadtTable->Address;
         HalpMadtParseEntries(MadtTable);

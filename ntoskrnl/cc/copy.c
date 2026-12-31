@@ -498,7 +498,7 @@ CcCopyRead (
     PROS_SHARED_CACHE_MAP SharedCacheMap = FileObject->SectionObjectPointer->SharedCacheMap;
     NTSTATUS Status;
     LONGLONG CurrentOffset;
-    LONGLONG ReadEnd = FileOffset->QuadPart + Length;
+    LONGLONG ReadEnd;
     ULONG ReadLength = 0;
 
     CCTRACE(CC_API_DEBUG, "FileObject=%p FileOffset=%I64d Length=%lu Wait=%d\n",
@@ -511,6 +511,13 @@ CcCopyRead (
 
     if (!SharedCacheMap)
         return FALSE;
+
+    if (FileOffset->QuadPart < 0 ||
+        !NT_SUCCESS(RtlLongLongAdd(FileOffset->QuadPart, Length, &ReadEnd)))
+    {
+        ExRaiseStatus(STATUS_INVALID_PARAMETER);
+        return FALSE;
+    }
 
     /* Documented to ASSERT, but KMTests test this case... */
     // ASSERT((FileOffset->QuadPart + Length) <= SharedCacheMap->FileSize.QuadPart);
@@ -614,9 +621,18 @@ CcCopyWrite (
     if (!SharedCacheMap)
         return FALSE;
 
+    if (FileOffset->QuadPart < 0)
+    {
+        ExRaiseStatus(STATUS_INVALID_PARAMETER);
+        return FALSE;
+    }
+
     Status = RtlLongLongAdd(FileOffset->QuadPart, Length, &WriteEnd);
     if (!NT_SUCCESS(Status))
+    {
         ExRaiseStatus(Status);
+        return FALSE;
+    }
 
     ASSERT(WriteEnd <= SharedCacheMap->SectionSize.QuadPart);
 

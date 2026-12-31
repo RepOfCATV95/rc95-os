@@ -27,16 +27,23 @@ Chkdsk(
     IN PVOID Unused3,
     IN PFMIFSCALLBACK Callback)
 {
-    PIFS_PROVIDER Provider;
+    PIFS_PROVIDER Provider = NULL;
     UNICODE_STRING usDriveRoot;
-    NTSTATUS Status;
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
     BOOLEAN Success = FALSE;
     WCHAR DriveName[MAX_PATH];
     WCHAR VolumeName[MAX_PATH];
 
+    if (!Callback)
+        return;
+
+    if (!DriveRoot || !*DriveRoot || !Format || !*Format)
+        goto Quit;
+
     Provider = LoadProvider(Format);
     if (!Provider)
     {
+        Status = STATUS_NOT_SUPPORTED;
         /* Unknown file system */
         goto Quit;
     }
@@ -67,7 +74,12 @@ Chkdsk(
         goto Quit;
 
     /* Trim the trailing backslash since we will work with a device object */
-    usDriveRoot.Length -= sizeof(WCHAR);
+    if (usDriveRoot.Length >= sizeof(WCHAR) &&
+        usDriveRoot.Buffer[usDriveRoot.Length / sizeof(WCHAR) - 1] == L'\\')
+    {
+        usDriveRoot.Length -= sizeof(WCHAR);
+        usDriveRoot.Buffer[usDriveRoot.Length / sizeof(WCHAR)] = UNICODE_NULL;
+    }
 
     DPRINT("Chkdsk() - %S\n", Format);
     Status = STATUS_SUCCESS;

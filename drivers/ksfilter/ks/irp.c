@@ -691,17 +691,27 @@ KsProbeStreamIrp(
     ULONG Length;
     //BOOLEAN AllocateMdl = FALSE;
 
+    if (!Irp)
+        return STATUS_INVALID_PARAMETER;
+
     /* get current irp stack */
     IoStack = IoGetCurrentIrpStackLocation(Irp);
 
     Length = IoStack->Parameters.DeviceIoControl.OutputBufferLength;
+    if (Length < sizeof(KSSTREAM_HEADER) ||
+        (HeaderSize && HeaderSize < sizeof(KSSTREAM_HEADER)))
+        return STATUS_INVALID_BUFFER_SIZE;
+    if (!Irp->AssociatedIrp.SystemBuffer && !Irp->UserBuffer &&
+        !(Irp->RequestorMode == KernelMode && Irp->MdlAddress))
+        return STATUS_INVALID_USER_BUFFER;
 
     if (Irp->RequestorMode == KernelMode || Irp->AssociatedIrp.SystemBuffer)
     {
         if (Irp->RequestorMode == KernelMode)
         {
             /* no need to allocate stream header */
-            Irp->AssociatedIrp.SystemBuffer = Irp->UserBuffer;
+            if (!Irp->AssociatedIrp.SystemBuffer)
+                Irp->AssociatedIrp.SystemBuffer = Irp->UserBuffer;
         }
 AllocMdl:
         /* check if alloc mdl flag is passed */
@@ -828,6 +838,9 @@ ProbeMdl:
         {
             do
             {
+                if (Length < sizeof(KSSTREAM_HEADER) ||
+                    StreamHeader->Size < sizeof(KSSTREAM_HEADER))
+                    ExRaiseStatus(STATUS_INVALID_BUFFER_SIZE);
                 if (HeaderSize)
                 {
                     /* does the supplied header size match stream header size and no type changed */
@@ -910,8 +923,8 @@ ProbeMdl:
                 if (StreamHeader->FrameExtent)
                 {
                     /* allocate an mdl */
-                    ASSERT(Irp->MdlAddress == NULL);
-                    Mdl = IoAllocateMdl(StreamHeader->Data, StreamHeader->FrameExtent, FALSE, TRUE, Irp);
+                    Mdl = IoAllocateMdl(StreamHeader->Data, StreamHeader->FrameExtent,
+                                        Irp->MdlAddress != NULL, TRUE, Irp);
                     if (!Mdl)
                     {
                         /* not enough memory */
@@ -936,8 +949,10 @@ ProbeMdl:
             DPRINT("Status %x\n", Status);
             return Status;
         }
-        else
+        else if (Irp->MdlAddress)
             goto ProbeMdl;
+        else
+            return STATUS_SUCCESS;
     }
 
     /* probe user mode buffers */
@@ -953,7 +968,7 @@ ProbeMdl:
         }
 
         /* mark irp as buffered so that changes the stream headers are propagated back */
-        Irp->Flags = IRP_DEALLOCATE_BUFFER | IRP_BUFFERED_IO;
+        Irp->Flags |= IRP_DEALLOCATE_BUFFER | IRP_BUFFERED_IO;
 
         _SEH2_TRY
         {
@@ -1001,6 +1016,9 @@ ProbeMdl:
         {
             do
             {
+                if (Length < sizeof(KSSTREAM_HEADER) ||
+                    StreamHeader->Size < sizeof(KSSTREAM_HEADER))
+                    ExRaiseStatus(STATUS_INVALID_BUFFER_SIZE);
                 if (HeaderSize)
                 {
                     /* does the supplied header size match stream header size and no type changed */
@@ -1114,22 +1132,29 @@ KsAllocateExtraData(
     OUT PVOID* ExtraBuffer)
 {
     PIO_STACK_LOCATION IoStack;
-    ULONG Count, Index;
+    ULONG Count, Index, Length;
+    SIZE_T EntrySize;
     PUCHAR Buffer, BufferOrg;
     PKSSTREAM_HEADER Header;
     NTSTATUS Status = STATUS_SUCCESS;
 
-    /* get current irp stack */
+    if (!Irp || !ExtraBuffer)
+        return STATUS_INVALID_PARAMETER;
+    *ExtraBuffer = NULL;
+
     IoStack = IoGetCurrentIrpStackLocation(Irp);
-
-    /* sanity check */
-    ASSERT(IoStack->Parameters.DeviceIoControl.InputBufferLength >= sizeof(KSSTREAM_HEADER));
-
-    /* get total length */
-    Count = IoStack->Parameters.DeviceIoControl.InputBufferLength / sizeof(KSSTREAM_HEADER);
+    Length = IoStack->Parameters.DeviceIoControl.InputBufferLength;
+    if (Length < sizeof(KSSTREAM_HEADER) || Length % sizeof(KSSTREAM_HEADER) ||
+        !IoStack->Parameters.DeviceIoControl.Type3InputBuffer ||
+        ExtraSize > MAXULONG - sizeof(KSSTREAM_HEADER))
+        return STATUS_INVALID_BUFFER_SIZE;
+    Count = Length / sizeof(KSSTREAM_HEADER);
+    EntrySize = sizeof(KSSTREAM_HEADER) + (SIZE_T)ExtraSize;
+    if (Count > (SIZE_T)-1 / EntrySize)
+        return STATUS_INVALID_BUFFER_SIZE;
 
     /* allocate buffer */
-    Buffer = BufferOrg = AllocateItem(NonPagedPool, Count * (sizeof(KSSTREAM_HEADER) + ExtraSize));
+    Buffer = BufferOrg = AllocateItem(NonPagedPool, Count * EntrySize);
     if (!Buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -1137,6 +1162,8 @@ KsAllocateExtraData(
     {
         /* get input buffer */
         Header = (PKSSTREAM_HEADER)IoStack->Parameters.DeviceIoControl.Type3InputBuffer;
+        if (Irp->RequestorMode != KernelMode)
+            ProbeForRead(Header, Length, TYPE_ALIGNMENT(KSSTREAM_HEADER));
         for(Index = 0; Index < Count; Index++)
         {
             /* copy stream header */
@@ -1145,7 +1172,7 @@ KsAllocateExtraData(
             /* move to next header */
             Header++;
             /* increment output buffer offset */
-            Buffer += sizeof(KSSTREAM_HEADER) + ExtraSize;
+            Buffer += EntrySize;
         }
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
@@ -1158,7 +1185,7 @@ KsAllocateExtraData(
     if (!NT_SUCCESS(Status))
     {
         /* free buffer on exception */
-        FreeItem(Buffer);
+        FreeItem(BufferOrg);
         return Status;
     }
 

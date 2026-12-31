@@ -42,108 +42,81 @@ WlStrDup(
 }
 
 
-static
-BOOL
-StartServicesManager(VOID)
-{
-    STARTUPINFOW StartupInfo = { sizeof(StartupInfo) };
-    PROCESS_INFORMATION ProcessInformation;
-    LPCWSTR ServiceString = L"services.exe";
-    BOOL res;
+#define WL_LSA_READY_TIMEOUT 120000u
 
-    /* Start the service control manager (services.exe) */
-    TRACE("WL: Creating new process - %S\n", ServiceString);
-    res = CreateProcessW(ServiceString,
-                         NULL,
-                         NULL,
-                         NULL,
-                         FALSE,
-                         DETACHED_PROCESS,
-                         NULL,
-                         NULL,
-                         &StartupInfo,
-                         &ProcessInformation);
-    if (!res)
+/* Only launch the trusted copy in the system directory. Keep the process
+ * handle for boot supervision, closing only the initial thread. */
+static BOOL
+StartSystemProcess(PCWSTR ImageName, PHANDLE Process)
+{
+    STARTUPINFOW StartupInfo = {0};
+    PROCESS_INFORMATION ProcessInformation;
+    WCHAR Directory[MAX_PATH], ImagePath[MAX_PATH];
+    UINT Length;
+
+    *Process = NULL;
+    Length = GetSystemDirectoryW(Directory, ARRAYSIZE(Directory));
+    if (!Length || Length >= ARRAYSIZE(Directory) ||
+        FAILED(StringCchPrintfW(ImagePath, ARRAYSIZE(ImagePath),
+                                L"%s\\%s", Directory, ImageName)))
+        return FALSE;
+
+    StartupInfo.cb = sizeof(StartupInfo);
+    if (!CreateProcessW(ImagePath, NULL, NULL, NULL, FALSE, DETACHED_PROCESS,
+                        NULL, Directory, &StartupInfo, &ProcessInformation))
     {
-        ERR("WL: Failed to execute services (error %lu)\n", GetLastError());
+        ERR("WL: Failed to execute %S (error %lu)\n", ImagePath, GetLastError());
         return FALSE;
     }
 
-    TRACE("WL: Created new process - %S\n", ServiceString);
-
     CloseHandle(ProcessInformation.hThread);
-    CloseHandle(ProcessInformation.hProcess);
-
-    TRACE("WL: StartServicesManager() done.\n");
-
+    *Process = ProcessInformation.hProcess;
     return TRUE;
 }
 
-
-static
-BOOL
-StartLsass(VOID)
+/* Wait for both the SCM and LSA to stay alive while LSA signals readiness.
+ * Check process handles even when the event is already signaled. */
+static BOOL
+WaitForSystemServices(HANDLE ReadyEvent, HANDLE ServiceProcess, HANDLE LsaProcess)
 {
-    STARTUPINFOW StartupInfo = { sizeof(StartupInfo) };
-    PROCESS_INFORMATION ProcessInformation;
-    LPCWSTR ServiceString = L"lsass.exe";
-    BOOL res;
-
-    /* Start the local security authority subsystem (lsass.exe) */
-    TRACE("WL: Creating new process - %S\n", ServiceString);
-    res = CreateProcessW(ServiceString,
-                         NULL,
-                         NULL,
-                         NULL,
-                         FALSE,
-                         DETACHED_PROCESS,
-                         NULL,
-                         NULL,
-                         &StartupInfo,
-                         &ProcessInformation);
-
-    if (!res) return FALSE;
-    TRACE("WL: Created new process - %S\n", ServiceString);
-
-    CloseHandle(ProcessInformation.hThread);
-    CloseHandle(ProcessInformation.hProcess);
-
-    return TRUE;
+    HANDLE Handles[3] = {ServiceProcess, LsaProcess, ReadyEvent};
+    DWORD Result = WaitForMultipleObjects(ARRAYSIZE(Handles), Handles,
+                                          FALSE, WL_LSA_READY_TIMEOUT);
+    if (Result != WAIT_OBJECT_0 + 2)
+    {
+        ERR("WL: System service startup failed (wait result %lu)\n", Result);
+        return FALSE;
+    }
+    return WaitForSingleObject(ServiceProcess, 0) == WAIT_TIMEOUT &&
+           WaitForSingleObject(LsaProcess, 0) == WAIT_TIMEOUT;
 }
 
-
-static
-BOOL
-WaitForLsass(DWORD SessionId)
+static BOOL
+WaitForLsass(VOID)
 {
-    HANDLE Event = NULL;
-    DWORD Result, Retry;
+    HANDLE Event;
+    DWORD Result, Elapsed, Started = GetTickCount();
 
-    if (SessionId == 0)
+    /* Secondary sessions never create their own readiness event. The
+     * event is global and the retry plus wait share one deadline. */
+    for (;;)
     {
-        Event = CreateEventW(NULL, TRUE, FALSE, L"LSA_RPC_SERVER_ACTIVE");
-    }
-    else
-    {
-        /* A secondary session must not create its own lookalike readiness
-         * event. Wait on the session-zero service's global event. */
-        for (Retry = 0; Retry < 120 && !Event; ++Retry)
-        {
-            Event = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\LSA_RPC_SERVER_ACTIVE");
-            if (!Event)
-            {
-                if (GetLastError() != ERROR_FILE_NOT_FOUND) return FALSE;
-                Sleep(250);
-            }
-        }
+        Event = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\LSA_RPC_SERVER_ACTIVE");
+        if (Event) break;
+        if (GetLastError() != ERROR_FILE_NOT_FOUND)
+            return FALSE;
+        Elapsed = GetTickCount() - Started;
+        if (Elapsed >= WL_LSA_READY_TIMEOUT)
+            return FALSE;
+        Sleep(min(250u, WL_LSA_READY_TIMEOUT - Elapsed));
     }
 
-    if (!Event) return FALSE;
-    Result = WaitForSingleObject(Event, SessionId == 0 ? INFINITE : 30000);
+    Elapsed = GetTickCount() - Started;
+    Result = WaitForSingleObject(Event, Elapsed >= WL_LSA_READY_TIMEOUT ?
+                                       0 : WL_LSA_READY_TIMEOUT - Elapsed);
     CloseHandle(Event);
     return Result == WAIT_OBJECT_0;
 }
-
 
 static
 VOID
@@ -392,6 +365,7 @@ WinMain(
     ULONG HardErrorResponse;
     DWORD SessionId;
     MSG Msg;
+    BOOL MessageResult;
 
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(lpCmdLine);
@@ -406,26 +380,40 @@ WinMain(
      * Winlogon exiting must not bugcheck the machine. */
     if (SessionId == 0)
     {
+        HANDLE ServiceHandles[2] = {NULL, NULL};
+        HANDLE ReadyEvent;
+        BOOL Ready = FALSE;
+
         RtlSetProcessIsCritical(TRUE, NULL, FALSE);
         RtlSetThreadIsCritical(TRUE, NULL, FALSE);
         UpdateTcpIpInformation();
-        /* Session 0 starts system services only. Never create an interactive
-         * window station, register a logon endpoint, or display LogonUI. */
-        if (!StartRpcServer() || !StartServicesManager() ||
-            !StartLsass() || !WaitForLsass(0))
+        /* Create readiness before either service starts, retaining both
+         * process handles until startup has succeeded or failed. */
+        ReadyEvent = CreateEventW(NULL, TRUE, FALSE, L"Global\\LSA_RPC_SERVER_ACTIVE");
+        if (ReadyEvent && StartRpcServer() &&
+            StartSystemProcess(L"services.exe", &ServiceHandles[0]) &&
+            StartSystemProcess(L"lsass.exe", &ServiceHandles[1]))
         {
-            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL,
-                             OptionOk, &HardErrorResponse);
-            return 1;
+            Ready = WaitForSystemServices(ReadyEvent, ServiceHandles[0], ServiceHandles[1]);
         }
-        for (;;) SleepEx(INFINITE, FALSE);
+        if (ReadyEvent) CloseHandle(ReadyEvent);
+
+        if (ServiceHandles[0]) CloseHandle(ServiceHandles[0]);
+        if (ServiceHandles[1]) CloseHandle(ServiceHandles[1]);
+
+        /* Preserve the established session-zero idle behavior after boot.
+         * A service exiting during normal system shutdown is not a boot failure. */
+        if (Ready)
+            for (;;) SleepEx(INFINITE, FALSE);
+
+        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL,
+                         OptionOk, &HardErrorResponse);
+        return 1;
     }
 
     if (!RegisterLogonProcess(GetCurrentProcessId(), TRUE))
     {
         ERR("WL: Could not register logon process\n");
-        if (SessionId == 0)
-            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
@@ -433,8 +421,6 @@ WinMain(
     if (!WLSession)
     {
         ERR("WL: Could not allocate memory for winlogon instance\n");
-        if (SessionId == 0)
-            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
@@ -445,8 +431,6 @@ WinMain(
     if (!CreateWindowStationAndDesktops(WLSession))
     {
         ERR("WL: Could not create window station and desktops\n");
-        if (SessionId == 0)
-            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
@@ -456,12 +440,10 @@ WinMain(
     if (!InitKeyboardLayouts())
     {
         ERR("WL: Could not preload keyboard layouts\n");
-        if (SessionId == 0)
-            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
-    if (!WaitForLsass(SessionId))
+    if (!WaitForLsass())
     {
         ERR("WL: LSA readiness wait failed\n");
         return 1;
@@ -473,8 +455,6 @@ WinMain(
     if (!WlInitializeLogonUI(WLSession))
     {
         ERR("WL: LogonUI is unavailable\n");
-        if (SessionId == 0)
-            NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
 
@@ -539,7 +519,8 @@ WinMain(
     {
         /* Run setup and reboot when done */
         TRACE("WL: Setup mode detected\n");
-        RunSetup();
+        if (!RunSetup())
+            ERR("WL: Could not start the setup worker (error %lu)\n", GetLastError());
     }
     else if (WlIsConsoleAttached())
     {
@@ -551,17 +532,25 @@ WinMain(
         WLSession->LogonState = STATE_LOGGED_OFF;
     }
 
-    /* Message loop for the SAS window */
-    while (GetMessageW(&Msg, WLSession->SASWindow, 0, 0))
+    /* GetMessage returns -1 on failure; never dispatch an invalid MSG.
+     * A secondary Winlogon must be allowed to leave when its SAS loop ends. */
+    while ((MessageResult = GetMessageW(&Msg, NULL, 0, 0)) > 0)
     {
         TranslateMessage(&Msg);
         DispatchMessageW(&Msg);
     }
 
-    CleanupNotifications();
+    if (MessageResult == -1)
+        ERR("WL: SAS message loop failed (error %lu)\n", GetLastError());
 
-    /* We never go there */
-    // TODO: Shutdown if we are in session 0, otherwise let the process terminate.
-    SleepEx(INFINITE, FALSE);
-    return 0;
+    WlCancelLogonUI(WLSession);
+    WlHideStatus(WLSession);
+    WlClearPasswordChange(WLSession);
+    UninitializeSAS(WLSession);
+    CleanupNotifications();
+    RegisterLogonProcess(GetCurrentProcessId(), FALSE);
+
+    /* Worker threads may still hold the session object, so let process
+     * termination reclaim it rather than releasing it under them. */
+    return (MessageResult == -1) ? 1 : (int)Msg.wParam;
 }

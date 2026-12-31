@@ -69,12 +69,11 @@ ArbpBuildAlternative(
     Alternative->Length = Length;
     Alternative->Alignment = Alignment;
 #else
+    if (Length > MAXULONG || Alignment > MAXULONG)
+        return STATUS_INVALID_PARAMETER;
     Alternative->Length = (UINT32)Length;
     Alternative->Alignment = (UINT32)Alignment;
 #endif
-
-    if (Alignment != 0 && (Alternative->Minimum % Alignment) != 0)
-        Alternative->Minimum += Alignment - (Alternative->Minimum % Alignment);
 
     Alternative->Flags = 0;
     Alternative->Priority = ARBITER_PRIORITY_NULL;
@@ -82,9 +81,10 @@ ArbpBuildAlternative(
     if (Descriptor->ShareDisposition == CmResourceShareShared)
         Alternative->Flags |= ARBITER_ALTERNATIVE_FLAG_SHARED;
 
-    if (Alternative->Maximum < Alternative->Minimum)
+    if (!ArbpAlignMinimum(&Alternative->Minimum, Alignment) ||
+        !ArbpRangeFits(Alternative->Minimum, Alternative->Maximum, Length))
         Alternative->Flags |= ARBITER_ALTERNATIVE_FLAG_BADRANGE;
-    else if ((Alternative->Maximum - Alternative->Minimum + 1) == Alternative->Length)
+    else if (Length && Alternative->Maximum - Alternative->Minimum == Length - 1)
         Alternative->Flags |= ARBITER_ALTERNATIVE_FLAG_FIXED;
 
     if ((Descriptor->Type == CmResourceTypeMemory ||
@@ -131,11 +131,15 @@ ArbpBuildAllocationStack(
     PARBITER_ALLOCATION_STATE State;
     PARBITER_ALTERNATIVE Alternative;
     PLIST_ENTRY ListEntry;
-    ULONG StateCount = EntryCount + 1;  /* + NULL terminator */
+    ULONG StateCount;  /* + NULL terminator */
     ULONG AlternativeCount = 0;
     ULONG Size;
 
     PAGED_CODE();
+
+    if (EntryCount == MAXULONG)
+        return STATUS_INTEGER_OVERFLOW;
+    StateCount = EntryCount + 1;
 
     for (ListEntry = ArbitrationList->Flink;
          ListEntry != ArbitrationList;
@@ -146,11 +150,20 @@ ArbpBuildAllocationStack(
         if (Entry->AlternativeCount == 0)
             StateCount--;  /* an empty entry contributes no state */
         else
+        {
+            if (Entry->Alternatives == NULL ||
+                Entry->AlternativeCount > MAXULONG - AlternativeCount)
+                return STATUS_INVALID_PARAMETER;
             AlternativeCount += Entry->AlternativeCount;
+        }
     }
 
-    Size = StateCount * sizeof(ARBITER_ALLOCATION_STATE) +
-           AlternativeCount * sizeof(ARBITER_ALTERNATIVE);
+    if (StateCount > MAXULONG / sizeof(ARBITER_ALLOCATION_STATE))
+        return STATUS_INTEGER_OVERFLOW;
+    Size = StateCount * sizeof(ARBITER_ALLOCATION_STATE);
+    if (AlternativeCount > (MAXULONG - Size) / sizeof(ARBITER_ALTERNATIVE))
+        return STATUS_INTEGER_OVERFLOW;
+    Size += AlternativeCount * sizeof(ARBITER_ALTERNATIVE);
 
     if (Arbiter->AllocationStackMaxSize < Size)
     {
@@ -249,6 +262,12 @@ ArbpTestAllocation(
         PARBITER_LIST_ENTRY Entry = CONTAINING_RECORD(ListEntry, ARBITER_LIST_ENTRY, ListEntry);
         ULONG Index;
 
+        if (EntryCount == MAXULONG || Entry->PhysicalDeviceObject == NULL ||
+            (Entry->AlternativeCount && Entry->Alternatives == NULL))
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Failure;
+        }
         EntryCount++;
 
         /*
@@ -274,7 +293,11 @@ ArbpTestAllocation(
                     Status = STATUS_DEVICE_CONFIGURATION_ERROR;
                     goto Failure;
                 }
-                Entry->WorkSpace += Score;
+                /* Saturate the score rather than wrap on 32-bit hosts. */
+                if (Score > MAXLONG_PTR - Entry->WorkSpace)
+                    Entry->WorkSpace = MAXLONG_PTR;
+                else
+                    Entry->WorkSpace += Score;
             }
         }
     }
@@ -360,6 +383,11 @@ ArbpRetestAllocation(
     {
         PARBITER_LIST_ENTRY Entry = CONTAINING_RECORD(ListEntry, ARBITER_LIST_ENTRY, ListEntry);
 
+        if (Entry->PhysicalDeviceObject == NULL)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Failure;
+        }
         Status = RtlDeleteOwnersRanges(Arbiter->PossibleAllocation,
                                        Entry->PhysicalDeviceObject);
         if (!NT_SUCCESS(Status))
@@ -389,18 +417,46 @@ ArbpRetestAllocation(
 
         State.Entry = Entry;
         State.WorkSpace = 0;
+        State.Flags = 0;
+        State.RangeAttributes = 0;
+        State.RangeAvailableAttributes = 0;
 
         Status = Arbiter->UnpackResource(Entry->Assignment, &State.Start, &Length);
         if (!NT_SUCCESS(Status))
             goto Failure;
-        State.End = State.Start + Length - 1;
+        if (Length != Alternative.Length ||
+            (Alternative.Flags & ARBITER_ALTERNATIVE_FLAG_BADRANGE) ||
+            State.Start < Alternative.Minimum ||
+            !ArbpRangeFits(State.Start, Alternative.Maximum, Length) ||
+            (Alternative.Alignment && State.Start % Alternative.Alignment))
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Failure;
+        }
+        State.End = Length ? State.Start + Length - 1 : State.Start;
+        State.CurrentMinimum = State.Start;
+        State.CurrentMaximum = State.End;
 
         Status = Arbiter->PreprocessEntry(Arbiter, &State);
         if (!NT_SUCCESS(Status))
             goto Failure;
 
         if (Length != 0)
+        {
+            UINT64 ExpectedStart = State.Start, ExpectedEnd = State.End;
+            if (!Arbiter->FindSuitableRange(Arbiter, &State) ||
+                State.Start != ExpectedStart || State.End != ExpectedEnd)
+            {
+                Status = STATUS_CONFLICTING_ADDRESSES;
+                goto Failure;
+            }
             Arbiter->AddAllocation(Arbiter, &State);
+            if (State.Flags & ARBITER_STATE_FLAG_ALLOCATION_FAILED)
+            {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto Failure;
+            }
+        }
 
         if (State.Flags & ARBITER_STATE_FLAG_WORKSPACE)
         {
@@ -637,9 +693,21 @@ ArbpBootAllocation(
         State.End = State.CurrentMaximum = Alternative.Maximum;
 
         if (!NT_SUCCESS(Arbiter->PreprocessEntry(Arbiter, &State)))
+        {
+            if (State.Flags & ARBITER_STATE_FLAG_WORKSPACE)
+                ExFreePoolWithTag((PVOID)State.WorkSpace, TAG_ARBITER);
             continue;
+        }
 
         Arbiter->AddAllocation(Arbiter, &State);
+        if (State.Flags & ARBITER_STATE_FLAG_WORKSPACE)
+            ExFreePoolWithTag((PVOID)State.WorkSpace, TAG_ARBITER);
+        if (State.Flags & ARBITER_STATE_FLAG_ALLOCATION_FAILED)
+        {
+            RtlFreeRangeList(Arbiter->PossibleAllocation);
+            RtlInitializeRangeList(Arbiter->PossibleAllocation);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
 
         /*
          * The reservation is also written back into the device's

@@ -2552,7 +2552,7 @@ MiSynchronizeSystemPde(PMMPDE PointerPde)
     }
     if (!Master.u.Hard.Valid) return FALSE;
     /* Another CPU may have already installed the same PDE. */
-    while (InterlockedCompareExchangePte(PointerPde, Master.u.Long,
+    while ((ULONGLONG)InterlockedCompareExchangePte(PointerPde, Master.u.Long,
                                          Current.u.Long) != Current.u.Long)
     {
         Current = MiPaeReadPte(PointerPde);

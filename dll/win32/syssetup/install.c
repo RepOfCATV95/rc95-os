@@ -1059,10 +1059,17 @@ HotkeyThread(LPVOID Parameter)
     DPRINT("HotkeyThread start\n");
 
     hotkey = GlobalAddAtomW(L"Setup Shift+F10 Hotkey");
+    if (!hotkey)
+        return GetLastError();
     if (!RegisterHotKey(NULL, hotkey, MOD_SHIFT, VK_F10))
-        DPRINT1("RegisterHotKey failed with %lu\n", GetLastError());
+    {
+        DWORD Error = GetLastError();
+        DPRINT1("RegisterHotKey failed with %lu\n", Error);
+        GlobalDeleteAtom(hotkey);
+        return Error;
+    }
 
-    while (GetMessageW(&msg, NULL, 0, 0))
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
     {
         if (msg.hwnd == NULL && msg.message == WM_HOTKEY && msg.wParam == hotkey)
         {
@@ -1517,6 +1524,8 @@ InstallReactOS(VOID)
 {
     BOOL ret;
     DWORD dwHotkeyThreadId = 0;
+    HANDLE hHotkeyThread;
+    UINT WindowsLength;
     WCHAR szBuffer[MAX_PATH];
     BOOL Upgrade;
     LONG HandoffError;
@@ -1552,7 +1561,8 @@ InstallReactOS(VOID)
 
         InitializeDefaultUserLocale();
 
-        if (GetWindowsDirectoryW(szBuffer, ARRAYSIZE(szBuffer)))
+        WindowsLength = GetWindowsDirectoryW(szBuffer, ARRAYSIZE(szBuffer));
+        if (WindowsLength && WindowsLength < ARRAYSIZE(szBuffer))
         {
             HKEY hKey;
             if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
@@ -1578,9 +1588,8 @@ InstallReactOS(VOID)
                 RegCloseKey(hKey);
             }
 
-            PathAddBackslash(szBuffer);
-            wcscat(szBuffer, L"system");
-            CreateDirectory(szBuffer, NULL);
+            if (SUCCEEDED(StringCchCatW(szBuffer, ARRAYSIZE(szBuffer), L"\\system")))
+                CreateDirectory(szBuffer, NULL);
         }
 
         if (SaveDefaultUserHive() != ERROR_SUCCESS)
@@ -1597,7 +1606,11 @@ InstallReactOS(VOID)
     }
 
     /* Start the hotkey thread */
-    CloseHandle(CreateThread(NULL, 0, HotkeyThread, NULL, 0, &dwHotkeyThreadId));
+    hHotkeyThread = CreateThread(NULL, 0, HotkeyThread, NULL, 0, &dwHotkeyThreadId);
+    if (hHotkeyThread)
+        CloseHandle(hHotkeyThread);
+    else
+        dwHotkeyThreadId = 0;
 
     if (!Upgrade)
         PreprocessUnattend(TRUE);

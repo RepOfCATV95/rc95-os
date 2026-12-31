@@ -26,14 +26,14 @@ WINAPI
 GetDpiForSystem(VOID)
 {
     HDC hDC;
-    UINT Dpi;
+    INT Dpi;
     hDC = NtUserGetDC(NULL);
     if (!hDC)
         return 96;
 
     Dpi = GetDeviceCaps(hDC, LOGPIXELSY);
     ReleaseDC(NULL, hDC);
-    return Dpi ? Dpi : 96;
+    return Dpi > 0 ? (UINT)Dpi : 96;
 }
 
 /*
@@ -44,9 +44,16 @@ WINAPI
 GetDpiForWindow(
     _In_ HWND hWnd)
 {
-    UNIMPLEMENTED_ONCE;
-    UNREFERENCED_PARAMETER(hWnd);
-    return GetDpiForSystem();
+    HDC hDC;
+    INT Dpi;
+    if (!hWnd || !IsWindow(hWnd))
+        return 0;
+    hDC = NtUserGetDC(hWnd);
+    if (!hDC)
+        return IsWindow(hWnd) ? GetDpiForSystem() : 0;
+    Dpi = GetDeviceCaps(hDC, LOGPIXELSY);
+    ReleaseDC(hWnd, hDC);
+    return Dpi > 0 ? (UINT)Dpi : GetDpiForSystem();
 }
 
 /*

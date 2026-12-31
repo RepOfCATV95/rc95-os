@@ -107,12 +107,12 @@ ResolveDestinationPartition(PCWSTR PartDest,
 
     if (!DeviceIoControl(VolumeHandle, IOCTL_STORAGE_GET_DEVICE_NUMBER,
                          NULL, 0, &DeviceNumber, sizeof(DeviceNumber), &BytesReturned, NULL) ||
-        BytesReturned < sizeof(DeviceNumber) ||
+        BytesReturned != sizeof(DeviceNumber) ||
         DeviceNumber.DeviceType != FILE_DEVICE_DISK ||
         DeviceNumber.PartitionNumber == 0 || DeviceNumber.PartitionNumber == MAXDWORD ||
         !DeviceIoControl(VolumeHandle, IOCTL_DISK_GET_PARTITION_INFO_EX,
                          NULL, 0, &VolumePartition, sizeof(VolumePartition), &BytesReturned, NULL) ||
-        BytesReturned < sizeof(VolumePartition) ||
+        BytesReturned != sizeof(VolumePartition) ||
         VolumePartition.PartitionNumber != DeviceNumber.PartitionNumber ||
         VolumePartition.StartingOffset.QuadPart <= 0 ||
         VolumePartition.PartitionLength.QuadPart <= 0)
@@ -125,7 +125,7 @@ ResolveDestinationPartition(PCWSTR PartDest,
     if (DeviceIoControl(VolumeHandle, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
                         NULL, 0, Extents, sizeof(ExtentsBuffer), &BytesReturned, NULL))
     {
-        if (BytesReturned < FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) + sizeof(DISK_EXTENT) ||
+        if (BytesReturned != FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) + sizeof(DISK_EXTENT) ||
             Extents->NumberOfDiskExtents != 1 ||
             Extents->Extents[0].DiskNumber != DeviceNumber.DeviceNumber ||
             Extents->Extents[0].StartingOffset.QuadPart != VolumePartition.StartingOffset.QuadPart ||
@@ -168,7 +168,8 @@ ResolveDestinationPartition(PCWSTR PartDest,
         goto Cleanup;
     }
 
-    if (BytesReturned < FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry))
+    if (BytesReturned > sizeof(LayoutBuffer) ||
+        BytesReturned < FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry))
     {
         Error = ERROR_INVALID_DATA;
         goto Cleanup;
@@ -671,7 +672,7 @@ CreateWindowsLoaderObject(PCWSTR StorePath,
     HANDLE File = INVALID_HANDLE_VALUE;
     LARGE_INTEGER FileSize;
     BYTE *Image = NULL, *Scratch = NULL;
-    SIZE_T Capacity, Size, ScratchSize;
+    size_t Capacity, Size, ScratchSize;
     DWORD Read, Written, DeviceLength;
     BYTE Device[64];
     WCHAR LoaderPath[MAX_PATH * 4];

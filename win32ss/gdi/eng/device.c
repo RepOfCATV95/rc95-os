@@ -1053,6 +1053,11 @@ EngDeviceIoControl(
 
     TRACE("EngDeviceIoControl() called\n");
 
+    if (lpBytesReturned)
+        *lpBytesReturned = 0;
+    Iosb.Status = STATUS_UNSUCCESSFUL;
+    Iosb.Information = 0;
+
     if (!hDevice)
     {
         return ERROR_INVALID_HANDLE;
@@ -1077,7 +1082,7 @@ EngDeviceIoControl(
 
     if (Status == STATUS_PENDING)
     {
-        (VOID)KeWaitForSingleObject(&Event, Executive, KernelMode, TRUE, 0);
+        (VOID)KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
         Status = Iosb.Status;
     }
 
@@ -1085,7 +1090,11 @@ EngDeviceIoControl(
            Iosb.Information);
 
     /* Return information to the caller about the operation. */
-    *lpBytesReturned = (DWORD)Iosb.Information;
+    if ((ULONG_PTR)(DWORD)Iosb.Information != Iosb.Information ||
+        (NT_SUCCESS(Status) && Iosb.Information > cjOutBufferSize))
+        return ERROR_INVALID_DATA;
+    if (lpBytesReturned)
+        *lpBytesReturned = (DWORD)Iosb.Information;
 
     /* Convert NT status values to win32 error codes. */
     switch (Status)

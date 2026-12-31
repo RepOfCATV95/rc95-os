@@ -2,7 +2,18 @@
 # freestanding semantics before creating the BIOS/UEFI libraries.
 if(NOT MSVC AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$" AND
    (ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64"))
-    add_compile_options("$<$<COMPILE_LANGUAGE:C>:-ffreestanding>")
+    # Firmware entry paths run without a hosted CRT. In particular, Clang
+    # may use SIMD even for integer structure copies and zero-initialization.
+    # Keep shared BIOS/UEFI code independent of firmware FP/SIMD state.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C>:-ffreestanding>"
+                        "$<$<COMPILE_LANGUAGE:C>:-mgeneral-regs-only>"
+                        "$<$<COMPILE_LANGUAGE:C>:-fno-stack-protector>")
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND ARCH STREQUAL "i386")
+        # SDK intrinsic headers define unused inline MMX functions. GCC
+        # diagnoses their vector return ABI even when never emitted. Keep the
+        # integer-only firmware restriction and suppress just that ABI note.
+        add_compile_options("$<$<COMPILE_LANGUAGE:C>:-Wno-psabi>")
+    endif()
 endif()
 
 add_subdirectory(core)

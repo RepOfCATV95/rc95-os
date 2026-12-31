@@ -195,62 +195,77 @@ PdoQueryCapabilities(
     return STATUS_SUCCESS;
 }
 
+/* Probe a BAR with address decoding disabled. A 64-bit BAR is one
+ * resource: both halves must be probed together and restored together. */
 static BOOLEAN
 PdoReadPciBar(PPDO_DEVICE_EXTENSION DeviceExtension,
               ULONG Offset,
+              UCHAR RemainingBars,
               PULONG OriginalValue,
               PULONG NewValue)
 {
-    ULONG Size;
-    ULONG AllOnes;
+    ULONG Bus = DeviceExtension->PciDevice->BusNumber;
+    ULONG Slot = DeviceExtension->PciDevice->SlotNumber.u.AsULONG;
+    ULONG CommandOffset = FIELD_OFFSET(PCI_COMMON_CONFIG, Command);
+    ULONG AllOnes[2] = {MAXULONG, MAXULONG};
+    ULONG Bytes = sizeof(ULONG), Size;
+    USHORT Command, DisabledCommand;
 
-    /* Read the original value */
-    Size = HalGetBusDataByOffset(PCIConfiguration,
-                                 DeviceExtension->PciDevice->BusNumber,
-                                 DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                 OriginalValue,
-                                 Offset,
-                                 sizeof(ULONG));
-    if (Size != sizeof(ULONG))
+    if (HalGetBusDataByOffset(PCIConfiguration, Bus, Slot, OriginalValue,
+                              Offset, Bytes) != Bytes)
+        return FALSE;
+
+    if (!(OriginalValue[0] & PCI_ADDRESS_IO_SPACE))
     {
-        DPRINT1("Wrong size %lu\n", Size);
+        switch (OriginalValue[0] & PCI_ADDRESS_MEMORY_TYPE_MASK)
+        {
+            case PCI_TYPE_64BIT:
+                if (RemainingBars < 2)
+                    return FALSE;
+                Bytes *= 2;
+                if (HalGetBusDataByOffset(PCIConfiguration, Bus, Slot,
+                                          OriginalValue, Offset, Bytes) != Bytes)
+                    return FALSE;
+                break;
+            case PCI_TYPE_32BIT:
+            case PCI_TYPE_20BIT:
+                break;
+            default:
+                return FALSE;
+        }
+    }
+
+    if (HalGetBusDataByOffset(PCIConfiguration, Bus, Slot, &Command,
+                              CommandOffset, sizeof(Command)) != sizeof(Command))
+        return FALSE;
+
+    DisabledCommand = Command & ~(PCI_ENABLE_IO_SPACE | PCI_ENABLE_MEMORY_SPACE);
+    if (HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, &DisabledCommand,
+                              CommandOffset, sizeof(Command)) != sizeof(Command))
+    {
+        HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, &Command,
+                              CommandOffset, sizeof(Command));
         return FALSE;
     }
 
-    /* Even a short configuration write can modify part of the BAR. */
-    AllOnes = MAXULONG;
-    Size = HalSetBusDataByOffset(PCIConfiguration,
-                                 DeviceExtension->PciDevice->BusNumber,
-                                 DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                 &AllOnes,
-                                 Offset,
-                                 sizeof(ULONG));
-    if (Size == sizeof(ULONG))
-    {
-        Size = HalGetBusDataByOffset(PCIConfiguration,
-                                    DeviceExtension->PciDevice->BusNumber,
-                                    DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                    NewValue,
-                                    Offset,
-                                    sizeof(ULONG));
-    }
+    Size = HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, AllOnes, Offset, Bytes);
+    if (Size == Bytes)
+        Size = HalGetBusDataByOffset(PCIConfiguration, Bus, Slot, NewValue, Offset, Bytes);
 
-    /* Always restore the original BAR after attempting the probe. */
-    if (HalSetBusDataByOffset(PCIConfiguration,
-                              DeviceExtension->PciDevice->BusNumber,
-                              DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                              OriginalValue,
-                              Offset,
-                              sizeof(ULONG)) != sizeof(ULONG))
+    /* A short write can still change hardware. Do not re-enable decoding
+     * unless the entire original address has been restored. */
+    if (HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, OriginalValue,
+                              Offset, Bytes) != Bytes)
     {
         DPRINT1("Failed to restore PCI BAR at %lx\n", Offset);
         return FALSE;
     }
 
-    if (Size != sizeof(ULONG))
+    if (HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, &Command,
+                              CommandOffset, sizeof(Command)) != sizeof(Command))
         return FALSE;
 
-    return TRUE;
+    return Size == Bytes;
 }
 
 static BOOLEAN
@@ -277,6 +292,7 @@ PdoGetRangeLength(PPDO_DEVICE_EXTENSION DeviceExtension,
         ULONGLONG Bar;
     } NewValue;
     ULONG Offset;
+    UCHAR BarCount;
     ULONGLONG Size;
 
     /* Compute the offset of this BAR in PCI config space */
@@ -289,8 +305,13 @@ PdoGetRangeLength(PPDO_DEVICE_EXTENSION DeviceExtension,
     OriginalValue.Bar = 0ULL;
     NewValue.Bar = 0ULL;
 
-    /* Read the first BAR */
-    if (!PdoReadPciBar(DeviceExtension, Offset,
+    BarCount = PCI_CONFIGURATION_TYPE(&DeviceExtension->PciDevice->PciConfig) == PCI_BRIDGE_TYPE
+               ? PCI_TYPE1_ADDRESSES : PCI_TYPE0_ADDRESSES;
+    if (Bar >= BarCount)
+        return FALSE;
+
+    /* Probe the complete BAR. */
+    if (!PdoReadPciBar(DeviceExtension, Offset, BarCount - Bar,
                        &OriginalValue.Bars.Bar0,
                        &NewValue.Bars.Bar0))
     {
@@ -323,13 +344,7 @@ PdoGetRangeLength(PPDO_DEVICE_EXTENSION DeviceExtension,
             /* We've now consumed the next BAR too */
             *NextBar = Bar + 2;
 
-            /* Read the next BAR */
-            if (!PdoReadPciBar(DeviceExtension, Offset + 4,
-                               &OriginalValue.Bars.Bar1,
-                               &NewValue.Bars.Bar1))
-            {
-                return FALSE;
-            }
+
         }
     }
     else
@@ -358,6 +373,9 @@ PdoGetRangeLength(PPDO_DEVICE_EXTENSION DeviceExtension,
            ? (NewValue.Bar & PCI_ADDRESS_IO_ADDRESS_MASK_64)
            : (NewValue.Bar & PCI_ADDRESS_MEMORY_ADDRESS_MASK_64);
     *Length = Size & ~(Size - 1);
+    /* Legacy descriptors cannot represent a length of 4 GiB or more. */
+    if (*Length > MAXULONG || (*Length && *Base > MAXULONGLONG - (*Length - 1)))
+        return FALSE;
 
     *Flags = (NewValue.Bar & PCI_ADDRESS_IO_SPACE)
              ? (NewValue.Bar & ~PCI_ADDRESS_IO_ADDRESS_MASK_64)
@@ -366,6 +384,13 @@ PdoGetRangeLength(PPDO_DEVICE_EXTENSION DeviceExtension,
     return TRUE;
 }
 
+
+typedef struct _PCI_PROBED_BAR
+{
+    ULONGLONG Base, Length, MaximumAddress;
+    ULONG Flags;
+    UCHAR NextBar;
+} PCI_PROBED_BAR;
 
 static NTSTATUS
 PdoQueryResourceRequirements(
@@ -381,6 +406,7 @@ PdoQueryResourceRequirements(
     ULONG ResCount = 0;
     ULONG ListSize;
     UCHAR Bar;
+    PCI_PROBED_BAR Probed[PCI_TYPE0_ADDRESSES];
     ULONGLONG Base;
     ULONGLONG Length;
     ULONG Flags;
@@ -412,14 +438,16 @@ PdoQueryResourceRequirements(
     {
         for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
+            PCI_PROBED_BAR *Probe = &Probed[Bar];
+            if (!PdoGetRangeLength(DeviceExtension, Bar, &Probe->Base,
+                                   &Probe->Length, &Probe->Flags, &Probe->NextBar,
+                                   &Probe->MaximumAddress))
+            {
+                Irp->IoStatus.Information = 0;
+                return STATUS_UNSUCCESSFUL;
+            }
+            Length = Probe->Length;
+            Bar = Probe->NextBar;
 
             if (Length != 0)
                 ResCount += 2;
@@ -434,14 +462,16 @@ PdoQueryResourceRequirements(
     {
         for (Bar = 0; Bar < PCI_TYPE1_ADDRESSES;)
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
+            PCI_PROBED_BAR *Probe = &Probed[Bar];
+            if (!PdoGetRangeLength(DeviceExtension, Bar, &Probe->Base,
+                                   &Probe->Length, &Probe->Flags, &Probe->NextBar,
+                                   &Probe->MaximumAddress))
+            {
+                Irp->IoStatus.Information = 0;
+                return STATUS_UNSUCCESSFUL;
+            }
+            Length = Probe->Length;
+            Bar = Probe->NextBar;
 
             if (Length != 0)
                 ResCount += 2;
@@ -497,17 +527,12 @@ PdoQueryResourceRequirements(
     {
         for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   &MaximumAddress))
-            {
-                DPRINT1("PdoGetRangeLength() failed\n");
-                break;
-            }
+            PCI_PROBED_BAR *Probe = &Probed[Bar];
+            Base = Probe->Base;
+            Length = Probe->Length;
+            Flags = Probe->Flags;
+            MaximumAddress = Probe->MaximumAddress;
+            Bar = Probe->NextBar;
 
             if (Length == 0)
             {
@@ -535,7 +560,7 @@ PdoQueryResourceRequirements(
                 Descriptor->Type = CmResourceTypeMemory;
                 Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
                 Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
+                    ((Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0);
 
                 Descriptor->u.Memory.Length = Length;
                 Descriptor->u.Memory.Alignment = 1;
@@ -564,12 +589,12 @@ PdoQueryResourceRequirements(
                 Descriptor->Type = CmResourceTypeMemory;
                 Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
                 Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
+                    ((Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0);
 
                 Descriptor->u.Memory.Length = Length;
                 Descriptor->u.Memory.Alignment = Length;
-                Descriptor->u.Port.MinimumAddress.QuadPart = 0;
-                Descriptor->u.Port.MaximumAddress.QuadPart = MaximumAddress;
+                Descriptor->u.Memory.MinimumAddress.QuadPart = 0;
+                Descriptor->u.Memory.MaximumAddress.QuadPart = MaximumAddress;
             }
             Descriptor++;
         }
@@ -591,17 +616,12 @@ PdoQueryResourceRequirements(
     {
         for (Bar = 0; Bar < PCI_TYPE1_ADDRESSES;)
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   &MaximumAddress))
-            {
-                DPRINT1("PdoGetRangeLength() failed\n");
-                break;
-            }
+            PCI_PROBED_BAR *Probe = &Probed[Bar];
+            Base = Probe->Base;
+            Length = Probe->Length;
+            Flags = Probe->Flags;
+            MaximumAddress = Probe->MaximumAddress;
+            Bar = Probe->NextBar;
 
             if (Length == 0)
             {
@@ -629,7 +649,7 @@ PdoQueryResourceRequirements(
                 Descriptor->Type = CmResourceTypeMemory;
                 Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
                 Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
+                    ((Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0);
 
                 Descriptor->u.Memory.Length = Length;
                 Descriptor->u.Memory.Alignment = 1;
@@ -658,12 +678,12 @@ PdoQueryResourceRequirements(
                 Descriptor->Type = CmResourceTypeMemory;
                 Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
                 Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
+                    ((Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0);
 
                 Descriptor->u.Memory.Length = Length;
                 Descriptor->u.Memory.Alignment = Length;
-                Descriptor->u.Port.MinimumAddress.QuadPart = 0;
-                Descriptor->u.Port.MaximumAddress.QuadPart = MaximumAddress;
+                Descriptor->u.Memory.MinimumAddress.QuadPart = 0;
+                Descriptor->u.Memory.MaximumAddress.QuadPart = MaximumAddress;
             }
             Descriptor++;
         }
@@ -674,7 +694,6 @@ PdoQueryResourceRequirements(
             Descriptor->Type = CmResourceTypeBusNumber;
             Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
 
-            ResourceList->BusNumber =
             Descriptor->u.BusNumber.MinBusNumber =
             Descriptor->u.BusNumber.MaxBusNumber = DeviceExtension->PciDevice->PciConfig.u.type1.SecondaryBus;
             Descriptor->u.BusNumber.Length = 1;
@@ -707,6 +726,7 @@ PdoQueryResources(
     ULONG ResCount = 0;
     ULONG ListSize;
     UCHAR Bar;
+    PCI_PROBED_BAR Probed[PCI_TYPE0_ADDRESSES];
     ULONGLONG Base;
     ULONGLONG Length;
     ULONG Flags;
@@ -737,14 +757,16 @@ PdoQueryResources(
     {
         for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
+            PCI_PROBED_BAR *Probe = &Probed[Bar];
+            if (!PdoGetRangeLength(DeviceExtension, Bar, &Probe->Base,
+                                   &Probe->Length, &Probe->Flags, &Probe->NextBar,
+                                   &Probe->MaximumAddress))
+            {
+                Irp->IoStatus.Information = 0;
+                return STATUS_UNSUCCESSFUL;
+            }
+            Length = Probe->Length;
+            Bar = Probe->NextBar;
 
             if (Length)
                 ResCount++;
@@ -759,14 +781,16 @@ PdoQueryResources(
     {
         for (Bar = 0; Bar < PCI_TYPE1_ADDRESSES;)
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
+            PCI_PROBED_BAR *Probe = &Probed[Bar];
+            if (!PdoGetRangeLength(DeviceExtension, Bar, &Probe->Base,
+                                   &Probe->Length, &Probe->Flags, &Probe->NextBar,
+                                   &Probe->MaximumAddress))
+            {
+                Irp->IoStatus.Information = 0;
+                return STATUS_UNSUCCESSFUL;
+            }
+            Length = Probe->Length;
+            Bar = Probe->NextBar;
 
             if (Length != 0)
                 ResCount++;
@@ -816,14 +840,11 @@ PdoQueryResources(
     {
         for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
+            PCI_PROBED_BAR *Probe = &Probed[Bar];
+            Base = Probe->Base;
+            Length = Probe->Length;
+            Flags = Probe->Flags;
+            Bar = Probe->NextBar;
 
             if (Length == 0)
             {
@@ -849,7 +870,7 @@ PdoQueryResources(
                 Descriptor->Type = CmResourceTypeMemory;
                 Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
                 Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
+                    ((Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0);
                 Descriptor->u.Memory.Start.QuadPart = (ULONGLONG)Base;
                 Descriptor->u.Memory.Length = Length;
 
@@ -870,7 +891,7 @@ PdoQueryResources(
             Descriptor->Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
             Descriptor->u.Interrupt.Level = PciConfig.u.type0.InterruptLine;
             Descriptor->u.Interrupt.Vector = PciConfig.u.type0.InterruptLine;
-            Descriptor->u.Interrupt.Affinity = 0xFFFFFFFF;
+            Descriptor->u.Interrupt.Affinity = ~(KAFFINITY)0;
         }
 
         /* Allow bus master mode */
@@ -880,14 +901,11 @@ PdoQueryResources(
     {
         for (Bar = 0; Bar < PCI_TYPE1_ADDRESSES;)
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
+            PCI_PROBED_BAR *Probe = &Probed[Bar];
+            Base = Probe->Base;
+            Length = Probe->Length;
+            Flags = Probe->Flags;
+            Bar = Probe->NextBar;
 
             if (Length == 0)
             {
@@ -913,7 +931,7 @@ PdoQueryResources(
                 Descriptor->Type = CmResourceTypeMemory;
                 Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
                 Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
+                    ((Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0);
                 Descriptor->u.Memory.Start.QuadPart = (ULONGLONG)Base;
                 Descriptor->u.Memory.Length = Length;
 
@@ -929,7 +947,6 @@ PdoQueryResources(
             Descriptor->Type = CmResourceTypeBusNumber;
             Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
 
-            ResourceList->List[0].BusNumber =
             Descriptor->u.BusNumber.Start = DeviceExtension->PciDevice->PciConfig.u.type1.SecondaryBus;
             Descriptor->u.BusNumber.Length = 1;
             Descriptor->u.BusNumber.Reserved = 0;

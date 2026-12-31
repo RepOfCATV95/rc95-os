@@ -210,37 +210,18 @@ fail:
 
 static DWORD WINAPI service_handler( DWORD ctrl, DWORD event_type, LPVOID event_data, LPVOID context )
 {
-    SERVICE_STATUS status;
-
-    status.dwServiceType             = SERVICE_WIN32;
-#ifdef __REACTOS__
-    status.dwControlsAccepted        = 0;
-#else
-    status.dwControlsAccepted        = SERVICE_ACCEPT_STOP;
-#endif
-    status.dwWin32ExitCode           = 0;
-    status.dwServiceSpecificExitCode = 0;
-    status.dwCheckPoint              = 0;
-    status.dwWaitHint                = 0;
-
     switch (ctrl)
     {
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
         TRACE( "shutting down\n" );
-        RpcMgmtStopServerListening( NULL );
-        RpcServerUnregisterIf( epm_v3_0_s_ifspec, NULL, TRUE );
-        RpcServerUnregisterIf( Irot_v0_2_s_ifspec, NULL, TRUE );
-        status.dwCurrentState = SERVICE_STOP_PENDING;
-        status.dwControlsAccepted = 0;
-        SetServiceStatus( service_handle, &status );
-        SetEvent( exit_event );
+        /* The service thread drains the listener and interfaces. Avoid
+         * blocking the SCM control dispatcher on an active RPC call. */
+        return SetEvent( exit_event ) ? NO_ERROR : GetLastError();
+    case SERVICE_CONTROL_INTERROGATE:
         return NO_ERROR;
     default:
-        FIXME( "got service ctrl %lx\n", ctrl );
-        status.dwCurrentState = SERVICE_RUNNING;
-        SetServiceStatus( service_handle, &status );
-        return NO_ERROR;
+        return ERROR_CALL_NOT_IMPLEMENTED;
     }
 }
 
@@ -255,16 +236,42 @@ static void WINAPI ServiceMain( DWORD argc, LPWSTR *argv )
 
     TRACE( "starting service\n" );
 
-    if ((ret = RPCSS_Initialize()))
+    exit_event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    if (!exit_event)
     {
-        WARN("Failed to initialize rpc interfaces, status %ld.\n", ret);
+        WARN("Failed to create stop event, error %lu.\n", GetLastError());
         return;
     }
 
-    exit_event = CreateEventW( NULL, TRUE, FALSE, NULL );
-
     service_handle = RegisterServiceCtrlHandlerExW( rpcssW, service_handler, NULL );
-    if (!service_handle) return;
+    if (!service_handle)
+    {
+        CloseHandle( exit_event );
+        exit_event = NULL;
+        return;
+    }
+
+    status.dwServiceType = SERVICE_WIN32;
+    status.dwCurrentState = SERVICE_START_PENDING;
+    status.dwControlsAccepted = 0;
+    status.dwWin32ExitCode = NO_ERROR;
+    status.dwServiceSpecificExitCode = 0;
+    status.dwCheckPoint = 1;
+    status.dwWaitHint = 10000;
+    SetServiceStatus( service_handle, &status );
+
+    if ((ret = RPCSS_Initialize()))
+    {
+        WARN("Failed to initialize rpc interfaces, status %ld.\n", ret);
+        status.dwCurrentState = SERVICE_STOPPED;
+        status.dwWin32ExitCode = ret;
+        status.dwCheckPoint = 0;
+        status.dwWaitHint = 0;
+        SetServiceStatus( service_handle, &status );
+        CloseHandle( exit_event );
+        exit_event = NULL;
+        return;
+    }
 
     status.dwServiceType             = SERVICE_WIN32;
     status.dwCurrentState            = SERVICE_RUNNING;
@@ -287,11 +294,27 @@ static void WINAPI ServiceMain( DWORD argc, LPWSTR *argv )
     DoRpcSsSetupConfiguration();
 #endif
 
-    WaitForSingleObject( exit_event, INFINITE );
+    if (WaitForSingleObject( exit_event, INFINITE ) != WAIT_OBJECT_0)
+        status.dwWin32ExitCode = GetLastError();
+
+    status.dwCurrentState = SERVICE_STOP_PENDING;
+    status.dwControlsAccepted = 0;
+    status.dwCheckPoint = 1;
+    status.dwWaitHint = 10000;
+    SetServiceStatus( service_handle, &status );
+
+    RpcMgmtStopServerListening( NULL );
+    RpcServerUnregisterIf( epm_v3_0_s_ifspec, NULL, TRUE );
+    RpcServerUnregisterIf( Irot_v0_2_s_ifspec, NULL, TRUE );
+    RpcServerUnregisterIf( Irpcss_v0_0_s_ifspec, NULL, TRUE );
 
     status.dwCurrentState     = SERVICE_STOPPED;
+    status.dwCheckPoint = 0;
+    status.dwWaitHint = 0;
     status.dwControlsAccepted = 0;
     SetServiceStatus( service_handle, &status );
+    CloseHandle( exit_event );
+    exit_event = NULL;
     TRACE( "service stopped\n" );
 }
 

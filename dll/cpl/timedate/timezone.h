@@ -17,3 +17,4 @@ BOOL TdFillZones(HWND combo, LPCWSTR selected);
 VOID TdFreeZones(HWND combo);
 const TD_ZONE *TdSelectedZone(HWND combo);
 BOOL TdZoneLocalTime(const TD_ZONE *zone, const SYSTEMTIME *utc, SYSTEMTIME *local);
+BOOL TdZoneUtcTime(const TD_ZONE *zone, const SYSTEMTIME *local, SYSTEMTIME *utc);

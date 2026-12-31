@@ -98,22 +98,40 @@ static LONG SaveConfig(const INET_CONFIG *config, const INET_CONFIG *saved)
     return rc;
 }
 
+/* Accept DNS hostnames (including an optional root dot) or numeric IPv4. */
+static BOOL ValidServerName(LPCWSTR server)
+{
+    UINT i, label = 0;
+    WCHAR previous = 0;
+    for (i = 0; server[i]; ++i)
+    {
+        WCHAR c = server[i];
+        if (i >= 254)
+            return FALSE;
+        if (c == L'.')
+        {
+            if (!label || previous == L'-')
+                return FALSE;
+            label = 0;
+        }
+        else
+        {
+            if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                  (c >= L'0' && c <= L'9') || (c == L'-' && label)) ||
+                ++label > 63)
+                return FALSE;
+        }
+        previous = c;
+    }
+    return i && previous != L'-' && (i <= 253 || previous == L'.');
+}
+
 static BOOL ReadDialog(HWND hwnd, INET_CONFIG *config)
 {
-    UINT i;
     GetDlgItemTextW(hwnd, IDC_SERVER, config->Server, ARRAYSIZE(config->Server));
     config->Enabled = IsDlgButtonChecked(hwnd, IDC_AUTO_SYNC) == BST_CHECKED;
-    if (!config->Server[0]) goto Invalid;
-    /* The current service accepts a DNS hostname or IPv4 address, not a URL. */
-    for (i = 0; config->Server[i]; ++i)
-    {
-        WCHAR c = config->Server[i];
-        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-              (c >= L'0' && c <= L'9') || c == L'-' || c == L'.'))
-            goto Invalid;
-    }
-    return TRUE;
-Invalid:
+    if (ValidServerName(config->Server))
+        return TRUE;
     TdMessage(hwnd, IDS_INVALID_SERVER, MB_OK | MB_ICONERROR);
     SetFocus(GetDlgItem(hwnd, IDC_SERVER));
     return FALSE;
@@ -223,8 +241,9 @@ static INT_PTR CALLBACK InternetEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 dialog->Worker = CreateThread(NULL, 0, SyncWorker, NULL, 0, NULL);
                 if (!dialog->Worker)
                 {
+                    DWORD error = GetLastError();
                     KillTimer(hwnd, TD_TIMER);
-                    TdError(hwnd, GetLastError());
+                    TdError(hwnd, error);
                     return TRUE;
                 }
                 EnableControls(hwnd, TRUE);
@@ -245,6 +264,7 @@ static INT_PTR CALLBACK InternetEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                             IDS_SYNC_SUCCESS : IDS_SYNC_FAILED);
                 EnableControls(hwnd, FALSE);
                 if (result != ERROR_SUCCESS) TdError(hwnd, result);
+                else SendNotifyMessageW(HWND_BROADCAST, WM_TIMECHANGE, 0, 0);
                 return TRUE;
             }
             break;
@@ -268,14 +288,26 @@ INT_PTR CALLBACK InternetTimePageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_INITDIALOG)
     {
         state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
-        if (!state) return FALSE;
+        if (!state)
+        {
+            TdError(hwnd, ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         SetWindowLongPtrW(hwnd, DWLP_USER, (LONG_PTR)state);
         ReadConfig(&state->Config);
         state->Saved = state->Config;
         Refresh(hwnd, state);
         return TRUE;
     }
-    if (!state) return FALSE;
+    if (!state)
+    {
+        if (msg == WM_NOTIFY && ((NMHDR *)lp)->code == PSN_APPLY)
+        {
+            SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, PSNRET_INVALID_NOCHANGEPAGE);
+            return TRUE;
+        }
+        return FALSE;
+    }
     if (msg == WM_COMMAND && LOWORD(wp) == IDC_CHANGE_INET)
     {
         INET_DIALOG dialog = {state, NULL};

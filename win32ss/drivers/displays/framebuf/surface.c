@@ -72,7 +72,7 @@ DrvEnableSurface(
    ppdev->ScreenPtr = VideoMemoryInfo.FrameBufferBase;
 
    RequiredBytes = (ULONGLONG)ppdev->ScreenDelta * ppdev->ScreenHeight;
-   if (ulTemp < sizeof(VideoMemoryInfo) ||
+   if (ulTemp != sizeof(VideoMemoryInfo) ||
        !ppdev->VideoRamBase || !ppdev->ScreenPtr ||
        !ppdev->ScreenWidth || !ppdev->ScreenHeight ||
        ppdev->ScreenWidth > 0x7FFFFFFFUL || ppdev->ScreenHeight > 0x7FFFFFFFUL ||

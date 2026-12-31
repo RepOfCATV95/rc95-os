@@ -375,7 +375,7 @@ WINAPI
 PnpEventThread(
     _In_ LPVOID lpParameter)
 {
-    PLUGPLAY_CONTROL_USER_RESPONSE_DATA ResponseData = {0, 0, 0, 0};
+    PLUGPLAY_CONTROL_USER_RESPONSE_DATA ResponseData = {0};
     DWORD dwRet = ERROR_SUCCESS;
     NTSTATUS Status;
     PPLUGPLAY_EVENT_BLOCK PnpEvent, NewPnpEvent;

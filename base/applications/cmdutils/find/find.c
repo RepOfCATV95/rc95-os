@@ -56,22 +56,24 @@ StrStrCase(
     if (bIgnoreCase)
     {
         LCID LocaleId;
-        UINT cch1, cch2;
-        INT i;
+        SIZE_T cch1, cch2, i;
 
         LocaleId = GetThreadLocale();
 
-        cch1 = (UINT)wcslen(pszStr);
-        cch2 = (UINT)wcslen(pszSearch);
+        cch1 = wcslen(pszStr);
+        cch2 = wcslen(pszSearch);
 
         if (cch2 == 0)
             return (PWSTR)pszStr;
+
+        if (cch2 > cch1 || cch2 > MAXLONG)
+            return NULL;
 
         for (i = 0; i <= cch1 - cch2; ++i)
         {
             if (CompareStringW(LocaleId /* LOCALE_SYSTEM_DEFAULT */,
                                NORM_IGNORECASE /* | NORM_LINGUISTIC_CASING */,
-                               pszStr + i, cch2, pszSearch, cch2) == CSTR_EQUAL)
+                               pszStr + i, (INT)cch2, pszSearch, (INT)cch2) == CSTR_EQUAL)
             {
                 return (PWSTR)(pszStr + i);
             }

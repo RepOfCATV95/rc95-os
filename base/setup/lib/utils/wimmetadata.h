@@ -76,7 +76,7 @@ WimWriteImageStream(WIM_READER *Reader, HANDLE File, ULONGLONG Size, BOOLEAN Has
     UCHAR Digest[20];
     PUCHAR Data = NULL;
     ULONGLONG Offset;
-    SIZE_T Count, Used, i;
+    size_t Count, Used, i;
     IO_STATUS_BLOCK Io;
     NTSTATUS Status = STATUS_SUCCESS;
     BOOLEAN Sparse = FALSE;

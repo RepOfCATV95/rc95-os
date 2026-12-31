@@ -678,7 +678,7 @@ VOID
 NTAPI
 MiMapPfnDatabase(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
-    PFN_NUMBER FreePage, FreePageCount, PagesLeft, BasePage, PageCount;
+    PFN_NUMBER FreePage, FreePageCount, BasePage, PageCount;
     PLIST_ENTRY NextEntry;
     PMEMORY_ALLOCATION_DESCRIPTOR MdBlock;
     PMMPTE PointerPte, LastPte;
@@ -687,7 +687,6 @@ MiMapPfnDatabase(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Get current page data, since we won't be using MxGetNextPage as it would corrupt our state */
     FreePage = MxFreeDescriptor->BasePage;
     FreePageCount = MxFreeDescriptor->PageCount;
-    PagesLeft = 0;
 
     /* Loop the memory descriptors */
     NextEntry = LoaderBlock->MemoryDescriptorListHead.Flink;
@@ -756,7 +755,6 @@ MiMapPfnDatabase(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 #endif
 
                 /* Write out this PTE */
-                PagesLeft++;
                 MI_WRITE_VALID_PTE(PointerPte, TempPte);
 
                 /* Zero this page */
@@ -938,14 +936,12 @@ MiBuildPfnDatabaseFromLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         /* Read its data */
         PageCount = MdBlock->PageCount;
         PageFrameIndex = MdBlock->BasePage;
-#ifdef _M_IX86
         if (!PageCount)
         {
             /* Early allocations may have consumed an entire descriptor. */
             NextEntry = MdBlock->ListEntry.Flink;
             continue;
         }
-#endif
 
         /* Don't allow memory above what the PFN database is mapping */
         if (PageFrameIndex > MmHighestPhysicalPage)
@@ -955,10 +951,10 @@ MiBuildPfnDatabaseFromLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         }
 
         /* On the other hand, the end page might be higher up... */
-        if ((PageFrameIndex + PageCount) > (MmHighestPhysicalPage + 1))
+        if (PageCount - 1 > MmHighestPhysicalPage - PageFrameIndex)
         {
             /* In which case we'll trim the descriptor to go as high as we can */
-            PageCount = MmHighestPhysicalPage + 1 - PageFrameIndex;
+            PageCount = MmHighestPhysicalPage - PageFrameIndex + 1;
             MdBlock->PageCount = PageCount;
 
             /* But if there's nothing left to trim, we got too high, so quit */

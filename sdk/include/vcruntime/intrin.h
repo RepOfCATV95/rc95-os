@@ -608,7 +608,11 @@ void __writeeflags(unsigned int);
 void __writefsbyte(unsigned long, unsigned char);
 void __writefsdword(unsigned long, unsigned long);
 void __writefsword(unsigned long, unsigned short);
+// Clang 24's MMX header defines _m_empty as an alias of its inline
+// _mm_empty; redeclaring it here would conflict with that implementation.
+#if !defined(__clang__) || __clang_major__ < 24
 void _m_empty(void);
+#endif
 void _m_femms(void);
 
 #if 0

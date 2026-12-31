@@ -19,32 +19,55 @@ ApicInitializeLocalApic(ULONG Cpu);
 
 /* FUNCTIONS ****************************************************************/
 
+/* Native RC95LDR reserves the HAL page-table hierarchy on x86 and AMD64.
+ * Install the fixed supervisor-only, uncached APIC leaf before MMIO.
+ * Publish PAE PTEs atomically, not through compiler-dependent bitfields. */
+VOID
+HalpMapApicPage(_In_ ULONG_PTR VirtualBase, _In_ ULONG64 PhysicalBase)
+{
+    PHARDWARE_PTE Pte = HalAddressToPte(VirtualBase);
+#if defined(_M_AMD64) || defined(_X86PAE_)
+    ULONG64 Value = (PhysicalBase & 0x000ffffffffff000ULL) | 0x1bULL;
+    if (__readmsr(0xc0000080) & (1ULL << 11))
+        Value |= (1ULL << 63);
 #ifdef _M_AMD64
-/* Native RC95LDR provides the HAL's page-table hierarchy, not a fabricated
- * LAPIC mapping. Map the real xAPIC base before any APIC MMIO access. */
+    *(volatile ULONG64 *)Pte = Value;
+#else
+    LONG64 Old, Observed;
+    Old = InterlockedCompareExchange64((PLONG64)Pte, 0, 0);
+    do
+    {
+        Observed = InterlockedCompareExchange64((PLONG64)Pte, Value, Old);
+        if (Observed == Old) break;
+        Old = Observed;
+    } while (TRUE);
+#endif
+#else
+    *(volatile ULONG *)Pte = (ULONG)PhysicalBase | 0x1b;
+#endif
+    __invlpg((PVOID)VirtualBase);
+}
+
 static VOID
 HalpMapBootLocalApic(VOID)
 {
     ULONG64 Base = __readmsr(MSR_APIC_BASE);
     ULONG64 PhysicalBase = Base & 0x000ffffffffff000ULL;
-    PHARDWARE_PTE Pte;
-
     /* This HAL uses the xAPIC MMIO interface, not x2APIC MSRs. */
     if (!PhysicalBase || (Base & (1ULL << 10)))
         KeBugCheckEx(MISMATCHED_HAL, 4, (ULONG_PTR)Base, 0, 0);
 
-    Pte = HalAddressToPte(LOCAL_APIC_BASE);
-    /* Supervisor RW, PWT + PCD (uncached MMIO), execute disabled.
-       Write all 64 bits so stale software/PFN bits cannot survive. */
-    *(volatile ULONG64 *)Pte = PhysicalBase | 0x1bULL |
-        ((__readmsr(0xc0000080) & (1ULL << 11)) ? (1ULL << 63) : 0);
-    __invlpg((PVOID)LOCAL_APIC_BASE);
+#ifndef _M_AMD64
+    /* The legacy HAL cannot address APIC MMIO above 4 GiB. */
+    if (PhysicalBase > MAXULONG)
+        KeBugCheckEx(MISMATCHED_HAL, 4, (ULONG_PTR)Base, 0, 0);
+#endif
+    HalpMapApicPage(LOCAL_APIC_BASE, PhysicalBase);
 
     /* CPU table setup can read the local ID before ApicInitializeLocalApic. */
     if (!(Base & (1ULL << 11)))
         __writemsr(MSR_APIC_BASE, Base | (1ULL << 11));
 }
-#endif
 
 VOID
 NTAPI
@@ -54,9 +77,7 @@ HalpInitProcessor(
 {
     if (ProcessorNumber == 0)
     {
-#ifdef _M_AMD64
         HalpMapBootLocalApic();
-#endif
         HalpParseApicTables(LoaderBlock);
         if (!(HalpBuildType & PRCB_BUILD_UNIPROCESSOR) &&
             !HalpInitializeLowStub(LoaderBlock))

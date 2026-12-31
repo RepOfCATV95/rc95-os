@@ -143,9 +143,6 @@ LsapCheckLogonProcess(PLSA_API_MSG RequestMsg,
             break;
 
         case YES:
-            Context->TrustedCaller = TRUE;
-            break;
-
         case CHECK:
         default:
             Context->TrustedCaller = LsapIsTrustedClient(ProcessHandle);
@@ -171,6 +168,11 @@ LsapHandlePortConnection(PLSA_API_MSG RequestMsg)
 
     TRACE("LsapHandlePortConnection(%p)\n", RequestMsg);
 
+    if (RequestMsg->h.u1.s1.DataLength < (CSHORT)sizeof(LSA_CONNECTION_INFO))
+        return NtAcceptConnectPort(&ConnectionHandle, NULL, &RequestMsg->h,
+                                   FALSE, NULL, NULL);
+
+    RequestMsg->ConnectInfo.LogonProcessNameBuffer[LSASS_MAX_LOGON_PROCESS_NAME_LENGTH] = ANSI_NULL;
     TRACE("Logon Process Name: %s\n", RequestMsg->ConnectInfo.LogonProcessNameBuffer);
 
     if (RequestMsg->ConnectInfo.CreateContext != FALSE)
@@ -194,7 +196,7 @@ LsapHandlePortConnection(PLSA_API_MSG RequestMsg)
 
     RemotePortView.Length = sizeof(REMOTE_PORT_VIEW);
     Status = NtAcceptConnectPort(&ConnectionHandle,
-                                 (PVOID*)LogonContext,
+                                 LogonContext,
                                  &RequestMsg->h,
                                  Accept,
                                  NULL,
@@ -202,6 +204,11 @@ LsapHandlePortConnection(PLSA_API_MSG RequestMsg)
     if (!NT_SUCCESS(Status))
     {
         ERR("NtAcceptConnectPort failed (Status 0x%lx)\n", Status);
+        if (LogonContext)
+        {
+            NtClose(LogonContext->ClientProcessHandle);
+            RtlFreeHeap(RtlGetProcessHeap(), 0, LogonContext);
+        }
         return Status;
     }
 
@@ -219,6 +226,10 @@ LsapHandlePortConnection(PLSA_API_MSG RequestMsg)
         if (!NT_SUCCESS(Status))
         {
             ERR("NtCompleteConnectPort failed (Status 0x%lx)\n", Status);
+            if (LogonContext)
+                LsapDeregisterLogonProcess(RequestMsg, LogonContext);
+            else
+                NtClose(ConnectionHandle);
             return Status;
         }
     }
@@ -231,6 +242,8 @@ NTSTATUS WINAPI
 AuthPortThreadRoutine(PVOID Param)
 {
     PLSAP_LOGON_CONTEXT LogonContext;
+    PLIST_ENTRY Entry;
+    PVOID PortContext;
     PLSA_API_MSG ReplyMsg = NULL;
     LSA_API_MSG RequestMsg;
     NTSTATUS Status;
@@ -241,15 +254,37 @@ AuthPortThreadRoutine(PVOID Param)
 
     for (;;)
     {
+        LogonContext = NULL;
+        PortContext = NULL;
         TRACE("Reply: %p\n", ReplyMsg);
         Status = NtReplyWaitReceivePort(AuthPortHandle,
-                                        (PVOID*)&LogonContext,
+                                        &PortContext,
                                         (PPORT_MESSAGE)ReplyMsg,
                                         (PPORT_MESSAGE)&RequestMsg);
         if (!NT_SUCCESS(Status))
         {
             TRACE("NtReplyWaitReceivePort() failed (Status %lx)\n", Status);
+            if (ReplyMsg && (Status == STATUS_REPLY_MESSAGE_MISMATCH ||
+                             Status == STATUS_INVALID_CID))
+            {
+                ReplyMsg = NULL;
+                continue;
+            }
             break;
+        }
+
+        /* Context-free clients receive a handle-valued LPC context; never
+         * interpret that or a retired context as an LSAP_LOGON_CONTEXT. */
+        for (Entry = LsapLogonContextList.Flink;
+             Entry != &LsapLogonContextList;
+             Entry = Entry->Flink)
+        {
+            PLSAP_LOGON_CONTEXT Context = CONTAINING_RECORD(Entry, LSAP_LOGON_CONTEXT, Entry);
+            if (Context == PortContext)
+            {
+                LogonContext = Context;
+                break;
+            }
         }
 
         TRACE("Received message\n");
@@ -264,6 +299,8 @@ AuthPortThreadRoutine(PVOID Param)
 
             case LPC_PORT_CLOSED:
                 TRACE("Port closed\n");
+                if (LogonContext)
+                    LsapDeregisterLogonProcess(&RequestMsg, LogonContext);
                 ReplyMsg = NULL;
                 break;
 
@@ -272,8 +309,18 @@ AuthPortThreadRoutine(PVOID Param)
                 ReplyMsg = NULL;
                 break;
 
-            default:
+            case LPC_REQUEST:
                 TRACE("Received request (ApiNumber: %lu)\n", RequestMsg.ApiNumber);
+
+                if (!LogonContext &&
+                    (RequestMsg.ApiNumber == LSASS_REQUEST_CALL_AUTHENTICATION_PACKAGE ||
+                     RequestMsg.ApiNumber == LSASS_REQUEST_DEREGISTER_LOGON_PROCESS ||
+                     RequestMsg.ApiNumber == LSASS_REQUEST_LOGON_USER))
+                {
+                    RequestMsg.Status = STATUS_INVALID_HANDLE;
+                    ReplyMsg = &RequestMsg;
+                    break;
+                }
 
                 switch (RequestMsg.ApiNumber)
                 {
@@ -330,10 +377,14 @@ AuthPortThreadRoutine(PVOID Param)
                 }
 
                 break;
+
+            default:
+                ReplyMsg = NULL;
+                break;
         }
     }
 
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 
@@ -394,8 +445,26 @@ StartAuthenticationPort(VOID)
         if (!NT_SUCCESS(Status))
         {
             WARN("NtCreateEvent failed (Status 0x%08lx)\n", Status);
+            NtClose(AuthPortHandle);
+            AuthPortHandle = NULL;
             return Status;
         }
+    }
+
+    /* Do not publish authentication readiness until a receiver exists. */
+    PortThreadHandle = CreateThread(NULL,
+                                    0x1000,
+                                    (LPTHREAD_START_ROUTINE)AuthPortThreadRoutine,
+                                    NULL,
+                                    0,
+                                    &ThreadId);
+    if (!PortThreadHandle)
+    {
+        Status = NTSTATUS_FROM_WIN32(GetLastError());
+        NtClose(EventHandle);
+        NtClose(AuthPortHandle);
+        AuthPortHandle = NULL;
+        return Status;
     }
 
     Status = NtSetEvent(EventHandle, NULL);
@@ -403,16 +472,12 @@ StartAuthenticationPort(VOID)
     if (!NT_SUCCESS(Status))
     {
         WARN("NtSetEvent failed (Status 0x%08lx)\n", Status);
+        NtClose(AuthPortHandle);
+        AuthPortHandle = NULL;
+        CloseHandle(PortThreadHandle);
+        PortThreadHandle = NULL;
         return Status;
     }
-
-    PortThreadHandle = CreateThread(NULL,
-                                    0x1000,
-                                    (LPTHREAD_START_ROUTINE)AuthPortThreadRoutine,
-                                    NULL,
-                                    0,
-                                    &ThreadId);
-
 
     return STATUS_SUCCESS;
 }

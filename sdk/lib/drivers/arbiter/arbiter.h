@@ -12,6 +12,25 @@
 /* The top of the space an arbiter addresses; ranges are inclusive */
 #define ARBITER_MAXIMUM_ADDRESS ((ULONGLONG)~0ULL)
 
+static __inline BOOLEAN
+ArbpRangeFits(UINT64 Minimum, UINT64 Maximum, UINT64 Length)
+{
+    return Minimum <= Maximum && (Length == 0 || Length - 1 <= Maximum - Minimum);
+}
+
+static __inline BOOLEAN
+ArbpAlignMinimum(PUINT64 Minimum, UINT64 Alignment)
+{
+    UINT64 Remainder, Adjustment;
+    if (Alignment <= 1) return TRUE;
+    Remainder = *Minimum % Alignment;
+    if (!Remainder) return TRUE;
+    Adjustment = Alignment - Remainder;
+    if (Adjustment > ARBITER_MAXIMUM_ADDRESS - *Minimum) return FALSE;
+    *Minimum += Adjustment;
+    return TRUE;
+}
+
 /*
  * ARBITER_ALTERNATIVE.Priority:
  * The arbiter allocation engine walks the alternatives in increasing priority.
@@ -60,6 +79,7 @@
 #define ARBITER_STATE_FLAG_NULL_CONFLICT_OK 0x0008  // a NULL-owner conflict is OK
 #define ARBITER_STATE_FLAG_WORKSPACE        0x0010  // WorkSpace holds a pool block to free
 #define ARBITER_STATE_FLAG_MCFG_CONFLICT    0x0020  // blocked by the MMCONFIG window
+#define ARBITER_STATE_FLAG_ALLOCATION_FAILED 0x0040 // void allocation callback failed
 
 typedef struct _ARBITER_ALTERNATIVE
 {

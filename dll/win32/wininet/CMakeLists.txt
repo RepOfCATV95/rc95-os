@@ -1,7 +1,7 @@
 
 remove_definitions(
-    -DWINVER=0x502
-    -D_WIN32_WINNT=0x502)
+    -DWINVER=${REACTOS_TARGET_NT}
+    -D_WIN32_WINNT=${REACTOS_TARGET_NT})
 add_definitions(
     -DWINVER=0x600
     -D_WIN32_WINNT=0x600)

@@ -243,7 +243,7 @@ VolumeDeleteMountPoints(
     OutputSize = max(PAGE_SIZE, sizeof(*OutputBuffer));
     for (Retry = 0; Retry < 2; ++Retry)
     {
-        OutputBuffer = ExAllocatePoolWithTag(PagedPool, OutputSize, TAG_PARTMGR);
+        OutputBuffer = ExAllocatePoolZero(PagedPool, OutputSize, TAG_PARTMGR);
         if (!OutputBuffer)
         {
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -262,8 +262,15 @@ VolumeDeleteMountPoints(
         /* Adjust the allocation size if it was too small */
         if (Status == STATUS_BUFFER_OVERFLOW)
         {
-            OutputSize = OutputBuffer->Size;
+            ULONG RequiredSize = OutputBuffer->Size;
             ExFreePoolWithTag(OutputBuffer, TAG_PARTMGR);
+            OutputBuffer = NULL;
+            if (RequiredSize <= OutputSize || RequiredSize > 16 * 1024 * 1024)
+            {
+                Status = STATUS_DEVICE_DATA_ERROR;
+                break;
+            }
+            OutputSize = RequiredSize;
             continue;
         }
         /* Success or failure: stop the loop */

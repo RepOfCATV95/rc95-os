@@ -24,6 +24,7 @@
  */
 
 #include "winemm.h"
+#include <limits.h>
 
 #include <winternl.h>
 #include <userenv.h>
@@ -507,11 +508,19 @@ static BOOL proc_PlaySound(WINE_PLAYSOUND *wps)
     TRACE("Chunk Found ckid=%.4s fccType=%08x cksize=%08X\n",
           (LPSTR)&mmckInfo.ckid, mmckInfo.fccType, mmckInfo.cksize);
 
-    lpWaveFormat = HeapAlloc(GetProcessHeap(), 0, mmckInfo.cksize);
+    if (mmckInfo.cksize < sizeof(PCMWAVEFORMAT) || mmckInfo.cksize > 0x10000)
+        goto errCleanUp;
+    lpWaveFormat = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                             max(mmckInfo.cksize, sizeof(WAVEFORMATEX)));
     if (!lpWaveFormat)
         goto errCleanUp;
     r = mmioRead(wps->hmmio, (HPSTR)lpWaveFormat, mmckInfo.cksize);
-    if (r < 0 || r < sizeof(PCMWAVEFORMAT))
+    if (r < 0 || (DWORD)r != mmckInfo.cksize ||
+        !lpWaveFormat->nBlockAlign || lpWaveFormat->nAvgBytesPerSec < 3 ||
+        lpWaveFormat->nAvgBytesPerSec > INT_MAX / 2 ||
+        (lpWaveFormat->wFormatTag != WAVE_FORMAT_PCM &&
+         (mmckInfo.cksize < sizeof(WAVEFORMATEX) ||
+          lpWaveFormat->cbSize > mmckInfo.cksize - sizeof(WAVEFORMATEX))))
         goto errCleanUp;
 
     TRACE("wFormatTag=%04X !\n",    lpWaveFormat->wFormatTag);
@@ -530,6 +539,9 @@ static BOOL proc_PlaySound(WINE_PLAYSOUND *wps)
 
     TRACE("Chunk Found ckid=%.4s fccType=%08x cksize=%08X\n",
           (LPSTR)&mmckInfo.ckid, mmckInfo.fccType, mmckInfo.cksize);
+
+    if (mmckInfo.cksize > INT_MAX)
+        goto errCleanUp;
 
     s.hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!s.hEvent || bPlaySoundStop)
@@ -606,7 +618,7 @@ errCleanUp:
         while (waveOutClose(hWave) == WAVERR_STILLPLAYING)
             Sleep(100);
     }
-    CloseHandle(s.hEvent);
+    if (s.hEvent) CloseHandle(s.hEvent);
     HeapFree(GetProcessHeap(), 0, waveHdr);
 
     PlaySound_Free(wps);

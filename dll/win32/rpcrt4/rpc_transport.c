@@ -73,6 +73,22 @@ static BOOL WINAPI CancelIoEx_(HANDLE handle, LPOVERLAPPED lpOverlapped)
 
 static RpcConnection *rpcrt4_spawn_connection(RpcConnection *old_connection);
 
+/* Keep one successful Winsock startup reference for this DLL. Concurrent
+ * successful callers release their redundant references; failures can retry. */
+static BOOL rpcrt4_ensure_winsock(void)
+{
+    static LONG ready;
+    WSADATA data;
+
+    if (InterlockedCompareExchange(&ready, 0, 0))
+        return TRUE;
+    if (WSAStartup(MAKEWORD(2, 2), &data))
+        return InterlockedCompareExchange(&ready, 0, 0) != 0;
+    if (InterlockedCompareExchange(&ready, 1, 0))
+        WSACleanup();
+    return TRUE;
+}
+
 /**** ncacn_np support ****/
 
 typedef struct _RpcConnection_np
@@ -1244,15 +1260,7 @@ static size_t rpcrt4_ip_tcp_get_top_of_tower(unsigned char *tower_data,
     hints.ai_next           = NULL;
 
 #ifdef __REACTOS__
-    static BOOL wsa_inited;
-    if (!wsa_inited)
-    {
-        WSADATA wsadata;
-        WSAStartup(MAKEWORD(2, 2), &wsadata);
-        /* Note: WSAStartup can be called more than once so we don't bother with
-         * making accesses to wsa_inited thread-safe */
-        wsa_inited = TRUE;
-    }
+    if (!rpcrt4_ensure_winsock()) return 0;
 #endif
 
     ret = getaddrinfo(networkaddr, endpoint, &hints, &ai);
@@ -1363,21 +1371,14 @@ typedef struct _RpcConnection_tcp
 
 static BOOL rpcrt4_sock_wait_init(RpcConnection_tcp *tcpc)
 {
-  static BOOL wsa_inited;
-  if (!wsa_inited)
-  {
-    WSADATA wsadata;
-    WSAStartup(MAKEWORD(2, 2), &wsadata);
-    /* Note: WSAStartup can be called more than once so we don't bother with
-     * making accesses to wsa_inited thread-safe */
-    wsa_inited = TRUE;
-  }
+  if (!rpcrt4_ensure_winsock()) return FALSE;
   tcpc->sock_event = CreateEventW(NULL, FALSE, FALSE, NULL);
   tcpc->cancel_event = CreateEventW(NULL, FALSE, FALSE, NULL);
   if (!tcpc->sock_event || !tcpc->cancel_event)
   {
     ERR("event creation failed\n");
     if (tcpc->sock_event) CloseHandle(tcpc->sock_event);
+    if (tcpc->cancel_event) CloseHandle(tcpc->cancel_event);
     return FALSE;
   }
   return TRUE;
@@ -1820,18 +1821,19 @@ static RpcServerProtseq *rpcrt4_protseq_sock_alloc(void)
     RpcServerProtseq_sock *ps = calloc(1, sizeof(*ps));
     if (ps)
     {
-        static BOOL wsa_inited;
-        if (!wsa_inited)
+        if (!rpcrt4_ensure_winsock())
         {
-            WSADATA wsadata;
-            WSAStartup(MAKEWORD(2, 2), &wsadata);
-            /* Note: WSAStartup can be called more than once so we don't bother with
-             * making accesses to wsa_inited thread-safe */
-            wsa_inited = TRUE;
+            free(ps);
+            return NULL;
         }
         ps->mgr_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!ps->mgr_event)
+        {
+            free(ps);
+            return NULL;
+        }
     }
-    return &ps->common;
+    return ps ? &ps->common : NULL;
 }
 
 static void rpcrt4_protseq_sock_signal_state_changed(RpcServerProtseq *protseq)

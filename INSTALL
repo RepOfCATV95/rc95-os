@@ -1,12 +1,27 @@
 1. Build environment
 --------------------
 
-To build the system it is strongly advised to use the ReactOS Build Environment
-(RosBE). Up-to-date versions for Windows and for Unix/GNU-Linux are available
-from our download page at: https://reactos.org/wiki/Build_Environment
+Use a modern toolchain with the matching target architecture. The legacy
+ReactOS Build Environment (RosBE) can be used only if its compiler has been
+updated to the required version.
 
-Alternatively one can use Microsoft Visual C++ (MSVC) version 2010+, together
-with separate installations of CMake and the Ninja build utility.
+Target toolchains:
+  * GCC/G++ 16.2.0 with architecture-matched MinGW-w64 binutils and runtime.
+  * LLVM 24.0.0 (clang/clang++ in GNU mode, or clang-cl in MSVC mode).
+    GNU-mode Clang also requires GCC/G++ 16.2.0 for MinGW assembly and runtime.
+    clang-cl requires the Visual Studio 2022+ linker, librarian, MASM and SDK.
+  * Microsoft Visual C++ (MSVC) 2022 or newer.
+
+CMake, Ninja, Bison and Flex are also required. Use a clean build directory
+when switching compilers. Stock RosBE releases with GCC 8.4.0 do not meet the
+new requirement. Native host utilities may continue to use the host compiler.
+LLVM 24.0.0 must be installed before using the Clang presets. Until the final
+release is available, CI uses LLVM 24.0.0 development builds: the apt.llvm.org
+Clang packages on Linux and a pinned upstream source revision on Windows.
+Native host tests remain independent of the target compiler release.
+
+Use the existing mingw-*, clang-* or clang-cl-* CMake presets with matching
+compilers on PATH. For version-suffixed Clang binaries pass -DCLANG_VERSION=24.
 
 
 2. Building ReactOS

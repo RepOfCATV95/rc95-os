@@ -51,22 +51,31 @@ static
 VOID
 ConInString(LPWSTR lpInput, DWORD dwLength)
 {
-    DWORD dwOldMode;
+    DWORD dwOldMode = 0;
+    BOOL ConsoleMode;
+    INT Converted = 0;
     DWORD dwRead = 0;
     HANDLE hFile;
     LPWSTR p;
     PCHAR pBuf;
 
+    if (!lpInput || !dwLength)
+        return;
+    *lpInput = UNICODE_NULL;
+    if (dwLength == 1)
+        return;
     pBuf = (PCHAR)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwLength - 1);
+    if (!pBuf)
+        return;
 
     hFile = GetStdHandle(STD_INPUT_HANDLE);
-    GetConsoleMode(hFile, &dwOldMode);
+    ConsoleMode = GetConsoleMode(hFile, &dwOldMode);
+    if (ConsoleMode)
+        SetConsoleMode(hFile, ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
 
-    SetConsoleMode(hFile, ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
-
-    ReadFile(hFile, (PVOID)pBuf, dwLength - 1, &dwRead, NULL);
-
-    MultiByteToWideChar(GetConsoleCP(), 0, pBuf, dwRead, lpInput, dwLength - 1);
+    if (ReadFile(hFile, (PVOID)pBuf, dwLength - 1, &dwRead, NULL) && dwRead)
+        Converted = MultiByteToWideChar(GetConsoleCP(), 0, pBuf, dwRead, lpInput, dwLength - 1);
+    lpInput[Converted] = UNICODE_NULL;
     HeapFree(GetProcessHeap(), 0, pBuf);
 
     for (p = lpInput; *p; p++)
@@ -78,7 +87,8 @@ ConInString(LPWSTR lpInput, DWORD dwLength)
         }
     }
 
-    SetConsoleMode(hFile, dwOldMode);
+    if (ConsoleMode)
+        SetConsoleMode(hFile, dwOldMode);
 }
 
 static

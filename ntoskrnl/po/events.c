@@ -123,7 +123,7 @@ PopGetSysButtonCompletion(
      * event. In particular, do not interpret the zero-initialized buffer as
      * a wake event and immediately reissue the request.
      */
-    if (NT_SUCCESS(Status) && Information < sizeof(SysButton))
+    if (NT_SUCCESS(Status) && Information != sizeof(SysButton))
         Status = STATUS_DEVICE_DATA_ERROR;
 
     /* Don't ask again after a failure (removal, cancel...): it would spin */

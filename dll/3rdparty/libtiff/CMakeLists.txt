@@ -73,5 +73,9 @@ endif()
 
 set_module_type(libtiff win32dll)
 target_link_libraries(libtiff zlib getopt ${PSEH_LIB})
+if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    # Legacy MSVCRT does not export the C99 trunc function.
+    target_link_libraries(libtiff crtmath)
+endif()
 add_importlibs(libtiff libjpeg user32 msvcrt kernel32 ntdll)
 add_cd_file(TARGET libtiff DESTINATION reactos/system32 FOR all)

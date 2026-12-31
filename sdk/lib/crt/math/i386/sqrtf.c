@@ -8,5 +8,8 @@
 float
 sqrtf(float x)
 {
-   return ((float)sqrt((double)x));
+   /* A volatile function pointer prevents LLVM's sqrt(double)->sqrtf(float)
+    * fold from recursively calling this very compatibility function. */
+   double (*volatile sqrt_double)(double) = sqrt;
+   return (float)sqrt_double((double)x);
 }

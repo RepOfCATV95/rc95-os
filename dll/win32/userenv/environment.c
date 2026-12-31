@@ -525,6 +525,7 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
         return FALSE;
     }
 
+    *Environment = NULL;
     Status = RtlCreateEnvironment((BOOLEAN)bInherit, Environment);
     if (!NT_SUCCESS(Status))
     {
@@ -534,8 +535,8 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
     }
 
     /* Set 'SystemRoot' variable */
-    Length = ARRAYSIZE(Buffer);
-    if (GetEnvironmentVariableW(L"SystemRoot", Buffer, Length))
+    Length = GetEnvironmentVariableW(L"SystemRoot", Buffer, ARRAYSIZE(Buffer));
+    if (Length && Length < ARRAYSIZE(Buffer))
     {
         SetUserEnvironmentVariable(Environment,
                                    L"SystemRoot",
@@ -544,7 +545,8 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
     }
 
     /* Set 'SystemDrive' variable */
-    if (GetEnvironmentVariableW(L"SystemDrive", Buffer, Length))
+    Length = GetEnvironmentVariableW(L"SystemDrive", Buffer, ARRAYSIZE(Buffer));
+    if (Length && Length < ARRAYSIZE(Buffer))
     {
         SetUserEnvironmentVariable(Environment,
                                    L"SystemDrive",
@@ -556,6 +558,7 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
     if (!SetSystemEnvironment(Environment))
     {
         RtlDestroyEnvironment(*Environment);
+        *Environment = NULL;
         return FALSE;
     }
 
@@ -676,6 +679,7 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
     {
         DPRINT1("GetCurrentUserKey() failed\n");
         RtlDestroyEnvironment(*Environment);
+        *Environment = NULL;
         return FALSE;
     }
 

@@ -1308,6 +1308,11 @@ ObQueryNameString(IN PVOID Object,
                 if (LocalInfo && LocalInfo->Directory)
                 {
                     /* Size of the '\' string + Directory Name */
+                    if (NameSize > MAXUSHORT - sizeof(UNICODE_NULL) -
+                                   sizeof(OBJ_NAME_PATH_SEPARATOR) ||
+                        LocalInfo->Name.Length > MAXUSHORT - sizeof(UNICODE_NULL) -
+                                                 sizeof(OBJ_NAME_PATH_SEPARATOR) - NameSize)
+                        _SEH2_YIELD(return STATUS_NAME_TOO_LONG);
                     NameSize += sizeof(OBJ_NAME_PATH_SEPARATOR) +
                                 LocalInfo->Name.Length;
 
@@ -1322,6 +1327,9 @@ ObQueryNameString(IN PVOID Object,
                 }
             }
         }
+
+        if (NameSize > MAXUSHORT - sizeof(UNICODE_NULL))
+            _SEH2_YIELD(return STATUS_NAME_TOO_LONG);
 
         /* Finally, add the name of the structure and the null char */
         *ReturnLength = NameSize +

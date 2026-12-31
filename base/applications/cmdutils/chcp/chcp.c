@@ -17,6 +17,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 
 #include <windef.h>
 #include <winbase.h>
@@ -30,6 +31,8 @@
 int wmain(int argc, WCHAR* argv[])
 {
     UINT uOldCodePage, uNewCodePage;
+    wchar_t *End;
+    unsigned long CodePage;
 
     /* Initialize the Console Standard Streams */
     ConInitStdStreams();
@@ -55,13 +58,16 @@ int wmain(int argc, WCHAR* argv[])
         return 1;
     }
 
-    uNewCodePage = (UINT)_wtoi(argv[1]);
-
-    if (uNewCodePage == 0)
+    errno = 0;
+    CodePage = wcstoul(argv[1], &End, 10);
+    if (errno || End == argv[1] || *End || argv[1][0] < L'0' ||
+        argv[1][0] > L'9' || !CodePage || CodePage > 65535)
     {
         ConResPrintf(StdErr, STRING_ERROR_INVALID_PARAM_FORMAT, argv[1]);
         return 1;
     }
+
+    uNewCodePage = (UINT)CodePage;
 
 /**
  ** IMPORTANT NOTE: This code must be kept synchronized with MODE.COM!SetConsoleCPState()

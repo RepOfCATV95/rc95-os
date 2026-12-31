@@ -666,14 +666,15 @@ VOID
 NTAPI
 KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
-    CCHAR Cpu;
+    ULONG Cpu;
     PKTHREAD InitialThread;
     ULONG64 InitialStack;
     PKIPCR Pcr;
     BOOLEAN Rc95Boot = FALSE;
 
-    /* Boot cycles timestamp */
-    BootCycles = __rdtsc();
+    /* Only the BSP records the beginning of boot. */
+    if (!KeNumberProcessors)
+        BootCycles = __rdtsc();
 
     if (*(PULONG)LoaderBlock == RC95LDR_RC95_LOADER_BLOCK_SIGNATURE)
     {
@@ -709,7 +710,11 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     }
 
     /* Get the current CPU number */
-    Cpu = KeNumberProcessors++; // FIXME
+    Cpu = KeNumberProcessors;
+    if (Cpu >= MAXIMUM_PROCESSORS)
+        KeBugCheckEx(MULTIPROCESSOR_CONFIGURATION_NOT_SUPPORTED,
+                     Cpu, MAXIMUM_PROCESSORS, 0, 0);
+    KeNumberProcessors++;
 
     /* LoaderBlock initialization for Cpu 0 */
     if (Cpu == 0)
@@ -733,6 +738,12 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Get Pcr from loader block */
     Pcr = CONTAINING_RECORD(LoaderBlock->Prcb, KIPCR, Prcb);
+
+    /* The AP is now executing at a resident kernel address. Leave the
+     * shared low-memory trampoline page tables before HAL or MM accesses
+     * recursive aliases, and before the BSP reuses the low stub. */
+    if (Cpu != 0)
+        __writecr3(Pcr->Prcb.ProcessorState.SpecialRegisters.Cr3);
 
     /* Set the PRCB for this Processor */
     KiProcessorBlock[Cpu] = &Pcr->Prcb;
@@ -772,8 +783,10 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     if (Cpu == 0) KiRc95BootTrace("RC95: CPU initialized; entering HAL processor setup");
     HalInitializeProcessor(Cpu, KeLoaderBlock);
 
-    /* Set processor as active */
-    KeActiveProcessors |= 1ULL << Cpu;
+    /* The BSP must be active during phase zero. APs publish their active
+     * bit only after their interrupt and idle-thread state is ready. */
+    if (Cpu == 0)
+        KeActiveProcessors |= 1ULL;
 
     /* Release lock */
     InterlockedAnd64((PLONG64)&KiFreezeExecutionLock, 0);

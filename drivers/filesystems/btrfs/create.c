@@ -630,6 +630,7 @@ NTSTATUS load_dir_children(_Requires_lock_held_(_Curr_->tree_lock) device_extens
         insert_dir_child_into_hash_lists(fcb, dc);
 
         num_children++;
+        (void)num_children;
 
 cont:
         if (find_next_item(Vcb, &tp, &next_tp, false, Irp))

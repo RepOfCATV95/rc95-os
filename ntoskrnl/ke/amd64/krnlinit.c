@@ -203,9 +203,10 @@ KiSystemStartupBootStack(VOID)
     if (!Prcb->NextThread) KiIdleSummary |= (ULONG_PTR)1 << Prcb->Number;
     KiReleasePrcbLock(Prcb);
 
-    /* Raise back to HIGH_LEVEL and clear the PRCB for the loader block */
+    /* Raise back to HIGH_LEVEL. The BSP no longer needs its handoff. */
     KfRaiseIrql(HIGH_LEVEL);
-    LoaderBlock->Prcb = 0;
+    if (!Prcb->Number)
+        LoaderBlock->Prcb = 0;
 
     /* Set the priority of this thread to 0 */
     Thread = KeGetCurrentThread();
@@ -217,6 +218,15 @@ KiSystemStartupBootStack(VOID)
 
     /* Set the right wait IRQL */
     Thread->WaitIrql = DISPATCH_LEVEL;
+
+    /* Publish the AP only after it accepts IPIs and no longer needs the
+     * shared loader fields, then release the BSP's startup handshake. */
+    if (Prcb->Number)
+    {
+        InterlockedOr64((PLONG64)&KeActiveProcessors, Prcb->SetMember);
+        KeMemoryBarrier();
+        *(volatile ULONG_PTR *)&LoaderBlock->Prcb = 0;
+    }
 
     /* Jump into the idle loop */
     KiIdleLoop();

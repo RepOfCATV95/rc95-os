@@ -18,7 +18,8 @@
 #include "rc95ldrarchprepare.h"
 
 extern void Rc95LdrAmd64TransferValidated(const RC95LDR_AMD64_REGISTER_FRAME *Frame,
-                                          uint64_t Cr3, uint32_t EnableNx);
+                                          uint64_t Cr3, uint32_t EnableNx,
+                                          uint32_t TextTrace);
 
 static void Out(char C) { __asm__ volatile("outb %0, $0xe9" : : "a"(C)); }
 static void Str(const char *S) { while (*S) Out(*S++); }
@@ -98,7 +99,7 @@ uint64_t EfiMain(void *ImageHandle, void *SystemTable)
     ExpectedRsp = Frame.Rsp;
     Frame.Rip = (uint64_t)(uintptr_t)KernelStub;
     __asm__ volatile("mov %%cr3, %0" : "=r"(Cr3));
-    Rc95LdrAmd64TransferValidated(&Frame, Cr3, 1u);
+    Rc95LdrAmd64TransferValidated(&Frame, Cr3, 1u, 0u);
     Str("TRANSFER RETURNED\n");          /* must never happen */
     for (;;) __asm__ volatile("hlt");
 }

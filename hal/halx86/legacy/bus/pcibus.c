@@ -666,13 +666,21 @@ HalpGetPCIIntOnISABus(IN PBUS_HANDLER BusHandler,
     /* Validate the level first */
     if (BusInterruptLevel < 1) return 0;
 
-    /* PCI has its IRQs on top of ISA IRQs, so pass it on to the ISA handler */
+#ifdef HALMP_MPS_PCI_ROUTING
+    /* MPS PCI routes are already global IOAPIC inputs. Translating them
+     * through the ISA bus a second time can select a different pin. */
+    return HalpGetSystemInterruptVector(BusHandler, RootHandler,
+                                        BusInterruptLevel, BusInterruptVector,
+                                        Irql, Affinity);
+#else
+    /* PIC-based legacy HALs still share the ISA interrupt namespace. */
     return HalGetInterruptVector(Isa,
                                  0,
                                  BusInterruptLevel,
                                  0,
                                  Irql,
                                  Affinity);
+#endif
 }
 #endif // _MINIHAL_
 

@@ -187,7 +187,12 @@ int wmain(int argc, WCHAR* argv[])
         if (!BufLen1 && !BufLen2)
             break;
 
-        assert(BufLen1 == BufLen2);
+        if (BufLen1 != BufLen2)
+        {
+            ConResPuts(StdErr, IDS_READERROR);
+            Status = EXIT_FAILURE;
+            goto Cleanup;
+        }
         for (i = 0; i < BufLen1; i++)
         {
             if (Buff1[i] != Buff2[i])

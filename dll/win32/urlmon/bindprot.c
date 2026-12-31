@@ -95,7 +95,7 @@ static BOOL WINAPI register_notif_wnd_class(INIT_ONCE *once, void *param, void *
 
     wndclass.hInstance = hProxyDll;
     notif_wnd_class = RegisterClassExW(&wndclass);
-    return TRUE;
+    return notif_wnd_class != 0;
 }
 
 void unregister_notif_wnd_class(void)

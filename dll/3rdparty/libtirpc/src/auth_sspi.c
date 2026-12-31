@@ -345,7 +345,8 @@ authsspi_refresh(AUTH *auth, void *tmp)
 	struct rpc_sspi_data *gd;
 	struct rpc_sspi_init_res gr;
     sspi_buffer_desc *recv_tokenp, send_token;
-	uint32_t maj_stat, call_stat, ret_flags, i;
+	uint32_t maj_stat, call_stat, i;
+    ULONG ret_flags;
     unsigned long flags = 
         ISC_REQ_MUTUAL_AUTH|ISC_REQ_INTEGRITY|ISC_REQ_ALLOCATE_MEMORY;
     SecBufferDesc out_desc, in_desc;

@@ -512,7 +512,7 @@ ConcatPathsV(
     IN va_list PathComponentsList)
 {
     NTSTATUS Status = STATUS_SUCCESS;
-    SIZE_T cchPathLen;
+    size_t cchPathLen;
     PCWSTR PathComponent;
 
     if (!PathBuffer || cchPathSize < 1)

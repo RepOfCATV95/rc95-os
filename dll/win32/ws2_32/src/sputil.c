@@ -87,11 +87,13 @@ WPUPostMessage(IN HWND hWnd,
                IN WPARAM wParam,
                IN LPARAM lParam)
 {
-    /* Make sure we have a post routine */
-    if (!WsSockPostRoutine) WsSockPostRoutine = PostMessage;
+    PWS_SOCK_POST_ROUTINE Routine = (PWS_SOCK_POST_ROUTINE)
+        InterlockedCompareExchangePointer((PVOID volatile *)&WsSockPostRoutine, NULL, NULL);
 
-    /* Call it */
-    return WsSockPostRoutine(hWnd, Msg, wParam, lParam);
+    /* Use a stable snapshot even if the configured callback is changed. */
+    if (!Routine)
+        Routine = PostMessage;
+    return Routine(hWnd, Msg, wParam, lParam);
 }
 
 /*
