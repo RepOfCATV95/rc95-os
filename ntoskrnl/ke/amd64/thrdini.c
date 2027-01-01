@@ -16,9 +16,7 @@
 extern void KiInvalidSystemThreadStartupExit(void);
 extern void KiUserThreadStartupExit(void);
 extern void KiServiceExit3(void);
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-extern void KiReloadWow64Fs();
-#endif
+extern void KiReloadWow64Fs(void);
 
 typedef struct _KUINIT_FRAME
 {
@@ -219,6 +217,38 @@ KiInitializeContextThread(IN PKTHREAD Thread,
     StartFrame->Reserved = 0;
 }
 
+/* Only the eight-byte data descriptor is written; the following GDT
+ * slot must not be touched. A zero base clears the previous thread binding. */
+VOID
+KiSetWow64Teb32(ULONG Base)
+{
+    PKIPCR Pcr = (PKIPCR)KeGetPcr();
+    PKGDTENTRY64 Entry = KiGetGdtEntry(Pcr->GdtBase, KGDT64_R3_CMTEB);
+    KGDTENTRY64 Descriptor;
+
+    RtlZeroMemory(&Descriptor, sizeof(Descriptor));
+    Descriptor.BaseLow = (USHORT)Base;
+    Descriptor.Bits.BaseMiddle = (Base >> 16) & 0xff;
+    Descriptor.Bits.BaseHigh = (Base >> 24) & 0xff;
+    Descriptor.Bits.Type = 0x13; /* Accessed, writable ordinary data descriptor. */
+    Descriptor.Bits.Dpl = 3;
+    Descriptor.Bits.Present = 1;
+    Descriptor.Bits.DefaultBig = 1;
+    if (Base)
+    {
+        Descriptor.LimitLow = (USHORT)(sizeof(TEB32) - 1);
+        Descriptor.Bits.LimitHigh = (ULONG)((sizeof(TEB32) - 1) >> 16);
+    }
+    else
+    {
+        Descriptor.LimitLow = 0xffff;
+        Descriptor.Bits.LimitHigh = 0xf;
+        Descriptor.Bits.Granularity = 1;
+    }
+    Entry->Alignment = Descriptor.Alignment;
+    KiReloadWow64Fs();
+}
+
 BOOLEAN
 KiSwapContextResume(
     _In_ BOOLEAN ApcBypass,
@@ -271,25 +301,15 @@ KiSwapContextResume(
        /* This will switch the usermode gs */
        __writemsr(MSR_GS_SWAP, (ULONG64)NewThread->Teb);
 
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-       PEPROCESS ENewProcess = (PEPROCESS)NewProcess;
 
-       if (ENewProcess->Wow64Process != NULL)
-       {
-          ULONG_PTR Base = (ULONG_PTR)PS_GET_TEB32_FROM_TEB(NewThread->Teb);
-
-          PKGDTENTRY64 CmTebEntry = KiGetGdtEntry(Pcr->GdtBase, KGDT64_R3_CMTEB);
-          CmTebEntry->LimitLow = 0xFFFF;
-          CmTebEntry->Bits.LimitHigh = 0xFFFF;
-
-          CmTebEntry->BaseLow = Base & 0xFFFF;
-          CmTebEntry->Bits.BaseMiddle = (Base & 0xFF0000) >> 16;
-          CmTebEntry->Bits.BaseHigh = (Base & 0xFF000000) >> 24;
-
-          KiReloadWow64Fs();
-       }
-#endif
     }
+
+    /* Never retain the previous thread's FS base across migration or a
+     * switch to a native/system thread. Prepared-but-inactive PE32 processes
+     * do not get an implicit binding. */
+    if (((PETHREAD)OldThread)->Rc95Wow64Teb32 ||
+        ((PETHREAD)NewThread)->Rc95Wow64Teb32)
+        KiSetWow64Teb32(((PETHREAD)NewThread)->Rc95Wow64Teb32);
 
     /* Increase context switch count */
     Pcr->ContextSwitches++;

@@ -389,7 +389,7 @@ PspDeleteProcess(IN PVOID ObjectBody)
 
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
     /* Check if this is a WOW64 process */
-    if (Process->Wow64Process && !IS_WOW64_PROCESS_INITIALIZING(Process))
+    if (Process->Wow64Process)
     {
         /* Free WOW64_PROCESS structure */
         ExFreePoolWithTag(Process->Wow64Process, TAG_PS_WOW64);
@@ -554,6 +554,15 @@ PspExitThread(IN NTSTATUS ExitStatus)
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&CurrentProcess->ProcessLock);
 
+#ifdef _M_AMD64
+    /* A force-terminated guest may not execute its native unbind path. */
+    if (Thread->Rc95Wow64Teb32)
+    {
+        ASSERT(CurrentProcess->Rc95Wow64ThreadCount);
+        if (!--CurrentProcess->Rc95Wow64ThreadCount) CurrentProcess->Rc95Wow64Peb32 = 0;
+        Thread->Rc95Wow64Teb32 = 0;
+    }
+#endif
     /* Decrease the active thread count, and check if it's 0 */
     if (!(--CurrentProcess->ActiveThreads))
     {

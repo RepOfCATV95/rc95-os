@@ -320,6 +320,8 @@
     SVC_(AlpcOpenSenderThread, 6)
     SVC_(AlpcQueryInformationMessage, 6)
     SVC_(AlpcImpersonateClientOfPort, 3)
+    SVC_(AlpcCreateResourceReserve, 4)
+    SVC_(AlpcDeleteResourceReserve, 3)
     /* RC95 setup/status message service; append without renumbering. */
     SVC_(DisplayMessage, 1)
 #endif

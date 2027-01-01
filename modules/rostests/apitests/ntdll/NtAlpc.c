@@ -2,10 +2,11 @@
  * PROJECT:     RC95-OS API tests
  * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
  * PURPOSE:     Native ALPC inline transport regression tests
- * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:   Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #include "precomp.h"
+#include <reactos/rc95wow64.h>
 
 typedef struct _TEST_ALPC_MESSAGE
 {
@@ -37,6 +38,8 @@ static NTSTATUS (NTAPI *pCancel)(HANDLE, ULONG, PALPC_CONTEXT_ATTR);
 static NTSTATUS (NTAPI *pSet)(HANDLE, ALPC_PORT_INFORMATION_CLASS, PVOID, ULONG);
 static NTSTATUS (NTAPI *pCreateSection)(HANDLE, ULONG, HANDLE, SIZE_T, PALPC_HANDLE, PSIZE_T);
 static NTSTATUS (NTAPI *pDeleteSection)(HANDLE, ULONG, ALPC_HANDLE);
+static NTSTATUS (NTAPI *pCreateReserve)(HANDLE, ULONG, SIZE_T, PALPC_HANDLE);
+static NTSTATUS (NTAPI *pDeleteReserve)(HANDLE, ULONG, ALPC_HANDLE);
 static NTSTATUS (NTAPI *pOpenProcess)(PHANDLE, HANDLE, PPORT_MESSAGE, ULONG, ACCESS_MASK, POBJECT_ATTRIBUTES);
 static NTSTATUS (NTAPI *pOpenThread)(PHANDLE, HANDLE, PPORT_MESSAGE, ULONG, ACCESS_MASK, POBJECT_ATTRIBUTES);
 static NTSTATUS (NTAPI *pImpersonate)(HANDLE, PPORT_MESSAGE, ULONG);
@@ -106,6 +109,7 @@ ClientThread(PVOID Parameter)
 {
     NTSTATUS Status;
     HANDLE Client = NULL;
+    ALPC_HANDLE Reserve = NULL;
     TEST_ALPC_MESSAGE Message, Reply;
     TEST_ALPC_ATTRIBUTES Context;
     ALPC_PORT_ATTRIBUTES PortAttributes;
@@ -128,11 +132,39 @@ ClientThread(PVOID Parameter)
     if (Status != STATUS_SUCCESS) return 1;
     ok_eq_ulong(Message.Value, Magic + 1);
 
+    /* A reserved packet remains reusable after the receive consumes it. */
+    if (pCreateReserve && pDeleteReserve)
+    {
+        Status = pCreateReserve(Client, 0, sizeof(Message), &Reserve);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (!NT_SUCCESS(Status)) Reserve = NULL;
+        else
+        {
+            RC95_ALPC_RESOURCE_INFORMATION Info;
+            ULONG Returned;
+            Status = pQuery(Client, (ALPC_PORT_INFORMATION_CLASS)RC95_ALPC_RESOURCE_INFORMATION_CLASS,
+                            &Info, sizeof(Info), &Returned);
+            ok_hex(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+            {
+                ok_eq_ulong(Returned, sizeof(Info));
+                ok_eq_ulong(Info.Reservations, 1);
+                ok_eq_ulong(Info.ReservedNativeBytes, sizeof(Message));
+            }
+        }
+    }
+
     /* Synchronous reply routed through the connection/listener handle. */
     InitMessage(&Message, Magic + 2);
-    Size = sizeof(Reply);
-    Status = pSendReceive(Client, ALPC_MSGFLG_SYNC_REQUEST, &Message.Header, NULL,
+    Size = sizeof(PORT_MESSAGE);
+    if (Reserve) Message.Header.MessageId = PtrToUlong(Reserve);
+    Status = pSendReceive(Client, ALPC_MSGFLG_SYNC_REQUEST |
+                          (Reserve ? RC95_ALPC_MSGFLG_USE_RESERVE : 0), &Message.Header, NULL,
                           &Reply.Header, &Size, NULL, &Timeout);
+    ok_hex(Status, STATUS_BUFFER_TOO_SMALL);
+    ok_eq_ulong(Size, sizeof(Reply));
+    Size = sizeof(Reply);
+    Status = pSendReceive(Client, 0, NULL, NULL, &Reply.Header, &Size, NULL, &Timeout);
     ok_hex(Status, STATUS_SUCCESS);
     if (Status == STATUS_SUCCESS) ok_eq_ulong(Reply.Value, Magic + 3);
 
@@ -167,8 +199,29 @@ ClientThread(PVOID Parameter)
 
     /* A datagram is delivered to the server communication endpoint. */
     InitMessage(&Message, Magic + 4);
-    Status = pSendReceive(Client, 0, &Message.Header, NULL, NULL, NULL, NULL, NULL);
+    if (Reserve) Message.Header.MessageId = PtrToUlong(Reserve);
+    Status = pSendReceive(Client, Reserve ? RC95_ALPC_MSGFLG_USE_RESERVE : 0,
+                          &Message.Header, NULL, NULL, NULL, NULL, NULL);
     ok_hex(Status, STATUS_SUCCESS);
+    if (Reserve)
+    {
+        /* Delete even if the peer has not yet consumed the datagram. */
+        ok_hex(pDeleteReserve(Client, 0, Reserve), STATUS_SUCCESS);
+        ok_hex(pDeleteReserve(Client, 0, Reserve), STATUS_INVALID_HANDLE);
+        {
+            RC95_ALPC_RESOURCE_INFORMATION Info;
+            ULONG Returned;
+            Status = pQuery(Client, (ALPC_PORT_INFORMATION_CLASS)RC95_ALPC_RESOURCE_INFORMATION_CLASS,
+                            &Info, sizeof(Info), &Returned);
+            ok_hex(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+            {
+                ok_eq_ulong(Info.Reservations, 0);
+                ok(Info.RetiredReservations <= 1, "Unexpected retired count %lu\n", Info.RetiredReservations);
+                ok_eq_ulong(Info.ReservedNativeBytes, Info.RetiredReservations * sizeof(Message));
+            }
+        }
+    }
 
     /* A second synchronous request is deliberately never answered. */
     InitMessage(&Message, Magic + 5);
@@ -239,6 +292,8 @@ START_TEST(NtAlpc)
     pSet = (void *)GetProcAddress(Ntdll, "NtAlpcSetInformation");
     pCreateSection = (void *)GetProcAddress(Ntdll, "NtAlpcCreatePortSection");
     pDeleteSection = (void *)GetProcAddress(Ntdll, "NtAlpcDeletePortSection");
+    pCreateReserve = (void *)GetProcAddress(Ntdll, "NtAlpcCreateResourceReserve");
+    pDeleteReserve = (void *)GetProcAddress(Ntdll, "NtAlpcDeleteResourceReserve");
     pOpenProcess = (void *)GetProcAddress(Ntdll, "NtAlpcOpenSenderProcess");
     pOpenThread = (void *)GetProcAddress(Ntdll, "NtAlpcOpenSenderThread");
     pImpersonate = (void *)GetProcAddress(Ntdll, "NtAlpcImpersonateClientOfPort");
@@ -291,6 +346,23 @@ START_TEST(NtAlpc)
 
     Status = pSet(Listener, AlpcPortInformation, &PortAttributes, sizeof(PortAttributes));
     ok_hex(Status, STATUS_SUCCESS);
+    Returned = 0;
+    Status = pQuery(Listener, AlpcPortInformation, NULL, 0, &Returned);
+    ok_hex(Status, STATUS_INFO_LENGTH_MISMATCH);
+    ok_eq_ulong(Returned, sizeof(BadAttributes));
+    RtlZeroMemory(&BadAttributes, sizeof(BadAttributes));
+    Status = pQuery(Listener, AlpcPortInformation, &BadAttributes, sizeof(BadAttributes), &Returned);
+    ok_hex(Status, STATUS_SUCCESS);
+    if (NT_SUCCESS(Status))
+    {
+        ok_eq_ulong(BadAttributes.Flags, PortAttributes.Flags);
+        ok_eq_ulong(BadAttributes.MaxMessageLength, 512);
+        ok_eq_ulong(BadAttributes.SecurityQos.ImpersonationLevel,
+                    PortAttributes.SecurityQos.ImpersonationLevel);
+        ok(BadAttributes.MaxSectionSize <= BadAttributes.MaxTotalSectionSize,
+           "Inconsistent effective section limits\n");
+        ok_hex(pSet(Listener, AlpcPortInformation, &BadAttributes, sizeof(BadAttributes)), STATUS_SUCCESS);
+    }
     BadAttributes = PortAttributes;
     BadAttributes.Flags &= ~ALPC_PORFLG_WAITABLE_PORT;
     ok_hex(pSet(Listener, AlpcPortInformation, &BadAttributes, sizeof(BadAttributes)),
@@ -344,6 +416,25 @@ START_TEST(NtAlpc)
     Size = sizeof(Message);
     Status = pSendReceive(Listener, 0, NULL, NULL, &Message.Header, &Size, NULL, &Poll);
     ok_hex(Status, STATUS_TIMEOUT);
+
+    /* A connection buffer shorter than its header cannot be captured, and
+     * an unsupported out-of-line descriptor must never enter the queue. */
+    {
+        HANDLE Rejected = NULL;
+        InitMessage(&Message, Magic);
+        Size = sizeof(PORT_MESSAGE) - 1;
+        Status = pConnect(&Rejected, &Name, NULL, NULL, 0, ServerSid,
+                          &Message.Header, &Size, NULL, NULL, &Poll);
+        ok_hex(Status, STATUS_INVALID_PARAMETER);
+        if (Rejected) { NtClose(Rejected); Rejected = NULL; }
+        Size = sizeof(Message);
+        Message.Header.u2.s2.DataInfoOffset = 1;
+        Status = pConnect(&Rejected, &Name, NULL, NULL, 0, ServerSid,
+                          &Message.Header, &Size, NULL, NULL, &Poll);
+        ok_hex(Status, STATUS_INVALID_PARAMETER);
+        if (Rejected) NtClose(Rejected);
+        ok_hex(NtWaitForSingleObject(Listener, FALSE, &Poll), STATUS_TIMEOUT);
+    }
 
     /* A timed-out connect removes its undelivered listener packet. */
     {
@@ -554,8 +645,17 @@ START_TEST(NtAlpc)
     ok_hex(Status, STATUS_SUCCESS);
     if (Status != STATUS_SUCCESS) goto Cleanup;
     ok_eq_ulong(Message.Value, Magic + 8);
-    Status = pCancel(Listener, 0, &MessageAttributes.Context);
+    {
+        PORT_MESSAGE Forged = Message.Header;
+        Forged.ClientId.UniqueThread = NULL;
+        ok_hex(pSendReceive(Listener, ALPC_MSGFLG_RELEASE_MESSAGE, &Forged,
+                            NULL, NULL, NULL, NULL, NULL), STATUS_REPLY_MESSAGE_MISMATCH);
+    }
+    Status = pSendReceive(Listener, ALPC_MSGFLG_RELEASE_MESSAGE, &Message.Header,
+                          NULL, NULL, NULL, NULL, NULL);
     ok_hex(Status, STATUS_SUCCESS);
+    ok_hex(pSendReceive(Listener, ALPC_MSGFLG_RELEASE_MESSAGE, &Message.Header,
+                        NULL, NULL, NULL, NULL, NULL), STATUS_REPLY_MESSAGE_MISMATCH);
     ok_hex(pCancel(Listener, 0, &MessageAttributes.Context), STATUS_NOT_FOUND);
     ok_hex(pImpersonate(Listener, &Message.Header, 0), STATUS_ACCESS_DENIED);
     Status = pSendReceive(Listener, ALPC_MSGFLG_REPLY_MESSAGE, &Message.Header, NULL,

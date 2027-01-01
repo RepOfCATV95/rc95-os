@@ -11,6 +11,9 @@ add_registry_inf(
     hivedef.inf
     hivesft.inf
     hivesys.inf)
+if(RC95_WOW64_APPLICATION_STARTUP)
+    add_registry_inf(hivewow64.inf)
+endif()
 # BCD entries are registered by bootloader/bootdata.
 
 # Regtest

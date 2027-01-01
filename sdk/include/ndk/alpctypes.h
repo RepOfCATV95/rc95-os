@@ -37,7 +37,8 @@ typedef enum _ALPC_PORT_INFORMATION_CLASS
 {
     AlpcBasicInformation = 0,
     AlpcPortInformation,
-    AlpcAssociateCompletionPortInformation
+    AlpcAssociateCompletionPortInformation,
+    Rc95AlpcResourceInformation = 0x10000
 } ALPC_PORT_INFORMATION_CLASS;
 
 typedef struct _ALPC_BASIC_INFORMATION
@@ -80,6 +81,10 @@ typedef struct _ALPC_PORT_ASSOCIATE_COMPLETION_PORT
 #define ALPC_CANCELFLG_FLUSH            0x00010000
 #define ALPC_MSGFLG_RELEASE_MESSAGE    0x00010000
 
+/* RC95 extension: submit a datagram/request using a reusable reserved
+ * packet. MessageId supplies the reservation token until send stamps it.
+ * Not a Windows ALPC flag or an entitlement to bypass queue limits. */
+#define RC95_ALPC_MSGFLG_USE_RESERVE 0x08000000
 /* RC95 inline transport maximum (including PORT_MESSAGE). */
 #define RC95_ALPC_INLINE_LIMIT      0x7FFF
 

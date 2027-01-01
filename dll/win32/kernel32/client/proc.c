@@ -2127,6 +2127,15 @@ ProcessIdToSessionId(IN DWORD dwProcessId,
 #define RemoveFromHandle(x,y)  ((x) = (HANDLE)((ULONG_PTR)(x) & ~(y)))
 C_ASSERT(PROCESS_PRIORITY_CLASS_REALTIME == (PROCESS_PRIORITY_CLASS_HIGH + 1));
 
+#ifdef RC95_WOW64_APPLICATION_STARTUP
+#include <reactos/rc95wow64installer.h>
+static BOOL BasepWow64Launch(HANDLE, LPCWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
+                             BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+static BOOL BasepWow64Installer(HANDLE, PCUNICODE_STRING, LPWSTR, LPSECURITY_ATTRIBUTES,
+                                LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCWSTR,
+                                LPSTARTUPINFOW, LPPROCESS_INFORMATION, PBOOL);
+#endif
+
 /*
  * @implemented
  */
@@ -2240,6 +2249,11 @@ CreateProcessInternalW(IN HANDLE hUserToken,
     UNICODE_STRING VdmString, VdmUnicodeEnv;
     BOOLEAN IsWowApp;
     PBASE_CHECK_VDM CheckVdmMsg;
+
+#ifdef RC95_WOW64_APPLICATION_STARTUP
+    DWORD OriginalCreationFlags = dwCreationFlags;
+    BOOL InstallerMatched;
+#endif
 
     /* Zero out the initial core variables and handles */
     QuerySection = FALSE;
@@ -3046,6 +3060,22 @@ StartScan:
         }
     }
 
+#ifdef RC95_WOW64_APPLICATION_STARTUP
+    /* Only positively identified 16-bit bootstrap programs are substituted.
+     * Policy and token/job checks on the original image already ran. */
+    if ((Status == STATUS_INVALID_IMAGE_WIN_16 || Status == STATUS_INVALID_IMAGE_NE_FORMAT ||
+         Status == STATUS_INVALID_IMAGE_PROTECT) &&
+        !(OriginalCreationFlags & (CREATE_FORCEDOS | DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS | EXTENDED_STARTUPINFO_PRESENT)) && !hUserToken && !TokenHandle && !JobHandle)
+    {
+        Result = BasepWow64Installer(FileHandle, &SxsWin32ExePath, lpCommandLine,
+                                     lpProcessAttributes, lpThreadAttributes, bInheritHandles,
+                                     OriginalCreationFlags | CREATE_UNICODE_ENVIRONMENT,
+                                     lpEnvironment, lpCurrentDirectory, &StartupInfo,
+                                     lpProcessInformation, &InstallerMatched);
+        if (InstallerMatched) goto Quickie;
+    }
+#endif
+
     /* The last step is to figure out why the section object was not created */
     switch (Status)
     {
@@ -3523,8 +3553,12 @@ StartScan:
     }
 
     /* Make sure the image was compiled for this processor */
-    if ((ImageInformation.Machine < SharedUserData->ImageNumberLow) ||
-        (ImageInformation.Machine > SharedUserData->ImageNumberHigh))
+    if (((ImageInformation.Machine < SharedUserData->ImageNumberLow) ||
+         (ImageInformation.Machine > SharedUserData->ImageNumberHigh))
+#ifdef RC95_WOW64_APPLICATION_STARTUP
+        && ImageInformation.Machine != IMAGE_FILE_MACHINE_I386
+#endif
+        )
     {
         /* It was not -- raise a hard error */
         ErrorResponse = ResponseOk;
@@ -3693,6 +3727,26 @@ StartScan:
         DPRINT1("Retrying with: %S\n", lpCommandLine);
         goto AppNameRetry;
     }
+
+#ifdef RC95_WOW64_APPLICATION_STARTUP
+    if (ImageInformation.Machine == IMAGE_FILE_MACHINE_I386)
+    {
+        /* No token/job substitution, debugger translation or extended
+         * attributes are silently dropped by the controlled startup host. */
+        if (hUserToken || TokenHandle || JobHandle || (Flags & PROCESS_CREATE_FLAGS_LARGE_PAGES) ||
+            (OriginalCreationFlags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS | EXTENDED_STARTUPINFO_PRESENT)))
+        {
+            SetLastError(ERROR_NOT_SUPPORTED);
+            Result = FALSE;
+        }
+        else Result = BasepWow64Launch(FileHandle, lpCommandLine,
+                                     lpProcessAttributes, lpThreadAttributes, bInheritHandles,
+                                     OriginalCreationFlags | CREATE_UNICODE_ENVIRONMENT,
+                                     lpEnvironment, lpCurrentDirectory, &StartupInfo,
+                                     lpProcessInformation);
+        goto Quickie;
+    }
+#endif
 
     /* Initialize the process object attributes */
     ObjectAttributes = BaseFormatObjectAttributes(&LocalObjectAttributes,
@@ -4483,6 +4537,204 @@ Quickie:
     /* Finally, return the API's result */
     return Result;
 }
+
+#ifdef RC95_WOW64_APPLICATION_STARTUP
+/* Launch a native process suspended, then transfer the already opened image
+ * handle. The command-line field is a fixed-width hex slot patched only
+ * after confirming the remote parameter contents. No broad handle inheritance
+ * is introduced and the original caller's CREATE_SUSPENDED is preserved. */
+static BOOL
+BasepWow64Launch(HANDLE Image, LPCWSTR Original, LPSECURITY_ATTRIBUTES ProcessAttributes,
+                 LPSECURITY_ATTRIBUTES ThreadAttributes, BOOL Inherit, DWORD Flags,
+                 LPVOID Environment, LPCWSTR Directory, LPSTARTUPINFOW Startup,
+                 LPPROCESS_INFORMATION Information)
+{
+    WCHAR Host[MAX_PATH], Hex[16], Check[16];
+    static const WCHAR Suffix[] = L"\\wow64host.exe";
+    static const WCHAR Digits[] = L"0123456789abcdef";
+    static const WCHAR Marker[] = L"\" --handle 0000000000000000 ";
+    ULONG PathLength, i;
+    DWORD HostType;
+    SIZE_T Length, Prefix, Slot, Done;
+    PWCHAR Line, RemoteCommand;
+    HANDLE RemoteFile = NULL;
+    PROCESS_INFORMATION Child;
+    PROCESS_BASIC_INFORMATION Basic;
+    PRTL_USER_PROCESS_PARAMETERS RemoteParams;
+    RTL_USER_PROCESS_PARAMETERS Params;
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+    BOOL Success = FALSE;
+
+    PathLength = GetSystemDirectoryW(Host, RTL_NUMBER_OF(Host));
+    if (!PathLength || PathLength >= RTL_NUMBER_OF(Host) - RTL_NUMBER_OF(Suffix))
+    { SetLastError(ERROR_PATH_NOT_FOUND); return FALSE; }
+    wcscat(Host, Suffix);
+    if (!GetBinaryTypeW(Host, &HostType) || HostType != SCS_64BIT_BINARY)
+    { SetLastError(ERROR_BAD_EXE_FORMAT); return FALSE; }
+    Length = wcslen(Original);
+    Prefix = 1 + wcslen(Host) + RTL_NUMBER_OF(Marker) - 1;
+    Slot = Prefix - 17;
+    if (Length > 32766 - Prefix) { SetLastError(ERROR_FILENAME_EXCED_RANGE); return FALSE; }
+    Line = RtlAllocateHeap(RtlGetProcessHeap(), 0, (Prefix + Length + 1) * sizeof(WCHAR));
+    if (!Line) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    Line[0] = L'"'; wcscpy(Line + 1, Host); wcscat(Line, Marker); wcscat(Line, Original);
+    RtlZeroMemory(&Child, sizeof(Child));
+    if (!CreateProcessInternalW(NULL, Host, Line, ProcessAttributes, ThreadAttributes, Inherit,
+                                Flags | CREATE_SUSPENDED, Environment, Directory, Startup, &Child, NULL))
+    {
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Line);
+        return FALSE;
+    }
+
+    Status = NtQueryInformationProcess(Child.hProcess, ProcessBasicInformation, &Basic, sizeof(Basic), NULL);
+    if (!NT_SUCCESS(Status)) goto Fail;
+    Status = NtReadVirtualMemory(Child.hProcess, &Basic.PebBaseAddress->ProcessParameters,
+                                 &RemoteParams, sizeof(RemoteParams), &Done);
+    if (!NT_SUCCESS(Status) || Done != sizeof(RemoteParams) || !RemoteParams)
+    { Status = STATUS_INVALID_PARAMETER; goto Fail; }
+    Status = NtReadVirtualMemory(Child.hProcess, RemoteParams, &Params, sizeof(Params), &Done);
+    if (!NT_SUCCESS(Status) || Done != sizeof(Params) ||
+        Params.CommandLine.Length != (Prefix + Length) * sizeof(WCHAR))
+    { Status = STATUS_INVALID_PARAMETER; goto Fail; }
+    RemoteCommand = Params.CommandLine.Buffer;
+    if (!(Params.Flags & RTL_USER_PROCESS_PARAMETERS_NORMALIZED))
+    {
+        ULONG_PTR Offset = (ULONG_PTR)RemoteCommand;
+        if (Offset > Params.MaximumLength || Params.CommandLine.Length > Params.MaximumLength - Offset)
+        { Status = STATUS_INVALID_PARAMETER; goto Fail; }
+        RemoteCommand = (PWCHAR)((PBYTE)RemoteParams + Offset);
+    }
+    /* Check the complete prefix, then write only the fixed hex slot. */
+    {
+        PWCHAR Captured = RtlAllocateHeap(RtlGetProcessHeap(), 0, Prefix * sizeof(WCHAR));
+        if (!Captured) { Status = STATUS_NO_MEMORY; goto Fail; }
+        Status = NtReadVirtualMemory(Child.hProcess, RemoteCommand, Captured, Prefix * sizeof(WCHAR), &Done);
+        if (NT_SUCCESS(Status) && (Done != Prefix * sizeof(WCHAR) ||
+            RtlCompareMemory(Captured, Line, Prefix * sizeof(WCHAR)) != Prefix * sizeof(WCHAR)))
+            Status = STATUS_INVALID_PARAMETER;
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Captured);
+        if (!NT_SUCCESS(Status)) goto Fail;
+    }
+    Status = NtDuplicateObject(NtCurrentProcess(), Image, Child.hProcess, &RemoteFile, 0, 0, DUPLICATE_SAME_ACCESS);
+    if (!NT_SUCCESS(Status)) goto Fail;
+    for (i = 0; i < RTL_NUMBER_OF(Hex); ++i)
+        Hex[i] = Digits[((ULONG_PTR)RemoteFile >> (4 * (15 - i))) & 15];
+    Status = NtWriteVirtualMemory(Child.hProcess, RemoteCommand + Slot, Hex, sizeof(Hex), &Done);
+    if (!NT_SUCCESS(Status) || Done != sizeof(Hex)) { Status = STATUS_INVALID_PARAMETER; goto Fail; }
+    Status = NtReadVirtualMemory(Child.hProcess, RemoteCommand + Slot, Check, sizeof(Check), &Done);
+    if (!NT_SUCCESS(Status) || Done != sizeof(Check) || RtlCompareMemory(Hex, Check, sizeof(Hex)) != sizeof(Hex))
+    { Status = STATUS_INVALID_PARAMETER; goto Fail; }
+    if (!(Flags & CREATE_SUSPENDED))
+    {
+        Status = NtResumeThread(Child.hThread, NULL);
+        if (!NT_SUCCESS(Status)) goto Fail;
+    }
+    *Information = Child;
+    Success = TRUE;
+Fail:
+    if (!Success)
+    {
+        NtTerminateProcess(Child.hProcess, Status);
+        NtClose(Child.hThread);
+        NtClose(Child.hProcess);
+        BaseSetLastNTError(Status);
+    }
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Line);
+    return Success;
+}
+
+static BOOL
+BasepWowReadImage(HANDLE File, ULONG Offset, PVOID Data, ULONG Size)
+{
+    LARGE_INTEGER Position;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+    Position.QuadPart = Offset;
+    Status = NtReadFile(File, NULL, NULL, NULL, &Io, Data, Size, &Position, NULL);
+    return Status == STATUS_SUCCESS && Io.Information == Size;
+}
+static unsigned
+BasepWowInstallerFamily(HANDLE File)
+{
+    IMAGE_DOS_HEADER Dos;
+    BYTE Ne[64], Name[258];
+    ULONG Offset, Resident, Nonresident, TableSize, NameSize;
+    unsigned Family;
+    if (!BasepWowReadImage(File, 0, &Dos, sizeof(Dos)) ||
+        Dos.e_magic != IMAGE_DOS_SIGNATURE || Dos.e_lfanew < (LONG)sizeof(Dos) || Dos.e_lfanew > 0x100000)
+        return Rc95InstallerNone;
+    Offset = Dos.e_lfanew;
+    if (!BasepWowReadImage(File, Offset, Ne, sizeof(Ne)) ||
+        Ne[0] != 'N' || Ne[1] != 'E' || Ne[0x36] != 2) return Rc95InstallerNone;
+    Resident = Ne[0x26] | ((ULONG)Ne[0x27] << 8);
+    Nonresident = Ne[0x2c] | ((ULONG)Ne[0x2d] << 8) | ((ULONG)Ne[0x2e] << 16) | ((ULONG)Ne[0x2f] << 24);
+    TableSize = Ne[0x20] | ((ULONG)Ne[0x21] << 8);
+    if (Resident >= sizeof(Ne) && BasepWowReadImage(File, Offset + Resident, Name, 1) &&
+        Name[0] && (NameSize = Name[0] + 3u) && BasepWowReadImage(File, Offset + Resident, Name, NameSize))
+    {
+        Family = Rc95InstallerFamily(Name, NameSize);
+        if (Family) return Family;
+    }
+    if (Nonresident && TableSize >= 3 && BasepWowReadImage(File, Nonresident, Name, 1) &&
+        Name[0] && (NameSize = Name[0] + 3u) <= TableSize && Nonresident <= MAXULONG - NameSize &&
+        BasepWowReadImage(File, Nonresident, Name, NameSize))
+        return Rc95InstallerFamily(Name, NameSize);
+    return Rc95InstallerNone;
+}
+
+/* Replacement engines must be supplied by the installer media. Never scan
+ * PATH or claim to execute an arbitrary NE program. The replacement gets
+ * ordinary CreateProcess checks and the original arguments. */
+static BOOL
+BasepWow64Installer(HANDLE Image, PCUNICODE_STRING ImagePath, LPWSTR Original,
+                    LPSECURITY_ATTRIBUTES ProcessAttributes, LPSECURITY_ATTRIBUTES ThreadAttributes,
+                    BOOL Inherit, DWORD Flags, LPVOID Environment, LPCWSTR Directory,
+                    LPSTARTUPINFOW Startup, LPPROCESS_INFORMATION Information, PBOOL Matched)
+{
+    WCHAR Replacement[MAX_PATH];
+    PCWSTR Engine;
+    SIZE_T Count, Part, Tail, Length;
+    DWORD Type;
+    PWCHAR Line;
+    BOOL Success;
+    unsigned Family = BasepWowInstallerFamily(Image);
+    *Matched = FALSE;
+    if (!Family) return FALSE;
+    Count = ImagePath->Length / sizeof(WCHAR);
+    if (!Count || Count >= RTL_NUMBER_OF(Replacement)) return FALSE;
+    Part = Count;
+    while (Part && ImagePath->Buffer[Part-1] != L'\\') --Part;
+    if (!Part || ((Count - Part != 9 || _wcsnicmp(ImagePath->Buffer + Part, L"setup.exe", 9)) &&
+                  (Count - Part != 11 || _wcsnicmp(ImagePath->Buffer + Part, L"install.exe", 11))))
+        return FALSE;
+    *Matched = TRUE;
+    Engine = Family == Rc95InstallerInstallShield ? L"setup32.exe" : L"acmsetup.exe";
+    if (Part + wcslen(Engine) >= RTL_NUMBER_OF(Replacement))
+    { SetLastError(ERROR_FILENAME_EXCED_RANGE); return FALSE; }
+    RtlCopyMemory(Replacement, ImagePath->Buffer, Part * sizeof(WCHAR));
+    wcscpy(Replacement + Part, Engine);
+    if (!GetBinaryTypeW(Replacement, &Type) || (Type != SCS_32BIT_BINARY && Type != SCS_64BIT_BINARY))
+    { SetLastError(ERROR_BAD_EXE_FORMAT); return FALSE; }
+    /* Replace argv[0] only; retain everything after the first token. */
+    Tail = 0;
+    if (Original[0] == L'"')
+    {
+        ++Tail;
+        while (Original[Tail] && Original[Tail] != L'"') ++Tail;
+        if (Original[Tail]) ++Tail;
+    }
+    else while (Original[Tail] && Original[Tail] != L' ' && Original[Tail] != L'\t') ++Tail;
+    Length = wcslen(Replacement) + wcslen(Original + Tail) + 3;
+    if (Length > 32767) { SetLastError(ERROR_FILENAME_EXCED_RANGE); return FALSE; }
+    Line = RtlAllocateHeap(RtlGetProcessHeap(), 0, Length * sizeof(WCHAR));
+    if (!Line) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    Line[0] = L'"'; wcscpy(Line + 1, Replacement); wcscat(Line, L"\""); wcscat(Line, Original + Tail);
+    Success = CreateProcessInternalW(NULL, Replacement, Line, ProcessAttributes, ThreadAttributes,
+                                     Inherit, Flags, Environment, Directory, Startup, Information, NULL);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Line);
+    return Success;
+}
+#endif
 
 /*
  * @implemented

@@ -2067,15 +2067,11 @@ IoIs32bitProcess(
         pThread = Irp->Tail.Overlay.Thread;
     }
 
+    if (!pThread || !pThread->Tcb.Process) return FALSE;
+
     pProcess = CONTAINING_RECORD(pThread->Tcb.Process, EPROCESS, Pcb);
 
-    /* FIXME: A two-part hack: delay setting Process->Wow64Process, so 64-bit
-       NTDLL can use IO to init stuff. */
-    if (pProcess->Wow64Process == UlongToPtr(1))
-    {
-        return FALSE;
-    }
-
-    return pProcess->Wow64Process != NULL;
+    /* Reserved PEB/TEB space is not evidence of active guest execution. */
+    return pProcess->Wow64Process && pProcess->Wow64Process->GuestActive;
 }
 #endif

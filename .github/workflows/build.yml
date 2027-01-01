@@ -348,8 +348,43 @@ jobs:
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Check compiler contents for ccache
       run: echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+    - name: Restore x86 guest cross-toolchain
+      if: matrix.arch == 'amd64'
+      id: guest-gcc-cache
+      uses: actions/cache/restore@v5
+      with:
+        path: gcc-guest-cross
+        key: gcc-wow64-guest-${{runner.os}}-24.04-${{runner.arch}}-${{env.GCC_VERSION}}-${{hashFiles('src/sdk/tools/build-gcc-cross.sh')}}
+    - name: Build x86 guest cross-toolchain
+      if: matrix.arch == 'amd64' && steps.guest-gcc-cache.outputs.cache-hit != 'true'
+      run: bash src/sdk/tools/build-gcc-cross.sh "$GITHUB_WORKSPACE/gcc-guest-cross" i386 "$GCC_VERSION"
+    - name: Save x86 guest cross-toolchain
+      if: matrix.arch == 'amd64' && steps.guest-gcc-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: gcc-guest-cross
+        key: ${{steps.guest-gcc-cache.outputs.cache-primary-key}}
+    - name: Build PE32 guest with matching GCC or Clang toolchain
+      if: matrix.arch == 'amd64'
+      run: |
+        export PATH="$GITHUB_WORKSPACE/gcc-guest-cross/bin:$PATH"
+        for compiler in gcc g++; do
+          test "$(i686-w64-mingw32-$compiler -dumpfullversion -dumpversion)" = "$GCC_VERSION"
+        done
+        cmake -S src -B build-wow64 -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=i386 -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=OFF -DCMAKE_SYSROOT:PATH="$GITHUB_WORKSPACE/gcc-guest-cross" ${{env.D_CLANG_VERSION}}
+        grep -Fx 'RC95_WOW64_GUEST_BUILD:BOOL=ON' build-wow64/CMakeCache.txt
+        cmake --build build-wow64 --target rc95_wow64_guest
+        for dll in ntdll kernel32 user32 gdi32; do test -f "build-wow64/wow64-guest/$dll.dll"; done
     - name: Configure
-      run: cmake -S ${{github.workspace}}/src -B ${{github.workspace}}/build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_CCACHE=1 -DENABLE_ROSTESTS:BOOL=${{env.ENABLE_ROSTESTS}} -DCMAKE_SYSROOT:PATH=${{github.workspace}}/gcc-cross ${{env.D_CLANG_VERSION}}
+      run: |
+        guest=()
+        if [[ "${{matrix.arch}}" == amd64 ]]; then
+          guest=(-DRC95_WOW64_GUEST_NTDLL:FILEPATH="$GITHUB_WORKSPACE/build-wow64/wow64-guest/ntdll.dll" -DRC95_WOW64_GUEST_WIN32_DIR:PATH="$GITHUB_WORKSPACE/build-wow64/wow64-guest")
+        fi
+        cmake -S "$GITHUB_WORKSPACE/src" -B "$GITHUB_WORKSPACE/build" -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_CCACHE=1 -DENABLE_ROSTESTS:BOOL=${{env.ENABLE_ROSTESTS}} -DCMAKE_SYSROOT:PATH="$GITHUB_WORKSPACE/gcc-cross" ${{env.D_CLANG_VERSION}} "${guest[@]}"
+        if [[ "${{matrix.arch}}" == amd64 ]]; then
+          grep -Fx 'RC95_WOW64_APPLICATION_STARTUP:BOOL=ON' build/CMakeCache.txt
+        fi
     - name: Verify configured ROSTESTS setting
       run: grep -Fx "ENABLE_ROSTESTS:BOOL=$ENABLE_ROSTESTS" build/CMakeCache.txt
     # GCC and Clang use relative file paths for error messages, use sed to convert these to absolute paths so that GitHub could parse them
@@ -382,7 +417,57 @@ jobs:
         path: |
           build/bootcd.iso
 
+  build-msvc-wow64-guest:
+    name: MSVC WOW64 guest (x64_x86)
+    strategy:
+      matrix:
+        os: [windows-latest]
+        toolset: ['14.44']
+        config: [Debug, Release]
+        dllver: ['0x600','0x601']
+        exclude:
+          - dllver: '0x601'
+            config: Release
+      fail-fast: false
+    runs-on: ${{matrix.os}}
+    steps:
+    - name: Install ninja
+      run: choco install -y ninja
+    - name: Install Flex & Bison
+      run: |
+        curl -O https://svn.reactos.org/storage/vperevertkin/flexbison.7z || curl -OL https://web.archive.org/web/2025if_/https://svn.reactos.org/storage/vperevertkin/flexbison.7z
+        7z x flexbison.7z -O${{github.workspace}}\bin
+        echo "${{github.workspace}}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        echo "BISON_PKGDATADIR=${{github.workspace}}\bin\share\bison" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        echo "M4=${{github.workspace}}\bin\m4.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+    - name: Activate x64-to-x86 MSVC cross compiler
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: amd64_x86
+        toolset: ${{matrix.toolset}}
+    - name: Source checkout
+      uses: actions/checkout@v6
+      with:
+        path: src
+        fetch-depth: 0
+    - name: Configure and build the PE32 WOW64 guest (x64_x86)
+      shell: pwsh
+      run: |
+        cmake -S src -B build-wow64 -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=i386 -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=0
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if (-not (Select-String -LiteralPath build-wow64/CMakeCache.txt -Pattern '^RC95_WOW64_GUEST_BUILD:BOOL=ON$')) { throw "Expected x64-hosted x86 guest build" }
+        cmake --build build-wow64 --target rc95_wow64_guest -- -k0
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        foreach ($Dll in @("ntdll","kernel32","user32","gdi32")) { if (-not (Test-Path "build-wow64/wow64-guest/$Dll.dll")) { throw "Guest $Dll missing" } }
+    - name: Upload WOW64 guest DLLs
+      uses: actions/upload-artifact@v7
+      with:
+        name: rc95-wow64-msvc${{matrix.toolset}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
+        path: build-wow64/wow64-guest/*.dll
+        if-no-files-found: error
+
   build-msvc:
+    needs: build-msvc-wow64-guest
     strategy:
       matrix:
         os: [windows-latest]
@@ -392,7 +477,7 @@ jobs:
         config: [Debug, Release]
         dllver: ['0x600','0x601']
         exclude: # Build NT6 ISOs only as a debug build
-          - dllver: 0x601
+          - dllver: '0x601'
             config: Release
         include:
           - os: windows-latest
@@ -419,27 +504,42 @@ jobs:
         echo "${{github.workspace}}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         echo "BISON_PKGDATADIR=${{github.workspace}}\bin\share\bison" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         echo "M4=${{github.workspace}}\bin\m4.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-    - name: Activate VS cmd (x86)
+    - name: Activate x64-to-x86 MSVC cross compiler
       if: ${{ matrix.arch == 'i386' }}
       uses: ilammy/msvc-dev-cmd@v1
       with:
         arch: amd64_x86
         toolset: ${{matrix.toolset}}
-    - name: Activate VS cmd (amd64)
+    - name: Activate x86-to-AMD64 MSVC cross compiler
       if: ${{ matrix.arch == 'amd64' }}
       uses: ilammy/msvc-dev-cmd@v1
       with:
-        arch: amd64
+        arch: x86_amd64
         toolset: ${{matrix.toolset}}
     - name: Source checkout
       uses: actions/checkout@v6
       with:
         path: src
         fetch-depth: 0
+    - name: Download matching cross-built WOW64 guest
+      if: ${{ matrix.arch == 'amd64' }}
+      uses: actions/download-artifact@v7
+      with:
+        name: rc95-wow64-msvc${{matrix.toolset}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
+        path: build-wow64/wow64-guest
     - name: Configure problem matchers
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Configure
-      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=1
+      shell: pwsh
+      run: |
+        $Guest = @()
+        if ("${{matrix.arch}}" -eq "amd64") {
+          $Guest = @("-DRC95_WOW64_GUEST_NTDLL:FILEPATH=$((Resolve-Path build-wow64/wow64-guest/ntdll.dll).Path)", "-DRC95_WOW64_GUEST_WIN32_DIR:PATH=$((Resolve-Path build-wow64/wow64-guest).Path)")
+        }
+        cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=1 @Guest
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ("${{matrix.arch}}" -eq "amd64" -and -not (Select-String -LiteralPath build/CMakeCache.txt -Pattern '^RC95_WOW64_GUEST_BUILD:BOOL=OFF$')) { throw "AMD64 OS build incorrectly selected guest toolchain" }
+        if ("${{matrix.arch}}" -eq "amd64" -and -not (Select-String -LiteralPath build/CMakeCache.txt -Pattern '^RC95_WOW64_APPLICATION_STARTUP:BOOL=ON$')) { throw "Cross-built AMD64 OS did not enable controlled WOW64 startup" }
     - name: Build
       run: cmake --build build -- -k0
     - name: Verify PAE kernel build targets

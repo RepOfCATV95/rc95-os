@@ -1,0 +1,14 @@
+; PROJECT: RC95-OS Setup
+; LICENSE: GPL-2.0-or-later
+; PURPOSE: Initialize the controlled WOW64 registry view
+; COPYRIGHT: Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
+[Version]
+Signature = "$Windows NT$"
+
+[AddReg]
+; RC95 controlled guest machine registry view.
+HKLM,"SOFTWARE\Wow6432Node",,0x00000010
+HKLM,"SOFTWARE\Classes\Wow6432Node",,0x00000010
+HKLM,"SOFTWARE\Classes\Wow6432Node\CLSID",,0x00000010
+HKLM,"SOFTWARE\Classes\Wow6432Node\Interface",,0x00000010
+HKLM,"SOFTWARE\Classes\Wow6432Node\TypeLib",,0x00000010

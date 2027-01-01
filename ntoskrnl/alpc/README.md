@@ -33,7 +33,7 @@ waits. An explicit LPC_REQUEST in a non-sync send starts an async request; its
 reply is received from the originating port's normal receive queue. An ordinary
 short receive reports the required size without consuming the packet. A timed-out
 request is removed if undelivered; late replies are rejected. A reply too large
-for the synchronous caller reports the needed length but is not retained.
+for the synchronous caller reports the needed length and is retained for a receive retry if the inbound queue has capacity.
 
 Context-only message attributes are supported and initialized by NTDLL helpers.
 Context IDs are opaque numeric, port-scoped identifiers; Sequence and
@@ -89,6 +89,8 @@ are unsupported. Port creation flags and QoS are immutable; only idle listener
 limits can be updated. The explicit consent policy is intentionally narrower
 than the complete Windows ALPC security model.
 
+NtAlpcQueryInformation also supports the RC95 AlpcPortInformation query extension: it snapshots effective port flags, QoS and normalized message/section limits under the transport lock; unsupported fields are zero.
+
 NtAlpcSetInformation supports updating idle listener limits and one-time
 completion-port association before messages are pending. A queued packet posts
 one completion notification with the supplied key, NULL APC context and its
@@ -121,14 +123,65 @@ new sections, port-configuration changes, and sender lookup; existing local
 sections can still be explicitly deleted. Relative deadline overflow
 saturates using an explicit unsigned 64-bit limit, independent of SDK macros.
 
+## Inline transport phase 6
+
+The release-message flag in NtAlpcSendWaitReceivePort now declines an
+outstanding delivered request without a reply. The receiving endpoint
+(or listener routing to its accepted channel) must match both message
+and client IDs; sender-side, forged and repeated releases fail. The
+operation completes a synchronous sender with STATUS_CANCELLED and retires
+an asynchronous waiter. No payload is read for release. This is the
+documented RC95 subset, not an assertion of full Windows release semantics.
+
+When a synchronous reply is larger than the receive buffer, the transport
+requeues the reply under AlpcLock, preserving it for a subsequent receive
+and updating waitable/completion state, subject to ordinary queue quotas.
+If requeue fails, return the quota/completion error rather than promising
+a retry. The WOW64 bridge translates the required size into guest units,
+checks output aliasing, supports release using only a widened header, and
+captures bounded self-relative object security descriptors.
+
+## Inline transport phase 7
+
+NtAlpcCreateResourceReserve and NtAlpcDeleteResourceReserve are appended to
+the RC95 NT6 service list, retaining previous syscall IDs. The resource
+is a reusable preallocated packet with a per-port opaque ID. Limit each
+port to 16 reservations and 256 KiB of reserved message capacity. Use the
+RC95-private RC95_ALPC_MSGFLG_USE_RESERVE send flag and place the ID in the
+outgoing header MessageId; successful send independently stamps its ordinary
+message ID. Replies and release requests do not accept this flag. Concurrent
+reuse before consumption returns STATUS_DEVICE_BUSY; oversize packets fail;
+the ordinary queue and waiter limits are unchanged. A reservation's list
+reference and in-flight packet reference are independent, so deletion or
+disconnect cannot free a still-queued packet. The guest bridge converts
+packet capacity and preserves unsigned resource IDs. The API names/arity
+are native-shaped; the explicit reserve flag is RC95-specific, not a claim
+of Windows ALPC reservation wire compatibility.
+
+## Inline transport phase 8
+
+Deleting a busy resource reservation retires its token immediately, but
+keeps its capacity and count charged until the last queued packet is
+returned. The next reservation operation or resource query reaps completed
+retired entries. This preserves the per-port reservation limit across
+delete/recreate cycles. The private information class 0x10000 reports
+active and still-charged retired counts, total native reserved bytes,
+configured reservation limits and section counts/capacity. Its fixed-width
+layout is shared with the PE32 bridge; it is not a Windows ALPC class.
+
 ## Deliberate remaining work
 
 Mapped section views require memory-manager-backed mapping identity/rundown
 protection, including protection against stale view-address reuse. Handle
-attributes/transfers, resource reserves, security-context creation/deletion/
+attributes/transfers, security-context creation/deletion/
 revocation and explicit security message attributes, shared completion lists,
-full impersonation/connection-security semantics, WOW64 marshalling, and RPC/COM integration
-are not implemented. Unsupported flags, attributes and information classes fail
+full impersonation/connection-security semantics, and RPC/COM integration
+are not implemented. A private AMD64 WOW64 inline bridge now marshals RC95
+guest message headers, capacities, context attributes, port queries/configuration,
+section registrations and sender/token operations; see
+[dll/ntdll/wow64/README.md](../../dll/ntdll/wow64/README.md). This is connected to the controlled guest CPU provider and the restricted
+NTDLL import veneers, but does not implement application-specific
+protocol payload conversion. Unsupported flags, attributes and information classes fail
 closed. The implemented subset must not be advertised as complete Vista ALPC
 compatibility.
 

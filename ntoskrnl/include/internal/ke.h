@@ -9,11 +9,22 @@ extern "C"
 {
 #endif
 
+#ifdef _M_AMD64
+/* Update the current processor's user compatibility FS descriptor at
+ * DISPATCH_LEVEL or during the scheduler's context-switch path. */
+VOID KiSetWow64Teb32(ULONG Base);
+#endif
+
 /* INTERNAL KERNEL TYPES ****************************************************/
 
 typedef struct _WOW64_PROCESS
 {
-  PVOID Wow64;
+    /* Owned by EPROCESS from PEB allocation through process deletion.
+     * The reserved guest PEB is not advertised until a CPU provider has
+     * initialized the guest address space and execution environment. */
+    PVOID Wow64;
+    BOOLEAN PebInitialized;
+    BOOLEAN GuestActive;
 } WOW64_PROCESS, *PWOW64_PROCESS;
 
 typedef struct _KPROFILE_SOURCE_OBJECT

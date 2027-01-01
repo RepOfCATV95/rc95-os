@@ -977,7 +977,6 @@ typedef enum _APPCOMPAT_USERFLAGS_HIGHPART
 #define PS_GET_TEB32_FROM_TEB(Teb) ((PTEB32)(ROUND_TO_PAGES((Teb) + 1)))
 #define PS_GET_PEB32_FROM_PEB(Peb) ((PPEB32)(ROUND_TO_PAGES((Peb) + 1)))
 
-#define IS_WOW64_PROCESS_INITIALIZING(Process) ((Process)->Wow64Process == UlongToPtr(1))
 #endif
 
 #endif
@@ -1465,6 +1464,9 @@ typedef struct _ETHREAD
     BOOLEAN ApcNeeded;
     UCHAR ForwardClusterOnly;
     PUNICODE_STRING ThreadName;
+#ifdef _M_AMD64
+    ULONG Rc95Wow64Teb32;
+#endif
 #endif
 } ETHREAD;
 
@@ -1631,6 +1633,9 @@ typedef struct _ETHREAD
 #if defined(__REACTOS__)
     // Temp HACK until we switch to NTDDI_VISTA, when these move to KTHREAD
     volatile ULONGLONG CycleTime;
+#ifdef _M_AMD64
+    ULONG Rc95Wow64Teb32;
+#endif
 #ifndef _WIN64
     volatile ULONG CycleTimeHigh;
 #endif
@@ -1845,6 +1850,12 @@ typedef struct _EPROCESS
     KSPIN_LOCK HyperSpaceLock;
     ACCESS_MASK GrantedAccess;
     PKTHREAD volatile Rc95AddressCreationOwner;
+#endif
+#if defined(__REACTOS__) && defined(_M_AMD64)
+    /* Controlled AMD64 host identity, separate from the native kernel's
+     * 32-bit argument/IO ABI selection. Protected by ProcessLock. */
+    ULONG Rc95Wow64Peb32;
+    ULONG Rc95Wow64ThreadCount;
 #endif
 } EPROCESS;
 

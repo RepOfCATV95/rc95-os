@@ -1006,8 +1006,14 @@ PUBLIC KiServiceExit3
 
 PUBLIC KiSystemCallEntry32
 KiSystemCallEntry32:
-    swapgs
-    int 3
+    /* AMD compatibility-mode SYSCALL reaches CSTAR, not the normal
+     * AMD64 entry. Until that convention is implemented, fail closed
+     * without touching the untrusted user stack or entering the debugger.
+     * IF/TF were masked on entry; return with the 32-bit SYSRET encoding. */
+    mov eax, STATUS_INVALID_SYSTEM_SERVICE
+    mov ecx, ecx
+    and r11d, HEX(003F3FD7)
+    .byte HEX(0F), HEX(07)
 
 
 PUBLIC KiZwSystemService

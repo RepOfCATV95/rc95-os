@@ -229,11 +229,11 @@
 @ stdcall -version=0x600+ NtAlpcConnectPort(ptr ptr ptr ptr long ptr ptr ptr ptr ptr ptr)
 @ stdcall -version=0x600+ NtAlpcCreatePort(ptr ptr ptr)
 @ stdcall -version=0x600+ NtAlpcCreatePortSection(ptr long ptr ptr ptr ptr)
-@ stdcall -stub -version=0x600+ NtAlpcCreateResourceReserve(long long long ptr)
+@ stdcall -version=0x600+ NtAlpcCreateResourceReserve(ptr long ptr ptr)
 @ stdcall -stub -version=0x600+ NtAlpcCreateSectionView(long long long)
 @ stdcall -stub -version=0x600+ NtAlpcCreateSecurityContext(long long ptr)
 @ stdcall -version=0x600+ NtAlpcDeletePortSection(ptr long ptr)
-@ stdcall -stub -version=0x600+ NtAlpcDeleteResourceReserve(long long long ptr)
+@ stdcall -version=0x600+ NtAlpcDeleteResourceReserve(ptr long ptr)
 @ stdcall -stub -version=0x600+ NtAlpcDeleteSectionView(long long long ptr)
 @ stdcall -stub -version=0x600+ NtAlpcDeleteSecurityContext(long long long)
 @ stdcall -version=0x600+ NtAlpcDisconnectPort(ptr long)
@@ -609,6 +609,10 @@
 @ stdcall PfxInitialize(ptr)
 @ stdcall PfxInsertPrefix(ptr ptr ptr)
 @ stdcall PfxRemovePrefix(ptr ptr)
+@ stdcall -arch=x86_64 -version=0x600+ Rc95Wow64Dispatch(long ptr long)
+@ stdcall -arch=x86_64 -version=0x600+ Rc95Wow64RunGuest(long long ptr)
+@ stdcall -arch=x86_64 -version=0x600+ Rc95Wow64RunPe32(ptr long ptr)
+@ stdcall -arch=x86_64 -version=0x600+ Rc95Wow64RunPe32Ex(ptr long ptr ptr)
 @ stdcall RtlAbortRXact(ptr)
 @ stdcall RtlAbsoluteToSelfRelativeSD(ptr ptr ptr)
 @ stdcall RtlAcquirePebLock()
@@ -1282,10 +1286,10 @@
 @ stdcall -stub -version=0x600+ RtlWow64CallFunction64()
 @ stdcall RtlWow64EnableFsRedirection(long)
 @ stdcall RtlWow64EnableFsRedirectionEx(long ptr)
-@ stdcall -stub -version=0x600+ -arch=x86_64 RtlWow64GetThreadContext(ptr ptr)
+@ stdcall -version=0x600+ -arch=x86_64 RtlWow64GetThreadContext(ptr ptr)
 @ stdcall -stub -version=0x600+ -arch=x86_64 RtlWow64LogMessageInEventLogger(long long long)
-@ stdcall -stub -version=0x600+ -arch=x86_64 RtlWow64SetThreadContext(long long)
-@ stdcall -stub -version=0x600+ -arch=x86_64 RtlWow64SuspendThread(long long)
+@ stdcall -version=0x600+ -arch=x86_64 RtlWow64SetThreadContext(ptr ptr)
+@ stdcall -version=0x600+ -arch=x86_64 RtlWow64SuspendThread(ptr ptr)
 @ stdcall RtlWriteMemoryStream(ptr ptr long ptr)
 @ stdcall RtlWriteRegistryValue(long ptr ptr long ptr long)
 @ stdcall RtlZeroHeap(ptr long)
@@ -1412,11 +1416,11 @@
 @ stdcall -version=0x600+ ZwAlpcConnectPort(ptr ptr ptr ptr long ptr ptr ptr ptr ptr ptr)
 @ stdcall -version=0x600+ ZwAlpcCreatePort(ptr ptr ptr)
 @ stdcall -version=0x600+ ZwAlpcCreatePortSection(ptr long ptr ptr ptr ptr)
-@ stub -version=0x600+ ZwAlpcCreateResourceReserve
+@ stdcall -version=0x600+ ZwAlpcCreateResourceReserve(ptr long ptr ptr)
 @ stub -version=0x600+ ZwAlpcCreateSectionView
 @ stub -version=0x600+ ZwAlpcCreateSecurityContext
 @ stdcall -version=0x600+ ZwAlpcDeletePortSection(ptr long ptr)
-@ stub -version=0x600+ ZwAlpcDeleteResourceReserve
+@ stdcall -version=0x600+ ZwAlpcDeleteResourceReserve(ptr long ptr)
 @ stub -version=0x600+ ZwAlpcDeleteSectionView
 @ stub -version=0x600+ ZwAlpcDeleteSecurityContext
 @ stdcall -version=0x600+ ZwAlpcDisconnectPort(ptr long)

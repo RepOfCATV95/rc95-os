@@ -97,6 +97,7 @@ list(APPEND SOURCE
     NtUnloadDriver.c
     NtWriteFile.c
     probelib.c
+    Rc95Wow64.c
     RtlAllocateHeap.c
     RtlBitmap.c
     RtlComputePrivatizedDllName_U.c

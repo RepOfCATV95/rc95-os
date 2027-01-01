@@ -2,6 +2,10 @@
 PROJECT(NTOS)
 rc95_use_kernel_headers()
 
+if(ARCH STREQUAL "amd64" AND RC95_WOW64_PREPARE_PROCESS)
+    add_definitions(-DBUILD_WOW64_ENABLED)
+endif()
+
 if (CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
     # Enable this again. CORE-17637
     add_compile_options(-Wunused-result)

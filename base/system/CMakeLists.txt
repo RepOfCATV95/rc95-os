@@ -18,3 +18,7 @@ add_subdirectory(smss)
 add_subdirectory(subst)
 add_subdirectory(userinit)
 add_subdirectory(winlogon)
+
+if(RC95_WOW64_APPLICATION_STARTUP)
+    add_subdirectory(wow64host)
+endif()

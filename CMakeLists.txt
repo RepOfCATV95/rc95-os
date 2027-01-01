@@ -79,6 +79,7 @@ endif()
 
 # Compile options (including the NT target and DLL export version)
 include(sdk/cmake/config.cmake)
+include(sdk/cmake/wow64.cmake)
 
 # Versioning depends on the selected target configuration.
 include(sdk/include/reactos/version.cmake)

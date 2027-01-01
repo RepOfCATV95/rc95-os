@@ -34,6 +34,13 @@ NTSYSCALLAPI NTSTATUS NTAPI
 NtAlpcDeletePortSection(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE SectionHandle);
 
 NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcCreateResourceReserve(HANDLE PortHandle, ULONG Flags, SIZE_T MessageSize,
+                             PALPC_HANDLE ResourceId);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtAlpcDeleteResourceReserve(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE ResourceId);
+
+NTSYSCALLAPI NTSTATUS NTAPI
 NtAlpcOpenSenderProcess(PHANDLE ProcessHandle, HANDLE PortHandle,
                          PPORT_MESSAGE PortMessage, ULONG Flags,
                          ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes);

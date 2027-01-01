@@ -11,6 +11,7 @@
 /* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/rc95wow64.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -1272,48 +1273,30 @@ NtQueryInformationProcess(
             if (!NT_SUCCESS(Status)) break;
 
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-            /* Make sure the process isn't dying */
+            /* Querying a process must not allocate metadata or activate the
+             * 32-bit environment. Process creation owns the metadata. */
             if (ExAcquireRundownProtection(&Process->RundownProtect))
             {
-                /* FIXME: A two-part hack: delay setting Process->Wow64Process,
-                   so 64-bit NTDLL can use IO to init stuff. */
-                if (IS_WOW64_PROCESS_INITIALIZING(Process))
-                {
-                    PsChargeProcessNonPagedPoolQuota(Process, sizeof(WOW64_PROCESS));
-                    Process->Wow64Process = ExAllocatePoolWithTag(NonPagedPool, sizeof(WOW64_PROCESS), TAG_PS_WOW64);
-                    if (!Process->Wow64Process)
-                    {
-                        PsReturnProcessNonPagedPoolQuota(Process, sizeof(WOW64_PROCESS));
-
-                        Status = STATUS_NO_MEMORY;
-                        Process->Wow64Process = UlongToPtr(1);
-                    }
-                    else
-                    {
-                        Process->Wow64Process->Wow64 = (PVOID)((ULONG_PTR)(Process->Peb) + ROUND_TO_PAGES(sizeof(PEB)));
-                    }
-                }
-
-                /* Get the WOW64 process structure */
-                if (Process->Wow64Process == NULL)
-                {
-                    Wow64 = 0;
-                }
-                /* FIXME */
-                else if (IS_WOW64_PROCESS_INITIALIZING(Process))
-                {
-                    Wow64 = TRUE;
-                }
-                else
-                {
+                if (Process->Wow64Process && Process->Wow64Process->GuestActive)
                     Wow64 = (ULONG_PTR)Process->Wow64Process->Wow64;
-                }
-
-                /* Release the lock */
                 ExReleaseRundownProtection(&Process->RundownProtect);
+            }
+            else
+            {
+                ObDereferenceObject(Process);
+                Status = STATUS_PROCESS_IS_TERMINATING;
+                break;
             }
 #endif
 
+#ifdef _M_AMD64
+            KeEnterCriticalRegion();
+            ExAcquirePushLockShared(&Process->ProcessLock);
+            if (Process->Rc95Wow64ThreadCount)
+                Wow64 = Process->Rc95Wow64Peb32;
+            ExReleasePushLockShared(&Process->ProcessLock);
+            KeLeaveCriticalRegion();
+#endif
             /* Dereference the process */
             ObDereferenceObject(Process);
 
@@ -2312,6 +2295,75 @@ NtSetInformationThread(
     PTEB Teb;
 
     PAGED_CODE();
+
+#ifdef _M_AMD64
+    /* RC95-private, current-thread-only compatibility FS registration.
+     * No remote thread mutation and no kernel-address segment bases. The
+     * user owns this memory, just as it owns its normal TEB contents. */
+    if ((ULONG)ThreadInformationClass == RC95_WOW64_THREAD_TEB32_CLASS)
+    {
+        ULONG Base, Peb = 0;
+        KIRQL OldIrql;
+        if (ThreadInformationLength != sizeof(Base))
+            return STATUS_INFO_LENGTH_MISMATCH;
+        if (PreviousMode != UserMode || ThreadHandle != NtCurrentThread() ||
+            !PsGetCurrentThread()->Tcb.Teb)
+            return STATUS_ACCESS_DENIED;
+        _SEH2_TRY
+        {
+            ProbeForRead(ThreadInformation, sizeof(Base), sizeof(ULONG));
+            Base = *(PULONG)ThreadInformation;
+            if (Base && ((Base & (sizeof(ULONG) - 1)) ||
+                         !Rc95Wow64GuestRange(Base, sizeof(TEB32))))
+                _SEH2_YIELD(return STATUS_INVALID_PARAMETER);
+            if (Base)
+            {
+                PTEB32 Guest = UlongToPtr(Base);
+                ProbeForRead(Guest, sizeof(TEB32), sizeof(ULONG));
+                Peb = Guest->ProcessEnvironmentBlock;
+                if (Guest->NtTib.Self != Base || (Peb & (sizeof(ULONG) - 1)) ||
+                    !Rc95Wow64GuestRange(Peb, sizeof(PEB32)))
+                    _SEH2_YIELD(return STATUS_INVALID_PARAMETER);
+                ProbeForRead(UlongToPtr(Peb), sizeof(PEB32), sizeof(ULONG));
+            }
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            _SEH2_YIELD(return _SEH2_GetExceptionCode());
+        }
+        _SEH2_END;
+        Process = PsGetCurrentProcess();
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Process->ProcessLock);
+        Thread = PsGetCurrentThread();
+        if (Base && (Thread->Rc95Wow64Teb32 ||
+                     (Process->Rc95Wow64ThreadCount && Process->Rc95Wow64Peb32 != Peb)))
+        {
+            Status = STATUS_DEVICE_BUSY;
+        }
+        else
+        {
+            if (Base)
+            {
+                Process->Rc95Wow64Peb32 = Peb;
+                Process->Rc95Wow64ThreadCount++;
+            }
+            else if (Thread->Rc95Wow64Teb32)
+            {
+                ASSERT(Process->Rc95Wow64ThreadCount);
+                if (!--Process->Rc95Wow64ThreadCount) Process->Rc95Wow64Peb32 = 0;
+            }
+            KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
+            Thread->Rc95Wow64Teb32 = Base;
+            KiSetWow64Teb32(Base);
+            KeLowerIrql(OldIrql);
+            Status = STATUS_SUCCESS;
+        }
+        ExReleasePushLockExclusive(&Process->ProcessLock);
+        KeLeaveCriticalRegion();
+        return Status;
+    }
+#endif
 
     /* Validate the information class */
     Status = DefaultSetInfoBufferCheck(ThreadInformationClass,

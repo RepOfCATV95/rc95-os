@@ -9,6 +9,7 @@
 /* INCLUDES *******************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/rc95wow64env.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -95,6 +96,7 @@ NTSTATUS
 NTAPI
 MiCreatePebOrTeb(IN PEPROCESS Process,
                  IN ULONG Size,
+                 IN BOOLEAN IsWow64,
                  OUT PULONG_PTR BaseAddress)
 {
     PMMVAD_LONG Vad;
@@ -103,16 +105,42 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
     ULONG AlignedSize;
     LARGE_INTEGER CurrentTime;
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-    BOOLEAN IsWow64;
+    PWOW64_PROCESS Wow64 = NULL;
 #endif
     BOOLEAN IsPeb;
 
     C_ASSERT(sizeof(TEB) != sizeof(PEB));
     IsPeb = (Size == sizeof(PEB));
 
+#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
+    /* The caller selects the image-machine pair once, before mapping NLS.
+     * Thread allocation uses only immutable process preparation metadata. */
+    if (IsWow64)
+        Size = ROUND_TO_PAGES(Size) +
+               ROUND_TO_PAGES(IsPeb ? sizeof(PEB32) : sizeof(TEB32));
+#else
+    UNREFERENCED_PARAMETER(IsWow64);
+#endif
+
     Status = PsChargeProcessNonPagedPoolQuota(Process, sizeof(MMVAD_LONG));
     if (!NT_SUCCESS(Status))
         return Status;
+
+#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
+    if (IsPeb && IsWow64)
+    {
+        Status = PsChargeProcessNonPagedPoolQuota(Process, sizeof(WOW64_PROCESS));
+        if (!NT_SUCCESS(Status)) goto FailPath;
+        Wow64 = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Wow64), TAG_PS_WOW64);
+        if (!Wow64)
+        {
+            PsReturnProcessNonPagedPoolQuota(Process, sizeof(WOW64_PROCESS));
+            Status = STATUS_NO_MEMORY;
+            goto FailPath;
+        }
+        RtlZeroMemory(Wow64, sizeof(*Wow64));
+    }
+#endif
 
     /* Allocate a VAD */
     Vad = ExAllocatePoolWithTag(NonPagedPool, sizeof(MMVAD_LONG), 'ldaV');
@@ -143,36 +171,13 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
     HighestAddress = (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS;
 
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-    IsWow64 = FALSE;
-
-    if (Process->SectionBaseAddress != NULL)
-    {
-        PIMAGE_NT_HEADERS NtHeader = RtlImageNtHeader(Process->SectionBaseAddress);
-
-        if (NtHeader != NULL && NtHeader->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
-        {
-            IsWow64 = TRUE;
-        }
-    }
-
     if (IsWow64)
-    {
-        /* Make sure the structure resides in the 32-bit address space */
         HighestAddress = MM_HIGHEST_USER_ADDRESS_WOW64;
-    }
 #endif
 
     /* Check if this is a PEB creation */
     if (IsPeb)
     {
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-        /* If this is a WOW64 process, allocate enough space for the 32 bit PEB */
-        if (IsWow64)
-        {
-            Size = ROUND_TO_PAGES(Size) + ROUND_TO_PAGES(sizeof(PEB32));
-        }
-#endif
-
         /* Create a random value to select one page in a 64k region */
         KeQueryTickCount(&CurrentTime);
         CurrentTime.LowPart &= (_64K / PAGE_SIZE) - 1;
@@ -191,17 +196,6 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
         /* Calculate the highest allowed address */
         HighestAddress = RandomBase + AlignedSize - 1;
     }
-    else
-    {
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-        /* If this is a WOW64 process, allocate enough space for the 32 bit TEB */
-        if (IsWow64)
-        {
-            Size = ROUND_TO_PAGES(Size) + ROUND_TO_PAGES(sizeof(TEB32));
-        }
-#endif
-    }
-
     *BaseAddress = 0;
     Status = MiInsertVadEx((PMMVAD)Vad,
                            BaseAddress,
@@ -217,9 +211,11 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
     }
 
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-    if (IsPeb && IsWow64)
+    if (Wow64)
     {
-        Process->Wow64Process = UlongToPtr(1);
+        Wow64->Wow64 = (PVOID)(*BaseAddress + ROUND_TO_PAGES(sizeof(PEB)));
+        ASSERT(Process->Wow64Process == NULL);
+        Process->Wow64Process = Wow64;
     }
 #endif
 
@@ -227,6 +223,13 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
     return STATUS_SUCCESS;
 
 FailPath:
+#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
+    if (Wow64)
+    {
+        ExFreePoolWithTag(Wow64, TAG_PS_WOW64);
+        PsReturnProcessNonPagedPoolQuota(Process, sizeof(WOW64_PROCESS));
+    }
+#endif
     PsReturnProcessNonPagedPoolQuota(Process, sizeof(MMVAD_LONG));
 
     return Status;
@@ -248,7 +251,7 @@ MmDeleteTeb(IN PEPROCESS Process,
 
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
     /* If this is a WOW64 process, the TEB is followed by a TEB32 */
-    if (Process->Wow64Process)
+    if (Process->Wow64Process && Process->Wow64Process->PebInitialized)
     {
         TebEnd += ROUND_TO_PAGES(sizeof(TEB32));
     }
@@ -262,9 +265,8 @@ MmDeleteTeb(IN PEPROCESS Process,
 
     /* Find the VAD, make sure it's a TEB VAD */
     Vad = MiLocateAddress(Teb);
-    DPRINT("Removing node for VAD: %lx %lx\n", Vad->StartingVpn, Vad->EndingVpn);
-    ASSERT(Vad != NULL);
-    if (Vad->StartingVpn != ((ULONG_PTR)Teb >> PAGE_SHIFT))
+    if (!Vad || Vad->StartingVpn != ((ULONG_PTR)Teb >> PAGE_SHIFT) ||
+        Vad->EndingVpn != (TebEnd >> PAGE_SHIFT))
     {
         /* Bug in the AVL code? */
         DPRINT1("Corrupted VAD!\n");
@@ -650,6 +652,8 @@ MmCreatePeb(IN PEPROCESS Process,
     PIMAGE_LOAD_CONFIG_DIRECTORY ImageConfigData;
     NTSTATUS Status;
     USHORT Characteristics;
+    BOOLEAN IsWow64 = FALSE;
+    ULONG ConfigSize = 0;
     SectionOffset.QuadPart = (ULONGLONG)0;
     *BasePeb = NULL;
 
@@ -658,13 +662,33 @@ MmCreatePeb(IN PEPROCESS Process,
     //
     KeAttachProcess(&Process->Pcb);
 
+#if defined(_M_AMD64) && defined(BUILD_WOW64_ENABLED)
+    _SEH2_TRY
+    {
+        PIMAGE_NT_HEADERS Header = RtlImageNtHeader(Process->SectionBaseAddress);
+        IsWow64 = Header && Header->FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
+                  Header->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        KeDetachProcess();
+        _SEH2_YIELD(return STATUS_INVALID_IMAGE_FORMAT);
+    }
+    _SEH2_END;
+    if (IsWow64 && (ULONG_PTR)Process->SectionBaseAddress > RC95_WOW64_USER_LIMIT)
+    {
+        KeDetachProcess();
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
+#endif
+
     //
     // Map NLS Tables
     //
     Status = MmMapViewOfSection(ExpNlsSectionPointer,
                                 (PEPROCESS)Process,
                                 &TableBase,
-                                0,
+                                IsWow64 ? 33 : 0,
                                 0,
                                 &SectionOffset,
                                 &ViewSize,
@@ -679,13 +703,22 @@ MmCreatePeb(IN PEPROCESS Process,
         return Status;
     }
 
+    if (IsWow64 && ((ULONG_PTR)TableBase > RC95_WOW64_USER_LIMIT ||
+                    !Rc95Wow64GuestRange(PtrToUlong(TableBase), ViewSize)))
+    {
+        MmUnmapViewOfSection(Process, TableBase);
+        KeDetachProcess();
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
+
     //
     // Allocate the PEB
     //
-    Status = MiCreatePebOrTeb(Process, sizeof(PEB), (PULONG_PTR)&Peb);
+    Status = MiCreatePebOrTeb(Process, sizeof(PEB), IsWow64, (PULONG_PTR)&Peb);
     DPRINT("PEB at: %p\n", Peb);
     if (!NT_SUCCESS(Status))
     {
+        MmUnmapViewOfSection(Process, TableBase);
         /* Cleanup and exit */
         KeDetachProcess();
         return Status;
@@ -765,6 +798,11 @@ MmCreatePeb(IN PEPROCESS Process,
         // Get NT Headers
         //
         NtHeaders = RtlImageNtHeader(Peb->ImageBaseAddress);
+        if (!NtHeaders)
+        {
+            KeDetachProcess();
+            _SEH2_YIELD(return STATUS_INVALID_IMAGE_FORMAT);
+        }
         Characteristics = NtHeaders->FileHeader.Characteristics;
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
@@ -790,10 +828,13 @@ MmCreatePeb(IN PEPROCESS Process,
             //
             // Get the Image Config Data too
             //
-            ImageConfigData = RtlImageDirectoryEntryToData(Peb->ImageBaseAddress,
-                                                           TRUE,
-                                                           IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
-                                                           (PULONG)&ViewSize);
+            /* A PE32 load-config structure must not be read as PE32+.
+             * The guest loader owns PE32 load-config policy. */
+            ImageConfigData = IsWow64 ? NULL : RtlImageDirectoryEntryToData(
+                Peb->ImageBaseAddress, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
+                &ConfigSize);
+            if (ImageConfigData && ConfigSize < sizeof(*ImageConfigData))
+                ImageConfigData = NULL;
             if (ImageConfigData)
             {
                 //
@@ -863,6 +904,24 @@ MmCreatePeb(IN PEPROCESS Process,
         _SEH2_END;
     }
 
+#if defined(_M_AMD64) && defined(BUILD_WOW64_ENABLED)
+    if (IsWow64)
+    {
+        _SEH2_TRY
+        {
+            Rc95Wow64InitializePeb32((PPEB32)Process->Wow64Process->Wow64,
+                                     Peb, PtrToUlong(Peb->ImageBaseAddress));
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            KeDetachProcess();
+            _SEH2_YIELD(return _SEH2_GetExceptionCode());
+        }
+        _SEH2_END;
+        Process->Wow64Process->PebInitialized = TRUE;
+    }
+#endif
+
     //
     // Detach from the Process
     //
@@ -879,6 +938,7 @@ MmCreateTeb(IN PEPROCESS Process,
             OUT PTEB *BaseTeb)
 {
     PTEB Teb;
+    BOOLEAN IsWow64 = FALSE;
     NTSTATUS Status = STATUS_SUCCESS;
     *BaseTeb = NULL;
 
@@ -887,10 +947,14 @@ MmCreateTeb(IN PEPROCESS Process,
     //
     KeAttachProcess(&Process->Pcb);
 
+#if defined(_M_AMD64) && defined(BUILD_WOW64_ENABLED)
+    IsWow64 = Process->Wow64Process && Process->Wow64Process->PebInitialized;
+#endif
+
     //
     // Allocate the TEB
     //
-    Status = MiCreatePebOrTeb(Process, sizeof(TEB), (PULONG_PTR)&Teb);
+    Status = MiCreatePebOrTeb(Process, sizeof(TEB), IsWow64, (PULONG_PTR)&Teb);
     if (!NT_SUCCESS(Status))
     {
         /* Cleanup and exit */
@@ -958,6 +1022,21 @@ MmCreateTeb(IN PEPROCESS Process,
         //
         Teb->StaticUnicodeString.MaximumLength = sizeof(Teb->StaticUnicodeBuffer);
         Teb->StaticUnicodeString.Buffer = Teb->StaticUnicodeBuffer;
+#if defined(_M_AMD64) && defined(BUILD_WOW64_ENABLED)
+        if (IsWow64)
+        {
+            ULONG StackBase = Rc95Wow64LowAddress((ULONG_PTR)Teb->NtTib.StackBase);
+            ULONG StackLimit = Rc95Wow64LowAddress((ULONG_PTR)Teb->NtTib.StackLimit);
+            ULONG Deallocation = Rc95Wow64LowAddress((ULONG_PTR)Teb->DeallocationStack);
+            /* High native stacks are not guest stacks. Leave the range
+             * unset until a guest startup provider allocates one. */
+            if (!StackLimit || StackBase <= StackLimit || Deallocation > StackLimit)
+                StackBase = StackLimit = Deallocation = 0;
+            Rc95Wow64InitializeTeb32(PS_GET_TEB32_FROM_TEB(Teb), Teb,
+                                     Process->Wow64Process->Wow64,
+                                     StackBase, StackLimit, Deallocation);
+        }
+#endif
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
@@ -972,6 +1051,11 @@ MmCreateTeb(IN PEPROCESS Process,
     // Return
     //
     KeDetachProcess();
+    if (!NT_SUCCESS(Status))
+    {
+        MmDeleteTeb(Process, Teb);
+        return Status;
+    }
     *BaseTeb = Teb;
     return Status;
 }

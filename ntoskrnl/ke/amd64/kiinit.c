@@ -299,6 +299,7 @@ KiInitializeCpu(PKIPCR Pcr)
 {
     ULONG64 Pat;
     ULONG64 FeatureBits;
+    INT CpuInfo[4];
 
     /* Initialize gs */
     KiInitializeSegments();
@@ -361,6 +362,13 @@ KiInitializeCpu(PKIPCR Pcr)
 
     /* LDT is unused */
     __lldt(0);
+
+    /* Do not inherit a firmware SYSENTER target. AMD64 native syscalls use
+     * LSTAR; a compatibility-mode SYSENTER on SEP-capable CPUs must fault
+     * in user mode until an x86 ABI provider can translate it. */
+    __cpuid(CpuInfo, 1);
+    if (CpuInfo[3] & (1 << 11)) /* CPUID.01H:EDX.SEP */
+        __writemsr(0x174, 0); /* IA32_SYSENTER_CS */
 
     /* Set the systemcall entry points */
     __writemsr(MSR_LSTAR, (ULONG64)KiSystemCallEntry64);

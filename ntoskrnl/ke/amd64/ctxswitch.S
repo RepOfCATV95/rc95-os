@@ -266,9 +266,10 @@ PUBLIC KiReloadWow64Fs
 .PROC KiReloadWow64Fs
     .endprolog
 
-    /* Force reloading of FS */
-    push fs
-    pop fs
+    /* Select the RC95 compatibility TEB descriptor explicitly: the
+     * processor may have just switched from a thread with a null FS. */
+    mov ax, KGDT64_R3_CMTEB + RPL_MASK
+    mov fs, ax
 
     ret
 .ENDP

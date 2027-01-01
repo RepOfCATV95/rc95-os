@@ -16,6 +16,9 @@ EXTERN NtContinue:PROC
 EXTERN LdrpInit:PROC
 EXTERN ZwCallbackReturn:PROC
 EXTERN RtlRaiseStatus:PROC
+#ifdef RC95_WOW64_HOST_PROVIDER
+EXTERN Rc95Wow64PrepareGuestException:PROC
+#endif
 
 .data
 
@@ -201,6 +204,14 @@ PUBLIC KiUserExceptionDispatcher
     /* Clear direction flag */
     cld
 
+#ifdef RC95_WOW64_HOST_PROVIDER
+    lea rcx, [rsp + CONTEXT_FRAME_LENGTH]
+    lea rdx, [rsp]
+    call Rc95Wow64PrepareGuestException
+    test al, al
+    jnz ResumeException
+#endif
+
     /* Check the WOW64 callback */
     mov rax, qword ptr Wow64PrepareForException[rip]
     test rax, rax
@@ -222,6 +233,7 @@ PUBLIC KiUserExceptionDispatcher
     or al, al
     jz RaiseException
 
+ResumeException:
     /* We're fine, continue execution */
     lea rcx, [rsp] /* ContextRecord */
     mov dl, 0 /* TestAlert */

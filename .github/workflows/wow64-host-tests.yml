@@ -1,0 +1,32 @@
+name: WOW64 host regression tests
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  wow64-host:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test the private guest wire layout and native thunk
+        env:
+          CC: ${{ matrix.compiler }}
+        run: |
+          mkdir -p build/wow64
+          "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I sdk/include dll/ntdll/wow64/tests/layout.c -o build/wow64/layout
+          build/wow64/layout
+          "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I dll/ntdll/wow64/tests/host -I sdk/include dll/ntdll/wow64/thunk.c dll/ntdll/wow64/tests/bridge.c -o build/wow64/bridge
+          build/wow64/bridge
+          "$CC" -std=c11 -Wall -Wextra -Werror -O2 -I sdk/include dll/ntdll/wow64/tests/gate.c -o build/wow64/gate
+          timeout 10 build/wow64/gate
+          "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I sdk/include dll/ntdll/wow64/tests/reloc.c -o build/wow64/reloc
+          build/wow64/reloc
+          "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I sdk/include dll/ntdll/wow64/tests/environment.c -o build/wow64/environment
+          build/wow64/environment
+          "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I sdk/include dll/ntdll/wow64/tests/policy.c -o build/wow64/policy
+          build/wow64/policy
+          "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I sdk/include dll/ntdll/wow64/tests/tls.c -o build/wow64/tls
+          build/wow64/tls
+          cmake -P sdk/cmake/tests/wow64-toolchain.cmake
+          python3 sdk/cmake/tests/wow64-image.py

@@ -2,6 +2,9 @@
 add_subdirectory(kernel32_vista)
 
 add_definitions(-D_KERNEL32_)
+if(RC95_WOW64_APPLICATION_STARTUP)
+    add_definitions(-DRC95_WOW64_APPLICATION_STARTUP)
+endif()
 include_directories(${REACTOS_SOURCE_DIR}/sdk/include/reactos/subsys)
 spec2def(kernel32.dll kernel32.spec ADD_IMPORTLIB)
 
