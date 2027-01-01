@@ -769,9 +769,18 @@ int main(void)
         !MemoryPlatform.FreePages || !MemoryPlatform.GetMemoryMap ||
         !MemoryPlatform.ValidateAllocationExtent ||
         !MemoryPlatform.SetAllocationTransaction ||
-        !MemoryPlatform.AttestAllocationTransaction) {
+        !MemoryPlatform.AttestAllocationTransaction ||
+        !MemoryPlatform.AllocateHiberArenaAt) {
         puts("BIOS memory callback installation failed"); return 1;
     }
+    if (MemoryPlatform.AllocateHiberArenaAt(&Allocator,0x100000u,4096u)!=Rc95LdrOutOfMemory ||
+        MemoryPlatform.AllocateHiberArenaAt(&Allocator,0x200000u,4096u)!=Rc95LdrOutOfMemory ||
+        MemoryPlatform.AllocateHiberArenaAt(&Allocator,AllocationAddress,4096u)!=Rc95LdrOutOfMemory ||
+        MemoryPlatform.AllocateHiberArenaAt(&Allocator,0x400000u,8192u)!=Rc95LdrSuccess ||
+        Rc95LdrBiosValidateAllocationExtent(&Allocator,0x400000u,0x400000u,8192u,8192u)!=Rc95LdrSuccess) {
+        puts("BIOS exact hibernation arena allocation failed"); return 1;
+    }
+    Rc95LdrBiosFreePages(&Allocator,0x400000u,8192u);
     Rc95LdrBiosFreePages(&Allocator, AllocationAddress, 8192u);
     if (Rc95LdrBiosValidateAllocationExtent(&Allocator, AllocationAddress,
             AllocationAddress, 8192u, 8192u) != Rc95LdrOutOfBounds) {

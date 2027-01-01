@@ -9,6 +9,9 @@
 /* INCLUDES *******************************************************************/
 
 #include <ntoskrnl.h>
+#if defined(_M_IX86) || defined(_M_AMD64)
+#include <intrin.h>
+#endif
 #define NDEBUG
 #include <debug.h>
 
@@ -241,3 +244,124 @@ MiSerializePhysicalMemory(
 
     return STATUS_SUCCESS;
 }
+
+
+#if defined(_M_IX86) || defined(_M_AMD64)
+#define MI_HIBER_WINDOW_TAG 'wbiH'
+
+/*
+ * Unlike MmMapIoSpace, this private mapping does not allocate, acquire
+ * the alias lock, or broadcast a TLB invalidation while APs are parked.
+ * The window is reserved before the snapshot and never published to other
+ * CPUs. Its PTEs may themselves have been serialized while valid, so clear
+ * the entire window again on resume, before releasing the reservation.
+ */
+PVOID
+NTAPI
+MiHiberReserveWindow(_In_ ULONG Length)
+{
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    if (!Length || (Length & (PAGE_SIZE - 1)))
+        return NULL;
+
+    return MmAllocateMappingAddress(Length, MI_HIBER_WINDOW_TAG);
+}
+
+VOID
+NTAPI
+MiHiberClearWindow(
+    _In_ PVOID Window,
+    _In_ ULONG Length)
+{
+    PMMPTE PointerPte = MiAddressToPte(Window);
+    ULONG Offset;
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    ASSERT(!(__readeflags() & EFLAGS_INTERRUPT_MASK));
+    ASSERT((ULONG_PTR)Window % PAGE_SIZE == 0);
+    ASSERT(Length && !(Length & (PAGE_SIZE - 1)));
+
+    for (Offset = 0; Offset < Length; Offset += PAGE_SIZE)
+    {
+        InterlockedExchangePte(PointerPte++, 0);
+        __invlpg((PUCHAR)Window + Offset);
+    }
+}
+
+NTSTATUS
+NTAPI
+MiHiberMapWindow(
+    _In_ PVOID Window,
+    _In_ ULONG WindowLength,
+    _In_ PHYSICAL_ADDRESS PhysicalAddress,
+    _In_ ULONG Length)
+{
+    ULONGLONG Address = (ULONGLONG)PhysicalAddress.QuadPart;
+    ULONG Offset;
+    PMMPTE PointerPte;
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    if (KeGetCurrentIrql() != DISPATCH_LEVEL ||
+        (__readeflags() & EFLAGS_INTERRUPT_MASK) ||
+        !Window || ((ULONG_PTR)Window & (PAGE_SIZE - 1)) ||
+        !Length || (Length & (PAGE_SIZE - 1)) ||
+        (WindowLength & (PAGE_SIZE - 1)) || Length > WindowLength ||
+        PhysicalAddress.QuadPart < 0 || (Address & (PAGE_SIZE - 1)) ||
+        Address > (ULONGLONG)~0ULL - Length)
+        return STATUS_INVALID_PARAMETER;
+
+    PointerPte = MiAddressToPte(Window);
+    for (Offset = 0; Offset < Length; Offset += PAGE_SIZE)
+    {
+        ULONGLONG Page = (Address + Offset) >> PAGE_SHIFT;
+        PFN_NUMBER Pfn = (PFN_NUMBER)Page;
+        PMMPFN Entry;
+        MMPTE Pte = ValidKernelPteLocal;
+
+        /* Only map RAM with a representable PFN. Do not guess the caching
+         * policy of MMIO or create conflicting cached aliases of DMA pages. */
+        Pte.u.Hard.PageFrameNumber = Pfn;
+        if ((ULONGLONG)Pfn != Page ||
+            (ULONGLONG)Pte.u.Hard.PageFrameNumber != Page ||
+            !(Entry = MiGetPfnEntry(Pfn)))
+            goto Failed;
+
+        switch (Entry->u3.e1.CacheAttribute)
+        {
+            case MiCached:
+            case MiNotMapped:
+                MI_MAKE_PTE_CACHED(&Pte);
+                break;
+            case MiNonCached:
+                MI_MAKE_PTE_NON_CACHED(&Pte);
+                break;
+            case MiWriteCombined:
+                MI_MAKE_PTE_WRITE_COMBINE(&Pte);
+                break;
+            default:
+                goto Failed;
+        }
+
+        /* The serializer only reads RAM. Keep the alias local and read-only. */
+        Pte.u.Hard.Write = 0;
+        if (PointerPte->u.Long != 0)
+            goto Failed;
+        MI_WRITE_VALID_PTE(PointerPte++, Pte);
+        __invlpg((PUCHAR)Window + Offset);
+    }
+
+    return STATUS_SUCCESS;
+
+Failed:
+    MiHiberClearWindow(Window, WindowLength);
+    return STATUS_DEVICE_DATA_ERROR;
+}
+
+VOID
+NTAPI
+MiHiberReleaseWindow(_In_ PVOID Window)
+{
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    MmFreeMappingAddress(Window, MI_HIBER_WINDOW_TAG);
+}
+#endif

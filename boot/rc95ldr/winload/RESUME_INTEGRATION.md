@@ -6,6 +6,22 @@ RC95-OS resume is performed by the selected RC95-OS `winload.exe` (BIOS) or
 `winresume.exe` or `winresume.efi`. The Windows-modern profile's separate
 resume-application identifiers are not valid for `Rc95LdrOsRc95`.
 
+## Native firmware inspection status
+
+Native BIOS and UEFI providers now supply independent read-only range and
+topology inspection callbacks. The common WINLOAD entry selects
+`Rc95LdrResumeInspectOnly` for persistent RC95 installations when both
+callbacks are present (not WIM/SDI boot). A committed image stops automatic
+cold boot and is inspected through the scoped filesystem provider; an absent
+or incomplete image permits normal boot. A successful inspection is still
+reported as unsupported for resume: no pages are overwritten and firmware
+services are not terminated. A committed image must be resumed by a
+supported loader or explicitly discarded; native deletion is not supplied
+by these inspection callbacks. The legacy UP restore path retains its
+separate writable mapping contract. See
+[`SMP_HIBERNATION.md`](../../../ntoskrnl/po/SMP_HIBERNATION.md) for the
+version-5 format and HAL restart prerequisites.
+
 ## Platform setup
 
 The winload platform must provide the normal file callbacks and append the
@@ -86,3 +102,55 @@ portable reader without assembling privileged instructions. The trampoline
 must execute only after the reader has restored every image page and set the
 resume flag; it disables interrupts and transfers to the saved execution
 context without returning.
+
+
+## Isolated staged restore environment
+
+The native staged reader first inspects the image without restoring memory.
+It then supports either a fully disjoint staging arena or compact relocation:
+`Rc95LdrQueryHiberRequirements` scans sorted RAM extents against available
+firmware memory, rejects contradictory non-available descriptors, finds a
+physical gap for protected metadata, and counts materialized pages.
+`Rc95LdrAcquireHiberStage` reserves that exact island in the firmware allocator,
+attests ownership of the island and a separate contiguous data allocation,
+and decodes the image into owned pages. The data pool may overlap future
+restore destinations, but the island cannot. All-zero pages need no source
+allocation except the resume-flag page.
+
+The relocation planner emits a dependency-ordered sequence of physical page
+copies and zero fills. Identity copies are omitted; an isolated bounce page
+breaks cycles. Saved page-table walks read the decoded pages, not the live
+firmware RAM. A private identity root maps the island, data pool and
+destination pages. A separate bridge root clones saved kernel page tables
+on write and adds identity mappings only for the reserved prefix; occupied
+or restrictive identity paths are rejected rather than replaced. The
+copied BSP state selects the bridge root; the intact saved kernel state
+restores the original CR3 once execution reaches the kernel.
+
+The prefix contains the copy environment, state, relocation-free copy tail,
+copied native resume trampoline, private stack, bounce page in compact mode,
+and two page-table pools. The copy tail switches to the private root,
+clears global translations, copies/zeros only validated physical ranges
+without BIOS/EFI calls, and transfers to the copied processor trampoline.
+i386 non-PAE and AMD64 four-/five-level paging are implemented; PCID/XSAVE
+and incompatible paging modes are rejected.
+
+The BIOS and UEFI allocators now implement exact-address arena allocation.
+`Rc95LdrBiosBindHiberHandoff` and `Rc95LdrUefiBindHiberHandoff` require
+explicit quiescence and isolation callbacks. In UEFI the final provider
+exits boot services using a preallocated memory-map buffer before entering
+the isolated copy code; an irreversible exit or isolation failure halts.
+The BIOS provider requires successful firmware-I/O quiescence and isolation
+before entering the native tail. The final caller must guarantee identity
+mapping, interrupt/NMI and DMA isolation, stable physical allocations and
+firmware-runtime compatibility. No production caller certifies that full
+contract yet. Do not enable destructive resume merely because the relocation
+plan can be prepared. A sufficiently large contiguous materialized-page
+pool and protected island are still required; fragmented allocation and
+independent polled streaming restore are not implemented.
+
+Host tests exercise staged v5 payloads, root walks, bridge preservation,
+resume-flag placement, insufficient space, overlap, cycles, zero fills, layout
+discovery, and malformed chunks. The assembly can be assembled by GNU as
+without relocations, but actual privileged execution, full native builds,
+firmware exit and SMP S4 cycles remain unverified.

@@ -55,10 +55,20 @@ Rc95LdrWinloadStart(const RC95LDR_WINLOAD_STARTUP *Startup,
             Status = Rc95LdrFail(Startup->BootContext,
                                  Rc95LdrInvalidParameter,
                                  RC95LDR_ENTRY_REQUEST_INVALID);
-        else
+        else {
+            /* The native BIOS/UEFI providers opt into safe inspection by
+               publishing both callbacks. WIM/SDI boot is not persistent. */
+            if(Request.OsFamily==Rc95LdrOsRc95 &&
+               Request.ResumePolicy==Rc95LdrResumeDisabled &&
+               !Request.RamdiskSdiFlags &&
+               Startup->Platform->StructureSize>=sizeof(*Startup->Platform) &&
+               Startup->Platform->InspectHiberRange &&
+               Startup->Platform->InspectHiberTopology)
+                Request.ResumePolicy=Rc95LdrResumeInspectOnly;
             Status = Rc95LdrLoadAndBootWindows(Startup->BootContext,
                                                 Startup->Platform,
                                                 &Request, Result);
+        }
     }
     else
     {

@@ -89,6 +89,22 @@ MiSerializePhysicalMemory(
     _Out_ PULONGLONG BytesSerialized
 );
 
+#if defined(_M_IX86) || defined(_M_AMD64)
+/*
+ * Private, CPU-local physical window for the polled hibernation writer.
+ * Reserve/free at PASSIVE_LEVEL; map/clear only with the owner CPU pinned
+ * and interrupts disabled. No other CPU may access the reserved VA.
+ */
+PVOID NTAPI MiHiberReserveWindow(_In_ ULONG Length);
+NTSTATUS NTAPI MiHiberMapWindow(
+    _In_ PVOID Window,
+    _In_ ULONG WindowLength,
+    _In_ PHYSICAL_ADDRESS PhysicalAddress,
+    _In_ ULONG Length);
+VOID NTAPI MiHiberClearWindow(_In_ PVOID Window, _In_ ULONG Length);
+VOID NTAPI MiHiberReleaseWindow(_In_ PVOID Window);
+#endif
+
 //struct _KTRAP_FRAME;
 struct _EPROCESS;
 struct _MM_RMAP_ENTRY;

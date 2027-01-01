@@ -3,6 +3,8 @@
 #include <string.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "rc95ldrx86intrin.h"
+#include "rc95ldrresume.h"
 
 #if defined(RC95LDR_BIOS_NATIVE_I386) || defined(RC95LDR_BIOS_NATIVE_AMD64)
 extern unsigned int Rc95LdrBiosReadPhysicalZero(void);
@@ -598,6 +600,37 @@ Rc95LdrBiosCaptureNativeFirmwareState(RC95LDR_BIOS_STARTUP *Startup,
     return Rc95LdrSuccess;
 }
 
+static RC95LDR_STATUS
+BiosInspectHiberRange(void *Opaque, uint64_t Base, uint64_t Length)
+{
+    RC95LDR_BIOS_STARTUP *S=Opaque;
+    if(!S||S->FirmwareMemoryCount>S->FirmwareMemoryCapacity)
+        return Rc95LdrInvalidParameter;
+    return Rc95LdrInspectHiberRamRange(S->FirmwareMemoryRanges,
+                                       S->FirmwareMemoryCount,Base,Length);
+}
+
+static RC95LDR_STATUS
+BiosInspectHiberTopology(void *Opaque,const uint32_t *Ids,uint32_t Count,uint64_t Base)
+{
+    RC95LDR_BIOS_STARTUP *S=Opaque;
+    RC95LDR_FIRMWARE_TOPOLOGY Topology;
+    RC95LDR_STATUS Status;
+#if RC95LDR_BUILD_X86
+    uint32_t A,B,C,D;
+    if(!S||!S->NativeProvider||!S->NativeProvider->Input)
+        return Rc95LdrInvalidParameter;
+    if(!Rc95LdrCpuidQuery(1,0,&A,&B,&C,&D)||!(D&(1u<<9)))
+        return Rc95LdrUnsupported;
+    Status=Rc95LdrReadHiberTopology(&S->NativeProvider->Input->PlatformInventory,&Topology);
+    if(Status!=Rc95LdrSuccess)return Status;
+    return Rc95LdrValidateHiberProcessorTopology(&Topology,Ids,Count,B>>24,Base);
+#else
+    (void)S;(void)Topology;(void)Status;(void)Ids;(void)Count;(void)Base;
+    return Rc95LdrUnsupported;
+#endif
+}
+
 RC95LDR_STATUS
 Rc95LdrBiosBindNativePreparation(
     RC95LDR_BIOS_STARTUP *Startup,
@@ -649,8 +682,13 @@ Rc95LdrBiosBindNativePreparation(
     Context->Input = Input;
     Context->Result = Result;
     Status = Rc95LdrAttachRc95NativeProvider(&Startup->Platform, Context);
-    if (Status == Rc95LdrSuccess)
+    if (Status == Rc95LdrSuccess) {
         Startup->NativeProvider = Context;
+        Startup->Platform.InspectHiberRange = BiosInspectHiberRange;
+        Startup->Platform.InspectHiberTopology = BiosInspectHiberTopology;
+        Startup->Platform.HiberInspectionContext = Startup;
+        Startup->Platform.AllocateHiberArenaAt = Rc95LdrBiosAllocateHiberArenaAt;
+    }
     return Status;
 }
 
@@ -728,4 +766,35 @@ Rc95LdrBiosEnumerateArcDisks(const RC95LDR_BIOS_SERVICES *Services,
 {
     return Rc95LdrBiosEnumerateArcDisksForBoot(Services, 0, Disks, Names,
         Capacity, Scratch, ScratchSize, Count);
+}
+
+RC95LDR_STATUS Rc95LdrBiosBindHiberHandoff(RC95LDR_WINLOAD_PLATFORM *p,
+    RC95LDR_BIOS_HIBER_HANDOFF *c,uint64_t max)
+{
+    if(!p||p->StructureSize<sizeof(*p)||!c||!c->Quiesce||!c->Isolate||
+       !p->AllocateHiberArenaAt||max<0x100000u||max>UINT64_C(0x100000000))
+        return Rc95LdrInvalidParameter;
+    p->ExitHiberFirmwareAndTransfer=Rc95LdrBiosHiberHandoff;
+    p->HiberFirmwareContext=c;p->HiberMaxPhysical=max;
+    return Rc95LdrSuccess;
+}
+
+RC95LDR_STATUS Rc95LdrBiosHiberHandoff(void *opaque,uint64_t entry,uint64_t env)
+{
+#if defined(RC95LDR_BIOS_NATIVE_I386) || defined(RC95LDR_BIOS_NATIVE_AMD64)
+    RC95LDR_BIOS_HIBER_HANDOFF *c=opaque;
+    RC95LDR_STATUS s;
+    if(!c||!c->Quiesce||!c->Isolate||!env||env>UINT32_MAX-4096u||
+       entry!=env+4096u||(env&4095u))return Rc95LdrInvalidParameter;
+    s=c->Quiesce(c->Context);
+    if(s!=Rc95LdrSuccess)return s;
+    /* No BIOS calls after successful isolation. If isolation fails it
+       must have rolled back its hardware changes before returning. */
+    s=c->Isolate(c->Context);
+    if(s!=Rc95LdrSuccess)return s;
+    Rc95LdrHiberEnterEnvironment(entry,env);
+#else
+    (void)opaque;(void)entry;(void)env;
+    return Rc95LdrUnsupported;
+#endif
 }

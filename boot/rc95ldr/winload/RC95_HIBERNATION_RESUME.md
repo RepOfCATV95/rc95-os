@@ -12,6 +12,13 @@ The RC95 route must not discover, open, map, or execute Windows
 `Rc95LdrResumeViaWinresume` policy is accepted only for
 `Rc95LdrOsWindowsModern`.
 
+## SMP status
+
+Multiprocessor snapshot prerequisites and the topology preflight are described
+in [SMP hibernation](../../../ntoskrnl/po/SMP_HIBERNATION.md). Version 4 remains
+UP-only; the AP restart and native BIOS/UEFI resume adapters must be completed
+before advertising SMP S4.
+
 ## On-disk format
 
 The reader consumes the version-4 `PO_HIBER_IMAGE_HEADER` and

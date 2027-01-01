@@ -44,7 +44,8 @@ typedef enum _RC95LDR_OS_FAMILY {
 typedef enum _RC95LDR_RESUME_POLICY {
     Rc95LdrResumeDisabled=0,
     Rc95LdrResumeViaWinresume=1, /* Windows-owned resume application, never RC95-OS */
-    Rc95LdrResumeInsideWinload=2 /* RC95-OS only */
+    Rc95LdrResumeInsideWinload=2, /* RC95-OS only */
+    Rc95LdrResumeInspectOnly=3 /* Native preflight; never restore RAM */
 } RC95LDR_RESUME_POLICY;
 struct _RC95LDR_WINLOAD_PLATFORM;
 typedef struct _RC95LDR_WINLOAD_FILE { void *FileContext; uint64_t FileSize; } RC95LDR_WINLOAD_FILE;
@@ -185,6 +186,19 @@ typedef struct _RC95LDR_WINLOAD_PLATFORM {
     /* Explicit mode activation (or firmware text restoration). Separate from
        the read-only AcquireBootFramebuffer callback. Pre-handoff only. */
     RC95LDR_STATUS (*PrepareBootDisplay)(void *, uint32_t GraphicsDisabled);
+    /* Read-only preflight. These callbacks never authorize writes or attest
+       that loader/firmware-owned temporary pages are safe to overwrite. */
+    RC95LDR_STATUS (*InspectHiberRange)(void *, uint64_t, uint64_t);
+    RC95LDR_STATUS (*InspectHiberTopology)(void *, const uint32_t *, uint32_t, uint64_t);
+    void *HiberInspectionContext;
+    /* Exact allocation for a protected restore island. Never substitute
+     * a different physical base: gap validation is address-specific. */
+    RC95LDR_STATUS (*AllocateHiberArenaAt)(void *, uint64_t, uint64_t);
+    /* Opt-in only after final DMA/NMI/runtime-service isolation is certified.
+     * Return is legal only before firmware exit / destructive restore. */
+    RC95LDR_STATUS (*ExitHiberFirmwareAndTransfer)(void *, uint64_t, uint64_t);
+    void *HiberFirmwareContext;
+    uint64_t HiberMaxPhysical;
 } RC95LDR_WINLOAD_PLATFORM;
 typedef struct _RC95LDR_WINLOAD_REQUEST {
     uint32_t StructureSize; uint32_t Version;
@@ -227,6 +241,7 @@ typedef struct _RC95LDR_WINLOAD_REQUEST {
 } RC95LDR_WINLOAD_REQUEST;
 #define RC95LDR_HIBER_MACHINE_I386  0x014Cu
 #define RC95LDR_HIBER_MACHINE_AMD64 0x8664u
+#define RC95LDR_HIBER_FLAG_HAS_RTC_TIME   0x00000001u
 #define RC95LDR_HIBER_FLAG_IMAGE_COMPLETE 0x00000002u
 #define RC95LDR_HIBER_FLAG_HAS_CPU_STATE  0x00000004u
 #define RC95LDR_HIBER_FLAG_UNIPROCESSOR   0x00000008u
@@ -269,6 +284,35 @@ RC95LDR_STATUS Rc95LdrWinloadDeleteHiberFile(void *VolumeContext,
  * providers remain unchanged; Btrfs requires the native read-only VENEER. */
 RC95LDR_STATUS Rc95LdrWinloadValidateFilesystemProvider(
     const RC95LDR_WINLOAD_PLATFORM *Platform);
+RC95LDR_STATUS Rc95LdrProbeCommittedHibernation(
+    const RC95LDR_WINLOAD_PLATFORM *, const uint16_t *, int *);
+struct _RC95LDR_HIBER_STAGE;
+typedef struct _RC95LDR_HIBER_REQUIREMENTS {
+    uint64_t Pages, DataBytes, ArenaBase;
+    size_t ArenaBytes;
+} RC95LDR_HIBER_REQUIREMENTS;
+RC95LDR_STATUS Rc95LdrQueryHiberRequirements(
+    const RC95LDR_WINLOAD_PLATFORM *, const RC95LDR_WINLOAD_REQUEST *,
+    const RC95LDR_WINLOAD_MEMORY_RANGE *, size_t,
+    size_t Reserved, uint64_t MinBase, uint64_t MaxEnd,
+    RC95LDR_HIBER_REQUIREMENTS *);
+RC95LDR_STATUS Rc95LdrAcquireHiberStage(
+    const RC95LDR_WINLOAD_PLATFORM *, const RC95LDR_WINLOAD_REQUEST *,
+    size_t Reserved, uint64_t MaxEnd, struct _RC95LDR_HIBER_STAGE *);
+void Rc95LdrReleaseHiberStage(const RC95LDR_WINLOAD_PLATFORM *,
+                            struct _RC95LDR_HIBER_STAGE *);
+RC95LDR_STATUS Rc95LdrStageHibernationImage(
+    const RC95LDR_WINLOAD_PLATFORM *, const RC95LDR_WINLOAD_REQUEST *,
+    struct _RC95LDR_HIBER_STAGE *);
+/* Native preflight + staged image + isolated architecture environment;
+ * no firmware exit or destination writes occur inside this call. */
+RC95LDR_STATUS Rc95LdrTryNativeHibernation(
+    const RC95LDR_WINLOAD_PLATFORM *, const RC95LDR_WINLOAD_REQUEST *);
+RC95LDR_STATUS Rc95LdrPrepareNativeHiberEnvironment(
+    const RC95LDR_WINLOAD_PLATFORM *, const RC95LDR_WINLOAD_REQUEST *,
+    struct _RC95LDR_HIBER_STAGE *, uint64_t *, uint64_t *);
+RC95LDR_STATUS Rc95LdrInspectHibernation(
+    const RC95LDR_WINLOAD_PLATFORM *, const RC95LDR_WINLOAD_REQUEST *);
 RC95LDR_STATUS Rc95LdrResumeFromHibernation(
     const RC95LDR_WINLOAD_PLATFORM *Platform,
     const RC95LDR_WINLOAD_REQUEST *Request);

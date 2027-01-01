@@ -27,6 +27,11 @@ typedef struct _RC95LDR_UEFI_AMD64_HANDOFF_CONTEXT {
     RC95LDR_NATIVE_ALLOCATION_SET *AllocationSet;
     RC95LDR_UEFI_HANDOFF_QUIESCE Quiesce;
     void *QuiesceContext;
+    /* Certified platform-specific isolation, called after successful
+       ExitBootServices. No boot service or allocation is legal here.
+       Must establish DMA/NMI isolation and saved runtime-service identity. */
+    RC95LDR_UEFI_HANDOFF_QUIESCE HiberIsolation;
+    void *HiberIsolationContext;
 } RC95LDR_UEFI_AMD64_HANDOFF_CONTEXT;
 
 #define RC95LDR_UEFI_AMD64_MEMORY_MAP_CAPACITY (256u * 1024u)
@@ -61,6 +66,13 @@ RC95LDR_STATUS Rc95LdrUefiSetAmd64HandoffQuiesce(
 RC95LDR_STATUS Rc95LdrUefiBindAmd64Handoff(
     RC95LDR_WINLOAD_PLATFORM *Platform,
     RC95LDR_UEFI_AMD64_HANDOFF_CONTEXT *Context);
+
+/* Explicit opt-in for native hibernation; ordinary setup never binds this.
+ * Isolation must be certified for the actual hardware and saved OS state. */
+RC95LDR_STATUS Rc95LdrUefiBindHiberHandoff(
+    RC95LDR_WINLOAD_PLATFORM *,RC95LDR_UEFI_AMD64_HANDOFF_CONTEXT *,
+    RC95LDR_UEFI_HANDOFF_QUIESCE Isolation,void *IsolationContext);
+RC95LDR_STATUS Rc95LdrUefiHiberHandoff(void *,uint64_t Entry,uint64_t Environment);
 
 /* Drop-in WINLOAD final callback. Rc95LdrUefiBindAmd64Handoff installs
  * this function and its dedicated context without replacing Platform.Context. */
