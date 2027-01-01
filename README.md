@@ -19,6 +19,7 @@
 ## Use of AI
 
 AI is here to help RC95-OS reach its goals. The AGENTS.md proves that otherwise.
+If using Claude Code or Claude's web service and want to commit changes directly into heavily-protected catv95ntc2 branch, you need to put changes into .patch file and use `git apply` command.
 
 > [!WARNING]
 > Use of AI tools are strictly restricted in ReactOS since October 2026. In LiberNT, a reviewer of AI-assisted code must be strictly human.
