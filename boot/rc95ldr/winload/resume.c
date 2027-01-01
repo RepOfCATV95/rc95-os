@@ -3,9 +3,12 @@
  * from winload; it never resolves or launches winresume.exe/winresume.efi.
  */
 #include "rc95ldrwinload.h"
+#include "rc95ldrhiberstage.h"
+#include "rc95ldrmemorymap.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <reactos/hibersmpformat.h>
 
 #define H_SIG 0x72626968u
 #define H_VER 4u
@@ -48,6 +51,13 @@ static uint8_t g_ResumeState[H_CPU_MAX] __attribute__((aligned(16)));
 #endif
 static uint8_t g_Stored[H_STORED_MAX];
 static uint8_t g_Decoded[H_CHUNK_BYTES];
+/* The reader already owns a single image's global staging buffers.
+ * Inspection is synchronous and is never allowed to enter the write pass. */
+static int g_InspectOnly;
+static uint64_t HDataStart(void)
+{
+    return sizeof(g_Header)+(g_Header.Version==RC95_HIBER_SMP_VERSION?g_Header.Reserved:0u);
+}
 
 static uint32_t HChecksum(const void *p, size_t n)
 {
@@ -77,7 +87,46 @@ static int HRead(const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_FILE *f
                  uint64_t off,void *b,size_t n)
 {
     if(off>f->FileSize || (uint64_t)n>f->FileSize-off) return 0;
-    return p->ReadFileAt(p->Context,f,off,b,n)==Rc95LdrSuccess;
+    return Rc95LdrWinloadFileReadAt(p,f,off,b,n)==Rc95LdrSuccess;
+}
+
+/* Validate the complete bounded prefix, then optionally attest firmware
+ * identity. A valid prefix alone does not authorize a destructive restore. */
+static RC95LDR_STATUS HValidateSmpPrefix(const RC95LDR_WINLOAD_PLATFORM *p,
+    const RC95LDR_WINLOAD_FILE *file, uint64_t payload)
+{
+    RC95_HIBER_SMP_TABLE table;
+    RC95_HIBER_SMP_RECORD record;
+    uint8_t seen[255]={0};
+    uint32_t ids[RC95_HIBER_SMP_MAX_CPUS], i, size=g_Header.Reserved;
+    uint64_t offset=sizeof(g_Header);
+    const uint32_t required=RC95LDR_HIBER_FLAG_IMAGE_COMPLETE |
+        RC95LDR_HIBER_FLAG_HAS_CPU_STATE | RC95LDR_HIBER_FLAG_HAS_FPU_STATE |
+        RC95LDR_HIBER_FLAG_HAS_FX_STATE | RC95_HIBER_SMP_FLAG;
+    if ((g_Header.Flags & required)!=required ||
+        (g_Header.Flags & ~(required | RC95LDR_HIBER_FLAG_HAS_RTC_TIME)) ||
+        g_Header.CpuStateVersion!=H_CPU_VER ||
+        !H_PROCESSOR_STATE_SIZE || g_Header.CpuStateSize!=H_PROCESSOR_STATE_SIZE ||
+        g_Header.FxStateOffset!=g_Header.CpuStateSize || g_Header.FxStateSize!=512u ||
+        (g_Header.ResumeFlagPhysicalAddress&3u) || !g_Header.ResumeFlagPhysicalAddress ||
+        !size || size!=Rc95HiberSmpTableSize(g_Header.ProcessorCount) ||
+        payload<=size || payload-size<sizeof(H_CHUNK)+1u ||
+        !HRead(p,file,offset,&table,sizeof(table)) ||
+        !Rc95HiberSmpTableValid(&table,g_Header.ProcessorCount,size))
+        return Rc95LdrCorruptData;
+    seen[table.BspApicId]=1; ids[0]=table.BspApicId;
+    offset+=sizeof(table);
+    for (i=1;i<table.ProcessorCount;++i,offset+=sizeof(record)) {
+        if (!HRead(p,file,offset,&record,sizeof(record)) ||
+            !Rc95HiberSmpRecordValid(&record,i,g_Header.CpuStateSize) ||
+            seen[record.ApicId])
+            return Rc95LdrCorruptData;
+        seen[record.ApicId]=1; ids[i]=record.ApicId;
+    }
+    if(p->StructureSize>=sizeof(*p) && p->InspectHiberTopology)
+        return p->InspectHiberTopology(p->HiberInspectionContext,ids,
+            table.ProcessorCount,((uint64_t)table.ApicBaseHigh<<32)|table.ApicBaseLow);
+    return Rc95LdrUnsupported;
 }
 
 /* Exact inverse of PopHiberLzCompress in ntoskrnl/po/hiber.c. */
@@ -140,6 +189,8 @@ static int HRange(const RC95LDR_WINLOAD_PLATFORM *p,uint64_t base,uint32_t len)
 #elif defined(_M_AMD64) || defined(_M_X64) || defined(_AMD64_) || defined(__x86_64__) || defined(__amd64__)
     if(base>=(1ULL<<40) || (uint64_t)len>(1ULL<<40)-base) return 0;
 #endif
+    if(g_InspectOnly)
+        return p->InspectHiberRange(p->HiberInspectionContext,base,len)==Rc95LdrSuccess;
     return p->ValidateResumeRange(p->Context,base,len)==Rc95LdrSuccess;
 }
 /* Canonicality depends on the saved paging mode, not the build target. */
@@ -152,29 +203,21 @@ static int HCanonical(uint64_t Address, unsigned Bits)
 extern RC95LDR_STATUS Rc95LdrResumeCapabilityPreflight(uint32_t Machine, uint64_t Cr4, uint32_t Flags);
 extern RC95LDR_STATUS Rc95LdrResumePagingPreflight(uint32_t Machine, uint64_t SavedCr4);
 
-static int HStateValid(const RC95LDR_WINLOAD_PLATFORM *p,uint32_t machine)
+static int HNativeStateValid(const RC95LDR_WINLOAD_PLATFORM *p,uint32_t machine,
+    const uint8_t *state,uint32_t size,uint32_t f,uint32_t fxOffset,uint32_t fxSize)
 {
-    uint32_t f=g_Header.Flags;
-    if(g_Header.CpuStateVersion!=H_CPU_VER ||
-       g_Header.CpuStateSize!=H_PROCESSOR_STATE_SIZE ||
-       !H_PROCESSOR_STATE_SIZE || g_Header.ProcessorCount!=1 ||
-       !(f&RC95LDR_HIBER_FLAG_HAS_CPU_STATE) ||
-       !(f&RC95LDR_HIBER_FLAG_UNIPROCESSOR) ||
-       (g_Header.ResumeFlagPhysicalAddress&3u) ||
-       ((g_Header.ResumeFlagPhysicalAddress&(H_PAGE-1u))>H_PAGE-4u))
-        return 0;
     if(machine==RC95LDR_HIBER_MACHINE_AMD64) {
         uint64_t cr3, cr4, rip, rsp, cr0;
         unsigned Bits;
-        if(g_Header.CpuStateSize!=0x5b0u ||
+        if(size!=0x5b0u ||
            (f&(RC95LDR_HIBER_FLAG_HAS_FPU_STATE|RC95LDR_HIBER_FLAG_HAS_FX_STATE)) !=
            (RC95LDR_HIBER_FLAG_HAS_FPU_STATE|RC95LDR_HIBER_FLAG_HAS_FX_STATE))
             return 0;
-        memcpy(&cr0,g_Header.CpuState,sizeof(cr0));
-        memcpy(&cr3,g_Header.CpuState+0x10,sizeof(cr3));
-        memcpy(&cr4,g_Header.CpuState+0x18,sizeof(cr4));
-        memcpy(&rsp,g_Header.CpuState+0x178,sizeof(rsp));
-        memcpy(&rip,g_Header.CpuState+0x1d8,sizeof(rip));
+        memcpy(&cr0,state,sizeof(cr0));
+        memcpy(&cr3,state+0x10,sizeof(cr3));
+        memcpy(&cr4,state+0x18,sizeof(cr4));
+        memcpy(&rsp,state+0x178,sizeof(rsp));
+        memcpy(&rip,state+0x1d8,sizeof(rip));
         Bits = (cr4 & (1ULL << 12)) ? 57u : 48u;
         if ((cr4 & (1ULL << 17)) || /* PCID restore is not implemented. */
             !(cr0 & (1ULL << 31)) || !(cr0 & 1u) ||
@@ -187,10 +230,10 @@ static int HStateValid(const RC95LDR_WINLOAD_PLATFORM *p,uint32_t machine)
            active paging mode matches, or provide a safe transition. */
     } else {
         uint32_t cr0, cr3, cr4, root;
-        if(g_Header.CpuStateSize!=0x320u) return 0;
-        memcpy(&cr0,g_Header.CpuState+0x2cc,sizeof(cr0));
-        memcpy(&cr3,g_Header.CpuState+0x2d4,sizeof(cr3));
-        memcpy(&cr4,g_Header.CpuState+0x2d8,sizeof(cr4));
+        if(size!=0x320u) return 0;
+        memcpy(&cr0,state+0x2cc,sizeof(cr0));
+        memcpy(&cr3,state+0x2d4,sizeof(cr3));
+        memcpy(&cr4,state+0x2d8,sizeof(cr4));
         /* IA-32 requires protected paging; LA57 and PCID are not
            supported by the 32-bit resume trampoline. */
         if((cr0 & 0x80000001u)!=0x80000001u ||
@@ -208,16 +251,40 @@ static int HStateValid(const RC95LDR_WINLOAD_PLATFORM *p,uint32_t machine)
     }
     if(f&RC95LDR_HIBER_FLAG_HAS_FX_STATE) {
         if(!(f&RC95LDR_HIBER_FLAG_HAS_FPU_STATE) ||
-           g_Header.FxStateSize!=512u ||
-           g_Header.FxStateOffset!=g_Header.CpuStateSize ||
-           g_Header.FxStateOffset>H_CPU_MAX ||
-           g_Header.FxStateSize>H_CPU_MAX-g_Header.FxStateOffset)
+           fxSize!=512u ||
+           fxOffset!=size ||
+           fxOffset>H_CPU_MAX ||
+           fxSize>H_CPU_MAX-fxOffset)
             return 0;
-    } else if(g_Header.FxStateOffset || g_Header.FxStateSize) return 0;
-    return p->ValidateResumeProcessorState(p->Context,machine,g_Header.CpuState,
-        g_Header.CpuStateSize,f,g_Header.FxStateOffset,g_Header.FxStateSize)
+    } else if(fxOffset || fxSize) return 0;
+    if(g_InspectOnly) return 1;
+    return p->ValidateResumeProcessorState(p->Context,machine,state,
+        size,f,fxOffset,fxSize)
         ==Rc95LdrSuccess;
 }
+
+static int HStateValid(const RC95LDR_WINLOAD_PLATFORM *p,uint32_t machine)
+{
+    uint32_t f=g_Header.Flags;
+    const uint32_t common=RC95LDR_HIBER_FLAG_HAS_RTC_TIME |
+        RC95LDR_HIBER_FLAG_IMAGE_COMPLETE | RC95LDR_HIBER_FLAG_HAS_CPU_STATE |
+        RC95LDR_HIBER_FLAG_HAS_FX_STATE | RC95LDR_HIBER_FLAG_HAS_FPU_STATE;
+    if(g_Header.CpuStateVersion!=H_CPU_VER ||
+       g_Header.CpuStateSize!=H_PROCESSOR_STATE_SIZE || !H_PROCESSOR_STATE_SIZE ||
+       !(f&RC95LDR_HIBER_FLAG_HAS_CPU_STATE) ||
+       (g_Header.ResumeFlagPhysicalAddress&3u) ||
+       !g_Header.ResumeFlagPhysicalAddress)
+        return 0;
+    if(g_Header.Version==H_VER) {
+        if((f&~(common|RC95LDR_HIBER_FLAG_UNIPROCESSOR)) || g_Header.Reserved ||
+           g_Header.ProcessorCount!=1 || !(f&RC95LDR_HIBER_FLAG_UNIPROCESSOR))
+            return 0;
+    } else if((f&~(common|RC95_HIBER_SMP_FLAG)) || !(f&RC95_HIBER_SMP_FLAG))
+        return 0;
+    return HNativeStateValid(p,machine,g_Header.CpuState,g_Header.CpuStateSize,
+        f,g_Header.FxStateOffset,g_Header.FxStateSize);
+}
+
 static RC95LDR_STATUS HChunk(const RC95LDR_WINLOAD_PLATFORM *p,
     const RC95LDR_WINLOAD_FILE *f,uint64_t *offset,uint64_t remain,
     H_CHUNK *chunk,uint32_t *plainLen)
@@ -256,11 +323,55 @@ static uint32_t HProgress(uint64_t done,uint64_t total,uint32_t base,uint32_t sp
     if(percent>span)percent=span;
     return base+(uint32_t)percent;
 }
+typedef struct _H_LAYOUT {
+    const RC95LDR_WINLOAD_MEMORY_RANGE *Ranges;
+    size_t Count, Reserved;
+    uint64_t Min, Max;
+    RC95LDR_HIBER_REQUIREMENTS *Result;
+} H_LAYOUT;
+
+/* Find a page-aligned slice in an image gap, within current conventional
+ * RAM and outside every contradictory non-available firmware descriptor.
+ * The native exact allocator independently rechecks live allocations. */
+static void HConsiderGap(H_LAYOUT *l,uint64_t lo,uint64_t hi)
+{
+    size_t i,j;
+    uint64_t need=l->Result->ArenaBytes;
+    if(l->Result->ArenaBase||lo>=hi)return;
+    if(lo<l->Min)lo=l->Min;
+    if(hi>l->Max)hi=l->Max;
+    for(i=0;i<l->Count;++i) {
+        const RC95LDR_WINLOAD_MEMORY_RANGE *r=&l->Ranges[i];
+        uint64_t base,end;
+        if(r->Type!=Rc95LdrFirmwareMemoryAvailable)continue;
+        base=lo>r->Base?lo:r->Base;
+        end=hi<r->Base+r->Length?hi:r->Base+r->Length;
+        if(base>UINT64_MAX-(H_PAGE-1u))continue;
+        base=(base+H_PAGE-1u)&~(uint64_t)(H_PAGE-1u);
+        while(base<end&&need<=end-base) {
+            uint64_t next=base;
+            for(j=0;j<l->Count;++j) {
+                const RC95LDR_WINLOAD_MEMORY_RANGE *o=&l->Ranges[j];
+                if(o->Type!=Rc95LdrFirmwareMemoryAvailable&&
+                   base<o->Base+o->Length&&o->Base<base+need&&
+                   o->Base+o->Length>next)next=o->Base+o->Length;
+            }
+            if(next==base) {
+                if(!l->Result->ArenaBase||base<l->Result->ArenaBase)
+                    l->Result->ArenaBase=base;
+                break;
+            }
+            if(next>UINT64_MAX-(H_PAGE-1u))break;
+            base=(next+H_PAGE-1u)&~(uint64_t)(H_PAGE-1u);
+        }
+    }
+}
+
 static RC95LDR_STATUS HValidatePayload(const RC95LDR_WINLOAD_PLATFORM *p,
     const RC95LDR_WINLOAD_FILE *f,uint64_t payload,uint64_t expectedPages,
-    const RC95LDR_TEXTUI *ui)
+    const RC95LDR_TEXTUI *ui, const RC95LDR_HIBER_STAGE *stage, H_LAYOUT *layout)
 {
-    uint64_t off=sizeof(g_Header),used=0,pages=0,previousEnd=0;
+    uint64_t off=HDataStart(),used=0,pages=0,previousEnd=0;
     uint64_t root=0, flag=g_Header.ResumeFlagPhysicalAddress & ~4095ULL;
     int rootSeen=0, flagSeen=0;
     if(g_Header.MachineType==RC95LDR_HIBER_MACHINE_AMD64)
@@ -271,23 +382,49 @@ static RC95LDR_STATUS HValidatePayload(const RC95LDR_WINLOAD_PLATFORM *p,
         root=root32;
     }
     root &= ~4095ULL;
+    if(layout) {
+        RC95LDR_STATUS s=Rc95LdrHiberRelocationBytes(expectedPages,layout->Reserved,
+                                                  &layout->Result->ArenaBytes);
+        if(s!=Rc95LdrSuccess)return s;
+    }
     while(used<payload) {
         H_CHUNK ch; uint32_t plain; RC95LDR_STATUS s;
         s=HChunk(p,f,&off,payload-used,&ch,&plain); if(s!=Rc95LdrSuccess)return s;
-        if(ch.PhysicalAddress<previousEnd||!HRange(p,ch.PhysicalAddress,plain))
+        if(ch.PhysicalAddress<previousEnd||!HRange(p,ch.PhysicalAddress,plain)||
+           (stage&&!Rc95LdrHiberStageDisjoint(stage,ch.PhysicalAddress,plain)))
             return Rc95LdrOutOfBounds;
+        if(layout) {
+            uint32_t i,j;
+            HConsiderGap(layout,previousEnd,ch.PhysicalAddress);
+            for(i=0;i<plain;i+=H_PAGE) {
+                int materialized=(ch.PhysicalAddress+i)==flag;
+                if(!materialized)for(j=0;j<H_PAGE;++j)
+                    if(g_Decoded[i+j]){materialized=1;break;}
+                if(materialized) {
+                    if(layout->Result->DataBytes>UINT64_MAX-H_PAGE)
+                        return Rc95LdrIntegerOverflow;
+                    layout->Result->DataBytes+=H_PAGE;
+                }
+            }
+        }
         previousEnd=ch.PhysicalAddress+plain;
-        if(root>=ch.PhysicalAddress && root<previousEnd) rootSeen=1;
+        if(root>= ch.PhysicalAddress && root<previousEnd) rootSeen=1;
         if(flag>=ch.PhysicalAddress && flag<previousEnd) flagSeen=1;
         if (pages > UINT64_MAX - plain / H_PAGE) return Rc95LdrIntegerOverflow;
         pages += plain / H_PAGE;
-        used=off-sizeof(g_Header);
+        used=off-HDataStart();
         if(ui)(void)Rc95LdrTextUiUpdateProgress(ui,
             "Validating hibernation memory chunks",
             HProgress(used,payload,5u,40u));
     }
-    return used==payload&&pages==expectedPages&&rootSeen&&flagSeen?
-        Rc95LdrSuccess:Rc95LdrCorruptData;
+    if(used!=payload||pages!=expectedPages||!rootSeen||!flagSeen)
+        return Rc95LdrCorruptData;
+    if(layout) {
+        HConsiderGap(layout,previousEnd,layout->Max);
+        layout->Result->Pages=pages;
+        if(!layout->Result->ArenaBase)return Rc95LdrOutOfMemory;
+    }
+    return Rc95LdrSuccess;
 }
 
 /* Read a paging structure from the image, not from live physical RAM.
@@ -296,7 +433,7 @@ static RC95LDR_STATUS HPaeRead(const RC95LDR_WINLOAD_PLATFORM *p,
     const RC95LDR_WINLOAD_FILE *f,uint64_t payload,uint64_t address,
     uint64_t *entries,unsigned count)
 {
-    uint64_t off=sizeof(g_Header),end=off+payload;
+    uint64_t off=HDataStart(),end=off+payload;
     while(off<end) {
         H_CHUNK ch; uint32_t plain;
         RC95LDR_STATUS s=HChunk(p,f,&off,end-off,&ch,&plain);
@@ -443,24 +580,24 @@ static RC95LDR_STATUS HLongTranslate(const RC95LDR_WINLOAD_PLATFORM *p,
 }
 
 static RC95LDR_STATUS HValidateExecution(const RC95LDR_WINLOAD_PLATFORM *p,
-    const RC95LDR_WINLOAD_FILE *f,uint64_t payload,uint32_t machine)
+    const RC95LDR_WINLOAD_FILE *f,uint64_t payload,uint32_t machine,const uint8_t *state)
 {
     uint64_t cr3=0,cr4=0,ip=0,sp=0,va[3],physical,word;
     uint32_t access,frame;
     unsigned i;
     RC95LDR_STATUS s;
     if(machine==RC95LDR_HIBER_MACHINE_AMD64) {
-        memcpy(&cr3,g_Header.CpuState+0x10,8);
-        memcpy(&cr4,g_Header.CpuState+0x18,8);
-        memcpy(&ip,g_Header.CpuState+0x1d8,8);
-        memcpy(&sp,g_Header.CpuState+0x178,8);
+        memcpy(&cr3,state+0x10,8);
+        memcpy(&cr4,state+0x18,8);
+        memcpy(&ip,state+0x1d8,8);
+        memcpy(&sp,state+0x178,8);
         frame=40;
     } else {
         uint32_t a,b,c,d;
-        memcpy(&a,g_Header.CpuState+0x2d4,4);
-        memcpy(&b,g_Header.CpuState+0x2d8,4);
-        memcpy(&c,g_Header.CpuState+0xb8,4);
-        memcpy(&d,g_Header.CpuState+0xc4,4);
+        memcpy(&a,state+0x2d4,4);
+        memcpy(&b,state+0x2d8,4);
+        memcpy(&c,state+0xb8,4);
+        memcpy(&d,state+0xc4,4);
         cr3=a;cr4=b;ip=c;sp=d;frame=12;
     }
     if(!ip||sp<frame)return Rc95LdrCorruptData;
@@ -480,11 +617,61 @@ static RC95LDR_STATUS HValidateExecution(const RC95LDR_WINLOAD_PLATFORM *p,
     return Rc95LdrSuccess;
 }
 
+static RC95LDR_STATUS HValidateSmpExecution(const RC95LDR_WINLOAD_PLATFORM *p,
+    const RC95LDR_WINLOAD_FILE *file,uint64_t payload,uint32_t machine)
+{
+    RC95_HIBER_SMP_RECORD record;
+    uint64_t offset=sizeof(g_Header)+sizeof(RC95_HIBER_SMP_TABLE);
+    uint32_t i;
+    uint64_t bspCr4=0,bspCr3=0;
+    uint32_t flags;
+    if(machine==RC95LDR_HIBER_MACHINE_AMD64) {
+        memcpy(&bspCr4,g_Header.CpuState+0x18,8);
+        memcpy(&bspCr3,g_Header.CpuState+0x10,8);
+        memcpy(&flags,g_Header.CpuState+0x124,4);
+    } else {
+        uint32_t value;
+        memcpy(&value,g_Header.CpuState+0x2d8,4); bspCr4=value;
+        memcpy(&value,g_Header.CpuState+0x2d4,4); bspCr3=value;
+        memcpy(&flags,g_Header.CpuState+0xc0,4);
+    }
+    if(flags&0x200u)return Rc95LdrCorruptData;
+    if((bspCr4&(1u<<18)) || (machine==RC95LDR_HIBER_MACHINE_I386&&(bspCr4&32u)))
+        return Rc95LdrUnsupported;
+    for(i=1;i<g_Header.ProcessorCount;++i,offset+=sizeof(record)) {
+        uint64_t cr4=0,cr3=0;
+        RC95LDR_STATUS s;
+        if(!HRead(p,file,offset,&record,sizeof(record))||
+           !Rc95HiberSmpRecordValid(&record,i,H_PROCESSOR_STATE_SIZE))
+            return Rc95LdrCorruptData;
+        if(!HNativeStateValid(p,machine,record.State,record.StateSize,
+            record.Flags,record.FxOffset,record.FxSize))return Rc95LdrCorruptData;
+        if(machine==RC95LDR_HIBER_MACHINE_AMD64) {
+            memcpy(&cr4,record.State+0x18,8);
+            memcpy(&cr3,record.State+0x10,8);
+            memcpy(&flags,record.State+0x124,4);
+        } else {
+            uint32_t value;
+            memcpy(&value,record.State+0x2d8,4);cr4=value;
+            memcpy(&value,record.State+0x2d4,4);cr3=value;
+            memcpy(&flags,record.State+0xc0,4);
+        }
+        if(flags&0x200u)return Rc95LdrCorruptData;
+        if(cr3!=bspCr3)return Rc95LdrUnsupported;
+        if((cr4&(1u<<18)) || ((cr4^bspCr4)&((1u<<12)|32u)))
+            return Rc95LdrUnsupported;
+        s=HValidateExecution(p,file,payload,machine,record.State);
+        if(s!=Rc95LdrSuccess)return s;
+    }
+    return Rc95LdrSuccess;
+}
+
 static RC95LDR_STATUS HRestorePayload(const RC95LDR_WINLOAD_PLATFORM *p,
     const RC95LDR_WINLOAD_FILE *f,uint64_t payload,const RC95LDR_TEXTUI *ui)
 {
-    uint64_t off=sizeof(g_Header),used=0;
+    uint64_t off=HDataStart(),used=0;
     uint64_t previousEnd=0;
+    if(g_InspectOnly||g_Header.Version!=H_VER)return Rc95LdrUnsupported;
     while(used<payload) {
         H_CHUNK ch; uint32_t plain; void *mapping=NULL; RC95LDR_STATUS s;
         s=HChunk(p,f,&off,payload-used,&ch,&plain); if(s!=Rc95LdrSuccess)return s;
@@ -502,32 +689,35 @@ static RC95LDR_STATUS HRestorePayload(const RC95LDR_WINLOAD_PLATFORM *p,
         }
         memcpy(mapping,g_Decoded,plain);
         p->UnmapPhysicalRange(p->Context,mapping,plain);
-        used=off-sizeof(g_Header);
+        used=off-HDataStart();
         if(ui)(void)Rc95LdrTextUiUpdateProgress(ui,
             "Restoring RC95-OS memory pages",
             HProgress(used,payload,50u,49u));
     }
     return used==payload?Rc95LdrSuccess:Rc95LdrCorruptData;
 }
-RC95LDR_STATUS Rc95LdrResumeFromHibernation(
-    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request)
+static RC95LDR_STATUS HProcessImage(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request,int inspect,
+    RC95LDR_HIBER_STAGE *stage, H_LAYOUT *layout)
 {
     RC95LDR_WINLOAD_FILE file; uint16_t path[H_PATH_MAX];
     uint64_t payload,pages,flagPage; uint32_t machine,flagOffset,one=1;
     void *flagMap=NULL; RC95LDR_STATUS s; const RC95LDR_TEXTUI *ui=NULL;
     memset(&file,0,sizeof(file));
-    if(!p||!request||p->StructureSize<sizeof(*p)||
+    g_InspectOnly=inspect;
+    if(!p||!request||p->StructureSize<offsetof(RC95LDR_WINLOAD_PLATFORM,InspectHiberRange)||
        p->Version!=RC95LDR_WINLOAD_ABI_VERSION||
        request->StructureSize<sizeof(*request)||
        request->Version!=RC95LDR_WINLOAD_ABI_VERSION||!p->OpenFile||
-       !p->ReadFileAt||!p->CloseFile||!p->ValidateResumeRange||
+       !p->ReadFileAt||!p->CloseFile||
+       (inspect?(p->StructureSize<sizeof(*p)||!p->InspectHiberRange):(!p->ValidateResumeRange||
        !p->MapPhysicalRange||!p->UnmapPhysicalRange||
-       !p->ValidateResumeProcessorState)
+       !p->ValidateResumeProcessorState)))
         return Rc95LdrInvalidParameter;
     /* Drain provider-owned allocations before any hibernation image access.
        The release contract accepts a NULL preparation request. A failed
        recovery must never proceed to physical-memory restoration. */
-    if(p->ReleaseNativePreparation) {
+    if(!inspect && p->ReleaseNativePreparation) {
         unsigned Attempt;
         void *Context=p->NativePreparationContext ?
             p->NativePreparationContext : p->Context;
@@ -565,11 +755,12 @@ RC95LDR_STATUS Rc95LdrResumeFromHibernation(
        p->TextUi && Rc95LdrTextUiValidate(p->TextUi)==Rc95LdrSuccess)
         ui=p->TextUi;
     if(ui)(void)Rc95LdrTextUiUpdateProgress(ui,"Checking the RC95-OS hibernation image",0);
-    s=p->OpenFile(p->Context,path,&file);if(s!=Rc95LdrSuccess)return s;
+    s=Rc95LdrWinloadFileOpen(p,path,&file);if(s!=Rc95LdrSuccess)return s;
     if(file.FileSize<sizeof(g_Header)||!HRead(p,&file,0,&g_Header,sizeof(g_Header))){
         s=Rc95LdrCorruptData;goto Done;
     }
-    if(g_Header.Signature!=H_SIG||g_Header.Version!=H_VER||
+    if(g_Header.Signature!=H_SIG||(g_Header.Version!=H_VER &&
+       g_Header.Version!=RC95_HIBER_SMP_VERSION)||
        g_Header.HeaderSize!=sizeof(g_Header)||g_Header.MachineType!=machine||
        g_Header.PageSize!=H_PAGE||!(g_Header.Flags&RC95LDR_HIBER_FLAG_IMAGE_COMPLETE)||
        HHeaderChecksum(&g_Header)!=g_Header.CheckSum){
@@ -577,12 +768,23 @@ RC95LDR_STATUS Rc95LdrResumeFromHibernation(
     }
     payload=((uint64_t)g_Header.PayloadSizeHigh<<32)|g_Header.PayloadSizeLow;
     pages=((uint64_t)g_Header.PageCountHigh<<32)|g_Header.PageCountLow;
-    if(!payload||!pages||payload!=file.FileSize-sizeof(g_Header)||
-       !HStateValid(p,machine)||
+    /* The polled v5 writer uses a preallocated physical file. Its declared
+       payload is the logical end; unused preallocation is not image data.
+       Preserve the existing strict v4 length contract. */
+    if(!payload||!pages||payload>file.FileSize-sizeof(g_Header)||
+       (!inspect && g_Header.Version==H_VER && payload!=file.FileSize-sizeof(g_Header))){
+        s=Rc95LdrCorruptData;goto Done;
+    }
+    if(g_Header.Version==RC95_HIBER_SMP_VERSION){
+        s=HValidateSmpPrefix(p,&file,payload);
+        if(s!=Rc95LdrSuccess)goto Done;
+        payload-=g_Header.Reserved;
+    }
+    if(!HStateValid(p,machine)||
        !HRange(p,g_Header.ResumeFlagPhysicalAddress&~((uint64_t)H_PAGE-1u),H_PAGE)){
         s=Rc95LdrCorruptData;goto Done;
     }
-    {
+    if(!inspect) {
         uint64_t SavedCr4=0;
         if(machine==RC95LDR_HIBER_MACHINE_AMD64)
             memcpy(&SavedCr4,g_Header.CpuState+0x18,sizeof(SavedCr4));
@@ -596,13 +798,37 @@ RC95LDR_STATUS Rc95LdrResumeFromHibernation(
         s=Rc95LdrResumePagingPreflight(machine,SavedCr4);
         if(s!=Rc95LdrSuccess)goto Done;
     }
-    s=HValidatePayload(p,&file,payload,pages,ui);if(s!=Rc95LdrSuccess)goto Done;
+    s=HValidatePayload(p,&file,payload,pages,ui,stage,layout);if(s!=Rc95LdrSuccess)goto Done;
     if(machine==RC95LDR_HIBER_MACHINE_I386) {
         s=HPaeValidate(p,&file,payload);
         if(s!=Rc95LdrSuccess)goto Done;
     }
-    s=HValidateExecution(p,&file,payload,machine);
+    s=HValidateExecution(p,&file,payload,machine,g_Header.CpuState);
     if(s!=Rc95LdrSuccess)goto Done;
+    if(g_Header.Version==RC95_HIBER_SMP_VERSION){
+        s=HValidateSmpExecution(p,&file,payload,machine);
+        if(s!=Rc95LdrSuccess)goto Done;
+        if(!inspect){s=Rc95LdrUnsupported;goto Done;}
+    }
+    if(stage) {
+        uint64_t off=HDataStart(), used=0;
+        stage->ResumeFlag=g_Header.ResumeFlagPhysicalAddress;
+        while(used<payload) {
+            H_CHUNK ch; uint32_t plain;
+            s=HChunk(p,&file,&off,payload-used,&ch,&plain);
+            if(s!=Rc95LdrSuccess)goto Done;
+            if(!HRange(p,ch.PhysicalAddress,plain)){s=Rc95LdrOutOfBounds;goto Done;}
+            s=Rc95LdrHiberStageAppend(stage,ch.PhysicalAddress,g_Decoded,plain);
+            if(s!=Rc95LdrSuccess)goto Done;
+            used=off-HDataStart();
+        }
+        stage->Machine=machine; stage->Flags=g_Header.Flags;
+        stage->StateSize=g_Header.CpuStateSize; stage->FxOffset=g_Header.FxStateOffset;
+        memcpy(stage->State,g_Header.CpuState,sizeof(stage->State));
+        s=Rc95LdrHiberStageSeal(stage,pages,g_Header.ResumeFlagPhysicalAddress);
+        goto Done;
+    }
+    if(inspect){s=Rc95LdrSuccess;goto Done;}
     if(ui)(void)Rc95LdrTextUiUpdateProgress(ui,"Restoring the RC95-OS memory image",50);
     /* Stage the native context separately: alignment of the enclosing
        on-disk header does not imply alignment of its CpuState member. */
@@ -617,7 +843,7 @@ RC95LDR_STATUS Rc95LdrResumeFromHibernation(
     }
     memcpy((uint8_t*)flagMap+flagOffset,&one,sizeof(one));
     p->UnmapPhysicalRange(p->Context,flagMap,H_PAGE);flagMap=NULL;
-    p->CloseFile(p->Context,&file);memset(&file,0,sizeof(file));
+    Rc95LdrWinloadFileClose(p,&file);memset(&file,0,sizeof(file));
     if(ui)(void)Rc95LdrTextUiUpdateProgress(ui,"Restoring the saved processor state",100);
     /* The architecture trampoline is part of WINLOAD itself. Do not route
        this final transition through a firmware/FreeLoader platform shim. */
@@ -628,5 +854,143 @@ RC95LDR_STATUS Rc95LdrResumeFromHibernation(
     return s==Rc95LdrSuccess?Rc95LdrUnsupported:s;
 Done:
     if(flagMap)p->UnmapPhysicalRange(p->Context,flagMap,H_PAGE);
-    p->CloseFile(p->Context,&file);return s;
+    Rc95LdrWinloadFileClose(p,&file);return s;
+}
+
+
+RC95LDR_STATUS Rc95LdrResumeFromHibernation(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request)
+{
+    return HProcessImage(p,request,0,NULL,NULL);
+}
+
+RC95LDR_STATUS Rc95LdrInspectHibernation(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request)
+{
+    return HProcessImage(p,request,1,NULL,NULL);
+}
+
+/* The caller owns an independently reserved arena. This function only
+ * reads firmware files and fills that arena; it never maps destination RAM. */
+RC95LDR_STATUS Rc95LdrStageHibernationImage(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request,
+    RC95LDR_HIBER_STAGE *stage)
+{
+    RC95LDR_STATUS s=Rc95LdrHiberStageBegin(stage);
+    if(s!=Rc95LdrSuccess)return s;
+    if(HStagingOverlap(stage->Mapping,stage->Capacity) ||
+       HOverlap(stage->Mapping,stage->Capacity,stage,sizeof(*stage)) ||
+       (stage->Relocate &&
+        (HStagingOverlap(stage->DataMapping,stage->DataCapacity) ||
+         HOverlap(stage->DataMapping,stage->DataCapacity,stage,sizeof(*stage)))))
+        return Rc95LdrInvalidParameter;
+    return HProcessImage(p,request,1,stage,NULL);
+}
+
+RC95LDR_STATUS Rc95LdrQueryHiberRequirements(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request,
+    const RC95LDR_WINLOAD_MEMORY_RANGE *ranges,size_t count,size_t reserved,
+    uint64_t min,uint64_t max,RC95LDR_HIBER_REQUIREMENTS *result)
+{
+    H_LAYOUT layout;
+    RC95LDR_STATUS s;
+    size_t i;
+    if(!result)return Rc95LdrInvalidParameter;
+    memset(result,0,sizeof(*result));
+    if(!ranges||!count||count>RC95LDR_MEMORYMAP_MAX_RAW||min>=max||
+       min<0x100000u||max>(UINT64_C(1)<<40))return Rc95LdrInvalidParameter;
+    for(i=0;i<count;i++)if(!ranges[i].Length||
+        ranges[i].Base>UINT64_MAX-ranges[i].Length)return Rc95LdrCorruptData;
+    layout.Ranges=ranges;layout.Count=count;layout.Reserved=reserved;
+    layout.Min=min;layout.Max=max;layout.Result=result;
+    s=HProcessImage(p,request,1,NULL,&layout);
+    if(s!=Rc95LdrSuccess)memset(result,0,sizeof(*result));
+    return s;
+}
+
+void Rc95LdrReleaseHiberStage(const RC95LDR_WINLOAD_PLATFORM *p,
+                            RC95LDR_HIBER_STAGE *stage)
+{
+    if(!p||!p->FreePages||!stage)return;
+    if(stage->DataBase)p->FreePages(p->Context,stage->DataBase,stage->DataCapacity);
+    if(stage->PhysicalBase)p->FreePages(p->Context,stage->PhysicalBase,stage->Capacity);
+    memset(stage,0,sizeof(*stage));
+}
+
+RC95LDR_STATUS Rc95LdrAcquireHiberStage(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request,
+    size_t reserved,uint64_t max,RC95LDR_HIBER_STAGE *stage)
+{
+    RC95LDR_WINLOAD_MEMORY_RANGE ranges[RC95LDR_MEMORYMAP_MAX_RAW];
+    RC95LDR_HIBER_REQUIREMENTS req;
+    RC95LDR_STATUS s;
+    size_t count;
+    uint64_t min=0x100000u,data=0;
+    unsigned attempt;
+    if(!p||!request||!stage||p->StructureSize<sizeof(*p)||
+       !p->GetMemoryMap||!p->AllocateHiberArenaAt||!p->AllocatePages||
+       !p->FreePages||!p->ValidateAllocationExtent)return Rc95LdrInvalidParameter;
+    memset(stage,0,sizeof(*stage));
+    s=p->GetMemoryMap(p->Context,ranges,RC95LDR_MEMORYMAP_MAX_RAW,&count);
+    if(s!=Rc95LdrSuccess)return s;
+    for(attempt=0;attempt<16u;++attempt) {
+        s=Rc95LdrQueryHiberRequirements(p,request,ranges,count,reserved,min,max,&req);
+        if(s!=Rc95LdrSuccess)return s;
+        if(req.DataBytes>SIZE_MAX||req.DataBytes>max||req.ArenaBase>UINTPTR_MAX||
+           req.ArenaBytes>UINTPTR_MAX-(uintptr_t)req.ArenaBase)
+            return Rc95LdrOutOfBounds;
+        s=p->AllocateHiberArenaAt(p->Context,req.ArenaBase,req.ArenaBytes);
+        if(s==Rc95LdrSuccess)break;
+        if(s!=Rc95LdrOutOfMemory&&s!=Rc95LdrOutOfBounds)return s;
+        min=req.ArenaBase+H_PAGE;
+        if(min>=max)return Rc95LdrOutOfMemory;
+    }
+    if(attempt==16u)return Rc95LdrOutOfMemory;
+    stage->PhysicalBase=req.ArenaBase;stage->Capacity=req.ArenaBytes;
+    stage->Mapping=(void*)(uintptr_t)req.ArenaBase;
+    stage->Reserved=reserved;stage->RecordCapacity=(size_t)req.Pages;
+    stage->Relocate=1;
+    s=p->ValidateAllocationExtent(p->Context,req.ArenaBase,req.ArenaBase,
+                                    req.ArenaBytes,req.ArenaBytes);
+    if(s!=Rc95LdrSuccess)goto Fail;
+    s=p->AllocatePages(p->Context,req.DataBytes,H_PAGE,&data);
+    if(s!=Rc95LdrSuccess)goto Fail;
+    stage->DataBase=data;stage->DataCapacity=(size_t)req.DataBytes;
+    if(!data||data>=max||req.DataBytes>max-data||data>UINTPTR_MAX||
+       req.DataBytes>UINTPTR_MAX-(uintptr_t)data){s=Rc95LdrOutOfBounds;goto Fail;}
+    stage->DataMapping=(void*)(uintptr_t)data;
+    s=p->ValidateAllocationExtent(p->Context,data,data,req.DataBytes,req.DataBytes);
+    if(s!=Rc95LdrSuccess)goto Fail;
+    s=Rc95LdrStageHibernationImage(p,request,stage);
+    if(s==Rc95LdrSuccess)return s;
+Fail:
+    Rc95LdrReleaseHiberStage(p,stage);
+    return s;
+}
+
+/* Probe only commitment, not validity: a damaged committed image must not
+ * be silently mistaken for an empty preallocated file. */
+RC95LDR_STATUS Rc95LdrProbeCommittedHibernation(
+    const RC95LDR_WINLOAD_PLATFORM *p,const uint16_t *path,int *committed)
+{
+    static const uint16_t defaultPath[]={'\\','h','i','b','e','r','f','i','l','.','s','y','s',0};
+    RC95LDR_WINLOAD_FILE f;
+    uint32_t prefix[11];
+    RC95LDR_STATUS s;
+    if(!p||!committed)return Rc95LdrInvalidParameter;
+    *committed=0;
+    memset(&f,0,sizeof(f));
+    s=Rc95LdrWinloadFileOpen(p,path?path:defaultPath,&f);
+    if(s==Rc95LdrNotFound)return Rc95LdrSuccess;
+    if(s!=Rc95LdrSuccess)return s;
+    if(f.FileSize>=sizeof(prefix)){
+        s=Rc95LdrWinloadFileReadAt(p,&f,0,prefix,sizeof(prefix));
+        if(s==Rc95LdrSuccess && prefix[0]==H_SIG)
+            *committed=(prefix[9]&RC95LDR_HIBER_FLAG_IMAGE_COMPLETE)!=0;
+    }else if(f.FileSize>=sizeof(uint32_t)){
+        s=Rc95LdrWinloadFileReadAt(p,&f,0,prefix,sizeof(uint32_t));
+        if(s==Rc95LdrSuccess && prefix[0]==H_SIG)s=Rc95LdrCorruptData;
+    }
+    Rc95LdrWinloadFileClose(p,&f);
+    return s;
 }

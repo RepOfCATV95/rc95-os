@@ -25,6 +25,7 @@ extern PVOID HalpLowStub;
 extern PVOID HalpAPEntry16;
 extern PVOID HalpAPEntryData;
 extern PVOID HalpAPEntry32;
+extern UCHAR HalpHiberAPEntry32[];
 extern PVOID HalpAPEntry16End;
 extern HALP_APIC_INFO_TABLE HalpApicInfoTable;
 
@@ -257,4 +258,55 @@ HalStartNextProcessor(
                  HalpProcessorIdentity[HalpStartedProcessorCount].LapicId,
                  initialCr3, 0);
     return FALSE;
+}
+
+NTSTATUS NTAPI
+HalpRestartHiberProcessor(ULONG Number, ULONG ApicId,
+    PKPROCESSOR_STATE State, volatile LONG *Phase, LONG Acknowledged)
+{
+    ULONG Root, Wait;
+    ULONG_PTR Size = (ULONG_PTR)&HalpAPEntry16End - (ULONG_PTR)&HalpAPEntry16;
+    ULONG_PTR Offset = (ULONG_PTR)&HalpAPEntryData - (ULONG_PTR)&HalpAPEntry16;
+    PAP_ENTRY_DATA Data;
+    if (!State || !Phase || !HalpLowStub || !Number ||
+        Number >= HalpStartedProcessorCount ||
+        HalpProcessorIdentity[Number].LapicId != ApicId ||
+        !HalpProcessorIdentity[Number].ProcessorStarted ||
+        State->SpecialRegisters.Cr3 != __readcr3() ||
+        ((State->SpecialRegisters.Cr4 ^ __readcr4()) & CR4_PAE) ||
+        (State->SpecialRegisters.Cr4 & (1UL << 18)) ||
+        !State->ContextFrame.Eip || !State->ContextFrame.Esp ||
+        (State->ContextFrame.EFlags & EFLAGS_INTERRUPT_MASK) ||
+        (State->ContextFrame.SegCs & 3) ||
+        (State->SpecialRegisters.Tr & 7) || !State->SpecialRegisters.Tr ||
+        Size > PAGE_SIZE || Offset > Size || sizeof(*Data) > Size - Offset ||
+        !HalpLowStubPhysicalAddress.QuadPart ||
+        HalpLowStubPhysicalAddress.QuadPart +
+        HALP_LOW_STUB_SIZE_IN_PAGES * PAGE_SIZE > 0x100000)
+        return STATUS_NOT_SUPPORTED;
+    Root = HalpSetupTemporaryMappings(State);
+    if (!Root) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(HalpLowStub, PAGE_SIZE);
+    RtlCopyMemory(HalpLowStub, &HalpAPEntry16, Size);
+    Data = Add2Ptr(HalpLowStub, Offset);
+    Data->Jump32Offset = (ULONG_PTR)HalpHiberAPEntry32;
+    Data->Jump32Segment = State->ContextFrame.SegCs;
+    Data->SelfPtr = Data;
+    Data->PageTableRoot = Root;
+    Data->BootstrapCr4 = State->SpecialRegisters.Cr4 & (CR4_PAE | CR4_PSE);
+    Data->ProcessorState = State;
+    Data->Gdtr = State->SpecialRegisters.Gdtr;
+    Data->Idtr = State->SpecialRegisters.Idtr;
+    KeMemoryBarrier();
+    if (!ApicRestartApplicationProcessor(Number, ApicId, HalpLowStubPhysicalAddress))
+        return STATUS_NOT_SUPPORTED;
+    for (Wait = 0; Wait < HALP_AP_STARTUP_TIMEOUT_US / HALP_AP_POLL_INTERVAL_US; ++Wait)
+    {
+        if (InterlockedCompareExchange(Phase, Acknowledged, Acknowledged) == Acknowledged)
+            return STATUS_SUCCESS;
+        KeStallExecutionProcessor(HALP_AP_POLL_INTERVAL_US);
+    }
+    ApicStopApplicationProcessor(Number);
+    KeBugCheckEx(HAL_INITIALIZATION_FAILED, Number, ApicId, Root, 1);
+    return STATUS_IO_TIMEOUT;
 }

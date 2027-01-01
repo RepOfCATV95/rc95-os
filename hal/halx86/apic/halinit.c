@@ -16,6 +16,7 @@
 VOID
 NTAPI
 ApicInitializeLocalApic(ULONG Cpu);
+VOID HalpRegisterHiberApic(VOID);
 
 /* FUNCTIONS ****************************************************************/
 
@@ -104,6 +105,7 @@ HalpInitPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
             (HalpBuildType & PRCB_BUILD_DEBUG) ? "DBG" : "REL");
 
     HalpPrintApicTables();
+    HalpRegisterHiberApic();
 
     /* Enable clock interrupt handler */
     HalpEnableInterruptHandler(IDT_INTERNAL,

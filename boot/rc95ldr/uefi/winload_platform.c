@@ -125,8 +125,8 @@ static int
 IsPowerOfTwo(uint64_t V) { return V && !(V & (V - 1u)); }
 
 static RC95LDR_STATUS
-PlatformAllocatePages(void *Opaque, uint64_t Size, uint64_t Alignment,
-                      uint64_t *Physical)
+PlatformAllocatePagesInternal(void *Opaque, uint64_t Size, uint64_t Alignment,
+                       uint64_t FixedBase, uint64_t *Physical)
 {
     RC95LDR_UEFI_WINLOAD_PLATFORM_STATE *S = PlatformState(Opaque);
     EFI_BOOT_SERVICES *BS;
@@ -164,13 +164,17 @@ PlatformAllocatePages(void *Opaque, uint64_t Size, uint64_t Alignment,
     if (Index == RC95LDR_UEFI_PLATFORM_MAX_ALLOCATIONS)
         return Rc95LdrOutOfMemory;
 
-    if (S->Platform.KernelVirtualBias)
+    if(FixedBase) {
+        if(Alignment!=UEFI_PAGE_SIZE||FixedBase&(UEFI_PAGE_SIZE-1u)||
+           FixedBase>UINT64_MAX-RawBytes)return Rc95LdrInvalidParameter;
+        Raw=FixedBase;
+    } else if (S->Platform.KernelVirtualBias)
         Raw = UEFI_NATIVE_BOOT_LIMIT - 1u;
-    Efi = BS->AllocatePages(S->Platform.KernelVirtualBias ?
-        AllocateMaxAddress : AllocateAnyPages, EfiLoaderData, (UINTN)RawPages, &Raw);
+    Efi = BS->AllocatePages(FixedBase?AllocateAddress:(S->Platform.KernelVirtualBias ?
+        AllocateMaxAddress : AllocateAnyPages), EfiLoaderData, (UINTN)RawPages, &Raw);
     if (EFI_ERROR(Efi))
         return Efi == EFI_OUT_OF_RESOURCES ? Rc95LdrOutOfMemory : Rc95LdrIoError;
-    if (!Raw || (Raw & (UEFI_PAGE_SIZE - 1u)) || Raw > UINT64_MAX - RawBytes ||
+    if (!Raw || (FixedBase&&Raw!=FixedBase) || (Raw & (UEFI_PAGE_SIZE - 1u)) || Raw > UINT64_MAX - RawBytes ||
         Raw > UINT64_MAX - (Alignment - 1u)) {
         (void)BS->FreePages(Raw, (UINTN)RawPages);
         return Rc95LdrOutOfBounds;
@@ -196,6 +200,21 @@ PlatformAllocatePages(void *Opaque, uint64_t Size, uint64_t Alignment,
     S->Allocations[Index].InUse = 1u;
     *Physical = Aligned;
     return Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+PlatformAllocatePages(void *Opaque,uint64_t Size,uint64_t Alignment,uint64_t *Physical)
+{
+    return PlatformAllocatePagesInternal(Opaque,Size,Alignment,0,Physical);
+}
+
+static RC95LDR_STATUS
+PlatformAllocateHiberArenaAt(void *Opaque,uint64_t Base,uint64_t Size)
+{
+    uint64_t actual=0;
+    if(!Base||!Size||((Base|Size)&(UEFI_PAGE_SIZE-1u)))
+        return Rc95LdrInvalidParameter;
+    return PlatformAllocatePagesInternal(Opaque,Size,UEFI_PAGE_SIZE,Base,&actual);
 }
 
 static void
@@ -831,6 +850,34 @@ PlatformBindConfigurationTables(const EFI_SYSTEM_TABLE *Table,
 
 /* Bind the shared native provider to real firmware state. The caller owns
  * the boot-volume metadata; no synthetic disk or NLS records are accepted. */
+static RC95LDR_STATUS
+PlatformInspectHiberRange(void *Opaque,uint64_t Base,uint64_t Length)
+{
+    RC95LDR_UEFI_WINLOAD_PLATFORM_STATE *S=PlatformState(Opaque);
+    if(!S||!S->NativeResult)return Rc95LdrInvalidParameter;
+    return Rc95LdrInspectHiberRamRange(S->NativeRanges,
+        S->NativeInput.FirmwareRangeCount,Base,Length);
+}
+static RC95LDR_STATUS
+PlatformInspectHiberTopology(void *Opaque,const uint32_t *Ids,uint32_t Count,uint64_t Base)
+{
+    RC95LDR_UEFI_WINLOAD_PLATFORM_STATE *S=PlatformState(Opaque);
+#if RC95LDR_BUILD_X86
+    RC95LDR_FIRMWARE_TOPOLOGY Topology;
+    uint32_t A,B,C,D;
+    RC95LDR_STATUS Status;
+    if(!S||!S->NativeResult)return Rc95LdrInvalidParameter;
+    if(!Rc95LdrCpuidQuery(1,0,&A,&B,&C,&D)||!(D&(1u<<9)))
+        return Rc95LdrUnsupported;
+    Status=Rc95LdrReadHiberTopology(&S->NativeInput.PlatformInventory,&Topology);
+    if(Status!=Rc95LdrSuccess)return Status;
+    return Rc95LdrValidateHiberProcessorTopology(&Topology,Ids,Count,B>>24,Base);
+#else
+    (void)S;(void)Ids;(void)Count;(void)Base;
+    return Rc95LdrUnsupported;
+#endif
+}
+
 RC95LDR_STATUS
 Rc95LdrUefiBindNativePreparation(
     RC95LDR_UEFI_WINLOAD_PLATFORM_STATE *State,
@@ -928,6 +975,9 @@ Rc95LdrUefiBindNativePreparation(
     }
     State->Platform.KernelVirtualBias = UEFI_NATIVE_BOOT_BASE;
     State->NativeResult = Result;
+    State->Platform.InspectHiberRange = PlatformInspectHiberRange;
+    State->Platform.InspectHiberTopology = PlatformInspectHiberTopology;
+    State->Platform.HiberInspectionContext = State;
     return Rc95LdrSuccess;
 }
 
@@ -983,6 +1033,7 @@ Rc95LdrUefiWinloadPlatformPrepare(RC95LDR_UEFI_WINLOAD_PLATFORM_STATE *State,
     State->Platform.QueryAllocationGeneration = UefiQueryAllocationGeneration;
     State->Platform.ReleaseAllocationGeneration = UefiReleaseAllocationGeneration;
     State->Platform.AllocatePages = PlatformAllocatePages;
+    State->Platform.AllocateHiberArenaAt = PlatformAllocateHiberArenaAt;
     State->Platform.FreePages = PlatformFreePages;
     State->Platform.ValidateAllocationExtent = PlatformValidateAllocationExtent;
     State->Platform.GetMemoryMap = PlatformGetMemoryMap;
@@ -1112,8 +1163,8 @@ Rc95LdrUefiBuildRc95BootRequest(void *FlowContext,
     Request->OsFamily = Rc95LdrOsRc95;
     Request->Firmware = Rc95LdrFirmwareUefi;
     Request->BootEntryKind = Rc95LdrEntryRc95Winload;
-    /* Cold boot only: resume needs processor-restore plumbing this platform
-       does not provide, and the loader must never guess. */
+    /* Common WINLOAD entry promotes this to inspection-only when native
+       firmware inspection callbacks are bound. No destructive resume yet. */
     Request->ResumePolicy = Rc95LdrResumeDisabled;
     Request->SystemRoot = I->SystemRootUtf16;
     Request->KernelPath = S->KernelPath;

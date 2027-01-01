@@ -78,3 +78,15 @@ HalSendSoftwareInterrupt(
 }
 
 #endif // _M_AMD64
+
+/* UP HALs have no SIPI implementation. */
+NTSTATUS NTAPI HalpRestartHiberProcessor(ULONG Number, ULONG ApicId,
+    PKPROCESSOR_STATE State, volatile LONG *Phase, LONG Acknowledged)
+{
+    UNREFERENCED_PARAMETER(Number);
+    UNREFERENCED_PARAMETER(ApicId);
+    UNREFERENCED_PARAMETER(State);
+    UNREFERENCED_PARAMETER(Phase);
+    UNREFERENCED_PARAMETER(Acknowledged);
+    return STATUS_NOT_SUPPORTED;
+}

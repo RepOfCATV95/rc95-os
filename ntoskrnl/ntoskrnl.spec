@@ -997,6 +997,7 @@
 @ stdcall PoSetSystemState(long)
 @ stdcall -version=0x600+ PoSetSystemWake(ptr)
 @ stdcall -version=0x600+ PoSetSystemWakeDevice(ptr)
+@ stdcall Rc95PoRegisterHiberApic(ptr)
 @ stdcall Rc95PoRegisterDevicePowerNotify(ptr long ptr ptr ptr)
 @ stdcall Rc95PoCancelDevicePowerNotify(ptr)
 @ stdcall Rc95PoQueryPowerSetting(ptr ptr ptr)

@@ -143,6 +143,11 @@ ApicStartApplicationProcessor(
     _In_ ULONG NTProcessorNumber,
     _In_ PHYSICAL_ADDRESS StartupLoc);
 
+BOOLEAN ApicRestartApplicationProcessor(ULONG Number, ULONG ApicId,
+                                        PHYSICAL_ADDRESS StartupLoc);
+NTSTATUS NTAPI HalpRestartHiberProcessor(ULONG Number, ULONG ApicId,
+    PKPROCESSOR_STATE State, volatile LONG *Phase, LONG Acknowledged);
+
 VOID
 NTAPI
 HalpRequestIpi(

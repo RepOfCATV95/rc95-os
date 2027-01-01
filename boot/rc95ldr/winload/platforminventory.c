@@ -49,13 +49,13 @@ static uint64_t FindRsdp(const RC95LDR_PLATFORM_INVENTORY_INPUT*i)
     if(ScanSignature(i,0xe0000,0x20000,"RSD PTR ",8,&found))return found;
     return 0;
 }
-static RC95LDR_STATUS ParseMadt(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR_PLATFORM_INVENTORY_RESULT*r,uint64_t address,const ACPI_SDT_HEADER*h)
+static RC95LDR_STATUS ParseMadt(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR_FIRMWARE_TOPOLOGY*t,uint64_t address,const ACPI_SDT_HEADER*h)
 {
     const uint8_t*p=(const uint8_t*)h;uint32_t off;
     if(h->Length<44)return Rc95LdrInvalidImage;
-    r->Topology.AcpiPresent=1;r->Topology.MadtPresent=1;r->Topology.Source=1;
-    r->Topology.LocalApicAddress=Read32(p+36);
-    r->Topology.MadtFlags=Read32(p+40);
+    t->AcpiPresent=1;t->MadtPresent=1;t->Source=1;
+    t->LocalApicAddress=Read32(p+36);
+    t->MadtFlags=Read32(p+40);
     off=44;
     while(off<h->Length){
         uint8_t type,len;const uint8_t*e;
@@ -65,72 +65,72 @@ static RC95LDR_STATUS ParseMadt(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR
         if(type==0){
             if(len<8)return Rc95LdrInvalidImage;
             if(Read32(e+4)&3u){
-                uint32_t n=r->Topology.ProcessorCount,j;
+                uint32_t n=t->ProcessorCount,j;
                 if(n>=RC95LDR_APIC_PROCESSOR_MAX)return Rc95LdrBufferTooSmall;
-                for(j=0;j<n;j++)if(r->Topology.Processors[j].ApicId==e[3])return Rc95LdrInvalidImage;
-                r->Topology.Processors[n].ProcessorId=e[2];r->Topology.Processors[n].ApicId=e[3];
-                r->Topology.Processors[n].Flags=Read32(e+4);r->Topology.ProcessorCount++;
+                for(j=0;j<n;j++)if(t->Processors[j].ApicId==e[3])return Rc95LdrInvalidImage;
+                t->Processors[n].ProcessorId=e[2];t->Processors[n].ApicId=e[3];
+                t->Processors[n].Flags=Read32(e+4);t->ProcessorCount++;
             }
         }else if(type==1){
             uint32_t n;
             if(len<12)return Rc95LdrInvalidImage;
-            n=r->Topology.IoControllerCount;if(n>=RC95LDR_APIC_IO_CONTROLLER_MAX)return Rc95LdrBufferTooSmall;
-            r->Topology.IoControllers[n].Id=e[2];r->Topology.IoControllers[n].Address=Read32(e+4);
-            r->Topology.IoControllers[n].GlobalSystemInterruptBase=Read32(e+8);
-            if(!r->Topology.IoControllers[n].Address)return Rc95LdrInvalidImage;
-            r->Topology.IoControllerCount++;
+            n=t->IoControllerCount;if(n>=RC95LDR_APIC_IO_CONTROLLER_MAX)return Rc95LdrBufferTooSmall;
+            t->IoControllers[n].Id=e[2];t->IoControllers[n].Address=Read32(e+4);
+            t->IoControllers[n].GlobalSystemInterruptBase=Read32(e+8);
+            if(!t->IoControllers[n].Address)return Rc95LdrInvalidImage;
+            t->IoControllerCount++;
         }else if(type==2){
             uint32_t n;
             if(len<10)return Rc95LdrInvalidImage;
-            n=r->Topology.IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
-            r->Topology.IrqOverrides[n].Bus=e[2];r->Topology.IrqOverrides[n].SourceIrq=e[3];
-            r->Topology.IrqOverrides[n].GlobalSystemInterrupt=Read32(e+4);
-            r->Topology.IrqOverrides[n].Flags=Read16(e+8);
-            r->Topology.IrqOverrides[n].InterruptType=0;r->Topology.IrqOverrides[n].DestinationApic=UINT32_MAX;
-            r->Topology.IrqOverrideCount++;
+            n=t->IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
+            t->IrqOverrides[n].Bus=e[2];t->IrqOverrides[n].SourceIrq=e[3];
+            t->IrqOverrides[n].GlobalSystemInterrupt=Read32(e+4);
+            t->IrqOverrides[n].Flags=Read16(e+8);
+            t->IrqOverrides[n].InterruptType=0;t->IrqOverrides[n].DestinationApic=UINT32_MAX;
+            t->IrqOverrideCount++;
         }else if(type==3){
             uint32_t n;
             if(len<8)return Rc95LdrInvalidImage;
-            n=r->Topology.IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
-            r->Topology.IrqOverrides[n].GlobalSystemInterrupt=Read32(e+4);
-            r->Topology.IrqOverrides[n].Flags=Read16(e+2);
-            r->Topology.IrqOverrides[n].InterruptType=1;
-            r->Topology.IrqOverrides[n].DestinationApic=UINT32_MAX;
-            r->Topology.IrqOverrideCount++;
+            n=t->IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
+            t->IrqOverrides[n].GlobalSystemInterrupt=Read32(e+4);
+            t->IrqOverrides[n].Flags=Read16(e+2);
+            t->IrqOverrides[n].InterruptType=1;
+            t->IrqOverrides[n].DestinationApic=UINT32_MAX;
+            t->IrqOverrideCount++;
         }else if(type==4){
             uint32_t n;
             if(len<6)return Rc95LdrInvalidImage;
-            n=r->Topology.IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
-            r->Topology.IrqOverrides[n].SourceIrq=e[2];
-            r->Topology.IrqOverrides[n].Flags=Read16(e+3);
-            r->Topology.IrqOverrides[n].GlobalSystemInterrupt=e[5];
-            r->Topology.IrqOverrides[n].InterruptType=2;
-            r->Topology.IrqOverrides[n].DestinationApic=UINT32_MAX;
-            r->Topology.IrqOverrideCount++;
+            n=t->IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
+            t->IrqOverrides[n].SourceIrq=e[2];
+            t->IrqOverrides[n].Flags=Read16(e+3);
+            t->IrqOverrides[n].GlobalSystemInterrupt=e[5];
+            t->IrqOverrides[n].InterruptType=2;
+            t->IrqOverrides[n].DestinationApic=UINT32_MAX;
+            t->IrqOverrideCount++;
         }else if(type==5){
             if(len<12)return Rc95LdrInvalidImage;
-            r->Topology.LocalApicAddress=Read64(e+4);
+            t->LocalApicAddress=Read64(e+4);
         }else if(type==9){
             uint32_t n,j,apicId;
             if(len<16)return Rc95LdrInvalidImage;
             if(Read32(e+8)&3u){
-                apicId=Read32(e+4);n=r->Topology.ProcessorCount;
+                apicId=Read32(e+4);n=t->ProcessorCount;
                 if(n>=RC95LDR_APIC_PROCESSOR_MAX)return Rc95LdrBufferTooSmall;
-                for(j=0;j<n;j++)if(r->Topology.Processors[j].ApicId==apicId)return Rc95LdrInvalidImage;
-                r->Topology.Processors[n].ProcessorId=Read32(e+12);r->Topology.Processors[n].ApicId=apicId;
-                r->Topology.Processors[n].Flags=Read32(e+8);r->Topology.Processors[n].IsX2Apic=1;
-                r->Topology.ProcessorCount++;
+                for(j=0;j<n;j++)if(t->Processors[j].ApicId==apicId)return Rc95LdrInvalidImage;
+                t->Processors[n].ProcessorId=Read32(e+12);t->Processors[n].ApicId=apicId;
+                t->Processors[n].Flags=Read32(e+8);t->Processors[n].IsX2Apic=1;
+                t->ProcessorCount++;
             }
         }else if(type==10){
             uint32_t n;
             if(len<12)return Rc95LdrInvalidImage;
-            n=r->Topology.IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
-            r->Topology.IrqOverrides[n].SourceIrq=Read32(e+4);
-            r->Topology.IrqOverrides[n].Flags=Read16(e+2);
-            r->Topology.IrqOverrides[n].GlobalSystemInterrupt=e[8];
-            r->Topology.IrqOverrides[n].InterruptType=2;
-            r->Topology.IrqOverrides[n].DestinationApic=UINT32_MAX;
-            r->Topology.IrqOverrideCount++;
+            n=t->IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
+            t->IrqOverrides[n].SourceIrq=Read32(e+4);
+            t->IrqOverrides[n].Flags=Read16(e+2);
+            t->IrqOverrides[n].GlobalSystemInterrupt=e[8];
+            t->IrqOverrides[n].InterruptType=2;
+            t->IrqOverrides[n].DestinationApic=UINT32_MAX;
+            t->IrqOverrideCount++;
         }
         off+=len;
     }
@@ -148,7 +148,7 @@ static int FindMpsFp(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,uint64_t*out)
     if(kb&&kb<=640&&ScanSignature(i,(uint64_t)kb*1024-1024,1024,"_MP_",4,out))return 1;
     return ScanSignature(i,0xf0000,0x10000,"_MP_",4,out);
 }
-static RC95LDR_STATUS ParseMps(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR_PLATFORM_INVENTORY_RESULT*r)
+static RC95LDR_STATUS ParseMps(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR_FIRMWARE_TOPOLOGY*t)
 {
     uint64_t fpAddress=0;const uint8_t*fp,*table;uint32_t tableAddress,off,index;
     uint16_t length,entryCount,extLength;uint8_t rev;
@@ -159,21 +159,21 @@ static RC95LDR_STATUS ParseMps(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR_
     if(!tableAddress){
         uint8_t configType=fp[11];uint32_t cpuCount,k;
         if(configType<1||configType>7)return Rc95LdrInvalidImage;
-        r->Topology.MpsPresent=1;r->Topology.MpsSpecificationRevision=fp[9];
-        r->Topology.ImcrPresent=(fp[12]&0x80u)?1u:0u;
-        if(fp[9]!=4u||r->Topology.MadtPresent)return Rc95LdrSuccess;
-        r->Topology.Source=2;
-        r->Topology.LocalApicAddress=UINT64_C(0xFEE00000);
+        t->MpsPresent=1;t->MpsSpecificationRevision=fp[9];
+        t->ImcrPresent=(fp[12]&0x80u)?1u:0u;
+        if(fp[9]!=4u||t->MadtPresent)return Rc95LdrSuccess;
+        t->Source=2;
+        t->LocalApicAddress=UINT64_C(0xFEE00000);
         cpuCount=(configType==6||configType==7)?2u:1u;
         for(k=0;k<cpuCount;k++){
-            r->Topology.Processors[k].ProcessorId=k;
-            r->Topology.Processors[k].ApicId=k;
-            r->Topology.Processors[k].Flags=(k==0)?3u:1u;
+            t->Processors[k].ProcessorId=k;
+            t->Processors[k].ApicId=k;
+            t->Processors[k].Flags=(k==0)?3u:1u;
         }
-        r->Topology.ProcessorCount=cpuCount;
-        r->Topology.IoControllers[0].Id=2;
-        r->Topology.IoControllers[0].Address=0xFEC00000u;
-        r->Topology.IoControllerCount=1;
+        t->ProcessorCount=cpuCount;
+        t->IoControllers[0].Id=2;
+        t->IoControllers[0].Address=0xFEC00000u;
+        t->IoControllerCount=1;
         return Rc95LdrSuccess;
     }
     table=(const uint8_t*)i->MapPhysical(i->FirmwareContext,tableAddress,44);
@@ -198,10 +198,10 @@ static RC95LDR_STATUS ParseMps(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR_
             extOff+=extSize;
         }
     }
-    r->Topology.MpsPresent=1;r->Topology.MpsSpecificationRevision=fp[9];
-    r->Topology.ImcrPresent=(fp[12]&0x80u)?1u:0u;
-    if(fp[9]!=4u||r->Topology.MadtPresent)return Rc95LdrSuccess;
-    r->Topology.Source=2;r->Topology.LocalApicAddress=Read32(table+36);
+    t->MpsPresent=1;t->MpsSpecificationRevision=fp[9];
+    t->ImcrPresent=(fp[12]&0x80u)?1u:0u;
+    if(fp[9]!=4u||t->MadtPresent)return Rc95LdrSuccess;
+    t->Source=2;t->LocalApicAddress=Read32(table+36);
     off=44;
     for(index=0;index<entryCount;index++){
         const uint8_t*e;uint32_t size;
@@ -211,37 +211,37 @@ static RC95LDR_STATUS ParseMps(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR_
         switch(e[0]){case 0:size=20;break;case 1:size=8;break;case 2:size=8;break;case 3:size=8;break;case 4:size=8;break;default:return Rc95LdrInvalidImage;}
         if(size>length-off)return Rc95LdrInvalidImage;
         if(e[0]==0&&(e[3]&1)){
-            uint32_t n=r->Topology.ProcessorCount,j;
+            uint32_t n=t->ProcessorCount,j;
             if(n>=RC95LDR_APIC_PROCESSOR_MAX)return Rc95LdrBufferTooSmall;
-            for(j=0;j<n;j++)if(r->Topology.Processors[j].ApicId==e[1])return Rc95LdrInvalidImage;
-            r->Topology.Processors[n].ProcessorId=e[1];r->Topology.Processors[n].ApicId=e[1];
-            r->Topology.Processors[n].Flags=e[3];r->Topology.ProcessorCount++;
+            for(j=0;j<n;j++)if(t->Processors[j].ApicId==e[1])return Rc95LdrInvalidImage;
+            t->Processors[n].ProcessorId=e[1];t->Processors[n].ApicId=e[1];
+            t->Processors[n].Flags=e[3];t->ProcessorCount++;
         }else if(e[0]==2&&(e[3]&1)){
-            uint32_t n=r->Topology.IoControllerCount;if(n>=RC95LDR_APIC_IO_CONTROLLER_MAX)return Rc95LdrBufferTooSmall;
-            r->Topology.IoControllers[n].Id=e[1];r->Topology.IoControllers[n].Address=Read32(e+4);
-            if(!r->Topology.IoControllers[n].Address)return Rc95LdrInvalidImage;
-            r->Topology.IoControllerCount++;
+            uint32_t n=t->IoControllerCount;if(n>=RC95LDR_APIC_IO_CONTROLLER_MAX)return Rc95LdrBufferTooSmall;
+            t->IoControllers[n].Id=e[1];t->IoControllers[n].Address=Read32(e+4);
+            if(!t->IoControllers[n].Address)return Rc95LdrInvalidImage;
+            t->IoControllerCount++;
         }else if(e[0]==3||e[0]==4){
-            uint32_t n=r->Topology.IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
-            r->Topology.IrqOverrides[n].Bus=e[4];r->Topology.IrqOverrides[n].SourceIrq=e[5];
-            r->Topology.IrqOverrides[n].GlobalSystemInterrupt=e[7];r->Topology.IrqOverrides[n].Flags=Read16(e+2);
-            r->Topology.IrqOverrides[n].InterruptType=e[1];r->Topology.IrqOverrides[n].DestinationApic=e[6];
-            r->Topology.IrqOverrideCount++;
+            uint32_t n=t->IrqOverrideCount;if(n>=RC95LDR_APIC_IRQ_OVERRIDE_MAX)return Rc95LdrBufferTooSmall;
+            t->IrqOverrides[n].Bus=e[4];t->IrqOverrides[n].SourceIrq=e[5];
+            t->IrqOverrides[n].GlobalSystemInterrupt=e[7];t->IrqOverrides[n].Flags=Read16(e+2);
+            t->IrqOverrides[n].InterruptType=e[1];t->IrqOverrides[n].DestinationApic=e[6];
+            t->IrqOverrideCount++;
         }
         off+=size;
     }
     if(off!=length)return Rc95LdrInvalidImage;
     {
         uint32_t k,bspIndex=0,bspCount=0;
-        for(k=0;k<r->Topology.ProcessorCount;k++){
-            if(r->Topology.Processors[k].Flags&2u){bspIndex=k;bspCount++;}
+        for(k=0;k<t->ProcessorCount;k++){
+            if(t->Processors[k].Flags&2u){bspIndex=k;bspCount++;}
         }
         if(bspCount!=1)return Rc95LdrInvalidImage;
         if(bspIndex){
-            RC95LDR_APIC_PROCESSOR bsp=r->Topology.Processors[bspIndex];
-            memmove(&r->Topology.Processors[1],&r->Topology.Processors[0],
-                bspIndex*sizeof(r->Topology.Processors[0]));
-            r->Topology.Processors[0]=bsp;
+            RC95LDR_APIC_PROCESSOR bsp=t->Processors[bspIndex];
+            memmove(&t->Processors[1],&t->Processors[0],
+                bspIndex*sizeof(t->Processors[0]));
+            t->Processors[0]=bsp;
         }
     }
     return Rc95LdrSuccess;
@@ -559,10 +559,87 @@ static RC95LDR_STATUS AddAcpiTable(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95
      (void)snprintf(id,sizeof(id),"ACPI %.4s",h->Signature);
      if(AddComponent(r,1,1,id,info,sizeof(info),0)!=Rc95LdrSuccess)return Rc95LdrBufferTooSmall;}
     r->AcpiTableCount++;
-    if(memcmp(h->Signature,"APIC",4)==0){RC95LDR_STATUS ts=ParseMadt(i,r,address,h);if(ts!=Rc95LdrSuccess)return ts;}
+    if(memcmp(h->Signature,"APIC",4)==0){RC95LDR_STATUS ts=ParseMadt(i,&r->Topology,address,h);if(ts!=Rc95LdrSuccess)return ts;}
     if(memcmp(h->Signature,"MCFG",4)==0){RC95LDR_STATUS ts=ParseMcfg(h,r);if(ts!=Rc95LdrSuccess)return ts;}
     return Rc95LdrSuccess;
 }
+/* Resume discovery must not enumerate PCI BARs or mutate firmware. */
+RC95LDR_STATUS
+Rc95LdrReadHiberTopology(const RC95LDR_PLATFORM_INVENTORY_INPUT *i,
+                        RC95LDR_FIRMWARE_TOPOLOGY *t)
+{
+    uint64_t rsdpAddress, root=0;
+    const ACPI_SDT_HEADER *h;
+    uint32_t count, j, entrySize;
+    RC95LDR_STATUS s;
+
+    if(!i||!t||i->StructureSize<sizeof(*i)||
+       i->Version!=RC95LDR_PLATFORM_INVENTORY_VERSION||!i->MapPhysical||
+       i->ScanLegacyFirmwareTables>1) return Rc95LdrInvalidParameter;
+    memset(t,0,sizeof(*t));
+    rsdpAddress=i->RsdpPhysicalAddress;
+    if(!rsdpAddress&&i->ScanLegacyFirmwareTables)rsdpAddress=FindRsdp(i);
+    if(rsdpAddress){
+        const ACPI_RSDP20 *r=i->MapPhysical(i->FirmwareContext,rsdpAddress,20);
+        if(!r||memcmp(r->Signature,"RSD PTR ",8)||!Checksum((const uint8_t*)r,20))
+            return Rc95LdrInvalidImage;
+        if(r->Revision>=2){
+            uint32_t length;
+            r=i->MapPhysical(i->FirmwareContext,rsdpAddress,sizeof(*r));
+            if(!r||r->Length<sizeof(*r)||r->Length>4096u)return Rc95LdrInvalidImage;
+            length=r->Length;
+            r=i->MapPhysical(i->FirmwareContext,rsdpAddress,length);
+            if(!r||r->Length!=length||!Checksum((const uint8_t*)r,length))
+                return Rc95LdrInvalidImage;
+            root=r->XsdtAddress?r->XsdtAddress:r->RsdtAddress;
+        }else root=r->RsdtAddress;
+    }else root=i->AcpiRoot.XsdtAddress?i->AcpiRoot.XsdtAddress:i->AcpiRoot.RsdtAddress;
+    if(root){
+        uint32_t length;
+        t->AcpiPresent=1;
+        h=i->MapPhysical(i->FirmwareContext,root,sizeof(*h));
+        if(!h||h->Length<sizeof(*h)||h->Length>65536u)return Rc95LdrInvalidImage;
+        length=h->Length;
+        h=i->MapPhysical(i->FirmwareContext,root,length);
+        if(!h||h->Length!=length||!Checksum((const uint8_t*)h,length))
+            return Rc95LdrInvalidImage;
+        if(!memcmp(h->Signature,"XSDT",4))entrySize=8;
+        else if(!memcmp(h->Signature,"RSDT",4))entrySize=4;
+        else return Rc95LdrInvalidImage;
+        if((length-sizeof(*h))%entrySize)return Rc95LdrInvalidImage;
+        count=(length-(uint32_t)sizeof(*h))/entrySize;
+        if(count>RC95LDR_ACPI_TABLE_MAX)return Rc95LdrBufferTooSmall;
+        for(j=0;j<count;++j){
+            uint64_t address=0;
+            const ACPI_SDT_HEADER *table;
+            const uint8_t *entry=(const uint8_t*)h+sizeof(*h)+(size_t)j*entrySize;
+            memcpy(&address,entry,entrySize);
+            if(!address)continue;
+            table=i->MapPhysical(i->FirmwareContext,address,sizeof(*table));
+            if(!table)return Rc95LdrInvalidImage;
+            if(memcmp(table->Signature,"APIC",4))continue;
+            if(t->MadtPresent||table->Length<44||table->Length>65536u)
+                return Rc95LdrInvalidImage;
+            length=table->Length;
+            table=i->MapPhysical(i->FirmwareContext,address,length);
+            if(!table||table->Length!=length||memcmp(table->Signature,"APIC",4)||
+               !Checksum((const uint8_t*)table,length))return Rc95LdrInvalidImage;
+            s=ParseMadt(i,t,address,table);
+            if(s!=Rc95LdrSuccess)return s;
+        }
+    }
+    if(!t->MadtPresent){
+        uint64_t fpAddress;
+        if(FindMpsFp(i,&fpAddress)){
+            const uint8_t *fp=i->MapPhysical(i->FirmwareContext,fpAddress,16);
+            if(!fp||!Read32(fp+4))return Rc95LdrUnsupported;
+        }
+        s=ParseMps(i,t);
+        if(s!=Rc95LdrSuccess)return s;
+    }
+    return t->MadtPresent||t->MpsPresent?Rc95LdrSuccess:Rc95LdrNotFound;
+}
+
 RC95LDR_STATUS Rc95LdrBuildPlatformInventory(const RC95LDR_PLATFORM_INVENTORY_INPUT*i,RC95LDR_PLATFORM_INVENTORY_RESULT*r)
 {
     uint64_t root=0,rsdpAddress=0;const ACPI_SDT_HEADER*h;uint32_t j,entrySize,count;
@@ -609,7 +686,7 @@ RC95LDR_STATUS Rc95LdrBuildPlatformInventory(const RC95LDR_PLATFORM_INVENTORY_IN
             s=AddAcpiTable(i,r,address);if(s!=Rc95LdrSuccess)return s;
         }
     }
-    s=ParseMps(i,r);if(s!=Rc95LdrSuccess)return s;
+    s=ParseMps(i,&r->Topology);if(s!=Rc95LdrSuccess)return s;
     if(r->Topology.MadtPresent||r->Topology.MpsPresent){
         uint32_t k;
         for(k=0;k<r->Topology.ProcessorCount;k++){

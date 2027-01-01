@@ -48,3 +48,22 @@ void Rc95LdrTestResumeRegisters(uint32_t l1,uint32_t ext,uint32_t l7,
     Leaf1=l1;Ext=ext;Leaf7=l7;Efer=efer;Cr4=cr4;MissingLeaf=missing;EferReads=0;
 }
 unsigned Rc95LdrTestResumeEferReads(void){return EferReads;}
+
+#include <stdlib.h>
+#if defined(__x86_64__) || defined(_M_AMD64) || defined(_M_X64)
+void Rc95LdrHiberEnterEnvironment(uint64_t entry,uint64_t environment)
+{
+    (void)entry;(void)environment;abort();
+}
+#elif defined(__i386__) || defined(_M_IX86)
+void
+#ifdef _MSC_VER
+__stdcall
+#else
+__attribute__((stdcall))
+#endif
+Rc95LdrHiberEnterEnvironment(uint64_t entry,uint64_t environment)
+{
+    (void)entry;(void)environment;abort();
+}
+#endif

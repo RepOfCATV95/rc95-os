@@ -45,9 +45,17 @@ extern "C" {
 #if defined(_M_IX86) || defined(_X86_) || defined(__i386__) || defined(i386)
 RC95LDR_RESUME_NORETURN void RC95LDR_RESUME_STDCALL
 Rc95LdrI386ResumeTrampoline(const void *ProcessorState, uint32_t Flags);
+RC95LDR_RESUME_NORETURN void RC95LDR_RESUME_STDCALL
+Rc95LdrHiberEnterEnvironment(uint64_t Entry,uint64_t Environment);
+extern const uint8_t Rc95LdrI386ResumeTrampolineEnd[];
+extern const uint8_t Rc95LdrHiberCopy32Start[], Rc95LdrHiberCopy32End[];
 #elif defined(_M_AMD64) || defined(_M_X64) || defined(_AMD64_) || defined(__x86_64__) || defined(__amd64__)
 RC95LDR_RESUME_NORETURN void
 Rc95LdrAmd64ResumeTrampoline(const void *ProcessorState, uint32_t Flags);
+RC95LDR_RESUME_NORETURN void
+Rc95LdrHiberEnterEnvironment(uint64_t Entry,uint64_t Environment);
+extern const uint8_t Rc95LdrAmd64ResumeTrampolineEnd[];
+extern const uint8_t Rc95LdrHiberCopy64Start[], Rc95LdrHiberCopy64End[];
 #endif
 
 #undef RC95LDR_RESUME_NORETURN

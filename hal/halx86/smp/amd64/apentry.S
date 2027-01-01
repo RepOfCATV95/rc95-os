@@ -22,6 +22,7 @@
  *   20 LoaderBlock        ULONG64 LOADER_PARAMETER_BLOCK pointer
  *   28 PcrBase            ULONG64 base address for IA32_GS_BASE
  *   30 Gdt                three 64-bit descriptors
+ *   48 RestartEntry       resident resume entry or zero for cold startup
  *
  * The temporary root (PML4 or PML5 for LA57) remains active after the
  * transition. It must preserve the kernel's normal high-half mappings while
@@ -53,6 +54,7 @@ PUBLIC HalpAPEntry16
 PUBLIC HalpAPEntryData
 PUBLIC HalpAPEntry32
 PUBLIC HalpAPEntry16End
+PUBLIC HalpHiberAPEntry64
 
 
 /*
@@ -118,6 +120,7 @@ HalpAPEntryData:
     AP_EMIT64 0                                         /* GDT: null descriptor */
     AP_EMIT64 HEX(00209A0000000000)                     /* GDT: 64-bit ring-0 code */
     AP_EMIT64 HEX(0000920000000000)                     /* GDT: ring-0 data */
+    AP_EMIT64 0                                        /* RestartEntry */
 
 AP_ALIGN 16
 
@@ -146,6 +149,14 @@ HalpAPEntry32:
     test rsp, rsp
     jz HalpAPHalt
 
+    /* A resume AP must leave the SIPI identity page before switching CR3. */
+    mov rax, qword ptr [rbx + HEX(48)]
+    test rax, rax
+    jnz HalpAPResumeJump
+    jmp HalpAPColdEntry
+HalpAPResumeJump:
+    jmp rax
+HalpAPColdEntry:
     /* Load the AP's private descriptor tables. KDESCRIPTOR's hardware
      * pseudo-descriptor starts at the Limit field (structure offset + 6).
      */
@@ -277,5 +288,91 @@ HalpAPHaltLoop:
     jmp HalpAPHaltLoop
 
 HalpAPEntry16End:
+
+/* Resident high-half continuation. RSI points at the saved state; no
+ * instruction or data in the shared low page is accessed from here on. */
+HalpHiberAPEntry64:
+    mov rax, [rsi + PsCr3]
+    mov cr3, rax
+    mov rax, [rsi + PsCr4]
+    mov cr4, rax
+    mov rax, [rsi + PsCr0]
+    and eax, HEX(FFFFFFF3)
+    mov cr0, rax
+    mov rax, [rsi + PsCr2]
+    mov cr2, rax
+    mov rax, [rsi + PsCr8]
+    mov cr8, rax
+    lgdt lXdtPrefix [rsi + PsGdtr + 6]
+    lidt lXdtPrefix [rsi + PsIdtr + 6]
+    mov rax, [rsi + PsGdtr + 8]
+    movzx ecx, word ptr [rsi + PsTr]
+    and byte ptr [rax + rcx + 5], HEX(FD)
+    ltr cx
+    lldt word ptr [rsi + PsLdtr]
+    mov ax, word ptr [rsi + PsContextFrame + CxSegDs]
+    mov ds, ax
+    mov ax, word ptr [rsi + PsContextFrame + CxSegEs]
+    mov es, ax
+    mov ax, word ptr [rsi + PsContextFrame + CxSegFs]
+    mov fs, ax
+    mov ax, word ptr [rsi + PsContextFrame + CxSegGs]
+    mov gs, ax
+    mov ax, word ptr [rsi + PsContextFrame + CxSegSs]
+    mov ss, ax
+    mov ecx, HEX(C0000101)
+    mov rax, [rsi + PsSpecialRegisters + SrMsrGsBase]
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr
+    mov ecx, HEX(C0000102)
+    mov rax, [rsi + PsSpecialRegisters + SrMsrGsSwap]
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr
+    ldmxcsr [rsi + PsContextFrame + CxMxCsr]
+    movaps xmm0, [rsi + PsContextFrame + CxXmm0]
+    movaps xmm1, [rsi + PsContextFrame + CxXmm1]
+    movaps xmm2, [rsi + PsContextFrame + CxXmm2]
+    movaps xmm3, [rsi + PsContextFrame + CxXmm3]
+    movaps xmm4, [rsi + PsContextFrame + CxXmm4]
+    movaps xmm5, [rsi + PsContextFrame + CxXmm5]
+    movaps xmm6, [rsi + PsContextFrame + CxXmm6]
+    movaps xmm7, [rsi + PsContextFrame + CxXmm7]
+    movaps xmm8, [rsi + PsContextFrame + CxXmm8]
+    movaps xmm9, [rsi + PsContextFrame + CxXmm9]
+    movaps xmm10, [rsi + PsContextFrame + CxXmm10]
+    movaps xmm11, [rsi + PsContextFrame + CxXmm11]
+    movaps xmm12, [rsi + PsContextFrame + CxXmm12]
+    movaps xmm13, [rsi + PsContextFrame + CxXmm13]
+    movaps xmm14, [rsi + PsContextFrame + CxXmm14]
+    movaps xmm15, [rsi + PsContextFrame + CxXmm15]
+
+    /* Build the long-mode IRET frame below the saved stack pointer. */
+    mov rsp, [rsi + PsContextFrame + CxRsp]
+    movzx eax, word ptr [rsi + PsContextFrame + CxSegSs]
+    push rax
+    push qword ptr [rsi + PsContextFrame + CxRsp]
+    mov eax, [rsi + PsContextFrame + CxEFlags]
+    push rax
+    movzx eax, word ptr [rsi + PsContextFrame + CxSegCs]
+    push rax
+    push qword ptr [rsi + PsContextFrame + CxRip]
+    mov rbx, [rsi + PsContextFrame + CxRbx]
+    mov rbp, [rsi + PsContextFrame + CxRbp]
+    mov rdi, [rsi + PsContextFrame + CxRdi]
+    mov r8, [rsi + PsContextFrame + CxR8]
+    mov r9, [rsi + PsContextFrame + CxR9]
+    mov r10, [rsi + PsContextFrame + CxR10]
+    mov r11, [rsi + PsContextFrame + CxR11]
+    mov r12, [rsi + PsContextFrame + CxR12]
+    mov r13, [rsi + PsContextFrame + CxR13]
+    mov r14, [rsi + PsContextFrame + CxR14]
+    mov r15, [rsi + PsContextFrame + CxR15]
+    mov rdx, [rsi + PsContextFrame + CxRdx]
+    mov rcx, [rsi + PsContextFrame + CxRcx]
+    mov rax, [rsi + PsContextFrame + CxRax]
+    mov rsi, [rsi + PsContextFrame + CxRsi]
+    iretq
 
 END

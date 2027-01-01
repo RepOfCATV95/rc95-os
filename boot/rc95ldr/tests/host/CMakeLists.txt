@@ -316,6 +316,12 @@ rc95ldr_add_winload_host_test(rc95ldr_osprepare_tests osprepare_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_profile_tests profile_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_platforminventory_tests platforminventory_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_resume_tests resume_tests.c)
+rc95ldr_add_winload_host_test(rc95ldr_hibertopology_tests hibertopology_tests.c)
+
+add_executable(rc95ldr_hibersmp_policy_tests hibersmp_policy_tests.c)
+set_target_properties(rc95ldr_hibersmp_policy_tests PROPERTIES
+    C_STANDARD 99 C_STANDARD_REQUIRED ON)
+add_test(NAME rc95ldr_hibersmp_policy_tests COMMAND rc95ldr_hibersmp_policy_tests)
 rc95ldr_add_winload_host_test(rc95ldr_memorymap_tests memorymap_tests.c)
 rc95ldr_add_winload_host_test(rc95ldr_baseline_pagetables_tests baseline_pagetables_tests.c)
 

@@ -1,5 +1,8 @@
 #include "rc95ldrwinload.h"
 #include "rc95ldrresume.h"
+#include "rc95ldrhiberstage.h"
+#include <reactos/hibersmpformat.h>
+#include <string.h>
 #include "rc95ldrx86intrin.h"
 
 #ifdef RC95LDR_RESUME_SYNTHETIC
@@ -119,6 +122,76 @@ RC95LDR_STATUS Rc95LdrResumePagingPreflight(uint32_t Machine, uint64_t SavedCr4)
  * this last, deliberately non-returning transition.
  */
 #ifndef RC95LDR_RESUME_SYNTHETIC
+static RC95LDR_STATUS PrepareSealedEnvironment(RC95LDR_HIBER_STAGE *stage,
+    uint64_t *entry,uint64_t *environment)
+{
+    RC95LDR_STATUS status;
+    uint64_t cr4=0;
+    unsigned mode;
+    uintptr_t copyStart,copyEnd,resumeStart,resumeEnd;
+    if(!entry||!environment)return Rc95LdrInvalidParameter;
+    *entry=*environment=0;
+    if(!stage||!stage->Sealed)return Rc95LdrInvalidParameter;
+#if defined(_M_IX86) || defined(__i386__)
+    {uint32_t value;memcpy(&value,stage->State+0x2d8,4);cr4=value;}
+    if(cr4&32u)return Rc95LdrUnsupported;
+    mode=2;
+    copyStart=(uintptr_t)Rc95LdrHiberCopy32Start;
+    copyEnd=(uintptr_t)Rc95LdrHiberCopy32End;
+    resumeStart=(uintptr_t)Rc95LdrI386ResumeTrampoline;
+    resumeEnd=(uintptr_t)Rc95LdrI386ResumeTrampolineEnd;
+#elif defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    memcpy(&cr4,stage->State+0x18,8);
+    if(cr4&((1u<<17)|(1u<<18)))return Rc95LdrUnsupported;
+    mode=(cr4&4096u)?5:4;
+    copyStart=(uintptr_t)Rc95LdrHiberCopy64Start;
+    copyEnd=(uintptr_t)Rc95LdrHiberCopy64End;
+    resumeStart=(uintptr_t)Rc95LdrAmd64ResumeTrampoline;
+    resumeEnd=(uintptr_t)Rc95LdrAmd64ResumeTrampolineEnd;
+#else
+    return Rc95LdrUnsupported;
+#endif
+    status=Rc95LdrResumeCapabilityPreflight(stage->Machine,cr4,stage->Flags);
+    if(status!=Rc95LdrSuccess)return status;
+    status=Rc95LdrResumePagingPreflight(stage->Machine,cr4);
+    if(status!=Rc95LdrSuccess)return status;
+    if(copyEnd<=copyStart||resumeEnd<=resumeStart)return Rc95LdrCorruptData;
+    return Rc95LdrHiberPrepareCopyEnvironment(stage,mode,
+        (const void*)copyStart,copyEnd-copyStart,
+        (const void*)resumeStart,resumeEnd-resumeStart,entry,environment);
+}
+
+RC95LDR_STATUS Rc95LdrPrepareNativeHiberEnvironment(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request,
+    RC95LDR_HIBER_STAGE *stage,uint64_t *entry,uint64_t *environment)
+{
+    RC95LDR_STATUS s;
+    if(!entry||!environment)return Rc95LdrInvalidParameter;
+    *entry=*environment=0;
+    s=Rc95LdrStageHibernationImage(p,request,stage);
+    return s==Rc95LdrSuccess?PrepareSealedEnvironment(stage,entry,environment):s;
+}
+
+RC95LDR_STATUS Rc95LdrTryNativeHibernation(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request)
+{
+    RC95LDR_HIBER_STAGE stage;
+    RC95LDR_STATUS s;
+    uint64_t entry=0,env=0;
+    /* No native provider may enter this route just by offering an
+       allocator. A certified final transfer callback is mandatory. */
+    if(!p||p->StructureSize<sizeof(*p)||!p->ExitHiberFirmwareAndTransfer||
+       !p->HiberMaxPhysical)return Rc95LdrUnsupported;
+    s=Rc95LdrAcquireHiberStage(p,request,RC95_HIBER_RESTORE_RESERVED_BYTES,p->HiberMaxPhysical,&stage);
+    if(s!=Rc95LdrSuccess)return s;
+    s=PrepareSealedEnvironment(&stage,&entry,&env);
+    if(s==Rc95LdrSuccess)
+        s=p->ExitHiberFirmwareAndTransfer(p->HiberFirmwareContext,entry,env);
+    /* Returning is only allowed before any irreversible handoff. */
+    Rc95LdrReleaseHiberStage(p,&stage);
+    return s==Rc95LdrSuccess?Rc95LdrUnsupported:s;
+}
+
 RC95LDR_STATUS Rc95LdrRestoreProcessorState(
     void *Context,
     uint32_t Machine,
@@ -174,4 +247,13 @@ RC95LDR_STATUS Rc95LdrRestoreProcessorState(
     return Rc95LdrUnsupported;
 }
 
+#endif
+
+#ifdef RC95LDR_RESUME_SYNTHETIC
+RC95LDR_STATUS Rc95LdrTryNativeHibernation(
+    const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request)
+{
+    (void)p;(void)request;
+    return Rc95LdrUnsupported;
+}
 #endif
