@@ -74,17 +74,6 @@ typedef struct _POP_HIBER_CONTEXT
     PVOID CurrentMcb;
     PVOID DumpStack;
     PKPROCESSOR_STATE WakeState;
-    /* Prepared while blocking/allocating is still legal. */
-    PPHYSICAL_MEMORY_RANGE SnapshotRanges;
-    ULONG SnapshotRangeCount;
-    /* Physically contiguous, scratch-only restore island omitted from RAM
-     * chunks. The saved PFN allocation remains owned until BSP/AP resume
-     * or abort has abandoned all transition code. */
-    PVOID RestoreIsland;
-    PHYSICAL_ADDRESS RestoreIslandPhysical;
-    SIZE_T RestoreIslandBytes;
-    PUCHAR SnapshotBuffer;
-    PVOID SnapshotWindow;
     ULONG NoRanges;
     ULONG_PTR HiberVa;
     PHYSICAL_ADDRESS HiberPte;
@@ -104,9 +93,6 @@ typedef struct _POP_HIBER_CONTEXT
     BOOLEAN HiberStatusScreenInitialized;
     volatile ULONG ResumeFlag;
     volatile BOOLEAN DumpStackActive;
-#if defined(CONFIG_SMP) && (defined(_M_IX86) || defined(_M_AMD64))
-    struct _POP_HIBER_SMP_CONTEXT *SmpRendezvous;
-#endif
 } POP_HIBER_CONTEXT, *PPOP_HIBER_CONTEXT;
 
 //
@@ -145,40 +131,11 @@ typedef struct _POP_HIBER_RANGE
     ULONG PageTag;
 } POP_HIBER_RANGE, *PPOP_HIBER_RANGE;
 
-#if defined(CONFIG_SMP) && (defined(_M_IX86) || defined(_M_AMD64))
-/* The AP rendezvous is deliberately separate from image commitment. */
-typedef struct _POP_HIBER_SMP_CONTEXT *PPOP_HIBER_SMP_CONTEXT;
-NTSTATUS NTAPI PopHiberPrepareProcessorRendezvous(_Outptr_ PPOP_HIBER_SMP_CONTEXT *Result);
-NTSTATUS NTAPI PopHiberParkProcessors(_In_ PPOP_HIBER_SMP_CONTEXT Context);
-NTSTATUS NTAPI PopHiberQueryParkedTopology(_In_ PPOP_HIBER_SMP_CONTEXT Context,
-    _Out_writes_(Count) PULONG ApicIds, _In_ ULONG Count);
-NTSTATUS NTAPI PopHiberBuildProcessorTable(_In_ PPOP_HIBER_SMP_CONTEXT Context,
-    _Outptr_ PVOID *Buffer, _Out_ PULONG Length);
-NTSTATUS NTAPI PopHiberSerializeSmpSnapshot(_Inout_ PPOP_HIBER_CONTEXT Context,
-    _In_ PPOP_HIBER_SMP_CONTEXT Rendezvous);
-NTSTATUS NTAPI PopHiberRestartProcessors(_In_ PPOP_HIBER_SMP_CONTEXT Context);
-NTSTATUS NTAPI PopHiberBeginProcessorRestart(_In_ PPOP_HIBER_SMP_CONTEXT Context);
-NTSTATUS NTAPI PopHiberQueryRestartState(_In_ PPOP_HIBER_SMP_CONTEXT Context,
-    _In_ ULONG Number, _Out_ PULONG ApicId, _Out_ PKPROCESSOR_STATE State);
-NTSTATUS NTAPI PopHiberFinishProcessorRestart(_In_ PPOP_HIBER_SMP_CONTEXT Context);
-VOID NTAPI PopHiberThawProcessors(_In_opt_ PPOP_HIBER_SMP_CONTEXT Context);
-VOID NTAPI PopHiberDestroyProcessorRendezvous(_In_opt_ PPOP_HIBER_SMP_CONTEXT Context);
-#endif
-
 NTSTATUS
 NTAPI
 PopHiberInitSystem(
     VOID
 );
-
-/* Prepared final S4 backend: called on the BSP at DISPATCH_LEVEL,
- * IF clear, APs parked and polled storage active. Must not allocate,
- * issue power IRPs, wait on threads or return success. Any return
- * triggers durable image revocation before APs are released. */
-typedef NTSTATUS (NTAPI *PPOP_HIBER_ENTER_FINAL)(_In_opt_ PVOID Context);
-NTSTATUS NTAPI PopHiberSystemHandlerEx(_In_ PVOID SystemContext,
-    _In_ BOOLEAN RequireDumpStack, _In_opt_ PPOP_HIBER_ENTER_FINAL EnterFinal,
-    _In_opt_ PVOID FinalContext);
 
 NTSTATUS
 NTAPI

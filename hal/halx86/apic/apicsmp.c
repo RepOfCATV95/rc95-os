@@ -134,8 +134,10 @@ ApicRequestGlobalInterrupt(
 
 /* SMP SUPPORT FUNCTIONS ******************************************************/
 
-static BOOLEAN
-HalpSendStartup(ULONG NTProcessorNumber, PHYSICAL_ADDRESS StartupLoc, BOOLEAN Restart)
+VOID
+ApicStartApplicationProcessor(
+    _In_ ULONG NTProcessorNumber,
+    _In_ PHYSICAL_ADDRESS StartupLoc)
 {
     APIC_VERSION_REGISTER ApicVersion;
 
@@ -146,15 +148,12 @@ HalpSendStartup(ULONG NTProcessorNumber, PHYSICAL_ADDRESS StartupLoc, BOOLEAN Re
         StartupLoc.LowPart == 0 ||
         StartupLoc.LowPart > 0xFF000 ||
         (StartupLoc.LowPart & (PAGE_SIZE - 1)) != 0 ||
-        HalpProcessorIdentity[NTProcessorNumber].ProcessorStarted != Restart)
+        HalpProcessorIdentity[NTProcessorNumber].ProcessorStarted)
     {
         DPRINT1("HAL: invalid AP startup request (processor %lu, address %08lx:%08lx)\n",
                 NTProcessorNumber, (ULONG)StartupLoc.HighPart, StartupLoc.LowPart);
-        return FALSE;
+        return;
     }
-
-    ApicVersion.Long = ApicRead(APIC_VER);
-    if (Restart && ApicVersion.Version < 0x10) return FALSE;
 
     /* Init IPI */
     ApicRequestGlobalInterrupt(HalpProcessorIdentity[NTProcessorNumber].LapicId, 0,
@@ -185,22 +184,6 @@ HalpSendStartup(ULONG NTProcessorNumber, PHYSICAL_ADDRESS StartupLoc, BOOLEAN Re
         /* Give the AP time to come up before returning */
         KeStallExecutionProcessor(200);
     }
-    return TRUE;
-}
-
-VOID ApicStartApplicationProcessor(ULONG Number, PHYSICAL_ADDRESS StartupLoc)
-{
-    (VOID)HalpSendStartup(Number, StartupLoc, FALSE);
-}
-
-BOOLEAN ApicRestartApplicationProcessor(ULONG Number, ULONG ApicId,
-                                        PHYSICAL_ADDRESS StartupLoc)
-{
-    if (!Number || Number >= HalpApicInfoTable.ProcessorCount ||
-        Number >= MAXIMUM_PROCESSORS ||
-        HalpProcessorIdentity[Number].LapicId != ApicId)
-        return FALSE;
-    return HalpSendStartup(Number, StartupLoc, TRUE);
 }
 
 /*

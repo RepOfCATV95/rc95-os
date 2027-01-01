@@ -171,12 +171,6 @@ HiberRestoreSegments:
     mov gs, ax
     mov ax, word ptr [rsi + HIBER_CONTEXT_SS]
     mov ss, ax
-    /* Loading GS may change its hidden base; restore PCR after selectors. */
-    mov ecx, HEX(C0000101)
-    mov rax, [rsi + HIBER_SPECIAL_GSBASE]
-    mov rdx, rax
-    shr rdx, 32
-    wrmsr
 
     /* Long-mode IRETQ pops RIP, CS, RFLAGS, RSP and SS even at CPL0. */
     mov rax, [rsi + HIBER_CONTEXT_RSP]
@@ -216,65 +210,4 @@ HiberPagingMismatch:
     cli
     hlt
     jmp HiberPagingMismatch
-
-PUBLIC Rc95LdrAmd64ResumeTrampolineEnd
-Rc95LdrAmd64ResumeTrampolineEnd:
-
-/* Copy this entire block into the reserved identity-mapped arena.
- * RCX points to the physical RC95LDR_HIBER_COPY_ENV. The caller has left
- * firmware and disabled all external interrupt delivery. The private root
- * uses the current paging depth. Continuation is a resident bridge, not
- * a firmware address. No stack or data outside the arena is used. */
-PUBLIC Rc95LdrHiberCopy64Start
-PUBLIC Rc95LdrHiberCopy64End
-Rc95LdrHiberCopy64Start:
-    cli
-    cld
-    mov rax, [rcx]
-    mov rbx, [rcx + 8]
-    mov r8, [rcx + 16]
-    mov r9, [rcx + 24]
-    mov r10, [rcx + 32]
-    mov r11, [rcx + 40]
-    mov rsp, [rcx + 48]
-    mov rdx, cr4
-    test edx, HEX(20000)  /* PCIDE requires a separately prepared transition. */
-    jnz HiberCopy64Halt
-    and edx, HEX(FFFFFF7F) /* flush global firmware translations */
-    mov cr4, rdx
-    mov cr3, rax
-HiberCopy64Loop:
-    test r8, r8
-    jz HiberCopy64Done
-    mov rdi, [rbx]
-    mov rsi, [rbx + 8]
-    mov rcx, [rbx + 16]
-    shr rcx, 3
-    test rsi, rsi
-    jz HiberCopy64Zero
-    rep movsq
-    jmp HiberCopy64Next
-HiberCopy64Zero:
-    xor rax, rax
-    rep stosq
-HiberCopy64Next:
-    add rbx, 24
-    dec r8
-    jmp HiberCopy64Loop
-HiberCopy64Done:
-    mfence
-    mov rcx, r10
-    mov rdx, r11
-    jmp r9
-HiberCopy64Halt:
-    hlt
-    jmp HiberCopy64Halt
-Rc95LdrHiberCopy64End:
-
-PUBLIC Rc95LdrHiberEnterEnvironment
-Rc95LdrHiberEnterEnvironment:
-    cli
-    mov rax, rcx
-    mov rcx, rdx
-    jmp rax
 END

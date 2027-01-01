@@ -46,9 +46,9 @@ Rc95LdrBiosInitializeMemoryAllocator(RC95LDR_BIOS_MEMORY_ALLOCATOR *Allocator,
     return Rc95LdrSuccess;
 }
 
-static RC95LDR_STATUS
-BiosAllocatePagesInternal(void *Context,uint64_t Size,uint64_t Alignment,
-                          uint64_t FixedBase,uint64_t *PhysicalAddress)
+RC95LDR_STATUS
+Rc95LdrBiosAllocatePages(void *Context, uint64_t Size, uint64_t Alignment,
+                         uint64_t *PhysicalAddress)
 {
     RC95LDR_BIOS_MEMORY_ALLOCATOR *A = Context;
     uint64_t Rounded, Candidate, End;
@@ -76,9 +76,6 @@ BiosAllocatePagesInternal(void *Context,uint64_t Size,uint64_t Alignment,
         return Rc95LdrIntegerOverflow;
     Rounded = (Size + RC95LDR_BIOS_PAGE_SIZE - 1u) &
               ~(uint64_t)(RC95LDR_BIOS_PAGE_SIZE - 1u);
-    if(FixedBase && ((FixedBase&(Alignment-1u)) ||
-        FixedBase<0x100000u || FixedBase>UINT64_MAX-Rounded))
-        return Rc95LdrInvalidParameter;
     for (i = 0; i < RC95LDR_BIOS_MEMORY_ALLOCATIONS; ++i)
         if (!A->Allocations[i].InUse) { Slot = i; break; }
     if (Slot == RC95LDR_BIOS_MEMORY_ALLOCATIONS)
@@ -91,12 +88,7 @@ BiosAllocatePagesInternal(void *Context,uint64_t Size,uint64_t Alignment,
         if (R->Kind != Rc95LdrFirmwareMemoryAvailable ||
             !R->Length || !AddU64(R->Base, R->Length, &RangeEnd))
             continue;
-        if(FixedBase) {
-            if(FixedBase<R->Base||FixedBase>RangeEnd||Rounded>RangeEnd-FixedBase)
-                continue;
-            Candidate=FixedBase;
-            RangeEnd=FixedBase+Rounded;
-        } else Candidate = R->Base < 0x100000u ? 0x100000u : R->Base;
+        Candidate = R->Base < 0x100000u ? 0x100000u : R->Base;
         if (!AlignUp(Candidate, Alignment, &Candidate)) continue;
 
         for (;;) {
@@ -203,22 +195,6 @@ BiosAllocatePagesInternal(void *Context,uint64_t Size,uint64_t Alignment,
         }
     }
     return Rc95LdrOutOfMemory;
-}
-
-RC95LDR_STATUS
-Rc95LdrBiosAllocatePages(void *Context,uint64_t Size,uint64_t Alignment,
-                        uint64_t *PhysicalAddress)
-{
-    return BiosAllocatePagesInternal(Context,Size,Alignment,0,PhysicalAddress);
-}
-
-RC95LDR_STATUS
-Rc95LdrBiosAllocateHiberArenaAt(void *Context,uint64_t Base,uint64_t Size)
-{
-    uint64_t actual=0;
-    if(!Base||!Size||((Base|Size)&(RC95LDR_BIOS_PAGE_SIZE-1u)))
-        return Rc95LdrInvalidParameter;
-    return BiosAllocatePagesInternal(Context,Size,RC95LDR_BIOS_PAGE_SIZE,Base,&actual);
 }
 
 void
@@ -386,7 +362,6 @@ Rc95LdrBiosInstallMemoryCallbacks(RC95LDR_BIOS_MEMORY_ALLOCATOR *Allocator,
     Platform->QueryAllocationGeneration = BiosQueryAllocationGeneration;
     Platform->ReleaseAllocationGeneration = BiosReleaseAllocationGeneration;
     Platform->AllocatePages = Rc95LdrBiosAllocatePages;
-    Platform->AllocateHiberArenaAt = Rc95LdrBiosAllocateHiberArenaAt;
     Platform->FreePages = Rc95LdrBiosFreePages;
     Platform->ValidateAllocationExtent = Rc95LdrBiosValidateAllocationExtent;
     Platform->GetMemoryMap = Rc95LdrBiosGetMemoryMap;

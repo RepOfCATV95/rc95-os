@@ -96,16 +96,6 @@ static void TestAcpiMadt(void)
     memset(&in,0,sizeof(in));in.StructureSize=sizeof(in);
     in.Version=RC95LDR_PLATFORM_INVENTORY_VERSION;in.RsdpPhysicalAddress=0x1000;
     in.MapPhysical=MapPhysical;in.ReadPciConfig=ReadPci;
-    {
-        RC95LDR_FIRMWARE_TOPOLOGY topology;
-        in.ReadPciConfig=NULL; in.WritePciConfig=NULL;
-        assert(Rc95LdrReadHiberTopology(&in,&topology)==Rc95LdrSuccess);
-        assert(topology.MadtPresent&&topology.ProcessorCount==1&&topology.Processors[0].ApicId==2);
-        madt[9]^=1;
-        assert(Rc95LdrReadHiberTopology(&in,&topology)==Rc95LdrInvalidImage);
-        madt[9]^=1;
-        in.ReadPciConfig=ReadPci;
-    }
     assert(Rc95LdrBuildPlatformInventory(&in,&out)==Rc95LdrSuccess);
     assert(out.Topology.AcpiPresent&&out.Topology.MadtPresent);
     assert(out.Topology.ProcessorCount==1&&out.Topology.Processors[0].ApicId==2);

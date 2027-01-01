@@ -16,7 +16,6 @@ PUBLIC _HalpAPEntry16
 PUBLIC _HalpAPEntryData
 PUBLIC _HalpAPEntry32
 PUBLIC _HalpAPEntry16End
-PUBLIC _HalpHiberAPEntry32
 
 .code16
 _HalpAPEntry16:
@@ -204,53 +203,4 @@ _HalpAPEntry32:
 
     /* Jump into the kernel */
     ret
-/* High-half resume entry, selected directly by the SIPI far jump. */
-_HalpHiberAPEntry32:
-    mov ax, HEX(10)
-    mov ds, ax
-    mov es, ax
-    mov ss, ax
-#ifdef _USE_ML
-    mov esi, [ebp + ZERO_OFFSET(ProcessorState)]
-#else
-    .byte HEX(8b), HEX(b5)
-    .long ZERO_OFFSET(ProcessorState)
-#endif
-    mov eax, [esi + PsSpecialRegisters + SrCr3]
-    mov cr3, eax
-    mov eax, [esi + PsSpecialRegisters + SrCr4]
-    mov cr4, eax
-    mov eax, [esi + PsSpecialRegisters + SrCr0]
-    and eax, HEX(FFFFFFF3)
-    mov cr0, eax
-    mov eax, [esi + PsSpecialRegisters + SrCr2]
-    mov cr2, eax
-    mov esp, [esi + PsContextFrame + CsEsp]
-    mov eax, [esi + PsSpecialRegisters + SrGdtr + 4]
-    movzx ecx, word ptr [esi + PsSpecialRegisters + SrTr]
-    and byte ptr [eax + ecx + 5], HEX(FD)
-    ltr cx
-    lldt word ptr [esi + PsSpecialRegisters + SrLdtr]
-    mov ax, word ptr [esi + PsContextFrame + CsSegDs]
-    mov ds, ax
-    mov ax, word ptr [esi + PsContextFrame + CsSegEs]
-    mov es, ax
-    mov ax, word ptr [esi + PsContextFrame + CsSegFs]
-    mov fs, ax
-    mov ax, word ptr [esi + PsContextFrame + CsSegGs]
-    mov gs, ax
-    mov ax, word ptr [esi + PsContextFrame + CsSegSs]
-    mov ss, ax
-    push dword ptr [esi + PsContextFrame + CsEflags]
-    movzx eax, word ptr [esi + PsContextFrame + CsSegCs]
-    push eax
-    push dword ptr [esi + PsContextFrame + CsEip]
-    mov edi, [esi + PsContextFrame + CsEdi]
-    mov ebp, [esi + PsContextFrame + CsEbp]
-    mov ebx, [esi + PsContextFrame + CsEbx]
-    mov edx, [esi + PsContextFrame + CsEdx]
-    mov ecx, [esi + PsContextFrame + CsEcx]
-    mov eax, [esi + PsContextFrame + CsEax]
-    mov esi, [esi + PsContextFrame + CsEsi]
-    iretd
 END

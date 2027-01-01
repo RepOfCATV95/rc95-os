@@ -8,7 +8,6 @@
 #include "../../../../ntoskrnl/po/hibdump_ata.h"
 #include "../../../../ntoskrnl/po/hibdump_btrfs.h"
 #include "../../../../ntoskrnl/po/hibdump_btrfs_map.h"
-#include "../../../../ntoskrnl/po/hibersmp.h"
 
 static
 VOID
@@ -487,30 +486,8 @@ TestBtrfsChunkMapping(VOID)
        "Nonzero mapping reserved field accepted\n");
 }
 
-static VOID
-TestHiberProcessorSet(VOID)
-{
-    ok(PopHiberValidateProcessorSet(1, 1, 64), "UP mask rejected\n");
-    ok(PopHiberValidateProcessorSet(2, 3, 64), "Two CPU mask rejected\n");
-    ok(PopHiberValidateProcessorSet(8, 0xff, 64), "Eight CPU mask rejected\n");
-    ok(PopHiberValidateProcessorSet(64, ~0ULL, 64), "Full-width mask rejected\n");
-    ok(!PopHiberValidateProcessorSet(0, 0, 64), "Zero CPU mask accepted\n");
-    ok(!PopHiberValidateProcessorSet(2, 5, 64), "Sparse CPU mask accepted\n");
-    ok(!PopHiberValidateProcessorSet(2, 6, 64), "Missing BSP accepted\n");
-    ok(!PopHiberValidateProcessorSet(2, 7, 64), "Extra CPU accepted\n");
-    ok(!PopHiberValidateProcessorSet(33, ~0ULL, 32), "Architecture limit ignored\n");
-    ok(!PopHiberValidateProcessorSet(65, ~0ULL, 128), "Mask overflow accepted\n");
-    ok(PopHiberCpuReachedPhase(PopHiberCpuParked, PopHiberCpuParked),
-       "Park acknowledgement rejected\n");
-    ok(!PopHiberCpuReachedPhase(PopHiberCpuFailed, PopHiberCpuParked),
-       "Failed CPU treated as parked\n");
-    ok(!PopHiberCpuReachedPhase(PopHiberCpuExited, PopHiberCpuParked),
-       "Exited CPU treated as parked\n");
-}
-
 START_TEST(PoHiber)
 {
-    TestHiberProcessorSet();
     TestAtaIdentify();
     TestAtaAddress();
     TestBtrfsDeviceList();

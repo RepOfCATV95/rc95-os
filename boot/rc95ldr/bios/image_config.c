@@ -147,8 +147,8 @@ ImageBuildRequest(void *FlowContext, RC95LDR_WINLOAD_REQUEST *Request)
     Request->OsFamily = Rc95LdrOsRc95;
     Request->Firmware = Rc95LdrFirmwareBios;
     Request->BootEntryKind = Rc95LdrEntryRc95Winload;
-    /* Common WINLOAD entry selects read-only inspection for the bound
-       native provider; no destructive resume before the safe handoff exists. */
+    /* Cold boot only: resume needs processor-restore plumbing this platform
+       does not provide, and the loader must never guess. */
     Request->ResumePolicy = Rc95LdrResumeDisabled;
     Request->SystemRoot = I->SystemRootUtf16;
     Request->KernelPath = S->KernelPath;

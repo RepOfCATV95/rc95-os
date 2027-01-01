@@ -180,7 +180,7 @@ PopHiberExcludeDiscardRanges(
     for (;;)
     {
         KeAcquireSpinLock(Context->Lock, &OldIrql);
-        SpanCapacity = Context->ClonedRangeCount + !!Context->RestoreIslandBytes;
+        SpanCapacity = Context->ClonedRangeCount;
         KeReleaseSpinLock(Context->Lock, OldIrql);
 
         if (SpanCapacity == 0)
@@ -196,7 +196,7 @@ PopHiberExcludeDiscardRanges(
             return STATUS_INSUFFICIENT_RESOURCES;
 
         KeAcquireSpinLock(Context->Lock, &OldIrql);
-        if (Context->ClonedRangeCount + !!Context->RestoreIslandBytes > SpanCapacity)
+        if (Context->ClonedRangeCount > SpanCapacity)
         {
             KeReleaseSpinLock(Context->Lock, OldIrql);
             ExFreePoolWithTag(Spans, HIBER_RANGE_TAG);
@@ -222,14 +222,6 @@ PopHiberExcludeDiscardRanges(
             Spans[SpanCount].Start = Range->StartPage << PAGE_SHIFT;
             Spans[SpanCount].End =
                 (Range->StartPage + Range->PageCount) << PAGE_SHIFT;
-            SpanCount++;
-        }
-        /* This is an internal owned allocation, not a best-effort
-         * driver registration. Include it independently of ClonedRanges. */
-        if (Context->RestoreIslandBytes)
-        {
-            Spans[SpanCount].Start=Context->RestoreIslandPhysical.QuadPart;
-            Spans[SpanCount].End=Spans[SpanCount].Start+Context->RestoreIslandBytes;
             SpanCount++;
         }
         KeReleaseSpinLock(Context->Lock, OldIrql);

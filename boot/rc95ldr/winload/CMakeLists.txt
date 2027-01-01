@@ -12,8 +12,6 @@ add_library(rc95ldr_winload_policy STATIC
     physmem.c
     memorymap.c
     resume.c
-    hiberstage.c
-    hibertopology.c
     hiberdelete.c
     platforminventory.c
     metadata.c

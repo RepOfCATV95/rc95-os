@@ -173,15 +173,6 @@ RC95LDR_STATUS Rc95LdrAppendAmd64AcpiBiosNode(
     RC95LDR_PLATFORM_INVENTORY_RESULT *,
     const RC95LDR_FIRMWARE_MEMORY_RANGE *, size_t);
 RC95LDR_STATUS Rc95LdrBuildPlatformInventory(const RC95LDR_PLATFORM_INVENTORY_INPUT*,RC95LDR_PLATFORM_INVENTORY_RESULT*);
-RC95LDR_STATUS Rc95LdrReadHiberTopology(const RC95LDR_PLATFORM_INVENTORY_INPUT *,
-    RC95LDR_FIRMWARE_TOPOLOGY *);
-RC95LDR_STATUS Rc95LdrInspectHiberRamRange(const RC95LDR_FIRMWARE_MEMORY_RANGE *,
-    size_t, uint64_t, uint64_t);
-/* Strict active xAPIC identity preflight for a topology-bound resume image. */
-RC95LDR_STATUS Rc95LdrValidateHiberProcessorTopology(
-    const RC95LDR_FIRMWARE_TOPOLOGY *, const uint32_t *,
-    uint32_t, uint32_t, uint64_t);
-
 #ifdef __cplusplus
 }
 #endif

@@ -43,8 +43,6 @@ RC95LDR_STATUS Rc95LdrBiosInitializeMemoryAllocator(
     RC95LDR_BIOS_STARTUP *Startup);
 RC95LDR_STATUS Rc95LdrBiosAllocatePages(
     void *Context, uint64_t Size, uint64_t Alignment, uint64_t *PhysicalAddress);
-RC95LDR_STATUS Rc95LdrBiosAllocateHiberArenaAt(
-    void *Context,uint64_t Base,uint64_t Size);
 void Rc95LdrBiosFreePages(void *Context, uint64_t PhysicalAddress, uint64_t Size);
 RC95LDR_STATUS Rc95LdrBiosValidateAllocationExtent(
     void *Context, uint64_t VirtualBase, uint64_t PhysicalBase,

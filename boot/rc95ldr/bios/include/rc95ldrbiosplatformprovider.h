@@ -120,17 +120,6 @@ void Rc95LdrBiosInitializePlatformProvider(
     RC95LDR_BIOS_PLATFORM_PROVIDER *Provider,
     RC95LDR_BIOS_NATIVE_PROVIDER_CONTEXT *Context);
 
-/* Native BIOS resume opt-in: all disk/thunk activity must be drained,
- * and isolation must guarantee no DMA/NMI can touch destination RAM. */
-typedef struct _RC95LDR_BIOS_HIBER_HANDOFF {
-    RC95LDR_STATUS (*Quiesce)(void *);
-    RC95LDR_STATUS (*Isolate)(void *);
-    void *Context;
-} RC95LDR_BIOS_HIBER_HANDOFF;
-RC95LDR_STATUS Rc95LdrBiosBindHiberHandoff(
-    RC95LDR_WINLOAD_PLATFORM *,RC95LDR_BIOS_HIBER_HANDOFF *,uint64_t MaxEnd);
-RC95LDR_STATUS Rc95LdrBiosHiberHandoff(void *,uint64_t Entry,uint64_t Environment);
-
 #ifdef __cplusplus
 }
 #endif

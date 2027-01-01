@@ -188,12 +188,6 @@ Rc95LdrWinloadRequestValid(const RC95LDR_WINLOAD_PLATFORM *Platform,
                 if (Request->OsFamily!=Rc95LdrOsWindowsModern)
                     return 0;
                 break;
-            case Rc95LdrResumeInspectOnly:
-                if(Request->StructureSize<sizeof(*Request) ||
-                   Platform->StructureSize<sizeof(*Platform) ||
-                   !Platform->InspectHiberRange || !Platform->InspectHiberTopology)
-                    return 0;
-                /* fall through */
             case Rc95LdrResumeInsideWinload:
                 if (Request->OsFamily!=Rc95LdrOsRc95)
                     return 0;
@@ -1145,33 +1139,6 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
     if (Request->StructureSize >= offsetof(RC95LDR_WINLOAD_REQUEST, HiberFilePath) +
                                  sizeof(Request->HiberFilePath))
         HiberFilePath = Request->HiberFilePath;
-
-    /* Native firmware can inspect the persistent image but cannot yet
-       transfer safely. Do not silently boot over a committed image. */
-    if (Request->OsFamily == Rc95LdrOsRc95 &&
-        Request->ResumePolicy == Rc95LdrResumeInspectOnly &&
-        !Request->RamdiskSdiFlags) {
-        int Committed=0;
-        Status=Rc95LdrProbeCommittedHibernation(Platform,HiberFilePath,&Committed);
-        if(Status==Rc95LdrSuccess && Committed) {
-            if(Platform->StructureSize>=sizeof(*Platform)&&
-               Platform->ExitHiberFirmwareAndTransfer)
-                Status=Rc95LdrTryNativeHibernation(Platform,Request);
-            else {
-                Status=Rc95LdrInspectHibernation(Platform,Request);
-                if(Status==Rc95LdrSuccess)Status=Rc95LdrUnsupported;
-            }
-        }
-        if(Status!=Rc95LdrSuccess) {
-            (void)Rc95LdrFail(BootContext,Status,0x52534D49u);
-            WinloadShowError(Platform,Request,TextUi,
-                "Hibernation image cannot be resumed",
-                "The native resume was not entered. No destructive memory restoration was performed.",
-                Status,BootContext->LastError.Detail,
-                "Resume with a supported loader or explicitly discard the saved image before cold boot.");
-            return Status;
-        }
-    }
 
     /* RC95-OS owns resume detection and restoration inside winload. Probe the
        selected volume before allocating or loading anything: a present image

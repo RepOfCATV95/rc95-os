@@ -8,8 +8,6 @@
 
 #include <ntoskrnl.h>
 #include <intrin.h>
-#include <reactos/hibersmpformat.h>
-#include <reactos/hiberapic.h>
 #define NDEBUG
 #include <debug.h>
 #include "inbv/logo.h"
@@ -29,24 +27,6 @@
 C_ASSERT(sizeof(KPROCESSOR_STATE) + 15 + 512 <= HIBERFILE_CPU_STATE_MAX_SIZE);
 
 PPOP_HIBER_CONTEXT PopHiberContext;
-/* Only the APIC HAL registers these operations. PIC, MPS/x2APIC and
- * alternative HALs leave the dispatch zero; the SMP writer fails closed. */
-RC95_HIBER_APIC_OPS PopHiberApicOps;
-
-NTSTATUS
-NTAPI
-Rc95PoRegisterHiberApic(const RC95_HIBER_APIC_OPS *Ops)
-{
-    if (!Ops || Ops->Version != RC95_HIBER_APIC_VERSION ||
-        !Ops->CaptureLocal || !Ops->RestoreLocal || !Ops->CheckIo || !Ops->RestoreIo ||
-        !Ops->RestartProcessor)
-        return STATUS_INVALID_PARAMETER;
-    if (PopHiberApicOps.Version)
-        return STATUS_INVALID_DEVICE_STATE;
-    PopHiberApicOps = *Ops;
-    return STATUS_SUCCESS;
-}
-
 static KSPIN_LOCK PopHiberLock;
 static BOOLEAN PopHiberInitialized;
 extern PLOADER_PARAMETER_BLOCK KeLoaderBlock;
@@ -277,27 +257,10 @@ PopHiberMapPhysicalChunk(
     _Out_ PVOID *MappedAddress
 )
 {
-    PPOP_HIBER_SERIALIZATION_CONTEXT Serialization = Context;
-    PPOP_HIBER_CONTEXT HiberContext = Serialization->HiberContext;
+    UNREFERENCED_PARAMETER(Context);
 
     if (MappedAddress == NULL || Length == 0)
         return STATUS_INVALID_PARAMETER;
-
-    *MappedAddress = NULL;
-#if defined(_M_IX86) || defined(_M_AMD64)
-    if (HiberContext->SnapshotWindow)
-    {
-        NTSTATUS Status = MiHiberMapWindow(HiberContext->SnapshotWindow,
-                                           HIBER_MEMORY_CHUNK_SIZE,
-                                           PhysicalAddress,
-                                           Length);
-        if (NT_SUCCESS(Status))
-            *MappedAddress = HiberContext->SnapshotWindow;
-        return Status;
-    }
-#else
-    UNREFERENCED_PARAMETER(HiberContext);
-#endif
 
     *MappedAddress = MmMapIoSpace(PhysicalAddress, Length, MmCached);
     return *MappedAddress ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
@@ -312,18 +275,7 @@ PopHiberUnmapPhysicalChunk(
     _In_ ULONG Length
 )
 {
-    PPOP_HIBER_SERIALIZATION_CONTEXT Serialization = Context;
-
-#if defined(_M_IX86) || defined(_M_AMD64)
-    if (Serialization->HiberContext->SnapshotWindow)
-    {
-        ASSERT(MappedAddress == Serialization->HiberContext->SnapshotWindow);
-        MiHiberClearWindow(MappedAddress, Length);
-        return;
-    }
-#else
-    UNREFERENCED_PARAMETER(Serialization);
-#endif
+    UNREFERENCED_PARAMETER(Context);
     MmUnmapIoSpace(MappedAddress, Length);
 }
 
@@ -443,9 +395,7 @@ PopHiberWriteMemoryChunk(
     HiberContext->PagesOut += PageCount;
 
     /* Progress; 100% is reported once the image header is committed */
-    /* Avoid display/driver locks while the other processors are parked. */
-    if (SerializationContext->TotalPages != 0 &&
-        !(HiberContext->ImageHeader.Flags & RC95_HIBER_SMP_FLAG))
+    if (SerializationContext->TotalPages != 0)
     {
         ULONG Percent = (ULONG)((HiberContext->PagesOut * 100) /
                                 SerializationContext->TotalPages);
@@ -613,118 +563,50 @@ PopHiberBuildSerializableRanges(
     return STATUS_SUCCESS;
 }
 
-/*
- * Allocate and resolve the complete snapshot working set before capturing
- * processor state. Pool/PFN locks and the system-PTE allocator are not
- * available to a CPU that has parked its peers.
- */
-#if defined(CONFIG_SMP) && (defined(_M_IX86) || defined(_M_AMD64))
-static NTSTATUS PopHiberReserveRestoreIsland(PPOP_HIBER_CONTEXT Context)
-{
-    ULONGLONG Size;
-    PHYSICAL_ADDRESS Low,High,Boundary;
-    if (Context->RestoreIsland || Context->RestoreIslandBytes)
-        return STATUS_INVALID_DEVICE_STATE;
-    if ((ULONGLONG)MmNumberOfPhysicalPages >
-        (HIBER_MAX_ULONGLONG-RC95_HIBER_RESTORE_RESERVED_BYTES-PAGE_SIZE)/
-        RC95_HIBER_RESTORE_METADATA_PER_PAGE)
-        return STATUS_INTEGER_OVERFLOW;
-    Size=RC95_HIBER_RESTORE_RESERVED_BYTES+
-        (ULONGLONG)MmNumberOfPhysicalPages*RC95_HIBER_RESTORE_METADATA_PER_PAGE;
-    Size=(Size+PAGE_SIZE-1)&~((ULONGLONG)PAGE_SIZE-1);
-    if (Size>(SIZE_T)-1 || Size>=RC95_HIBER_RESTORE_MAX_END-0x100000u)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    Low.QuadPart=0x100000;
-    High.QuadPart=RC95_HIBER_RESTORE_MAX_END-1;
-    Boundary.QuadPart=0;
-    Context->RestoreIsland=MmAllocateContiguousMemorySpecifyCache((SIZE_T)Size,
-        Low,High,Boundary,MmCached);
-    if (!Context->RestoreIsland)return STATUS_INSUFFICIENT_RESOURCES;
-    Context->RestoreIslandPhysical=MmGetPhysicalAddress(Context->RestoreIsland);
-    Context->RestoreIslandBytes=(SIZE_T)Size;
-    return STATUS_SUCCESS;
-}
-#endif
-
-static
-VOID
-PopHiberFreeSnapshot(
-    _Inout_ PPOP_HIBER_CONTEXT Context)
-{
-    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-#if defined(_M_IX86) || defined(_M_AMD64)
-    if (Context->SnapshotWindow)
-    {
-        MiHiberReleaseWindow(Context->SnapshotWindow);
-        Context->SnapshotWindow = NULL;
-    }
-#endif
-    if (Context->SnapshotBuffer)
-    {
-        ExFreePoolWithTag(Context->SnapshotBuffer, HIBER_MAIN_TAG);
-        Context->SnapshotBuffer = NULL;
-    }
-    if (Context->SnapshotRanges)
-    {
-        ExFreePool(Context->SnapshotRanges);
-        Context->SnapshotRanges = NULL;
-    }
-    Context->SnapshotRangeCount = 0;
-    if (Context->RestoreIsland)
-    {
-        MmFreeContiguousMemory(Context->RestoreIsland);
-        Context->RestoreIsland=NULL;
-        Context->RestoreIslandBytes=0;
-        Context->RestoreIslandPhysical.QuadPart=0;
-    }
-}
-
 static
 NTSTATUS
-PopHiberPrepareSnapshot(
-    _Inout_ PPOP_HIBER_CONTEXT Context,
-    _In_ BOOLEAN Polled)
+PopHiberSerializeMemory(
+    _Inout_ PPOP_HIBER_CONTEXT Context
+)
 {
+    PPHYSICAL_MEMORY_RANGE Ranges;
+    POP_HIBER_SERIALIZATION_CONTEXT SerializationContext;
+    ULONGLONG PagesSerialized;
+    ULONGLONG BytesSerialized;
+    ULONGLONG TotalBytes = 0;
+    ULONG RangeCount;
+    ULONG RangeIndex;
     NTSTATUS Status;
 
-    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-    ASSERT(Context->SnapshotRanges == NULL);
-    ASSERT(Context->SnapshotBuffer == NULL);
-    ASSERT(Context->SnapshotWindow == NULL);
-
-    Status = PopHiberBuildSerializableRanges(&Context->SnapshotRanges,
-                                             &Context->SnapshotRangeCount);
+    Status = PopHiberBuildSerializableRanges(&Ranges, &RangeCount);
     if (!NT_SUCCESS(Status))
-        goto Failed;
+        return Status;
 
-    Status = PopHiberExcludeDiscardRanges(Context,
-                                         &Context->SnapshotRanges,
-                                         &Context->SnapshotRangeCount);
+    /* Leave out what drivers registered with PoSetHiberRange(PO_MEM_DISCARD) */
+    Status = PopHiberExcludeDiscardRanges(Context, &Ranges, &RangeCount);
     if (!NT_SUCCESS(Status))
-        goto Failed;
-
-    Context->SnapshotBuffer =
-        ExAllocatePoolWithTag(NonPagedPool, HIBER_MEMORY_CHUNK_SIZE, HIBER_MAIN_TAG);
-    if (!Context->SnapshotBuffer)
     {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto Failed;
+        ExFreePool(Ranges);
+        return Status;
     }
 
-#if defined(_M_IX86) || defined(_M_AMD64)
-    if (Polled)
+    for (RangeIndex = 0; RangeIndex < RangeCount; RangeIndex++)
+        TotalBytes += (ULONGLONG)Ranges[RangeIndex].NumberOfBytes.QuadPart;
+
+    Context->NoRanges = RangeCount;
+    Context->PagesOut = 0;
+    SerializationContext.HiberContext = Context;
+    SerializationContext.TotalPages = TotalBytes >> PAGE_SHIFT;
+    SerializationContext.LastPercent = 0;
+    SerializationContext.Buffer =
+        ExAllocatePoolWithTag(NonPagedPool,
+                              HIBER_MEMORY_CHUNK_SIZE,
+                              HIBER_MAIN_TAG);
+    if (SerializationContext.Buffer == NULL)
     {
-        Context->SnapshotWindow = MiHiberReserveWindow(HIBER_MEMORY_CHUNK_SIZE);
-        if (!Context->SnapshotWindow)
-        {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto Failed;
-        }
+        ExFreePool(Ranges);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
-#else
-    UNREFERENCED_PARAMETER(Polled);
-#endif
 
 #if defined(HIBERFILE_SUPPORTS_LZ_CHUNKS)
     if (Context->CompressionWorkspace == NULL)
@@ -743,45 +625,7 @@ PopHiberPrepareSnapshot(
                                   sizeof(ULONG) + 16,
                                   HIBER_MAIN_TAG);
     }
-#endif
-    return STATUS_SUCCESS;
-
-Failed:
-    PopHiberFreeSnapshot(Context);
-    return Status;
-}
-
-static
-NTSTATUS
-PopHiberSerializeMemory(
-    _Inout_ PPOP_HIBER_CONTEXT Context)
-{
-    PPHYSICAL_MEMORY_RANGE Ranges = Context->SnapshotRanges;
-    ULONG RangeCount = Context->SnapshotRangeCount;
-    POP_HIBER_SERIALIZATION_CONTEXT SerializationContext;
-    ULONGLONG PagesSerialized;
-    ULONGLONG BytesSerialized;
-    ULONGLONG TotalBytes = 0;
-    ULONG RangeIndex;
-    NTSTATUS Status;
-
-    if (!Ranges || !RangeCount || !Context->SnapshotBuffer)
-        return STATUS_INVALID_DEVICE_STATE;
-
-    for (RangeIndex = 0; RangeIndex < RangeCount; RangeIndex++)
-    {
-        ULONGLONG RangeBytes = Ranges[RangeIndex].NumberOfBytes.QuadPart;
-        if (RangeBytes > HIBER_MAX_ULONGLONG - TotalBytes)
-            return STATUS_INTEGER_OVERFLOW;
-        TotalBytes += RangeBytes;
-    }
-
-    Context->NoRanges = RangeCount;
-    Context->PagesOut = 0;
-    SerializationContext.HiberContext = Context;
-    SerializationContext.TotalPages = TotalBytes >> PAGE_SHIFT;
-    SerializationContext.LastPercent = 0;
-    SerializationContext.Buffer = Context->SnapshotBuffer;
+#endif /* HIBERFILE_SUPPORTS_LZ_CHUNKS */
 
     /* Compression allocation failure leaves raw chunk I/O valid. */
     Status = MiSerializePhysicalMemory(Ranges,
@@ -793,6 +637,8 @@ PopHiberSerializeMemory(
                                       &SerializationContext,
                                       &PagesSerialized,
                                       &BytesSerialized);
+    ExFreePool(SerializationContext.Buffer);
+    ExFreePool(Ranges);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -801,110 +647,9 @@ PopHiberSerializeMemory(
 
     Context->ImageHeader.PageCountLow = (ULONG)PagesSerialized;
     Context->ImageHeader.PageCountHigh = (ULONG)(PagesSerialized >> 32);
-    /* A v5 commit is not published until all processor and RAM data has
-     * reached stable storage. The caller owns final flush/invalidation. */
-    if (Context->ImageHeader.Version == RC95_HIBER_SMP_VERSION)
-    {
-        Status = PopDumpStackFlush(Context->DumpStack);
-        if (!NT_SUCCESS(Status))
-            return Status;
-    }
     Context->ImageHeader.Flags |= HIBERFILE_FLAG_IMAGE_COMPLETE;
     return PopHiberWriteImageHeader(Context);
 }
-
-#if defined(CONFIG_SMP) && (defined(_M_IX86) || defined(_M_AMD64))
-/*
- * SMP image writer entry for the HAL resume coordinator. All allocations,
- * BSP capture, RTC metadata and dump-stack setup must have completed before
- * parking APs. The caller retains the rendezvous until either AP restart
- * succeeds or the image has been invalidated and the live CPUs thawed.
- * Do not invoke the ordinary filesystem writer with parked CPUs.
- */
-NTSTATUS
-NTAPI
-PopHiberSerializeSmpSnapshot(
-    _Inout_ PPOP_HIBER_CONTEXT Context,
-    _In_ PPOP_HIBER_SMP_CONTEXT Rendezvous)
-{
-    RC95_HIBER_SMP_TABLE *Table;
-    PVOID Buffer;
-    ULONG Length;
-    NTSTATUS Status;
-
-    if (!Context || !Context->DumpStackActive || !Context->DumpStack ||
-        !Context->SnapshotWindow || !Context->SnapshotRanges ||
-        !Context->SnapshotBuffer || !Context->WakeState ||
-        !Context->HiberMetadataSaved ||
-        Context->ImageHeader.CpuStateVersion != HIBERFILE_CPU_STATE_VERSION ||
-        Context->ImageHeader.CpuStateSize != sizeof(KPROCESSOR_STATE) ||
-        Context->ImageHeader.FxStateOffset != sizeof(KPROCESSOR_STATE) ||
-        Context->ImageHeader.FxStateSize != 512 ||
-        !Context->ImageHeader.ResumeFlagPhysicalAddress ||
-        (Context->ImageHeader.ResumeFlagPhysicalAddress & 3) ||
-        (Context->ImageHeader.Flags & ~(HIBERFILE_FLAG_HAS_RTC_TIME |
-            HIBERFILE_FLAG_HAS_CPU_STATE | HIBERFILE_FLAG_HAS_FPU_STATE |
-            HIBERFILE_FLAG_HAS_FX_STATE | HIBERFILE_FLAG_UNIPROCESSOR)) ||
-        (Context->WakeState->SpecialRegisters.Cr4 & (1u << 18)) ||
-        (Context->ImageHeader.Flags & (HIBERFILE_FLAG_HAS_CPU_STATE |
-                                       HIBERFILE_FLAG_HAS_FPU_STATE |
-                                       HIBERFILE_FLAG_HAS_FX_STATE)) !=
-                                      (HIBERFILE_FLAG_HAS_CPU_STATE |
-                                       HIBERFILE_FLAG_HAS_FPU_STATE |
-                                       HIBERFILE_FLAG_HAS_FX_STATE) ||
-        Context->ImageHeader.PayloadSizeLow || Context->ImageHeader.PayloadSizeHigh ||
-        Context->ImageHeader.PageCountLow || Context->ImageHeader.PageCountHigh)
-        return STATUS_INVALID_DEVICE_STATE;
-
-#if defined(_M_IX86)
-    if (Context->WakeState->SpecialRegisters.Cr4 & HIBER_CR4_PAE)
-        return STATUS_NOT_SUPPORTED;
-#endif
-    Status = PopHiberBuildProcessorTable(Rendezvous, &Buffer, &Length);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    Table = Buffer;
-
-    Context->SmpRendezvous = Rendezvous;
-    Context->ImageHeader.Version = RC95_HIBER_SMP_VERSION;
-    Context->ImageHeader.ProcessorCount = Table->ProcessorCount;
-    Context->ImageHeader.Reserved = Length;
-    Context->ImageHeader.Flags &= ~(HIBERFILE_FLAG_UNIPROCESSOR |
-                                    HIBERFILE_FLAG_IMAGE_COMPLETE);
-    Context->ImageHeader.Flags |= RC95_HIBER_SMP_FLAG;
-
-    /* Invalidate any previous commit before modifying the payload. */
-    Status = PopHiberWriteImageHeader(Context);
-    if (NT_SUCCESS(Status))
-        Status = PopDumpStackFlush(Context->DumpStack);
-    if (!NT_SUCCESS(Status))
-    {
-        Context->SmpRendezvous = NULL;
-        return Status;
-    }
-
-    Status = PopHiberWriteAt(Context, Buffer, Length, sizeof(Context->ImageHeader));
-    if (NT_SUCCESS(Status))
-    {
-        /* Existing chunk-offset arithmetic now starts after the CPU table.
-         * PageCount excludes processor metadata; PayloadSize includes it. */
-        Context->ImageHeader.PayloadSizeLow = Length;
-        Status = PopHiberSerializeMemory(Context);
-    }
-    if (NT_SUCCESS(Status))
-        Status = PopDumpStackFlush(Context->DumpStack);
-    if (!NT_SUCCESS(Status))
-    {
-        /* A failed write/flush cannot be advertised as complete. Try to
-         * durably revoke it while the polled stack and rendezvous are live. */
-        Context->ImageHeader.Flags &= ~HIBERFILE_FLAG_IMAGE_COMPLETE;
-        Context->SmpRendezvous = NULL;
-        (VOID)PopHiberWriteImageHeader(Context);
-        (VOID)PopDumpStackFlush(Context->DumpStack);
-    }
-    return Status;
-}
-#endif
 
 static
 VOID
@@ -1024,18 +769,14 @@ PopHiberRestoreProcessorState(
 
 NTSTATUS
 NTAPI
-PopHiberSystemHandlerEx(
+PopHiberSystemHandler(
     _In_ PVOID SystemContext,
-    _In_ BOOLEAN RequireDumpStack,
-    _In_opt_ PPOP_HIBER_ENTER_FINAL EnterFinal,
-    _In_opt_ PVOID FinalContext
+    _In_ BOOLEAN RequireDumpStack
 )
 {
 #if !defined(_M_IX86) && !defined(_M_AMD64)
     UNREFERENCED_PARAMETER(SystemContext);
     UNREFERENCED_PARAMETER(RequireDumpStack);
-    UNREFERENCED_PARAMETER(EnterFinal);
-    UNREFERENCED_PARAMETER(FinalContext);
     return STATUS_NOT_SUPPORTED;
 #else
     PPOP_HIBER_CONTEXT Context = SystemContext;
@@ -1044,12 +785,6 @@ PopHiberSystemHandlerEx(
     KIRQL OldIrql;
     NTSTATUS Status, FlushStatus, ReleaseStatus;
     IO_STATUS_BLOCK FlushIoStatus;
-#if defined(CONFIG_SMP)
-    PPOP_HIBER_SMP_CONTEXT Rendezvous = NULL;
-#else
-    UNREFERENCED_PARAMETER(EnterFinal);
-    UNREFERENCED_PARAMETER(FinalContext);
-#endif
 
     if (Context == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -1061,21 +796,8 @@ PopHiberSystemHandlerEx(
     Context->HiberMetadataSaved = FALSE;
     Context->HiberStatusScreenInitialized = FALSE;
     Context->ResumeFlag = 0;
-    /* Production callers still have no certified final S4 backend.
-     * An SMP transaction can only run with a prepared, nonblocking backend
-     * and on an already pinned BSP. Never commit via the legacy UP path. */
     if (KeNumberProcessors != 1)
-    {
-#if defined(CONFIG_SMP)
-        if (!EnterFinal || KeGetCurrentIrql()!=PASSIVE_LEVEL ||
-            KeGetCurrentProcessorNumber()!=0 || KeGetCurrentThread()->Affinity!=1 ||
-            PsGetCurrentProcess()!=PsInitialSystemProcess)
-            return STATUS_NOT_SUPPORTED;
-        RequireDumpStack=TRUE;
-#else
         return STATUS_NOT_SUPPORTED;
-#endif
-    }
 
     if (Context->WakeState == NULL)
     {
@@ -1107,41 +829,6 @@ PopHiberSystemHandlerEx(
     if (RequireDumpStack && !UseDumpStack)
         return STATUS_NOT_SUPPORTED;
 
-#if defined(CONFIG_SMP)
-    if (KeNumberProcessors != 1)
-    {
-        Status=PopHiberReserveRestoreIsland(Context);
-        if (!NT_SUCCESS(Status))
-        {
-            PopDumpStackFree(Context);
-            return Status;
-        }
-    }
-#endif
-    Status = PopHiberPrepareSnapshot(Context, UseDumpStack);
-    if (!NT_SUCCESS(Status))
-    {
-        PopDumpStackFree(Context);
-        return Status;
-    }
-
-#if defined(CONFIG_SMP)
-    if (KeNumberProcessors != 1)
-    {
-        Context->SmpRendezvous=NULL;
-        Status=PopHiberPrepareProcessorRendezvous(&Rendezvous);
-        if (NT_SUCCESS(Status))
-            Status=PopSaveHiberContextState(Context);
-        if (!NT_SUCCESS(Status))
-        {
-            PopHiberDestroyProcessorRendezvous(Rendezvous);
-            PopDumpStackFree(Context);
-            PopHiberFreeSnapshot(Context);
-            return Status;
-        }
-    }
-#endif
-
     /*
      * Capture the processor and FPU state at DISPATCH_LEVEL with interrupts
      * off: no thread switch, DPC or interrupt handler may change the
@@ -1166,31 +853,10 @@ PopHiberSystemHandlerEx(
         {
             KeRestoreInterrupts(Interrupts);
             KeLowerIrql(OldIrql);
-#if defined(CONFIG_SMP)
-            PopHiberDestroyProcessorRendezvous(Rendezvous);
-#endif
             PopDumpStackFree(Context);
-            PopHiberFreeSnapshot(Context);
             return Status;
         }
     }
-#if defined(CONFIG_SMP)
-    if (Rendezvous)
-    {
-        Status=PopHiberParkProcessors(Rendezvous);
-        if (!NT_SUCCESS(Status))
-        {
-            PopHiberThawProcessors(Rendezvous);
-            (VOID)PopDumpStackEnd(Context,FALSE);
-            KeRestoreInterrupts(Interrupts);
-            KeLowerIrql(OldIrql);
-            PopHiberDestroyProcessorRendezvous(Rendezvous);
-            PopDumpStackFree(Context);
-            PopHiberFreeSnapshot(Context);
-            return Status;
-        }
-    }
-#endif
 
     /*
      * The control state is saved once, before the context. The context is
@@ -1220,50 +886,19 @@ PopHiberSystemHandlerEx(
         (VOID)PopDumpStackEnd(Context, TRUE);
 
         Status = PopHiberRestoreProcessorState(Context);
-
-        /* The snapshot may contain a live mapping of the PTE page itself.
-         * Clear every reserved slot before interrupts or other CPUs run. */
-        if (Context->SnapshotWindow)
-            MiHiberClearWindow(Context->SnapshotWindow, HIBER_MEMORY_CHUNK_SIZE);
-
-#if defined(CONFIG_SMP)
-        if (Context->ImageHeader.Version == RC95_HIBER_SMP_VERSION)
-        {
-            if (!NT_SUCCESS(Status) || !Context->SmpRendezvous)
-                KeBugCheckEx(INTERNAL_POWER_ERROR, 0, Status, 0, 0);
-            Status = PopHiberRestartProcessors(Context->SmpRendezvous);
-            if (!NT_SUCCESS(Status))
-                KeBugCheckEx(INTERNAL_POWER_ERROR, 0, Status, 0, 0);
-        }
-#endif
         KeRestoreInterrupts(Interrupts);
         KeLowerIrql(OldIrql);
-#if defined(CONFIG_SMP)
-        if (Context->ImageHeader.Version == RC95_HIBER_SMP_VERSION)
-        {
-            PopHiberDestroyProcessorRendezvous(Context->SmpRendezvous);
-            Context->SmpRendezvous = NULL;
-        }
-#endif
         PopDumpStackFree(Context);
-        PopHiberFreeSnapshot(Context);
         return Status;
     }
 
 #if defined(_M_IX86)
     if (Context->WakeState->SpecialRegisters.Cr4 & HIBER_CR4_PAE)
     {
-#if defined(CONFIG_SMP)
-        PopHiberThawProcessors(Rendezvous);
-#endif
         (VOID)PopDumpStackEnd(Context, FALSE);
         KeRestoreInterrupts(Interrupts);
         KeLowerIrql(OldIrql);
-#if defined(CONFIG_SMP)
-        PopHiberDestroyProcessorRendezvous(Rendezvous);
-#endif
         PopDumpStackFree(Context);
-        PopHiberFreeSnapshot(Context);
         return STATUS_NOT_SUPPORTED;
     }
 #endif
@@ -1348,32 +983,6 @@ PopHiberSystemHandlerEx(
     }
 
     Status = PopSaveHiberContextState(Context);
-#if defined(CONFIG_SMP)
-    if (Rendezvous)
-    {
-        NTSTATUS RevokeStatus;
-        if (NT_SUCCESS(Status))
-            Status=PopHiberSerializeSmpSnapshot(Context,Rendezvous);
-        if (NT_SUCCESS(Status))
-        {
-            /* This is the only allowed post-commit transition. Ordinary
-             * power IRPs would require the parked processors to run. */
-            Status=EnterFinal(FinalContext);
-            if (NT_SUCCESS(Status)) Status=STATUS_UNSUCCESSFUL;
-        }
-        /* Every return is an abort, including a failed final commit.
-         * Revoke while storage is polled and APs are still frozen. If
-         * durable revocation is impossible, never resume live scheduling. */
-        Context->ImageHeader.Flags&=~HIBERFILE_FLAG_IMAGE_COMPLETE;
-        RevokeStatus=PopHiberWriteImageHeader(Context);
-        if (NT_SUCCESS(RevokeStatus))
-            RevokeStatus=PopDumpStackFlush(Context->DumpStack);
-        if (!NT_SUCCESS(RevokeStatus))
-            KeBugCheckEx(INTERNAL_POWER_ERROR,0,RevokeStatus,Status,0);
-        Context->SmpRendezvous=NULL;
-    }
-    else
-#endif
     if (NT_SUCCESS(Status))
         Status = PopHiberSerializeMemory(Context);
 
@@ -1392,14 +1001,8 @@ PopHiberSystemHandlerEx(
         FlushStatus = PopDumpStackFlush(Context->DumpStack);
         Context->DumpStackActive = FALSE;
         ReleaseStatus = PopDumpStackEnd(Context, FALSE);
-#if defined(CONFIG_SMP)
-        if (Rendezvous) PopHiberThawProcessors(Rendezvous);
-#endif
         KeRestoreInterrupts(Interrupts);
         KeLowerIrql(OldIrql);
-#if defined(CONFIG_SMP)
-        PopHiberDestroyProcessorRendezvous(Rendezvous);
-#endif
         PopDumpStackFree(Context);
 
         if (NT_SUCCESS(Status))
@@ -1408,19 +1011,11 @@ PopHiberSystemHandlerEx(
             Status = ReleaseStatus;
     }
 
-    PopHiberFreeSnapshot(Context);
-
     if (NT_SUCCESS(Status))
         PopHiberUpdateComplete(100);
 
     return Status;
 #endif
-}
-
-NTSTATUS NTAPI
-PopHiberSystemHandler(_In_ PVOID SystemContext,_In_ BOOLEAN RequireDumpStack)
-{
-    return PopHiberSystemHandlerEx(SystemContext,RequireDumpStack,NULL,NULL);
 }
 
 /*
@@ -1499,9 +1094,7 @@ PopHiberWriteImageHeader(
         return STATUS_INVALID_PARAMETER;
 
     Context->ImageHeader.Signature = HIBERFILE_SIGNATURE;
-    Context->ImageHeader.Version =
-        (Context->ImageHeader.Flags & RC95_HIBER_SMP_FLAG) ?
-        RC95_HIBER_SMP_VERSION : HIBERFILE_VERSION;
+    Context->ImageHeader.Version = HIBERFILE_VERSION;
     Context->ImageHeader.HeaderSize = sizeof(Context->ImageHeader);
     Context->ImageHeader.MachineType = HIBERFILE_MACHINE_TYPE;
     Context->ImageHeader.PageSize = PAGE_SIZE;
@@ -1684,7 +1277,7 @@ PopHiberCalculateFileSize(
     Total = sizeof(PO_HIBER_IMAGE_HEADER) +
             Bytes +
             (Bytes >> PAGE_SHIFT) * sizeof(PO_HIBER_MEMORY_CHUNK) +
-            RC95_HIBER_SMP_MAX_TABLE + Slack;
+            Slack;
 
     /* Round up to 1 MiB */
     Total = (Total + Slack - 1) & ~(Slack - 1);
@@ -1713,7 +1306,7 @@ PopHiberOpenFile(
     if (PopHiberContext != NULL && PopHiberContext->LinkFileHandle != NULL)
     {
         PopCapabilities.HiberFilePresent = TRUE;
-        PopCapabilities.SystemS4 = PopHiberIsSupported();
+        PopCapabilities.SystemS4 = TRUE;
         return STATUS_SUCCESS;
     }
 
@@ -1794,7 +1387,7 @@ PopHiberOpenFile(
 
     PopHiberContext->LinkFileHandle = FileHandle;
     PopCapabilities.HiberFilePresent = TRUE;
-    PopCapabilities.SystemS4 = PopHiberIsSupported();
+    PopCapabilities.SystemS4 = TRUE;
     return STATUS_SUCCESS;
 
 Fail:

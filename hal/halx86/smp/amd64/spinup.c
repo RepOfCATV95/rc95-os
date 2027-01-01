@@ -22,7 +22,6 @@ extern UCHAR HalpAPEntry16[];
 extern UCHAR HalpAPEntryData[];
 extern UCHAR HalpAPEntry32[];
 extern UCHAR HalpAPEntry16End[];
-extern UCHAR HalpHiberAPEntry64[];
 
 static ULONG HalpStartedProcessorCount = 1;
 
@@ -46,7 +45,6 @@ typedef struct _HALP_AP_ENTRY_DATA
     ULONG64 LoaderBlock;                /* 20 */
     ULONG64 PcrBase;                    /* 28 */
     ULONG64 Gdt[3];                     /* 30 */
-    ULONG64 RestartEntry;               /* 48 */
 } HALP_AP_ENTRY_DATA, *PHALP_AP_ENTRY_DATA;
 
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, PageTableRoot) == 0x08);
@@ -57,7 +55,6 @@ C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, ProcessorState) == 0x18);
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, LoaderBlock) == 0x20);
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, PcrBase) == 0x28);
 C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, Gdt) == 0x30);
-C_ASSERT(FIELD_OFFSET(HALP_AP_ENTRY_DATA, RestartEntry) == 0x48);
 
 #ifndef Add2Ptr
 #define Add2Ptr(P,I) ((PVOID)((PUCHAR)(P) + (I)))
@@ -351,64 +348,4 @@ HalStartNextProcessor(
                  HalpProcessorIdentity[ProcessorNumber].LapicId,
                  PageTableRoot, 0);
     return FALSE;
-}
-
-/* Resume uses the saved nonpaged processor state, not a cold-start PRCB. */
-NTSTATUS NTAPI
-HalpRestartHiberProcessor(ULONG Number, ULONG ApicId,
-    PKPROCESSOR_STATE State, volatile LONG *Phase, LONG Acknowledged)
-{
-    PHALP_AP_ENTRY_DATA Data;
-    ULONG Root, Wait;
-    ULONG_PTR Size = HalpAPEntry16End - HalpAPEntry16;
-    ULONG_PTR Offset = HalpAPEntryData - HalpAPEntry16;
-    ULONG_PTR Entry = HalpAPEntry32 - HalpAPEntry16;
-    BOOLEAN La57 = !!(__readcr4() & HALP_CR4_LA57);
-    if (!State || !Phase || !HalpLowStub || !Number ||
-        Number >= HalpStartedProcessorCount ||
-        HalpProcessorIdentity[Number].LapicId != ApicId ||
-        !HalpProcessorIdentity[Number].ProcessorStarted ||
-        State->SpecialRegisters.Cr3 != __readcr3() ||
-        !(State->SpecialRegisters.Cr4 & HALP_CR4_PAE) ||
-        !!(State->SpecialRegisters.Cr4 & HALP_CR4_LA57) != La57 ||
-        (State->SpecialRegisters.Cr4 & ((1ULL << 17) | (1ULL << 18))) ||
-        !State->SpecialRegisters.MsrGsBase ||
-        !State->ContextFrame.Rip || !State->ContextFrame.Rsp ||
-        (State->ContextFrame.EFlags & EFLAGS_INTERRUPT_MASK) ||
-        (State->ContextFrame.SegCs & 3) ||
-        (State->SpecialRegisters.Tr & 7) || !State->SpecialRegisters.Tr ||
-        Size > PAGE_SIZE || Offset > Size || sizeof(*Data) > Size - Offset ||
-        Entry >= Size || Entry < Offset + sizeof(*Data) ||
-        HalpLowStubPhysicalAddress.QuadPart == 0 ||
-        HalpLowStubPhysicalAddress.QuadPart +
-        HALP_LOW_STUB_SIZE_IN_PAGES * PAGE_SIZE > 0x100000)
-        return STATUS_NOT_SUPPORTED;
-    Root = HalpSetupTemporaryMappings(La57);
-    if (!Root) return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(HalpLowStub, PAGE_SIZE);
-    RtlCopyMemory(HalpLowStub, HalpAPEntry16, Size);
-    Data = Add2Ptr(HalpLowStub, Offset);
-    Data->Jump64Offset = HalpLowStubPhysicalAddress.LowPart + (ULONG)Entry;
-    Data->Jump64Selector = 8;
-    Data->PageTableRoot = Root;
-    Data->GdtrLimit = sizeof(Data->Gdt) - 1;
-    Data->GdtrBase = HalpLowStubPhysicalAddress.LowPart + (ULONG)Offset +
-        FIELD_OFFSET(HALP_AP_ENTRY_DATA, Gdt);
-    Data->BootstrapCr4 = HALP_CR4_PAE | (La57 ? HALP_CR4_LA57 : 0);
-    Data->ProcessorState = (ULONG_PTR)State;
-    Data->Gdt[1] = 0x00209A0000000000ULL;
-    Data->Gdt[2] = 0x0000920000000000ULL;
-    Data->RestartEntry = (ULONG_PTR)HalpHiberAPEntry64;
-    KeMemoryBarrier();
-    if (!ApicRestartApplicationProcessor(Number, ApicId, HalpLowStubPhysicalAddress))
-        return STATUS_NOT_SUPPORTED;
-    for (Wait = 0; Wait < HALP_AP_STARTUP_TIMEOUT_US / HALP_AP_POLL_INTERVAL_US; ++Wait)
-    {
-        if (InterlockedCompareExchange(Phase, Acknowledged, Acknowledged) == Acknowledged)
-            return STATUS_SUCCESS;
-        KeStallExecutionProcessor(HALP_AP_POLL_INTERVAL_US);
-    }
-    ApicStopApplicationProcessor(Number);
-    KeBugCheckEx(HAL_INITIALIZATION_FAILED, Number, ApicId, Root, 1);
-    return STATUS_IO_TIMEOUT;
 }

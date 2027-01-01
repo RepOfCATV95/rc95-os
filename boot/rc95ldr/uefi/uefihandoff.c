@@ -24,15 +24,11 @@
 #define RC95_UEFI_NATIVE_X86 1
 #endif
 #include "rc95ldrrc95nativeprovider.h"
-#include "rc95ldrresume.h"
 #include <reactos/rc95ldr/efiruntime.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-#ifdef _MSC_VER
-#include <intrin.h>
-#endif
 
 RC95LDR_STATUS
 Rc95LdrUefiInitializeAmd64HandoffContext(
@@ -524,62 +520,4 @@ Rc95LdrUefiAmd64ValidatedHandoff(
     if (Status == EFI_UNSUPPORTED) return Rc95LdrUnsupported;
     if (Status == EFI_BUFFER_TOO_SMALL) return Rc95LdrBufferTooSmall;
     return Rc95LdrIoError;
-}
-
-RC95LDR_STATUS Rc95LdrUefiBindHiberHandoff(
-    RC95LDR_WINLOAD_PLATFORM *p,RC95LDR_UEFI_AMD64_HANDOFF_CONTEXT *c,
-    RC95LDR_UEFI_HANDOFF_QUIESCE isolation,void *opaque)
-{
-    if(!p||p->StructureSize<sizeof(*p)||!c||c->StructureSize<sizeof(*c)||
-       c->Version!=RC95LDR_UEFI_AMD64_HANDOFF_CONTEXT_VERSION||
-       !c->Image||!c->MemoryMapBuffer||!c->MemoryMapCapacity||!c->Quiesce||
-       !isolation||!p->AllocateHiberArenaAt)return Rc95LdrInvalidParameter;
-    c->HiberIsolation=isolation;c->HiberIsolationContext=opaque;
-    p->ExitHiberFirmwareAndTransfer=Rc95LdrUefiHiberHandoff;
-    p->HiberFirmwareContext=c;
-    p->HiberMaxPhysical=RC95_UEFI_BOOT_LIMIT;
-    return Rc95LdrSuccess;
-}
-
-RC95LDR_STATUS Rc95LdrUefiHiberHandoff(void *opaque,uint64_t entry,uint64_t env)
-{
-#if defined(RC95_UEFI_NATIVE_X86)
-    RC95LDR_UEFI_AMD64_HANDOFF_CONTEXT *c=opaque;
-    EFI_STATUS e;
-    UINTN bytes=0,desc=0,key=0;
-    UINT32 version=0;
-    int attempted=0;
-    RC95LDR_STATUS s;
-    if(!c||c->StructureSize<sizeof(*c)||
-       c->Version!=RC95LDR_UEFI_AMD64_HANDOFF_CONTEXT_VERSION||
-       !c->Image||c->Image->StructureSize<sizeof(*c->Image)||
-       c->Image->Version!=RC95LDR_UEFI_ENTRY_VERSION||
-       !c->Image->SystemTable||!c->Image->ImageHandle||
-       !c->MemoryMapBuffer||!c->MemoryMapCapacity||
-       !c->Quiesce||!c->HiberIsolation||!env||
-       env>RC95_UEFI_BOOT_LIMIT-4096u||entry!=env+4096u||
-       (env&4095u))return Rc95LdrInvalidParameter;
-    s=c->Quiesce(c->QuiesceContext);
-    if(s!=Rc95LdrSuccess)return s;
-    c->Quiesce=NULL;c->QuiesceContext=NULL;
-    e=Rc95LdrUefiExitBootServicesEx(c->Image->SystemTable,c->Image->ImageHandle,
-        c->MemoryMapBuffer,c->MemoryMapCapacity,&bytes,&desc,&version,&key,&attempted);
-    if(EFI_ERROR(e)) {
-        /* Once an exit attempt has been made, EFI permits no general
-         * service cleanup. Do not return into the loader allocator. */
-        if(attempted)for(;;)UefiHandoffFatal();
-        return e==EFI_BUFFER_TOO_SMALL?Rc95LdrBufferTooSmall:Rc95LdrIoError;
-    }
-#if defined(_MSC_VER)
-    _disable();
-#elif defined(__i386__) || defined(__x86_64__)
-    __asm__ volatile("cli" ::: "memory");
-#endif
-    if(c->HiberIsolation(c->HiberIsolationContext)!=Rc95LdrSuccess)
-        for(;;)UefiHandoffFatal();
-    Rc95LdrHiberEnterEnvironment(entry,env);
-#else
-    (void)opaque;(void)entry;(void)env;
-    return Rc95LdrUnsupported;
-#endif
 }

@@ -220,9 +220,8 @@ PopQuerySystemPowerCapabilities(VOID)
     PopCapabilities.SystemS1 = FALSE;
     PopCapabilities.SystemS2 = FALSE;
     PopCapabilities.SystemS3 = FALSE;
-    /* A reserved file is not proof that this processor configuration
-     * can actually save and restore an image. */
-    PopCapabilities.SystemS4 = PopHiberIsSupported();
+    PopCapabilities.SystemS4 = PopCapabilities.HiberFilePresent ||
+                               PopHiberIsSupported();
     PopCapabilities.SystemS5 = FALSE;
     PopCapabilities.FullWake = FALSE;
     PopCapabilities.AcOnLineWake = PowerSystemUnspecified;
@@ -314,7 +313,7 @@ PopQuerySystemPowerCapabilities(VOID)
      */
     PopCapabilities.SystemS3 = FALSE;
     PopCapabilities.SystemS4 =
-        PopHiberIsSupported() &&
+        (PopCapabilities.HiberFilePresent || PopHiberIsSupported()) &&
         BooleanFlagOn(SupportedStates, ACPI_SYSTEM_POWER_S4_SUPPORTED);
 
     return STATUS_SUCCESS;
@@ -815,40 +814,6 @@ PopRestoreWorkingPowerState(
     if (NT_SUCCESS(Status))
         Status = DeviceStatus;
 
-    return Status;
-}
-
-/* Preparation is a device-only round trip; sending S4 to the system
- * power FDO here would execute ACPI sleep before the image exists. */
-static NTSTATUS
-PopPrepareHibernationDevices(VOID)
-{
-    PDEVICE_OBJECT Device=NULL,Fdo=NULL;
-    POWER_STATE_TRAVERSE_CONTEXT PowerContext;
-    DEVICETREE_TRAVERSE_CONTEXT Context;
-    NTSTATUS Status,RestoreStatus;
-
-    Status=IopGetSystemPowerDeviceObject(&Device);
-    if (!NT_SUCCESS(Status)) return Status;
-    Fdo=IoGetAttachedDeviceReference(Device);
-    if (Fdo==Device)
-    {
-        Status=STATUS_UNSUCCESSFUL;
-        goto Done;
-    }
-    PowerContext.PowerAction=PowerActionHibernate;
-    PowerContext.SystemPowerState=PowerSystemHibernate;
-    PowerContext.PowerDevice=Fdo;
-    IopInitDeviceTreeTraverseContext(&Context,IopRootDeviceNode,
-        PopQuerySystemPowerStateTraverse,&PowerContext);
-    Status=IopTraverseDeviceTree(&Context);
-    if (!NT_SUCCESS(Status)) goto Done;
-    Status=PopTraverseSystemPowerState(PowerSystemHibernate,PowerActionHibernate,Fdo);
-    RestoreStatus=PopTraverseSystemPowerState(PowerSystemWorking,PowerActionHibernate,Fdo);
-    if (NT_SUCCESS(Status)) Status=RestoreStatus;
-Done:
-    ObDereferenceObject(Fdo);
-    ObDereferenceObject(Device);
     return Status;
 }
 
@@ -3551,26 +3516,31 @@ PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
              * Do not leave an older image marked complete if this attempt
              * fails before the serializer initializes a new header.
              */
-            Status = PopHiberInvalidateCommittedImage(PopHiberContext);
-            if (!NT_SUCCESS(Status))
+            if (LegacyHibernate)
             {
-                PopHiberCloseFile();
-                break;
+                Status = PopHiberInvalidateCommittedImage(PopHiberContext);
+                if (!NT_SUCCESS(Status))
+                {
+                    PopHiberCloseFile();
+                    break;
+                }
             }
 
             /*
              * First run the S4 device transition as a preparation pass.
              * Drivers register PO_MEM_DISCARD ranges while handling this
-             * transition. Restore working device state, leaving the dump
-             * stack available for writing. Do not send S4 to the system
-             * power FDO until the image is complete.
+             * transition; PopSetSystemPowerState restores the working device
+             * state before returning, leaving the dump stack available for
+             * writing the image. Keep the second S4 transition below: that is
+             * the actual power-off attempt after the image is complete.
              */
 #if defined(_M_IX86)
             if (LegacyHibernate)
                 Status = PopLegacyHibernateDevices(TRUE, HiberGeneration);
             else
 #endif
-                Status = PopPrepareHibernationDevices();
+                Status = PopSetSystemPowerState(PowerSystemHibernate,
+                                                PowerActionHibernate);
             if (!NT_SUCCESS(Status))
             {
                 DPRINT1("Could not prepare devices for hibernation: 0x%lx\n",

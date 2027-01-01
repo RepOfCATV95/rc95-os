@@ -282,11 +282,6 @@ set_target_properties(rc95ldr_resume_tests PROPERTIES
     C_STANDARD_REQUIRED ON)
 add_test(NAME rc95ldr_resume_tests COMMAND rc95ldr_resume_tests)
 
-add_executable(rc95ldr_hibertopology_tests hibertopology_tests.c)
-target_link_libraries(rc95ldr_hibertopology_tests PRIVATE rc95ldr_winload_policy)
-set_target_properties(rc95ldr_hibertopology_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
-add_test(NAME rc95ldr_hibertopology_tests COMMAND rc95ldr_hibertopology_tests)
-
 add_executable(rc95ldr_memorymap_tests memorymap_tests.c)
 target_link_libraries(rc95ldr_memorymap_tests PRIVATE rc95ldr_winload_policy)
 target_include_directories(rc95ldr_memorymap_tests PRIVATE
