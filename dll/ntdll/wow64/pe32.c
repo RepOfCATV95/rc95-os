@@ -9,6 +9,7 @@
 #include "reloc.h"
 #include "imports.h"
 
+BOOLEAN WowImageRetained(ULONG);
 NTSTATUS NTAPI Rc95Wow64RunGuestImage(ULONG, ULONG, ULONG, const UNICODE_STRING *, const UNICODE_STRING *, RC95_WOW64_RUN_RESULT *);
 
 /* Use the kernel SEC_IMAGE mapper for image layout and page protections.
@@ -167,7 +168,7 @@ WowBindImports(ULONG ImageBase, PBYTE Gate)
     PVOID Protect;
     SIZE_T Length;
     NTSTATUS Status = STATUS_INVALID_IMAGE_FORMAT;
-    C_ASSERT(WOW_GATE_SIZE + WOW_IMPORT_COUNT * WOW_IMPORT_STUB_SIZE <= PAGE_SIZE);
+    C_ASSERT(WOW_GATE_SIZE + WOW_IMPORT_COUNT * WOW_IMPORT_SMALL_SIZE + WOW_IMPORT_EXTRA_BYTES + WOW_IMPORT_LONG_EXTRA <= WOW_GATE_CODE_SIZE);
     _SEH2_TRY
     {
         Pe = (PIMAGE_NT_HEADERS32)RtlImageNtHeader(Base);
@@ -181,8 +182,8 @@ WowBindImports(ULONG ImageBase, PBYTE Gate)
         DirRva = Directory->VirtualAddress; DirSize = Directory->Size;
         Headers = Pe->OptionalHeader.SizeOfHeaders;
         for (i = 0; i < WOW_IMPORT_COUNT; ++i)
-            WowImportStubEx(Gate + WOW_GATE_SIZE + i * WOW_IMPORT_STUB_SIZE,
-                            FIELD_OFFSET(TEB32, WOW32Reserved), WowImports[i].Operation, TRUE);
+            WowImportStubAt(Gate + WowImportOffset(i),
+                            FIELD_OFFSET(TEB32, WOW32Reserved), WowImports[i].Operation, TRUE, Gate);
         for (Pos = 0; Pos <= DirSize - sizeof(Desc); Pos += sizeof(Desc))
         {
             RtlCopyMemory(&Desc, Base + DirRva + Pos, sizeof(Desc));
@@ -209,7 +210,7 @@ WowBindImports(ULONG ImageBase, PBYTE Gate)
                     if (WowImportName(Base, Size, Desc.Name, WowImports[Index].Module, TRUE) &&
                         WowImportName(Base, Size, Name + sizeof(USHORT), WowImports[Index].Name, FALSE)) break;
                 if (Index == WOW_IMPORT_COUNT) _SEH2_YIELD(return STATUS_NOT_SUPPORTED);
-                Value = PtrToUlong(Gate) + WOW_GATE_SIZE + Index * WOW_IMPORT_STUB_SIZE;
+                Value = PtrToUlong(Gate) + WowImportOffset(Index);
                 Protect = Base + Target; Length = sizeof(ULONG);
                 Status = NtProtectVirtualMemory(NtCurrentProcess(), &Protect, &Length, PAGE_READWRITE, &Old);
                 if (!NT_SUCCESS(Status)) _SEH2_YIELD(return Status);
@@ -331,7 +332,11 @@ Rc95Wow64RunPe32Ex(HANDLE File, ULONG Parameter, const UNICODE_STRING *CommandLi
     }
 
 Unmap:
-    NtUnmapViewOfSection(NtCurrentProcess(), Base);
+    /* A force-terminated descendant may still retain image-backed I/O
+     * buffers. Keep the view until process exit rather than recycling
+     * its address. Normal runs still unmap immediately. */
+    if ((ULONG_PTR)Base > MAXULONG || !WowImageRetained(PtrToUlong(Base)))
+        NtUnmapViewOfSection(NtCurrentProcess(), Base);
     return Status;
 }
 

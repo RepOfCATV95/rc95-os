@@ -20,7 +20,9 @@
 #define WOW_GATE_APC32 416u
 #define WOW_GATE_SEH32 512u
 #define WOW_GATE_ENTRY32 608u
-#define WOW_GATE_SIZE 640u
+#define WOW_GATE_FLS32 640u
+#define WOW_GATE_SIZE 736u
+#define WOW_GATE_CODE_SIZE 8192u /* two RX pages; state is separate RW storage */
 #define WOW_GATE_HOST_SP 0u
 #define WOW_GATE_GUEST_SP 8u
 #define WOW_GATE_HOST_FX 16u

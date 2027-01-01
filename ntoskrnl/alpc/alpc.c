@@ -10,18 +10,18 @@
 #include <reactos/rc95wow64.h>
 
 #define ALPC_TAG 'cplA'
-/* Conservative inline transport limits; no section or handle attributes yet. */
+/* Conservative inline transport limits and private capability extensions. */
 #define ALPC_INLINE_LIMIT RC95_ALPC_INLINE_LIMIT
 C_ASSERT(ALPC_INLINE_LIMIT == RC95_WOW64_ALPC_LIMIT);
-#define ALPC_QUEUE_LIMIT 64
+#define ALPC_QUEUE_LIMIT RC95_ALPC_QUEUE_MESSAGES
 #define ALPC_CONNECTION_LIMIT 128
-#define ALPC_QUEUE_BYTES (256 * 1024)
-#define ALPC_SECTION_LIMIT 16
+#define ALPC_QUEUE_BYTES RC95_ALPC_QUEUE_BYTES
+#define ALPC_SECTION_LIMIT RC95_ALPC_SECTION_COUNT
 #define ALPC_RESERVE_LIMIT 16
 #define ALPC_RESERVE_BYTES (256 * 1024)
-#define ALPC_SECTION_BYTES (16 * 1024 * 1024)
+#define ALPC_SECTION_BYTES RC95_ALPC_SECTION_CAPACITY
 #define ALPC_INLINE_ACCESS (STANDARD_RIGHTS_REQUIRED | PORT_CONNECT)
-#define ALPC_SUPPORTED_PORT_FLAGS (ALPC_PORFLG_WAITABLE_PORT | ALPC_PORFLG_ALLOW_IMPERSONATION)
+#define ALPC_SUPPORTED_PORT_FLAGS (ALPC_PORFLG_WAITABLE_PORT | ALPC_PORFLG_ALLOW_IMPERSONATION | RC95_ALPC_PORTFLG_HANDLE_GRANTS | RC95_ALPC_PORTFLG_COMPLETION_LOG)
 #define ALPC_SID_WORDS ((SECURITY_MAX_SID_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG))
 #define ALPC_WAIT_FLAGS (ALPC_MSGFLG_WAIT_USER_MODE | ALPC_MSGFLG_WAIT_ALERTABLE)
 
@@ -53,7 +53,10 @@ typedef struct _ALPC_SECTION_RESOURCE
     LIST_ENTRY Link;
     ALPC_HANDLE Handle;
     PVOID Section;
+    PEPROCESS Creator;
     SIZE_T Size;
+    ACCESS_MASK Access;
+    ULONG Flags;
 } ALPC_SECTION_RESOURCE, *PALPC_SECTION_RESOURCE;
 
 typedef struct _ALPC_QUEUE
@@ -62,6 +65,7 @@ typedef struct _ALPC_QUEUE
     KEVENT Event;
     ULONG Count;
     SIZE_T Bytes;
+    PRC95_ALPC_PORT Owner, Aggregate;
 } ALPC_QUEUE, *PALPC_QUEUE;
 
 typedef struct _ALPC_WAITER
@@ -70,6 +74,7 @@ typedef struct _ALPC_WAITER
     KEVENT Event;
     ULONG Id;
     ULONG Side;
+    PRC95_ALPC_PORT Owner; /* referenced while linked */
     BOOLEAN Async;
     BOOLEAN Delivered;
     CLIENT_ID ClientId;
@@ -79,6 +84,8 @@ typedef struct _ALPC_WAITER
     SECURITY_CLIENT_CONTEXT Security;
     NTSTATUS Status;
     PALPC_PACKET Reply;
+    PVOID GrantObject;
+    RC95_ALPC_GRANT_INFORMATION Grant;
 } ALPC_WAITER, *PALPC_WAITER;
 
 struct _ALPC_CHANNEL
@@ -110,6 +117,13 @@ struct _ALPC_CHANNEL
     KPROCESSOR_MODE ServerContextMode;
 };
 
+typedef struct _ALPC_COMPLETION_MAPPING
+{
+    PVOID Section, View;
+    PMDL Mdl;
+    RC95_ALPC_COMPLETION_LIST *Writer;
+} ALPC_COMPLETION_MAPPING, *PALPC_COMPLETION_MAPPING;
+
 struct _RC95_ALPC_PORT
 {
     /* The object manager uses offset zero as the dispatcher object. */
@@ -126,6 +140,13 @@ struct _RC95_ALPC_PORT
     KPROCESSOR_MODE ContextMode;
     ULONG Sequence;
     ALPC_QUEUE Queue;
+    RC95_ALPC_QUEUE_INFORMATION QueueAccount;
+    RC95_ALPC_REQUEST_INFORMATION RequestAccount;
+    RC95_ALPC_REPLY_INFORMATION ReplyAccount;
+    RC95_ALPC_SECTION_INFORMATION SectionAccount;
+    RC95_ALPC_COMPLETION_LOG CompletionLog;
+    PALPC_COMPLETION_MAPPING CompletionMapping;
+    BOOLEAN CompletionMappingCreating;
     LIST_ENTRY Connections;
     LIST_ENTRY AcceptedChannels;
     ULONG ConnectionCount;
@@ -148,6 +169,91 @@ C_ASSERT(FIELD_OFFSET(RC95_ALPC_PORT, AggregateEvent) == 0);
 static POBJECT_TYPE AlpcPortType;
 static KGUARDED_MUTEX AlpcLock;
 static volatile LONG AlpcMessageId;
+static ULONG AlpcCompletionMappings; /* pending, published and retiring writers, under AlpcLock */
+
+static BOOLEAN AlpcGrantConsent(PALPC_CHANNEL Channel);
+static ULONG AlpcGrantKind(PVOID Object, PACCESS_MASK Allowed);
+static NTSTATUS AlpcSetSectionGrantLocked(PRC95_ALPC_PORT Port, PALPC_WAITER Waiter,
+                                         ALPC_HANDLE SectionId, ACCESS_MASK Access);
+
+/* Writer uses only locked, system-mapped pages: never fault in a section
+ * or touch a user virtual address while the transport mutex is held. */
+static VOID
+AlpcPublishCompletionListLocked(PRC95_ALPC_PORT Port, BOOLEAN Closed)
+{
+    RC95_ALPC_COMPLETION_LIST *List;
+    ULONG Count;
+    if (!Port->CompletionMapping) return;
+    List = Port->CompletionMapping->Writer;
+    InterlockedIncrement((volatile LONG *)&List->Generation);
+    KeMemoryBarrier();
+    List->Version = RC95_ALPC_COMPLETION_LIST_VERSION;
+    List->Flags = Closed ? RC95_ALPC_COMPLETION_LIST_CLOSED : 0;
+    List->Dropped = Port->CompletionLog.Dropped;
+    List->Limit = RC95_ALPC_COMPLETION_LIMIT;
+    Count = Rc95AlpcCompletionCopy(&Port->CompletionLog, List->Records, RC95_ALPC_COMPLETION_LIMIT);
+    RtlZeroMemory(&List->Records[Count], (RC95_ALPC_COMPLETION_LIMIT - Count) * sizeof(List->Records[0]));
+    List->Count = Count;
+    KeMemoryBarrier();
+    InterlockedIncrement((volatile LONG *)&List->Generation);
+}
+
+/* A read-only section maximum prevents writable views even if a caller
+ * obtains a broader handle. The only writable alias is the pinned MDL
+ * mapping in system space. SEC_NO_CHANGE also forbids protection upgrades. */
+static NTSTATUS
+AlpcCreateCompletionMapping(PALPC_COMPLETION_MAPPING Mapping)
+{
+    LARGE_INTEGER Size;
+    SIZE_T ViewSize = PAGE_SIZE;
+    NTSTATUS Status;
+    RtlZeroMemory(Mapping, sizeof(*Mapping));
+    Size.QuadPart = PAGE_SIZE;
+    Status = MmCreateSection(&Mapping->Section, SECTION_QUERY | SECTION_MAP_READ,
+                             NULL, &Size, PAGE_READONLY, SEC_COMMIT | SEC_NO_CHANGE, NULL, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = MmMapViewInSystemSpace(Mapping->Section, &Mapping->View, &ViewSize);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (ViewSize != PAGE_SIZE) return STATUS_INVALID_VIEW_SIZE;
+    Mapping->Mdl = IoAllocateMdl(Mapping->View, PAGE_SIZE, FALSE, FALSE, NULL);
+    if (!Mapping->Mdl) return STATUS_INSUFFICIENT_RESOURCES;
+    _SEH2_TRY
+    {
+        MmProbeAndLockPages(Mapping->Mdl, KernelMode, IoModifyAccess);
+        Status = STATUS_SUCCESS;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Status = _SEH2_GetExceptionCode(); }
+    _SEH2_END;
+    if (!NT_SUCCESS(Status)) return Status;
+    Mapping->Writer = MmGetSystemAddressForMdlSafe(Mapping->Mdl, NormalPagePriority);
+    if (!Mapping->Writer) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(Mapping->Writer, PAGE_SIZE);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AlpcFreeCompletionMapping(PALPC_COMPLETION_MAPPING Mapping)
+{
+    if (!Mapping) return;
+    if (Mapping->Mdl)
+    {
+        if (Mapping->Mdl->MdlFlags & MDL_PAGES_LOCKED) MmUnlockPages(Mapping->Mdl);
+        IoFreeMdl(Mapping->Mdl);
+    }
+    if (Mapping->View) MmUnmapViewInSystemSpace(Mapping->View);
+    if (Mapping->Section) ObDereferenceObject(Mapping->Section);
+    ExFreePoolWithTag(Mapping, ALPC_TAG);
+}
+
+static VOID
+AlpcFreeChargedCompletionMapping(PALPC_COMPLETION_MAPPING Mapping)
+{
+    AlpcFreeCompletionMapping(Mapping);
+    KeAcquireGuardedMutex(&AlpcLock);
+    ASSERT(AlpcCompletionMappings != 0);
+    --AlpcCompletionMappings;
+    KeReleaseGuardedMutex(&AlpcLock);
+}
 
 static VOID
 AlpcInitQueue(PALPC_QUEUE Queue)
@@ -156,6 +262,7 @@ AlpcInitQueue(PALPC_QUEUE Queue)
     KeInitializeEvent(&Queue->Event, NotificationEvent, FALSE);
     Queue->Count = 0;
     Queue->Bytes = 0;
+    Queue->Owner = Queue->Aggregate = NULL;
 }
 
 static ULONG
@@ -234,7 +341,7 @@ AlpcTakeReserve(PRC95_ALPC_PORT Port, ULONG Id, SIZE_T Length, PALPC_PACKET *Pac
     PALPC_RESERVE Reserve;
     NTSTATUS Status = STATUS_INVALID_HANDLE;
     KeAcquireGuardedMutex(&AlpcLock);
-    if (Port->Closed) Status = STATUS_PORT_DISCONNECTED;
+    if (Port->Closed || (!Port->Listener && (!Port->Channel || Port->Channel->Disconnected))) Status = STATUS_PORT_DISCONNECTED;
     else
     {
         for (Link = Port->Reserves.Flink; Link != &Port->Reserves; Link = Link->Flink)
@@ -257,6 +364,29 @@ AlpcTakeReserve(PRC95_ALPC_PORT Port, ULONG Id, SIZE_T Length, PALPC_PACKET *Pac
     return Status;
 }
 
+/* Queue owners are bound before publication and cleared only after drain.
+ * A server-side receive charges both its endpoint and the listener across
+ * all accepted channels. Notification routing is independent of charges. */
+static VOID
+AlpcChargeQueue(PRC95_ALPC_PORT Port, SIZE_T Length, BOOLEAN Add)
+{
+    RC95_ALPC_QUEUE_INFORMATION *Account;
+    if (!Port) return;
+    Account = &Port->QueueAccount;
+    if (Add)
+    {
+        ASSERT(Rc95AlpcQueueCanCharge(Account, Length));
+        Account->QueuedMessages++;
+        Account->QueuedNativeBytes += (ULONG)Length;
+    }
+    else
+    {
+        ASSERT(Account->QueuedMessages && Account->QueuedNativeBytes >= Length);
+        Account->QueuedMessages--;
+        Account->QueuedNativeBytes -= (ULONG)Length;
+    }
+}
+
 /* All queue and channel transitions take AlpcLock. No user memory or
  * dispatcher waits occur under it. Completion posting is nonblocking. */
 static NTSTATUS
@@ -264,8 +394,12 @@ AlpcEnqueue(PALPC_QUEUE Queue, PALPC_PACKET Packet, PRC95_ALPC_PORT Notify)
 {
     SIZE_T Length = AlpcPacketLength(Packet);
     NTSTATUS Status;
+    if (!Queue->Owner || Queue->Owner->Closed ||
+        (Queue->Aggregate && Queue->Aggregate->Closed)) return STATUS_PORT_DISCONNECTED;
     if (Queue->Count >= ALPC_QUEUE_LIMIT ||
-        Length > ALPC_QUEUE_BYTES - Queue->Bytes)
+        Length > ALPC_QUEUE_BYTES - Queue->Bytes ||
+        !Rc95AlpcQueueCanCharge(&Queue->Owner->QueueAccount, Length) ||
+        (Queue->Aggregate && !Rc95AlpcQueueCanCharge(&Queue->Aggregate->QueueAccount, Length)))
         return STATUS_QUOTA_EXCEEDED;
 
     /* The referenced completion object cannot disappear until its port
@@ -279,6 +413,22 @@ AlpcEnqueue(PALPC_QUEUE Queue, PALPC_PACKET Packet, PRC95_ALPC_PORT Notify)
     InsertTailList(&Queue->List, &Packet->Link);
     Queue->Count++;
     Queue->Bytes += Length;
+    AlpcChargeQueue(Queue->Owner, Length, TRUE);
+    AlpcChargeQueue(Queue->Aggregate, Length, TRUE);
+    /* Journal each eligible receiver independently of IOCP routing.
+     * A full journal loses only a hint, never an actual message. */
+    if (Queue->Owner->Flags & RC95_ALPC_PORTFLG_COMPLETION_LOG)
+    {
+        Rc95AlpcCompletionPush(&Queue->Owner->CompletionLog, Packet->Message.MessageId,
+                              Packet->Message.u2.s2.Type, (ULONG)Length);
+        AlpcPublishCompletionListLocked(Queue->Owner, FALSE);
+    }
+    if (Queue->Aggregate && (Queue->Aggregate->Flags & RC95_ALPC_PORTFLG_COMPLETION_LOG))
+    {
+        Rc95AlpcCompletionPush(&Queue->Aggregate->CompletionLog, Packet->Message.MessageId,
+                              Packet->Message.u2.s2.Type, (ULONG)Length);
+        AlpcPublishCompletionListLocked(Queue->Aggregate, FALSE);
+    }
     KeSetEvent(&Queue->Event, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
@@ -290,6 +440,8 @@ AlpcUnlink(PALPC_QUEUE Queue, PALPC_PACKET Packet)
     RemoveEntryList(&Packet->Link);
     Queue->Count--;
     Queue->Bytes -= AlpcPacketLength(Packet);
+    AlpcChargeQueue(Queue->Owner, AlpcPacketLength(Packet), FALSE);
+    AlpcChargeQueue(Queue->Aggregate, AlpcPacketLength(Packet), FALSE);
     if (!Queue->Count) KeClearEvent(&Queue->Event);
 }
 
@@ -385,11 +537,39 @@ AlpcCaptureClientSecurity(PRC95_ALPC_PORT Port, PSECURITY_CLIENT_CONTEXT Securit
     return SeCreateClientSecurity(PsGetCurrentThread(), &Qos, FALSE, Security);
 }
 
+/* Retire an unclaimed grant as soon as reply or cancellation wins.
+ * Deferred deletion is safe while holding the transport mutex. */
+static VOID
+AlpcRetireGrant(PALPC_WAITER Waiter)
+{
+    if (Waiter->GrantObject)
+    {
+        ASSERT(Waiter->Grant.State == RC95_ALPC_GRANT_OFFERED);
+        ObDereferenceObjectDeferDelete(Waiter->GrantObject);
+        Waiter->GrantObject = NULL;
+        Waiter->Grant.State = RC95_ALPC_GRANT_REVOKED;
+    }
+}
+
+/* No future impersonation lookup may acquire this snapshot after a
+ * request has retired. A receiver that already acquired a reference
+ * owns it independently, just like a claimed handle. */
+static VOID
+AlpcRetireSecurity(PALPC_WAITER Waiter)
+{
+    if (Waiter->Security.ClientToken)
+    {
+        ObDereferenceObjectDeferDelete(Waiter->Security.ClientToken);
+        RtlZeroMemory(&Waiter->Security, sizeof(Waiter->Security));
+    }
+}
+
 static VOID
 AlpcFreeWaiter(PALPC_WAITER Waiter)
 {
-    if (Waiter->Security.ClientToken)
-        ObDereferenceObjectDeferDelete(Waiter->Security.ClientToken);
+    ASSERT(!Waiter->Owner);
+    AlpcRetireGrant(Waiter);
+    AlpcRetireSecurity(Waiter);
     if (Waiter->SenderToken) ObDereferenceObjectDeferDelete(Waiter->SenderToken);
     if (Waiter->SenderThread) ObDereferenceObjectDeferDelete(Waiter->SenderThread);
     if (Waiter->SenderProcess) ObDereferenceObjectDeferDelete(Waiter->SenderProcess);
@@ -400,7 +580,39 @@ static VOID
 AlpcFreeSection(PALPC_SECTION_RESOURCE Resource)
 {
     if (Resource->Section) ObDereferenceObjectDeferDelete(Resource->Section);
+    if (Resource->Creator) ObDereferenceObjectDeferDelete(Resource->Creator);
     ExFreePoolWithTag(Resource, ALPC_TAG);
+}
+
+/* Used only while holding AlpcLock. The endpoint's channel keeps the
+ * listener alive even after explicit disconnect. */
+static VOID
+AlpcChargeSectionLocked(PRC95_ALPC_PORT Port, SIZE_T Size, BOOLEAN Add)
+{
+    RC95_ALPC_SECTION_INFORMATION *Account = &Port->SectionAccount;
+    RC95_ALPC_SECTION_INFORMATION *Aggregate = Port->Listener ? NULL : &Port->Channel->Listener->SectionAccount;
+    if (Add)
+    {
+        ++Account->RegisteredSections;
+        Account->RegisteredBytes += (ULONG)Size;
+        if (Aggregate)
+        {
+            ++Aggregate->RegisteredSections;
+            Aggregate->RegisteredBytes += (ULONG)Size;
+        }
+    }
+    else
+    {
+        ASSERT(Account->RegisteredSections && Account->RegisteredBytes >= Size);
+        --Account->RegisteredSections;
+        Account->RegisteredBytes -= (ULONG)Size;
+        if (Aggregate)
+        {
+            ASSERT(Aggregate->RegisteredSections && Aggregate->RegisteredBytes >= Size);
+            --Aggregate->RegisteredSections;
+            Aggregate->RegisteredBytes -= (ULONG)Size;
+        }
+    }
 }
 
 static VOID
@@ -444,8 +656,30 @@ AlpcFinishConnect(PRC95_ALPC_PORT Listener, PALPC_CHANNEL Channel, NTSTATUS Stat
 static VOID
 AlpcRemoveWaiter(PALPC_CHANNEL Channel, PALPC_WAITER Waiter)
 {
+    PRC95_ALPC_PORT Owner = Waiter->Owner;
+    ASSERT(Channel->WaiterCount && Owner &&
+           Owner->RequestAccount.OutstandingRequests &&
+           Channel->Listener->RequestAccount.OutstandingRequests);
     RemoveEntryList(&Waiter->Link);
     Channel->WaiterCount--;
+    if (Waiter->Reply)
+    {
+        ULONG Length = (ULONG)AlpcPacketLength(Waiter->Reply);
+        RC95_ALPC_REPLY_INFORMATION *Endpoint = &Owner->ReplyAccount;
+        RC95_ALPC_REPLY_INFORMATION *Listener = &Channel->Listener->ReplyAccount;
+        ASSERT(Endpoint->RetainedReplies && Listener->RetainedReplies &&
+               Endpoint->RetainedNativeBytes >= Length && Listener->RetainedNativeBytes >= Length);
+        Endpoint->RetainedReplies--;
+        Endpoint->RetainedNativeBytes -= Length;
+        Listener->RetainedReplies--;
+        Listener->RetainedNativeBytes -= Length;
+    }
+    Owner->RequestAccount.OutstandingRequests--;
+    Channel->Listener->RequestAccount.OutstandingRequests--;
+    Waiter->Owner = NULL;
+    /* A synchronous waiter may outlive endpoint disconnect. Its charge
+     * owns a port reference until the sender collects the completion. */
+    ObDereferenceObjectDeferDelete(Owner);
 }
 
 static VOID
@@ -470,6 +704,8 @@ AlpcCancelWaiterLocked(PALPC_CHANNEL Channel, PALPC_WAITER Waiter, NTSTATUS Stat
         }
     }
     Waiter->Status = Status;
+    AlpcRetireGrant(Waiter);
+    AlpcRetireSecurity(Waiter);
     if (Waiter->Async)
     {
         AlpcRemoveWaiter(Channel, Waiter);
@@ -508,6 +744,35 @@ AlpcCancelQueuedDatagramLocked(PALPC_CHANNEL Channel, ULONG Id)
     return STATUS_NOT_FOUND;
 }
 
+/* Disconnect retires both endpoint registrations, not merely the port
+ * whose handle was closed. Opened section handles/views remain owned by
+ * the object and memory managers. No stale-base unmap is attempted. */
+static VOID
+AlpcRetirePortResourcesLocked(PRC95_ALPC_PORT Port)
+{
+    PALPC_SECTION_RESOURCE Resource;
+    if (!Port) return;
+    while (!IsListEmpty(&Port->Reserves))
+    {
+        PLIST_ENTRY Link = RemoveHeadList(&Port->Reserves);
+        PALPC_RESERVE Reserve = CONTAINING_RECORD(Link, ALPC_RESERVE, Link);
+        AlpcDereferenceReserve(Reserve);
+    }
+    Port->ReserveCount = 0;
+    Port->ReserveBytes = 0;
+    while (!IsListEmpty(&Port->Sections))
+    {
+        Resource = CONTAINING_RECORD(Port->Sections.Flink, ALPC_SECTION_RESOURCE, Link);
+        RemoveEntryList(&Resource->Link);
+        AlpcChargeSectionLocked(Port, Resource->Size, FALSE);
+        AlpcFreeSection(Resource);
+    }
+    Port->SectionCount = 0;
+    Port->SectionBytes = 0;
+    Port->CompletionLog.First = Port->CompletionLog.Count = 0;
+    AlpcPublishCompletionListLocked(Port, TRUE);
+}
+
 static VOID
 AlpcDisconnectChannel(PALPC_CHANNEL Channel)
 {
@@ -525,12 +790,16 @@ AlpcDisconnectChannel(PALPC_CHANNEL Channel)
     }
     AlpcDrain(&Channel->Queues[0]);
     AlpcDrain(&Channel->Queues[1]);
+    Channel->Queues[0].Owner = NULL;
+    Channel->Queues[1].Owner = Channel->Queues[1].Aggregate = NULL;
     for (Link = Channel->Waiters.Flink; Link != &Channel->Waiters; Link = Next)
     {
         Next = Link->Flink;
         Waiter = CONTAINING_RECORD(Link, ALPC_WAITER, Link);
         AlpcCancelWaiterLocked(Channel, Waiter, STATUS_PORT_DISCONNECTED);
     }
+    AlpcRetirePortResourcesLocked(Channel->Endpoints[0]);
+    AlpcRetirePortResourcesLocked(Channel->Endpoints[1]);
     AlpcRefreshChannelSignalsLocked(Channel);
 }
 
@@ -538,26 +807,10 @@ static VOID
 AlpcCloseLocked(PRC95_ALPC_PORT Port)
 {
     PALPC_CHANNEL Channel;
-    PALPC_SECTION_RESOURCE Resource;
 
     if (Port->Closed) return;
     Port->Closed = TRUE;
-    while (!IsListEmpty(&Port->Reserves))
-    {
-        PLIST_ENTRY Link = RemoveHeadList(&Port->Reserves);
-        PALPC_RESERVE Reserve = CONTAINING_RECORD(Link, ALPC_RESERVE, Link);
-        AlpcDereferenceReserve(Reserve);
-    }
-    Port->ReserveCount = 0;
-    Port->ReserveBytes = 0;
-    while (!IsListEmpty(&Port->Sections))
-    {
-        Resource = CONTAINING_RECORD(Port->Sections.Flink, ALPC_SECTION_RESOURCE, Link);
-        RemoveEntryList(&Resource->Link);
-        AlpcFreeSection(Resource);
-    }
-    Port->SectionCount = 0;
-    Port->SectionBytes = 0;
+    AlpcRetirePortResourcesLocked(Port);
     if (Port->Listener)
     {
         while (!IsListEmpty(&Port->Connections))
@@ -578,6 +831,7 @@ AlpcCloseLocked(PRC95_ALPC_PORT Port)
         AlpcDisconnectChannel(Port->Channel);
         Port->Channel->Endpoints[Port->Side] = NULL;
     }
+    ASSERT(!Port->QueueAccount.QueuedMessages && !Port->QueueAccount.QueuedNativeBytes);
     AlpcRefreshPortSignalLocked(Port);
 }
 
@@ -621,9 +875,14 @@ static VOID NTAPI
 AlpcDeletePort(PVOID Object)
 {
     PRC95_ALPC_PORT Port = Object;
+    PALPC_COMPLETION_MAPPING Mapping;
     KeAcquireGuardedMutex(&AlpcLock);
     AlpcCloseLocked(Port);
+    ASSERT(!Port->CompletionMappingCreating);
+    Mapping = Port->CompletionMapping;
+    Port->CompletionMapping = NULL;
     KeReleaseGuardedMutex(&AlpcLock);
+    if (Mapping) AlpcFreeChargedCompletionMapping(Mapping);
     AlpcReleaseChannel(Port->Channel);
     if (Port->CompletionObject) ObDereferenceObject(Port->CompletionObject);
 }
@@ -1051,6 +1310,13 @@ AlpcCreateObject(BOOLEAN Listener, POBJECT_ATTRIBUTES Attributes,
     Port->Context = Context;
     Port->ContextMode = Mode;
     AlpcInitQueue(&Port->Queue);
+    Port->Queue.Owner = Port;
+    Port->QueueAccount.MessageLimit = Listener ? RC95_ALPC_LISTENER_MESSAGES : RC95_ALPC_QUEUE_MESSAGES;
+    Port->QueueAccount.NativeByteLimit = Listener ? RC95_ALPC_LISTENER_BYTES : RC95_ALPC_QUEUE_BYTES;
+    Port->RequestAccount.RequestLimit = Listener ? RC95_ALPC_LISTENER_REQUEST_LIMIT : RC95_ALPC_REQUEST_LIMIT;
+    Port->ReplyAccount.NativeByteLimit = Listener ? RC95_ALPC_LISTENER_REPLY_BYTES : RC95_ALPC_REPLY_BYTES;
+    Port->SectionAccount.SectionLimit = Listener ? RC95_ALPC_LISTENER_SECTION_COUNT : RC95_ALPC_SECTION_COUNT;
+    Port->SectionAccount.ByteLimit = Listener ? RC95_ALPC_LISTENER_SECTION_CAPACITY : RC95_ALPC_SECTION_CAPACITY;
     KeInitializeEvent(&Port->AggregateEvent, NotificationEvent, FALSE);
     InitializeListHead(&Port->Connections);
     InitializeListHead(&Port->AcceptedChannels);
@@ -1260,6 +1526,7 @@ NtAlpcConnectPort(PHANDLE PortHandle, PUNICODE_STRING PortName,
     {
         Client->Channel = Channel;
         Channel->Endpoints[0] = Client;
+        Channel->Queues[0].Owner = Client;
         Channel->Limit[1] = Listener->MaxLength;
         InterlockedIncrement(&Channel->References);
         Channel->Pending = TRUE;
@@ -1375,6 +1642,8 @@ NtAlpcAcceptConnectPort(PHANDLE PortHandle, HANDLE ConnectionPortHandle,
             Server->Side = 1;
             Server->Channel = Channel;
             Channel->Endpoints[1] = Server;
+            Channel->Queues[1].Owner = Server;
+            Channel->Queues[1].Aggregate = Listener;
             Channel->Accepted = TRUE;
             Channel->ServerContext = PortContext;
             Channel->ServerContextMode = Mode;
@@ -1447,8 +1716,20 @@ AlpcReplyLocked(PALPC_CHANNEL Channel, ULONG Sender, PALPC_PACKET Packet)
             }
             else
             {
+                ULONG Length = (ULONG)AlpcPacketLength(Packet);
+                RC95_ALPC_REPLY_INFORMATION *Endpoint = &Pending->Owner->ReplyAccount;
+                RC95_ALPC_REPLY_INFORMATION *Listener = &Channel->Listener->ReplyAccount;
+                if (!Rc95AlpcReplyCanCharge(Endpoint, Length) ||
+                    !Rc95AlpcReplyCanCharge(Listener, Length))
+                    return STATUS_QUOTA_EXCEEDED;
+                Endpoint->RetainedReplies++;
+                Endpoint->RetainedNativeBytes += Length;
+                Listener->RetainedReplies++;
+                Listener->RetainedNativeBytes += Length;
                 Pending->Reply = Packet;
                 Pending->Status = STATUS_SUCCESS;
+                AlpcRetireGrant(Pending);
+                AlpcRetireSecurity(Pending);
                 KeSetEvent(&Pending->Event, IO_NO_INCREMENT, FALSE);
             }
             return STATUS_SUCCESS;
@@ -1534,7 +1815,15 @@ AlpcSendLocked(PRC95_ALPC_PORT Port, PALPC_PACKET Packet, ULONG Flags,
     if (Flags & ALPC_MSGFLG_REPLY_MESSAGE)
         return AlpcReplyLocked(Channel, Port->Side, Packet);
 
-    if (Waiter && Channel->WaiterCount >= ALPC_QUEUE_LIMIT)
+    /* Consent and publication are serialized with request insertion. */
+    if (Waiter && Waiter->GrantObject && !AlpcGrantConsent(Channel))
+        return STATUS_ACCESS_DENIED;
+
+    /* Delivered requests continue to pin sender objects and security.
+     * Charge both channel endpoints' requests to the common listener. */
+    if (Waiter && (Channel->WaiterCount >= ALPC_QUEUE_LIMIT ||
+                   !Rc95AlpcRequestCanCharge(&Port->RequestAccount) ||
+                   !Rc95AlpcRequestCanCharge(&Channel->Listener->RequestAccount)))
         return STATUS_QUOTA_EXCEEDED;
     Id = AlpcNextId();
     if (!Id) return STATUS_QUOTA_EXCEEDED;
@@ -1547,6 +1836,10 @@ AlpcSendLocked(PRC95_ALPC_PORT Port, PALPC_PACKET Packet, ULONG Flags,
         Waiter->Id = Packet->Message.MessageId;
         Waiter->ClientId = Packet->Message.ClientId;
         Waiter->Side = Port->Side;
+        ObReferenceObject(Port);
+        Waiter->Owner = Port;
+        Port->RequestAccount.OutstandingRequests++;
+        Channel->Listener->RequestAccount.OutstandingRequests++;
         InsertTailList(&Channel->Waiters, &Waiter->Link);
         Channel->WaiterCount++;
     }
@@ -1699,12 +1992,13 @@ AlpcReceive(PRC95_ALPC_PORT Port, PPORT_MESSAGE Message, PSIZE_T BufferLength,
     }
 }
 
-NTSTATUS NTAPI
-NtAlpcSendWaitReceivePort(HANDLE PortHandle, ULONG Flags, PPORT_MESSAGE SendMessage,
+static NTSTATUS
+AlpcSendWaitReceiveInternal(HANDLE PortHandle, ULONG Flags, PPORT_MESSAGE SendMessage,
                           PALPC_MESSAGE_ATTRIBUTES SendMessageAttributes,
                           PPORT_MESSAGE ReceiveMessage, PSIZE_T BufferLength,
                           PALPC_MESSAGE_ATTRIBUTES ReceiveMessageAttributes,
-                          PLARGE_INTEGER Timeout)
+                          PLARGE_INTEGER Timeout, HANDLE GrantHandle,
+                          ACCESS_MASK GrantAccess, ULONG Policy)
 {
     KPROCESSOR_MODE Mode = KeGetPreviousMode();
     NTSTATUS Status;
@@ -1721,7 +2015,17 @@ NtAlpcSendWaitReceivePort(HANDLE PortHandle, ULONG Flags, PPORT_MESSAGE SendMess
     ULONG QueuedId = 0;
     PLIST_ENTRY Link;
     PALPC_WAITER Pending;
+    PVOID GrantObject = NULL;
+    ACCESS_MASK Allowed;
+    ULONG Kind;
 
+    if ((GrantHandle || Policy) && Mode != UserMode) return STATUS_NOT_SUPPORTED;
+    if (!!GrantHandle != !!GrantAccess || (Policy & ~RC95_ALPC_SEND_POLICY_MASK) ||
+        ((Policy & RC95_ALPC_SEND_SECTION_GRANT) && !GrantHandle) ||
+        ((GrantHandle || Policy) && (!SendMessage ||
+          (Flags & (ALPC_MSGFLG_REPLY_MESSAGE | ALPC_MSGFLG_RELEASE_MESSAGE)))))
+        return STATUS_INVALID_PARAMETER;
+    if (GrantAccess & ~(SYNCHRONIZE | 0xffffu)) return STATUS_ACCESS_DENIED;
     if (!AlpcPortType) return STATUS_NOT_SUPPORTED;
     if (Flags & ~(ALPC_WAIT_FLAGS | ALPC_MSGFLG_REPLY_MESSAGE | ALPC_MSGFLG_SYNC_REQUEST | ALPC_MSGFLG_RELEASE_MESSAGE | RC95_ALPC_MSGFLG_USE_RESERVE))
         return STATUS_NOT_SUPPORTED;
@@ -1777,6 +2081,8 @@ NtAlpcSendWaitReceivePort(HANDLE PortHandle, ULONG Flags, PPORT_MESSAGE SendMess
         if (!NT_SUCCESS(Status)) goto Done;
         Async = !(Flags & (ALPC_MSGFLG_SYNC_REQUEST | ALPC_MSGFLG_REPLY_MESSAGE)) &&
                 Packet->Message.u2.s2.Type == LPC_REQUEST;
+        if ((GrantHandle || Policy) && !(Flags & ALPC_MSGFLG_SYNC_REQUEST) && !Async)
+        { Status = STATUS_INVALID_PARAMETER; goto Done; }
         if ((Flags & ALPC_MSGFLG_SYNC_REQUEST) || Async)
         {
             Waiter = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Waiter), ALPC_TAG);
@@ -1789,12 +2095,40 @@ NtAlpcSendWaitReceivePort(HANDLE PortHandle, ULONG Flags, PPORT_MESSAGE SendMess
             ObReferenceObject(Waiter->SenderProcess);
             ObReferenceObject(Waiter->SenderThread);
             Waiter->SenderToken = AlpcReferenceSenderToken();
-            Status = AlpcCaptureClientSecurity(Port, &Waiter->Security);
-            if (!NT_SUCCESS(Status)) goto Done;
+            if (!(Policy & RC95_ALPC_SEND_NO_IMPERSONATION))
+            {
+                Status = AlpcCaptureClientSecurity(Port, &Waiter->Security);
+                if (!NT_SUCCESS(Status)) goto Done;
+            }
+            if (GrantHandle && !(Policy & RC95_ALPC_SEND_SECTION_GRANT))
+            {
+                Status = ObReferenceObjectByHandle(GrantHandle, GrantAccess, NULL,
+                                                   Mode, &GrantObject, NULL);
+                if (!NT_SUCCESS(Status)) goto Done;
+                Kind = AlpcGrantKind(GrantObject, &Allowed);
+                if (!Kind || (GrantAccess & ~Allowed))
+                { Status = STATUS_ACCESS_DENIED; goto Done; }
+                Waiter->GrantObject = GrantObject;
+                Waiter->Grant.State = RC95_ALPC_GRANT_OFFERED;
+                Waiter->Grant.Access = GrantAccess;
+                Waiter->Grant.Kind = Kind;
+                GrantObject = NULL;
+            }
             KeInitializeEvent(&Waiter->Event, NotificationEvent, FALSE);
         }
         KeAcquireGuardedMutex(&AlpcLock);
-        Status = AlpcSendLocked(Port, Packet, Flags, Waiter, &Channel);
+        if (Policy & RC95_ALPC_SEND_SECTION_GRANT)
+        {
+            if (AlpcPortDisconnectedLocked(Port))
+                Status = STATUS_PORT_DISCONNECTED;
+            else if (!Waiter || Port->Listener || !AlpcGrantConsent(Port->Channel))
+                Status = STATUS_ACCESS_DENIED;
+            else
+                Status = AlpcSetSectionGrantLocked(Port, Waiter, (ALPC_HANDLE)GrantHandle, GrantAccess);
+        }
+        else Status = STATUS_SUCCESS;
+        if (NT_SUCCESS(Status))
+            Status = AlpcSendLocked(Port, Packet, Flags, Waiter, &Channel);
         if (NT_SUCCESS(Status))
         {
             AlpcMakeContext(Channel, Port->Listener ? 1 : Port->Side,
@@ -1883,10 +2217,34 @@ NtAlpcSendWaitReceivePort(HANDLE PortHandle, ULONG Flags, PPORT_MESSAGE SendMess
                              Timeout ? &Deadline : NULL, &ReceiveAttributes);
     else Status = STATUS_SUCCESS;
 Done:
+    if (GrantObject) ObDereferenceObject(GrantObject);
     AlpcFreePacket(Packet);
     if (Waiter) AlpcFreeWaiter(Waiter);
     ObDereferenceObject(Port);
     return Status;
+}
+
+NTSTATUS NTAPI
+NtAlpcSendWaitReceivePort(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
+                          PALPC_MESSAGE_ATTRIBUTES SendAttributes, PPORT_MESSAGE Receive,
+                          PSIZE_T Length, PALPC_MESSAGE_ATTRIBUTES ReceiveAttributes,
+                          PLARGE_INTEGER Timeout)
+{
+    return AlpcSendWaitReceiveInternal(Port, Flags, Send, SendAttributes, Receive,
+                                      Length, ReceiveAttributes, Timeout, NULL, 0, 0);
+}
+
+NTSTATUS NTAPI
+NtRc95AlpcSendWithGrant(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
+                       PALPC_MESSAGE_ATTRIBUTES SendAttributes, PPORT_MESSAGE Receive,
+                       PSIZE_T Length, PALPC_MESSAGE_ATTRIBUTES ReceiveAttributes,
+                       PLARGE_INTEGER Timeout, HANDLE GrantHandle,
+                       ACCESS_MASK GrantAccess, ULONG Policy)
+{
+    if (KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    return AlpcSendWaitReceiveInternal(Port, Flags, Send, SendAttributes, Receive,
+                                      Length, ReceiveAttributes, Timeout,
+                                      GrantHandle, GrantAccess, Policy);
 }
 
 NTSTATUS NTAPI
@@ -1916,6 +2274,11 @@ NtAlpcQueryInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS Informatio
         ALPC_BASIC_INFORMATION Basic;
         ALPC_PORT_ATTRIBUTES Attributes;
         RC95_ALPC_RESOURCE_INFORMATION Resources;
+        RC95_ALPC_QUEUE_INFORMATION Queue;
+        RC95_ALPC_REQUEST_INFORMATION Requests;
+        RC95_ALPC_REPLY_INFORMATION Replies;
+        RC95_ALPC_SECTION_INFORMATION Sections;
+        RC95_ALPC_COMPLETION_INFORMATION Completion;
     } Information;
     ULONG Required;
     KPROCESSOR_MODE Mode = KeGetPreviousMode();
@@ -1927,6 +2290,11 @@ NtAlpcQueryInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS Informatio
         case AlpcBasicInformation: Required = sizeof(Information.Basic); break;
         case AlpcPortInformation: Required = sizeof(Information.Attributes); break;
         case Rc95AlpcResourceInformation: Required = sizeof(Information.Resources); break;
+        case Rc95AlpcQueueInformation: Required = sizeof(Information.Queue); break;
+        case Rc95AlpcRequestInformation: Required = sizeof(Information.Requests); break;
+        case Rc95AlpcReplyInformation: Required = sizeof(Information.Replies); break;
+        case Rc95AlpcSectionInformation: Required = sizeof(Information.Sections); break;
+        case Rc95AlpcCompletionInformation: Required = sizeof(Information.Completion); break;
         default: return STATUS_INVALID_INFO_CLASS;
     }
     Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType,
@@ -1940,6 +2308,28 @@ NtAlpcQueryInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS Informatio
             Information.Basic.PortContext = Port->Context;
         Information.Basic.Flags = Port->Flags;
         Information.Basic.SequenceNo = Port->Sequence;
+    }
+    else if (InformationClass == Rc95AlpcQueueInformation)
+        Information.Queue = Port->QueueAccount;
+    else if (InformationClass == Rc95AlpcRequestInformation)
+        Information.Requests = Port->RequestAccount;
+    else if (InformationClass == Rc95AlpcReplyInformation)
+        Information.Replies = Port->ReplyAccount;
+    else if (InformationClass == Rc95AlpcSectionInformation)
+        Information.Sections = Port->SectionAccount;
+    else if (InformationClass == Rc95AlpcCompletionInformation)
+    {
+        if (!(Port->Flags & RC95_ALPC_PORTFLG_COMPLETION_LOG))
+        {
+            KeReleaseGuardedMutex(&AlpcLock);
+            ObDereferenceObject(Port);
+            return STATUS_NOT_SUPPORTED;
+        }
+        Information.Completion.Count = Port->CompletionLog.Count;
+        Information.Completion.Dropped = Port->CompletionLog.Dropped;
+        Information.Completion.Limit = RC95_ALPC_COMPLETION_LIMIT;
+        if (Port->CompletionLog.Count)
+            Information.Completion.Head = Port->CompletionLog.Records[Port->CompletionLog.First];
     }
     else if (InformationClass == Rc95AlpcResourceInformation)
     {
@@ -1978,7 +2368,14 @@ NtAlpcQueryInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS Informatio
             *ReturnLength = Required;
         }
         if (Length < Required) _SEH2_YIELD(return STATUS_INFO_LENGTH_MISMATCH);
-        if (Mode != KernelMode) ProbeForWrite(PortInformation, Required, InformationClass == Rc95AlpcResourceInformation ? sizeof(ULONG) : sizeof(PVOID));
+        if (Mode != KernelMode)
+            ProbeForWrite(PortInformation, Required,
+                          (InformationClass == Rc95AlpcResourceInformation ||
+                           InformationClass == Rc95AlpcQueueInformation ||
+                           InformationClass == Rc95AlpcRequestInformation ||
+                           InformationClass == Rc95AlpcReplyInformation ||
+                           InformationClass == Rc95AlpcSectionInformation ||
+                           InformationClass == Rc95AlpcCompletionInformation) ? sizeof(ULONG) : sizeof(PVOID));
         RtlCopyMemory(PortInformation, &Information, Required);
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
@@ -2083,6 +2480,10 @@ NtAlpcSetInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS InformationC
     KPROCESSOR_MODE Mode = KeGetPreviousMode();
     PRC95_ALPC_PORT Port;
     ALPC_PORT_ASSOCIATE_COMPLETION_PORT Association;
+    RC95_ALPC_QUEUE_INFORMATION Queue;
+    RC95_ALPC_REQUEST_INFORMATION Requests;
+    RC95_ALPC_REPLY_INFORMATION Replies;
+    RC95_ALPC_SECTION_INFORMATION Sections;
     PVOID Completion = NULL;
     SIZE_T Limit = 0, SectionLimit = 0, TotalLimit = 0;
     ULONG PortFlags = 0;
@@ -2098,6 +2499,66 @@ NtAlpcSetInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS InformationC
             Status = AlpcCaptureAttributes(PortInformation, Mode, &Limit, &SectionLimit,
                                            &TotalLimit, &PortFlags, &Qos);
             if (!NT_SUCCESS(Status)) return Status;
+            break;
+        case Rc95AlpcQueueInformation:
+            if (!PortInformation || Length != sizeof(Queue))
+                return STATUS_INFO_LENGTH_MISMATCH;
+            _SEH2_TRY
+            {
+                if (Mode != KernelMode)
+                    ProbeForRead(PortInformation, sizeof(Queue), sizeof(ULONG));
+                Queue = *(RC95_ALPC_QUEUE_INFORMATION*)PortInformation;
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                _SEH2_YIELD(return _SEH2_GetExceptionCode());
+            }
+            _SEH2_END;
+            break;
+        case Rc95AlpcRequestInformation:
+            if (!PortInformation || Length != sizeof(Requests))
+                return STATUS_INFO_LENGTH_MISMATCH;
+            _SEH2_TRY
+            {
+                if (Mode != KernelMode)
+                    ProbeForRead(PortInformation, sizeof(Requests), sizeof(ULONG));
+                Requests = *(RC95_ALPC_REQUEST_INFORMATION*)PortInformation;
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                _SEH2_YIELD(return _SEH2_GetExceptionCode());
+            }
+            _SEH2_END;
+            break;
+        case Rc95AlpcReplyInformation:
+            if (!PortInformation || Length != sizeof(Replies))
+                return STATUS_INFO_LENGTH_MISMATCH;
+            _SEH2_TRY
+            {
+                if (Mode != KernelMode)
+                    ProbeForRead(PortInformation, sizeof(Replies), sizeof(ULONG));
+                Replies = *(RC95_ALPC_REPLY_INFORMATION*)PortInformation;
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                _SEH2_YIELD(return _SEH2_GetExceptionCode());
+            }
+            _SEH2_END;
+            break;
+        case Rc95AlpcSectionInformation:
+            if (!PortInformation || Length != sizeof(Sections))
+                return STATUS_INFO_LENGTH_MISMATCH;
+            _SEH2_TRY
+            {
+                if (Mode != KernelMode)
+                    ProbeForRead(PortInformation, sizeof(Sections), sizeof(ULONG));
+                Sections = *(RC95_ALPC_SECTION_INFORMATION*)PortInformation;
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                _SEH2_YIELD(return _SEH2_GetExceptionCode());
+            }
+            _SEH2_END;
             break;
         case AlpcAssociateCompletionPortInformation:
             if (!PortInformation || Length != sizeof(Association))
@@ -2129,6 +2590,60 @@ NtAlpcSetInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS InformationC
     }
     KeAcquireGuardedMutex(&AlpcLock);
     if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (InformationClass == Rc95AlpcQueueInformation)
+    {
+        if (!Rc95AlpcQueueValidLimits(&Queue, Port->Listener) ||
+            Queue.NativeByteLimit < sizeof(PORT_MESSAGE))
+            Status = STATUS_INVALID_PARAMETER;
+        else if (Queue.MessageLimit < Port->QueueAccount.QueuedMessages ||
+                 Queue.NativeByteLimit < Port->QueueAccount.QueuedNativeBytes)
+            Status = STATUS_DEVICE_BUSY;
+        else
+        {
+            Port->QueueAccount.MessageLimit = Queue.MessageLimit;
+            Port->QueueAccount.NativeByteLimit = Queue.NativeByteLimit;
+            Status = STATUS_SUCCESS;
+        }
+    }
+    else if (InformationClass == Rc95AlpcRequestInformation)
+    {
+        if (!Rc95AlpcRequestValidLimit(&Requests, Port->Listener))
+            Status = STATUS_INVALID_PARAMETER;
+        else if (Requests.RequestLimit < Port->RequestAccount.OutstandingRequests)
+            Status = STATUS_DEVICE_BUSY;
+        else
+        {
+            Port->RequestAccount.RequestLimit = Requests.RequestLimit;
+            Status = STATUS_SUCCESS;
+        }
+    }
+    else if (InformationClass == Rc95AlpcReplyInformation)
+    {
+        if (!Rc95AlpcReplyValidLimit(&Replies, Port->Listener) ||
+            Replies.NativeByteLimit < sizeof(PORT_MESSAGE))
+            Status = STATUS_INVALID_PARAMETER;
+        else if (Replies.NativeByteLimit < Port->ReplyAccount.RetainedNativeBytes)
+            Status = STATUS_DEVICE_BUSY;
+        else
+        {
+            Port->ReplyAccount.NativeByteLimit = Replies.NativeByteLimit;
+            Status = STATUS_SUCCESS;
+        }
+    }
+    else if (InformationClass == Rc95AlpcSectionInformation)
+    {
+        if (!Rc95AlpcSectionValidLimit(&Sections, Port->Listener))
+            Status = STATUS_INVALID_PARAMETER;
+        else if (Sections.SectionLimit < Port->SectionAccount.RegisteredSections ||
+                 Sections.ByteLimit < Port->SectionAccount.RegisteredBytes)
+            Status = STATUS_DEVICE_BUSY;
+        else
+        {
+            Port->SectionAccount.SectionLimit = Sections.SectionLimit;
+            Port->SectionAccount.ByteLimit = Sections.ByteLimit;
+            Status = STATUS_SUCCESS;
+        }
+    }
     else if (InformationClass == AlpcPortInformation)
     {
         if (!Port->Listener || Port->ConnectionCount || Port->AcceptedCount || Port->SectionCount)
@@ -2366,16 +2881,22 @@ AlpcDeleteSectionResource(PRC95_ALPC_PORT Port, ALPC_HANDLE SectionHandle)
     NTSTATUS Status;
 
     KeAcquireGuardedMutex(&AlpcLock);
-    Status = Port->Closed ? STATUS_PORT_DISCONNECTED : STATUS_INVALID_HANDLE;
+    Status = AlpcPortDisconnectedLocked(Port) ? STATUS_PORT_DISCONNECTED : STATUS_INVALID_HANDLE;
     for (Link = Port->Sections.Flink; Link != &Port->Sections; Link = Link->Flink)
     {
         Candidate = CONTAINING_RECORD(Link, ALPC_SECTION_RESOURCE, Link);
         if (Candidate->Handle == SectionHandle)
         {
+            if (KeGetPreviousMode() != KernelMode && Candidate->Creator != PsGetCurrentProcess())
+            {
+                Status = STATUS_ACCESS_DENIED;
+                break;
+            }
             Resource = Candidate;
             RemoveEntryList(Link);
             Port->SectionCount--;
             Port->SectionBytes -= Resource->Size;
+            AlpcChargeSectionLocked(Port, Resource->Size, FALSE);
             Status = STATUS_SUCCESS;
             break;
         }
@@ -2400,10 +2921,18 @@ NtAlpcCreatePortSection(HANDLE PortHandle, ULONG Flags, HANDLE SectionHandle,
     LARGE_INTEGER MaximumSize;
     SIZE_T Actual;
     ALPC_HANDLE Id;
+    ACCESS_MASK Access = SECTION_QUERY | SECTION_MAP_READ;
 
     if (!AlpcPortType) return STATUS_NOT_SUPPORTED;
-    if (Flags) return STATUS_NOT_SUPPORTED;
+    if (Flags & ~RC95_ALPC_SECTION_READ_ONLY) return STATUS_NOT_SUPPORTED;
+    if (!(Flags & RC95_ALPC_SECTION_READ_ONLY)) Access |= SECTION_MAP_WRITE;
     if ((!SectionHandle && !SectionSize) || SectionSize > ALPC_SECTION_BYTES)
+        return STATUS_INVALID_PARAMETER;
+    /* Both outputs are native pointer-width: reject overlap before creating
+     * any section or changing port accounting. */
+    if ((ULONG_PTR)AlpcSectionHandle <= (ULONG_PTR)ActualSectionSize ?
+        (ULONG_PTR)ActualSectionSize - (ULONG_PTR)AlpcSectionHandle < sizeof(ALPC_HANDLE) :
+        (ULONG_PTR)AlpcSectionHandle - (ULONG_PTR)ActualSectionSize < sizeof(SIZE_T))
         return STATUS_INVALID_PARAMETER;
     Status = AlpcProbeHandle(AlpcSectionHandle, Mode);
     if (!NT_SUCCESS(Status)) return Status;
@@ -2427,15 +2956,16 @@ NtAlpcCreatePortSection(HANDLE PortHandle, ULONG Flags, HANDLE SectionHandle,
     if (SectionHandle)
     {
         Status = ObReferenceObjectByHandle(SectionHandle,
-                    SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE,
+                    Access,
                     MmSectionObjectType, Mode, &Section, NULL);
         if (!NT_SUCCESS(Status)) goto Done;
     }
     else
     {
         MaximumSize.QuadPart = SectionSize;
-        Status = MmCreateSection(&Section, SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE,
-                                 NULL, &MaximumSize, PAGE_READWRITE, SEC_COMMIT, NULL, NULL);
+        Status = MmCreateSection(&Section, Access, NULL, &MaximumSize,
+                                 (Flags & RC95_ALPC_SECTION_READ_ONLY) ? PAGE_READONLY : PAGE_READWRITE,
+                                 SEC_COMMIT, NULL, NULL);
         if (!NT_SUCCESS(Status)) goto Done;
     }
     /* Only query through an explicitly kernel-owned temporary handle; access
@@ -2465,20 +2995,27 @@ NtAlpcCreatePortSection(HANDLE PortHandle, ULONG Flags, HANDLE SectionHandle,
     }
     Resource->Handle = Id;
     Resource->Section = Section;
+    Resource->Creator = PsGetCurrentProcess();
+    ObReferenceObject(Resource->Creator);
     Resource->Size = Actual;
+    Resource->Access = Access;
+    Resource->Flags = Flags;
     Section = NULL;
 
     KeAcquireGuardedMutex(&AlpcLock);
     if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
     else if (Port->SectionCount >= ALPC_SECTION_LIMIT ||
              Actual > Port->MaxSectionSize ||
-             Actual > Port->MaxTotalSectionSize - Port->SectionBytes)
+             Actual > Port->MaxTotalSectionSize - Port->SectionBytes ||
+             !Rc95AlpcSectionCanCharge(&Port->SectionAccount, Actual) ||
+             (!Port->Listener && !Rc95AlpcSectionCanCharge(&Port->Channel->Listener->SectionAccount, Actual)))
         Status = STATUS_QUOTA_EXCEEDED;
     else
     {
         InsertTailList(&Port->Sections, &Resource->Link);
         Port->SectionCount++;
         Port->SectionBytes += Actual;
+        AlpcChargeSectionLocked(Port, Actual, TRUE);
         Status = STATUS_SUCCESS;
     }
     KeReleaseGuardedMutex(&AlpcLock);
@@ -2522,6 +3059,112 @@ NtAlpcDeletePortSection(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE SectionHandl
     return Status;
 }
 
+/*
+ * Open a normal section handle to a local registration, not a raw mapped
+ * address. Memory manager ownership of any subsequent view is independent
+ * of the registration; no stale-base unmapping during port cleanup.
+ */
+NTSTATUS NTAPI
+NtRc95AlpcOpenPortSection(HANDLE PortHandle, ALPC_HANDLE SectionId,
+                          ACCESS_MASK Access, PHANDLE Output)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_SECTION_RESOURCE Resource;
+    PLIST_ENTRY Link;
+    PVOID Section = NULL;
+    HANDLE Handle = NULL;
+    NTSTATUS Status;
+    KPROCESSOR_MODE Mode = KeGetPreviousMode();
+    if (!AlpcPortType || Mode != UserMode) return STATUS_NOT_SUPPORTED;
+    if (!Access || (Access & ~(SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE)))
+        return STATUS_ACCESS_DENIED;
+    Status = AlpcProbeHandle(Output, Mode);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType, Mode, (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else
+    {
+        Status = STATUS_INVALID_HANDLE;
+        for (Link = Port->Sections.Flink; Link != &Port->Sections; Link = Link->Flink)
+        {
+            Resource = CONTAINING_RECORD(Link, ALPC_SECTION_RESOURCE, Link);
+            if (Resource->Handle != SectionId) continue;
+            if (Resource->Creator != PsGetCurrentProcess() || (Access & ~Resource->Access))
+                Status = STATUS_ACCESS_DENIED;
+            else
+            {
+                Section = Resource->Section;
+                ObReferenceObject(Section);
+                Status = STATUS_SUCCESS;
+            }
+            break;
+        }
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    if (Section)
+    {
+        Status = ObOpenObjectByPointer(Section, 0, NULL, Access, MmSectionObjectType, Mode, &Handle);
+        ObDereferenceObject(Section);
+        if (NT_SUCCESS(Status))
+        {
+            Status = AlpcReturnHandle(Output, Handle);
+            if (!NT_SUCCESS(Status)) ObCloseHandle(Handle, Mode);
+        }
+    }
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+/* Query only the caller-owned registration, not the address of any view.
+ * Capture under the transport lock and publish outside it. */
+NTSTATUS NTAPI
+NtRc95AlpcQueryPortSection(HANDLE PortHandle, ALPC_HANDLE SectionId,
+                          PVOID OutputBuffer)
+{
+    RC95_ALPC_PORT_SECTION_INFO *Output = OutputBuffer;
+    PRC95_ALPC_PORT Port;
+    PALPC_SECTION_RESOURCE Resource;
+    PLIST_ENTRY Link;
+    RC95_ALPC_PORT_SECTION_INFO Info;
+    NTSTATUS Status;
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    _SEH2_TRY { ProbeForWrite(Output, sizeof(Info), sizeof(ULONG)); }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { _SEH2_YIELD(return _SEH2_GetExceptionCode()); }
+    _SEH2_END;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType,
+                                       UserMode, (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlZeroMemory(&Info, sizeof(Info));
+    KeAcquireGuardedMutex(&AlpcLock);
+    Status = AlpcPortDisconnectedLocked(Port) ? STATUS_PORT_DISCONNECTED : STATUS_INVALID_HANDLE;
+    if (Status == STATUS_INVALID_HANDLE)
+    {
+        for (Link = Port->Sections.Flink; Link != &Port->Sections; Link = Link->Flink)
+        {
+            Resource = CONTAINING_RECORD(Link, ALPC_SECTION_RESOURCE, Link);
+            if (Resource->Handle != SectionId) continue;
+            if (Resource->Creator != PsGetCurrentProcess()) Status = STATUS_ACCESS_DENIED;
+            else
+            {
+                Info.Size = (ULONG)Resource->Size;
+                Info.Access = Resource->Access;
+                Info.Flags = Resource->Flags;
+                Status = STATUS_SUCCESS;
+            }
+            break;
+        }
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    ObDereferenceObject(Port);
+    if (!NT_SUCCESS(Status)) return Status;
+    _SEH2_TRY { *Output = Info; }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Status = _SEH2_GetExceptionCode(); }
+    _SEH2_END;
+    return Status;
+}
+
 static NTSTATUS
 AlpcRemoveReserve(PRC95_ALPC_PORT Port, ALPC_HANDLE Id)
 {
@@ -2529,7 +3172,7 @@ AlpcRemoveReserve(PRC95_ALPC_PORT Port, ALPC_HANDLE Id)
     PALPC_RESERVE Reserve;
     NTSTATUS Status = STATUS_INVALID_HANDLE;
     KeAcquireGuardedMutex(&AlpcLock);
-    if (Port->Closed) Status = STATUS_PORT_DISCONNECTED;
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
     for (Link = Port->Reserves.Flink; Link != &Port->Reserves; Link = Link->Flink)
     {
         Reserve = CONTAINING_RECORD(Link, ALPC_RESERVE, Link);
@@ -2623,6 +3266,679 @@ NtAlpcDeleteResourceReserve(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE Resource
     return Status;
 }
 
+/* The grant is a deliberately private handshake bound to a live request:
+ * sender offers after submission, receiver redeems after delivery. It is
+ * never a transfer of a numeric handle value, and never grants more rights
+ * than the existing sender handle and the receiving access check permit. */
+static BOOLEAN
+AlpcGrantConsent(PALPC_CHANNEL Channel)
+{
+    return Channel && !Channel->Disconnected && Channel->Endpoints[0] && Channel->Endpoints[1] &&
+           (Channel->Listener->Flags & RC95_ALPC_PORTFLG_HANDLE_GRANTS) &&
+           (Channel->Endpoints[0]->Flags & RC95_ALPC_PORTFLG_HANDLE_GRANTS) &&
+           (Channel->Endpoints[1]->Flags & RC95_ALPC_PORTFLG_HANDLE_GRANTS);
+}
+
+static ULONG
+AlpcGrantKind(PVOID Object, PACCESS_MASK Allowed)
+{
+    POBJECT_TYPE Type = ObGetObjectType(Object);
+    if (Type == ExEventObjectType)
+    {
+        *Allowed = EVENT_QUERY_STATE | EVENT_MODIFY_STATE | SYNCHRONIZE;
+        return RC95_ALPC_GRANT_EVENT;
+    }
+    if (Type == ExSemaphoreObjectType)
+    {
+        *Allowed = SEMAPHORE_QUERY_STATE | SEMAPHORE_MODIFY_STATE | SYNCHRONIZE;
+        return RC95_ALPC_GRANT_SEMAPHORE;
+    }
+    if (Type == MmSectionObjectType)
+    {
+        *Allowed = SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE;
+        return RC95_ALPC_GRANT_SECTION;
+    }
+    if (Type == IoCompletionType)
+    {
+        *Allowed = IO_COMPLETION_QUERY_STATE | IO_COMPLETION_MODIFY_STATE | SYNCHRONIZE;
+        return RC95_ALPC_GRANT_COMPLETION;
+    }
+    *Allowed = 0;
+    return 0;
+}
+
+static NTSTATUS
+AlpcCaptureGrantContext(PALPC_CONTEXT_ATTR Input, PALPC_CONTEXT_ATTR Context)
+{
+    _SEH2_TRY
+    {
+        ProbeForRead(Input, sizeof(*Context), sizeof(PVOID));
+        *Context = *Input;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+    if (!Context->MessageId || Context->Sequence != Context->MessageId ||
+        Context->MessageContext != UlongToPtr(Context->MessageId) || Context->CallbackId)
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+/* Sender is identified by its referenced submission process and port,
+ * not just by possession of a copied or guessed numeric message ID. */
+static PALPC_WAITER
+AlpcOwnedRequestLocked(PRC95_ALPC_PORT Port, ULONG Id)
+{
+    PLIST_ENTRY Link;
+    PALPC_WAITER Waiter;
+    if (Port->Listener || !Port->Channel || Port->Channel->Disconnected) return NULL;
+    for (Link = Port->Channel->Waiters.Flink; Link != &Port->Channel->Waiters; Link = Link->Flink)
+    {
+        Waiter = CONTAINING_RECORD(Link, ALPC_WAITER, Link);
+        if (Waiter->Id == Id && Waiter->Status == STATUS_PENDING &&
+            Waiter->Owner == Port && Waiter->SenderProcess == PsGetCurrentProcess())
+            return Waiter;
+    }
+    return NULL;
+}
+
+NTSTATUS NTAPI
+NtRc95AlpcOfferHandle(HANDLE PortHandle, PALPC_CONTEXT_ATTR MessageContext,
+                      HANDLE Handle, ACCESS_MASK Access)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_WAITER Waiter;
+    ALPC_CONTEXT_ATTR Context;
+    PVOID Object = NULL;
+    ACCESS_MASK Allowed;
+    ULONG Kind;
+    NTSTATUS Status;
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    if (!Access || (Access & ~(SYNCHRONIZE | 0xffffu))) return STATUS_ACCESS_DENIED;
+    Status = AlpcCaptureGrantContext(MessageContext, &Context);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType, UserMode, (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ObReferenceObjectByHandle(Handle, Access, NULL, UserMode, &Object, NULL);
+    if (!NT_SUCCESS(Status)) goto Done;
+    Kind = AlpcGrantKind(Object, &Allowed);
+    if (!Kind || (Access & ~Allowed)) { Status = STATUS_ACCESS_DENIED; goto Done; }
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (Port->Listener || !AlpcGrantConsent(Port->Channel)) Status = STATUS_ACCESS_DENIED;
+    else if (!(Waiter = AlpcOwnedRequestLocked(Port, Context.MessageId))) Status = STATUS_NOT_FOUND;
+    else if (Waiter->Grant.State != RC95_ALPC_GRANT_NONE) Status = STATUS_ALREADY_REGISTERED;
+    else
+    {
+        Waiter->GrantObject = Object;
+        Waiter->Grant.State = RC95_ALPC_GRANT_OFFERED;
+        Waiter->Grant.Access = Access;
+        Waiter->Grant.Kind = Kind;
+        Object = NULL;
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+Done:
+    if (Object) ObDereferenceObject(Object);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+/* Registration and the grant share the lock; no section ID can be
+ * retired/reused between lookup and the reference becoming request-owned. */
+static NTSTATUS
+AlpcSetSectionGrantLocked(PRC95_ALPC_PORT Port, PALPC_WAITER Waiter,
+                          ALPC_HANDLE SectionId, ACCESS_MASK Access)
+{
+    PALPC_SECTION_RESOURCE Resource;
+    PLIST_ENTRY Link;
+    if (!Access || (Access & ~(SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE)))
+        return STATUS_ACCESS_DENIED;
+    for (Link = Port->Sections.Flink; Link != &Port->Sections; Link = Link->Flink)
+    {
+        Resource = CONTAINING_RECORD(Link, ALPC_SECTION_RESOURCE, Link);
+        if (Resource->Handle != SectionId) continue;
+        if (Resource->Creator != PsGetCurrentProcess() || (Access & ~Resource->Access))
+            return STATUS_ACCESS_DENIED;
+        ObReferenceObject(Resource->Section);
+        Waiter->GrantObject = Resource->Section;
+        Waiter->Grant.State = RC95_ALPC_GRANT_OFFERED;
+        Waiter->Grant.Access = Access;
+        Waiter->Grant.Kind = RC95_ALPC_GRANT_SECTION;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_HANDLE;
+}
+
+/* Export a registered non-executable section through the same one-shot
+ * request grant. The receiver redeems an ordinary access-checked section
+ * handle and maps it with its own memory-manager view lifetime. */
+NTSTATUS NTAPI
+NtRc95AlpcOfferSection(HANDLE PortHandle, PALPC_CONTEXT_ATTR MessageContext,
+                       ALPC_HANDLE SectionId, ACCESS_MASK Access)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_WAITER Waiter;
+    ALPC_CONTEXT_ATTR Context;
+    NTSTATUS Status;
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    if (!Access || (Access & ~(SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE)))
+        return STATUS_ACCESS_DENIED;
+    Status = AlpcCaptureGrantContext(MessageContext, &Context);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType, UserMode,
+                                       (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (Port->Listener || !AlpcGrantConsent(Port->Channel)) Status = STATUS_ACCESS_DENIED;
+    else if (!(Waiter = AlpcOwnedRequestLocked(Port, Context.MessageId))) Status = STATUS_NOT_FOUND;
+    else if (Waiter->Grant.State != RC95_ALPC_GRANT_NONE) Status = STATUS_ALREADY_REGISTERED;
+    else Status = AlpcSetSectionGrantLocked(Port, Waiter, SectionId, Access);
+    KeReleaseGuardedMutex(&AlpcLock);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+/* Retire only the request's static impersonation snapshot. A token that
+ * was already referenced by an impersonation call, or installed on a
+ * receiver thread, cannot be retroactively revoked by this operation. */
+NTSTATUS NTAPI
+NtRc95AlpcRevokeSecurity(HANDLE PortHandle, PALPC_CONTEXT_ATTR MessageContext)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_WAITER Waiter;
+    ALPC_CONTEXT_ATTR Context;
+    NTSTATUS Status;
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    Status = AlpcCaptureGrantContext(MessageContext, &Context);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType, UserMode,
+                                       (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (Port->Listener || Port->Side != 0 || !(Port->Flags & ALPC_PORFLG_ALLOW_IMPERSONATION))
+        Status = STATUS_ACCESS_DENIED;
+    else if (!(Waiter = AlpcOwnedRequestLocked(Port, Context.MessageId)) || !Waiter->Security.ClientToken)
+        Status = STATUS_NOT_FOUND;
+    else
+    {
+        AlpcRetireSecurity(Waiter);
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+/* Snapshot via the port query, then acknowledge exactly that head. No
+ * user output occurs here; a failed/faulting query cannot consume a hint. */
+NTSTATUS NTAPI
+NtRc95AlpcAckCompletions(HANDLE PortHandle, ULONG Sequence, ULONG Count)
+{
+    PRC95_ALPC_PORT Port;
+    NTSTATUS Status;
+    if (!AlpcPortType) return STATUS_NOT_SUPPORTED;
+    if (!Sequence || !Count || Count > RC95_ALPC_COMPLETION_LIMIT) return STATUS_INVALID_PARAMETER;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType,
+                                       KeGetPreviousMode(), (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (!(Port->Flags & RC95_ALPC_PORTFLG_COMPLETION_LOG)) Status = STATUS_NOT_SUPPORTED;
+    else if (Rc95AlpcCompletionAckRange(&Port->CompletionLog, Sequence, Count))
+    {
+        AlpcPublishCompletionListLocked(Port, FALSE);
+        Status = STATUS_SUCCESS;
+    }
+    else Status = STATUS_NOT_FOUND;
+    KeReleaseGuardedMutex(&AlpcLock);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtRc95AlpcAckCompletion(HANDLE PortHandle, ULONG Sequence)
+{
+    return NtRc95AlpcAckCompletions(PortHandle, Sequence, 1);
+}
+
+/* Copy a consistent bounded snapshot while holding the transport mutex.
+ * Neither probing callers nor memory-manager operations belong under it. */
+static NTSTATUS
+AlpcCaptureCompletionSnapshot(HANDLE PortHandle, RC95_ALPC_COMPLETION_SNAPSHOT *Snapshot,
+                              ULONG Capacity)
+{
+    PRC95_ALPC_PORT Port;
+    NTSTATUS Status;
+    if (!AlpcPortType) return STATUS_NOT_SUPPORTED;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType,
+                                       KeGetPreviousMode(), (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (!(Port->Flags & RC95_ALPC_PORTFLG_COMPLETION_LOG)) Status = STATUS_NOT_SUPPORTED;
+    else
+    {
+        Snapshot->Version = RC95_ALPC_COMPLETION_SNAPSHOT_VERSION;
+        Snapshot->Limit = RC95_ALPC_COMPLETION_LIMIT;
+        Snapshot->Dropped = Port->CompletionLog.Dropped;
+        Snapshot->Count = Rc95AlpcCompletionCopy(&Port->CompletionLog, Snapshot->Records, Capacity);
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtRc95AlpcQueryCompletions(HANDLE PortHandle, PVOID Records, ULONG Capacity, PULONG Returned)
+{
+    RC95_ALPC_COMPLETION_SNAPSHOT Snapshot;
+    SIZE_T Bytes;
+    ULONG_PTR A = (ULONG_PTR)Records, B = (ULONG_PTR)Returned;
+    NTSTATUS Status;
+    if (!Capacity || Capacity > RC95_ALPC_COMPLETION_LIMIT || !Records || !Returned)
+        return STATUS_INVALID_PARAMETER;
+    Bytes = Capacity * sizeof(RC95_ALPC_COMPLETION_RECORD);
+    if (A > MAXULONG_PTR - Bytes || B > MAXULONG_PTR - sizeof(ULONG) ||
+        (A < B + sizeof(ULONG) && B < A + Bytes))
+        return STATUS_INVALID_PARAMETER;
+    _SEH2_TRY
+    {
+        if (KeGetPreviousMode() != KernelMode)
+        {
+            ProbeForWrite(Records, Bytes, sizeof(ULONG));
+            ProbeForWrite(Returned, sizeof(ULONG), sizeof(ULONG));
+        }
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { _SEH2_YIELD(return _SEH2_GetExceptionCode()); }
+    _SEH2_END;
+    Status = AlpcCaptureCompletionSnapshot(PortHandle, &Snapshot, Capacity);
+    if (!NT_SUCCESS(Status)) return Status;
+    _SEH2_TRY
+    {
+        RtlCopyMemory(Records, Snapshot.Records, Snapshot.Count * sizeof(Snapshot.Records[0]));
+        *Returned = Snapshot.Count;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Status = _SEH2_GetExceptionCode(); }
+    _SEH2_END;
+    return Status;
+}
+
+/* A read-only point-in-time section, not a writable shared queue. It
+ * contains no kernel pointers, is independent of the port's lifetime, and
+ * does not consume records. A normal MM handle/view owns its lifetime. */
+NTSTATUS NTAPI
+NtRc95AlpcCreateCompletionSnapshot(HANDLE PortHandle, PHANDLE Output)
+{
+    RC95_ALPC_COMPLETION_SNAPSHOT Snapshot;
+    PALPC_COMPLETION_MAPPING Mapping;
+    HANDLE Handle;
+    NTSTATUS Status;
+    C_ASSERT(sizeof(Snapshot) <= PAGE_SIZE);
+    if (KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    Status = AlpcProbeHandle(Output, UserMode);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = AlpcCaptureCompletionSnapshot(PortHandle, &Snapshot, RC95_ALPC_COMPLETION_LIMIT);
+    if (!NT_SUCCESS(Status)) return Status;
+    Mapping = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Mapping), ALPC_TAG);
+    if (!Mapping) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = AlpcCreateCompletionMapping(Mapping);
+    if (NT_SUCCESS(Status))
+    {
+        RtlCopyMemory(Mapping->Writer, &Snapshot, sizeof(Snapshot));
+        Status = ObOpenObjectByPointer(Mapping->Section, 0, NULL, SECTION_QUERY | SECTION_MAP_READ,
+                                       MmSectionObjectType, UserMode, &Handle);
+        if (NT_SUCCESS(Status))
+        {
+            Status = AlpcReturnHandle(Output, Handle);
+            if (!NT_SUCCESS(Status)) ObCloseHandle(Handle, UserMode);
+        }
+    }
+    AlpcFreeCompletionMapping(Mapping);
+    return Status;
+}
+
+/* Open one live mirror per opted-in port. Allocation and locking pages
+ * happen outside AlpcLock; the reserved count bounds even in-flight
+ * creation. Existing view handles hold only the section, not the port. */
+NTSTATUS NTAPI
+NtRc95AlpcOpenCompletionList(HANDLE PortHandle, PHANDLE Output)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_COMPLETION_MAPPING Mapping = NULL;
+    PVOID Section = NULL;
+    HANDLE Handle;
+    BOOLEAN Create = FALSE;
+    NTSTATUS Status;
+    C_ASSERT(sizeof(RC95_ALPC_COMPLETION_LIST) <= PAGE_SIZE);
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    Status = AlpcProbeHandle(Output, UserMode);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType,
+                                       UserMode, (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (!(Port->Flags & RC95_ALPC_PORTFLG_COMPLETION_LOG)) Status = STATUS_NOT_SUPPORTED;
+    else if (Port->CompletionMapping)
+    {
+        Section = Port->CompletionMapping->Section;
+        ObReferenceObject(Section);
+        Status = STATUS_SUCCESS;
+    }
+    else if (Port->CompletionMappingCreating) Status = STATUS_DEVICE_BUSY;
+    else if (AlpcCompletionMappings >= RC95_ALPC_COMPLETION_LIST_MAX_PORTS) Status = STATUS_QUOTA_EXCEEDED;
+    else
+    {
+        ++AlpcCompletionMappings;
+        Port->CompletionMappingCreating = Create = TRUE;
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    if (Create)
+    {
+        Mapping = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Mapping), ALPC_TAG);
+        Status = Mapping ? AlpcCreateCompletionMapping(Mapping) : STATUS_INSUFFICIENT_RESOURCES;
+        KeAcquireGuardedMutex(&AlpcLock);
+        Port->CompletionMappingCreating = FALSE;
+        if (NT_SUCCESS(Status) && AlpcPortDisconnectedLocked(Port))
+            Status = STATUS_PORT_DISCONNECTED;
+        if (NT_SUCCESS(Status))
+        {
+            Port->CompletionMapping = Mapping;
+            Section = Mapping->Section;
+            ObReferenceObject(Section);
+            Mapping = NULL;
+            AlpcPublishCompletionListLocked(Port, FALSE);
+        }
+        KeReleaseGuardedMutex(&AlpcLock);
+        if (!NT_SUCCESS(Status)) AlpcFreeChargedCompletionMapping(Mapping);
+    }
+    if (Section)
+    {
+        Status = ObOpenObjectByPointer(Section, 0, NULL, SECTION_QUERY | SECTION_MAP_READ,
+                                       MmSectionObjectType, UserMode, &Handle);
+        ObDereferenceObject(Section);
+        if (NT_SUCCESS(Status))
+        {
+            Status = AlpcReturnHandle(Output, Handle);
+            if (!NT_SUCCESS(Status)) ObCloseHandle(Handle, UserMode);
+        }
+    }
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+/* Detach and freeze the old mirror without consuming the journal. New
+ * opens may allocate another mirror; the old view never becomes live again. */
+NTSTATUS NTAPI
+NtRc95AlpcCloseCompletionList(HANDLE PortHandle)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_COMPLETION_MAPPING Mapping = NULL;
+    NTSTATUS Status;
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType,
+                                       UserMode, (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (Port->CompletionMappingCreating) Status = STATUS_DEVICE_BUSY;
+    else if (!Port->CompletionMapping) Status = STATUS_NOT_FOUND;
+    else
+    {
+        AlpcPublishCompletionListLocked(Port, TRUE);
+        Mapping = Port->CompletionMapping;
+        Port->CompletionMapping = NULL;
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    if (Mapping) AlpcFreeChargedCompletionMapping(Mapping);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+/* Atomically retire selected unclaimed capabilities belonging to the
+ * submission process. No retroactive recall of a claimed handle/token. */
+NTSTATUS NTAPI
+NtRc95AlpcRevokeRequestCapabilities(HANDLE PortHandle, PALPC_CONTEXT_ATTR MessageContext,
+                                    ULONG Flags)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_WAITER Waiter;
+    ALPC_CONTEXT_ATTR Context;
+    NTSTATUS Status;
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    if (!Flags || (Flags & ~RC95_ALPC_REVOKE_MASK)) return STATUS_INVALID_PARAMETER;
+    Status = AlpcCaptureGrantContext(MessageContext, &Context);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType, UserMode,
+                                       (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (!(Waiter = AlpcOwnedRequestLocked(Port, Context.MessageId))) Status = STATUS_NOT_FOUND;
+    else
+    {
+        Status = STATUS_NOT_FOUND;
+        if ((Flags & RC95_ALPC_REVOKE_GRANT) && Waiter->GrantObject)
+        {
+            AlpcRetireGrant(Waiter);
+            Status = STATUS_SUCCESS;
+        }
+        if ((Flags & RC95_ALPC_REVOKE_IMPERSONATION) && Waiter->Security.ClientToken)
+        {
+            AlpcRetireSecurity(Waiter);
+            Status = STATUS_SUCCESS;
+        }
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtRc95AlpcRevokeHandle(HANDLE PortHandle, PALPC_CONTEXT_ATTR MessageContext)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_WAITER Waiter;
+    ALPC_CONTEXT_ATTR Context;
+    NTSTATUS Status;
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    Status = AlpcCaptureGrantContext(MessageContext, &Context);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType, UserMode, (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (Port->Listener || !AlpcGrantConsent(Port->Channel)) Status = STATUS_ACCESS_DENIED;
+    else if (!(Waiter = AlpcOwnedRequestLocked(Port, Context.MessageId)) || !Waiter->GrantObject)
+        Status = STATUS_NOT_FOUND;
+    else
+    {
+        AlpcRetireGrant(Waiter);
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+static PALPC_WAITER
+AlpcFindRetainedWaiter(PALPC_CHANNEL Channel, PPORT_MESSAGE Message)
+{
+    PLIST_ENTRY Link;
+    PALPC_WAITER Waiter;
+    for (Link = Channel->Waiters.Flink; Link != &Channel->Waiters; Link = Link->Flink)
+    {
+        Waiter = CONTAINING_RECORD(Link, ALPC_WAITER, Link);
+        if (Waiter->Id == Message->MessageId && AlpcSameClient(&Waiter->ClientId, &Message->ClientId))
+            return Waiter;
+    }
+    return NULL;
+}
+
+static PALPC_WAITER
+AlpcGrantReceiverInChannel(PALPC_CHANNEL Channel, ULONG Side, PPORT_MESSAGE Message)
+{
+    PALPC_WAITER Waiter;
+    if (!AlpcGrantConsent(Channel)) return NULL;
+    Waiter = AlpcFindRetainedWaiter(Channel, Message);
+    if (!Waiter || Waiter->Side == Side || !Waiter->Delivered || Waiter->Status != STATUS_PENDING)
+        return NULL;
+    return Waiter;
+}
+
+NTSTATUS NTAPI
+NtRc95AlpcRedeemHandle(HANDLE PortHandle, PPORT_MESSAGE PortMessage,
+                       ACCESS_MASK Access, PHANDLE Output)
+{
+    PRC95_ALPC_PORT Port;
+    PALPC_WAITER Waiter = NULL;
+    PORT_MESSAGE Message;
+    PLIST_ENTRY Link;
+    PVOID Object = NULL;
+    HANDLE Handle = NULL;
+    NTSTATUS Status;
+    if (!AlpcPortType || KeGetPreviousMode() != UserMode) return STATUS_NOT_SUPPORTED;
+    if (!Access) return STATUS_INVALID_PARAMETER;
+    Status = AlpcProbeHandle(Output, UserMode);
+    if (!NT_SUCCESS(Status)) return Status;
+    _SEH2_TRY
+    {
+        ProbeForRead(PortMessage, sizeof(Message), sizeof(ULONG));
+        Message = *PortMessage;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType, UserMode, (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else if (!(Port->Flags & RC95_ALPC_PORTFLG_HANDLE_GRANTS)) Status = STATUS_ACCESS_DENIED;
+    else
+    {
+        if (Port->Listener)
+        {
+            for (Link = Port->AcceptedChannels.Flink; Link != &Port->AcceptedChannels; Link = Link->Flink)
+                if ((Waiter = AlpcGrantReceiverInChannel(CONTAINING_RECORD(Link, ALPC_CHANNEL, AcceptedLink), 1, &Message)))
+                    break;
+        }
+        else Waiter = AlpcGrantReceiverInChannel(Port->Channel, Port->Side, &Message);
+        if (!Waiter || !Waiter->GrantObject) Status = STATUS_NOT_FOUND;
+        else if (!Rc95AlpcGrantCanClaim(&Waiter->Grant, Access)) Status = STATUS_ACCESS_DENIED;
+        else
+        {
+            /* Claim under the mutex, then open with the receiver's normal
+             * access state outside it. No retry after a claim (including
+             * access-check or publication failure); no double delivery. */
+            Object = Waiter->GrantObject;
+            Waiter->GrantObject = NULL;
+            Waiter->Grant.State = RC95_ALPC_GRANT_CLAIMED;
+            Status = STATUS_SUCCESS;
+        }
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    if (Object)
+    {
+        Status = ObOpenObjectByPointer(Object, 0, NULL, Access, ObGetObjectType(Object), UserMode, &Handle);
+        ObDereferenceObject(Object);
+        if (NT_SUCCESS(Status))
+        {
+            Status = AlpcReturnHandle(Output, Handle);
+            if (!NT_SUCCESS(Status)) ObCloseHandle(Handle, UserMode);
+        }
+    }
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+/* Snapshot only retained request state. Caller supplies the stamped
+ * message ID AND client identity; no kernel address leaves the transport. */
+static BOOLEAN
+AlpcSnapshotRequestLocked(PALPC_CHANNEL Channel, PPORT_MESSAGE Message,
+                          RC95_ALPC_MESSAGE_STATE *State, RC95_ALPC_GRANT_INFORMATION *Grant)
+{
+    PALPC_WAITER Waiter = AlpcFindRetainedWaiter(Channel, Message);
+    if (!Waiter) return FALSE;
+    if (Grant)
+    {
+        *Grant = Waiter->Grant;
+        return TRUE;
+    }
+    State->Status = Waiter->Status;
+    State->Flags = Waiter->Async ? RC95_ALPC_REQUEST_ASYNC : 0;
+    State->SenderSide = Waiter->Side;
+    State->NativeReplyBytes = Waiter->Reply ? (ULONG)AlpcPacketLength(Waiter->Reply) : 0;
+    if (Waiter->Status == STATUS_PENDING)
+        State->State = Waiter->Delivered ? RC95_ALPC_REQUEST_DELIVERED : RC95_ALPC_REQUEST_QUEUED;
+    else
+        State->State = Waiter->Reply ? RC95_ALPC_REQUEST_REPLIED : RC95_ALPC_REQUEST_CANCELLED;
+    return TRUE;
+}
+
+static NTSTATUS
+AlpcQueryRequestState(HANDLE PortHandle, PPORT_MESSAGE Message, KPROCESSOR_MODE Mode,
+                      BOOLEAN GrantQuery, PVOID Output, ULONG Length, PULONG ReturnLength)
+{
+    PRC95_ALPC_PORT Port;
+    PLIST_ENTRY Link;
+    RC95_ALPC_MESSAGE_STATE State;
+    RC95_ALPC_GRANT_INFORMATION Grant;
+    ULONG Required = GrantQuery ? sizeof(Grant) : sizeof(State);
+    BOOLEAN Found = FALSE;
+    NTSTATUS Status;
+    if (!Message->MessageId) return STATUS_INVALID_PARAMETER;
+    Status = ObReferenceObjectByHandle(PortHandle, PORT_CONNECT, AlpcPortType,
+                                       Mode, (PVOID*)&Port, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlZeroMemory(&State, sizeof(State));
+    RtlZeroMemory(&Grant, sizeof(Grant));
+    KeAcquireGuardedMutex(&AlpcLock);
+    if (AlpcPortDisconnectedLocked(Port)) Status = STATUS_PORT_DISCONNECTED;
+    else
+    {
+        if (Port->Listener)
+        {
+            for (Link = Port->AcceptedChannels.Flink; Link != &Port->AcceptedChannels; Link = Link->Flink)
+                if ((Found = AlpcSnapshotRequestLocked(CONTAINING_RECORD(Link, ALPC_CHANNEL, AcceptedLink),
+                                                        Message, &State, GrantQuery ? &Grant : NULL)))
+                    break;
+        }
+        else if (Port->Channel)
+            Found = AlpcSnapshotRequestLocked(Port->Channel, Message, &State, GrantQuery ? &Grant : NULL);
+        Status = Found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+    }
+    KeReleaseGuardedMutex(&AlpcLock);
+    ObDereferenceObject(Port);
+    if (!NT_SUCCESS(Status)) return Status;
+    _SEH2_TRY
+    {
+        if (ReturnLength)
+        {
+            if (Mode != KernelMode) ProbeForWrite(ReturnLength, sizeof(ULONG), sizeof(ULONG));
+            *ReturnLength = Required;
+        }
+        if (Length < Required) Status = STATUS_BUFFER_TOO_SMALL;
+        else
+        {
+            if (Mode != KernelMode) ProbeForWrite(Output, Required, sizeof(ULONG));
+            RtlCopyMemory(Output, GrantQuery ? (PVOID)&Grant : (PVOID)&State, Required);
+        }
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Status = _SEH2_GetExceptionCode(); }
+    _SEH2_END;
+    return Status;
+}
+
 NTSTATUS NTAPI
 NtAlpcQueryInformationMessage(HANDLE PortHandle, PPORT_MESSAGE PortMessage,
                               ALPC_MESSAGE_INFORMATION_CLASS InformationClass,
@@ -2637,7 +3953,9 @@ NtAlpcQueryInformationMessage(HANDLE PortHandle, PPORT_MESSAGE PortMessage,
 
     if (!AlpcPortType) return STATUS_NOT_SUPPORTED;
     if (InformationClass != AlpcMessageSidInformation &&
-        InformationClass != AlpcMessageTokenModifiedIdInformation)
+        InformationClass != AlpcMessageTokenModifiedIdInformation &&
+        InformationClass != Rc95AlpcMessageStateInformation &&
+        InformationClass != Rc95AlpcMessageGrantInformation)
         return STATUS_INVALID_INFO_CLASS;
     _SEH2_TRY
     {
@@ -2649,6 +3967,10 @@ NtAlpcQueryInformationMessage(HANDLE PortHandle, PPORT_MESSAGE PortMessage,
         _SEH2_YIELD(return _SEH2_GetExceptionCode());
     }
     _SEH2_END;
+    if (InformationClass == Rc95AlpcMessageStateInformation || InformationClass == Rc95AlpcMessageGrantInformation)
+        return AlpcQueryRequestState(PortHandle, &Message, Mode,
+                                    InformationClass == Rc95AlpcMessageGrantInformation,
+                                    MessageInformation, Length, ReturnLength);
     Status = AlpcReferenceSender(PortHandle, &Message, AlpcSenderToken,
                                  Mode, (PVOID*)&Token, NULL);
     if (!NT_SUCCESS(Status)) return Status;

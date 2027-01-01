@@ -1,4 +1,10 @@
 /*
+ * PROJECT:    RC95-OS Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    IRP lifecycle and RC95 guest status publication
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * PROJECT:         ReactOS Kernel
  * LICENSE:         GPL - See COPYING in the top level directory
  * FILE:            ntoskrnl/io/iomgr/irp.c
@@ -12,11 +18,140 @@
 /* INCLUDES ****************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/rc95wow64.h>
 #define NDEBUG
 #include <debug.h>
 
 PIRP IopDeadIrp;
 RESERVE_IRP_ALLOCATOR IopReserveIrpAllocator;
+
+/* The system-service IRP registry is protected by the same cancel spin
+ * lock used to claim a driver's cancel routine. Completion unlinks before
+ * unwinding the stack; a lookup cannot race a freed or reused IRP. A
+ * claimed routine follows the ordinary driver cancellation ownership
+ * contract and releases the cancel spin lock itself. No references to a
+ * record or IRP survive unlocking unless handed to that routine. */
+#define RC95_CANCEL_BUCKETS 64u
+#define RC95_CANCEL_TAG 'cR9R'
+typedef struct _RC95_CANCEL_REQUEST
+{
+    struct _RC95_CANCEL_REQUEST *Next;
+    PIRP Irp;
+    PFILE_OBJECT File;
+    PEPROCESS Process;
+    PIO_STATUS_BLOCK Iosb;
+    ULONGLONG Sequence;
+} RC95_CANCEL_REQUEST, *PRC95_CANCEL_REQUEST;
+
+static PRC95_CANCEL_REQUEST IopCancelBuckets[RC95_CANCEL_BUCKETS];
+static ULONGLONG IopCancelSequence;
+
+static ULONG
+IopCancelBucket(PIRP Irp)
+{
+    return (ULONG)(((ULONG_PTR)Irp >> 4) & (RC95_CANCEL_BUCKETS - 1));
+}
+
+VOID
+IopTrackCancelableIrp(PIRP Irp, PFILE_OBJECT FileObject)
+{
+    PRC95_CANCEL_REQUEST Request;
+    KIRQL Irql;
+    ULONG Bucket;
+    Request = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Request), RC95_CANCEL_TAG);
+    /* Local NtCancelIoFileEx fallback remains available on allocation
+     * failure; cross-thread coverage is best effort under low memory. */
+    if (!Request) return;
+    Request->Irp = Irp;
+    Request->File = FileObject;
+    Request->Process = PsGetCurrentProcess();
+    ObReferenceObject(Request->Process);
+    Request->Iosb = Irp->UserIosb;
+    Bucket = IopCancelBucket(Irp);
+    IoAcquireCancelSpinLock(&Irql);
+    if (IopCancelSequence == (ULONGLONG)-1)
+    {
+        IoReleaseCancelSpinLock(Irql);
+        ObDereferenceObjectDeferDelete(Request->Process);
+        ExFreePoolWithTag(Request, RC95_CANCEL_TAG);
+        return;
+    }
+    Request->Sequence = ++IopCancelSequence;
+    Irp->Flags |= IRP_RC95_CANCEL_TRACKED;
+    Request->Next = IopCancelBuckets[Bucket];
+    IopCancelBuckets[Bucket] = Request;
+    IoReleaseCancelSpinLock(Irql);
+}
+
+VOID
+IopUntrackCancelableIrp(PIRP Irp)
+{
+    PRC95_CANCEL_REQUEST *Link, Request = NULL;
+    KIRQL Irql;
+    IoAcquireCancelSpinLock(&Irql);
+    Irp->Flags &= ~IRP_RC95_CANCEL_TRACKED;
+    for (Link = &IopCancelBuckets[IopCancelBucket(Irp)]; *Link; Link = &(*Link)->Next)
+        if ((*Link)->Irp == Irp)
+        {
+            Request = *Link;
+            *Link = Request->Next;
+            break;
+        }
+    IoReleaseCancelSpinLock(Irql);
+    if (Request)
+    {
+        ObDereferenceObjectDeferDelete(Request->Process);
+        ExFreePoolWithTag(Request, RC95_CANCEL_TAG);
+    }
+}
+
+BOOLEAN
+IopCancelFileRequests(PFILE_OBJECT FileObject, PIO_STATUS_BLOCK Selector)
+{
+    PRC95_CANCEL_REQUEST Request;
+    PEPROCESS Process = PsGetCurrentProcess();
+    PDRIVER_CANCEL Routine;
+    PIRP Irp;
+    KIRQL Irql;
+    ULONG Bucket;
+    ULONGLONG Ceiling;
+    BOOLEAN Found = FALSE;
+    /* Bound this operation to requests that existed when cancel started;
+     * another issuer cannot keep it looping by continually submitting I/O. */
+    IoAcquireCancelSpinLock(&Irql);
+    Ceiling = IopCancelSequence;
+    IoReleaseCancelSpinLock(Irql);
+    for (Bucket = 0; Bucket < RC95_CANCEL_BUCKETS; ++Bucket)
+    {
+        for (;;)
+        {
+            IoAcquireCancelSpinLock(&Irql);
+            for (Request = IopCancelBuckets[Bucket]; Request; Request = Request->Next)
+                if (Request->Sequence <= Ceiling &&
+                    Request->File == FileObject && Request->Process == Process &&
+                    (!Selector || Request->Iosb == Selector) && !Request->Irp->Cancel)
+                    break;
+            if (!Request)
+            {
+                IoReleaseCancelSpinLock(Irql);
+                break;
+            }
+            Irp = Request->Irp;
+            Found = TRUE;
+            Irp->Cancel = TRUE;
+            Routine = IoSetCancelRoutine(Irp, NULL);
+            if (Routine)
+            {
+                Irp->CancelIrql = Irql;
+                Routine(IoGetCurrentIrpStackLocation(Irp)->DeviceObject, Irp);
+            }
+            else IoReleaseCancelSpinLock(Irql);
+            /* The driver may already have completed and freed the IRP. */
+            if (Selector) return TRUE;
+        }
+    }
+    return Found;
+}
 
 /* PRIVATE FUNCTIONS  ********************************************************/
 
@@ -218,6 +353,11 @@ IopCleanupIrp(IN PIRP Irp,
         !(Irp->Flags & IRP_SYNCHRONOUS_API) &&
         (FileObject))
     {
+        /* A dead issuing thread cannot publish a guest IOSB. Still wake
+         * the private completion worker after buffer/MDL teardown, so it
+         * can release its retained request without touching guest memory. */
+        if (Irp->Flags & IRP_RC95_GUEST_IOSB)
+            KeSetEvent(Irp->UserEvent, IO_NO_INCREMENT, FALSE);
         /* Dereference the User Event */
         ObDereferenceObject(Irp->UserEvent);
     }
@@ -244,25 +384,18 @@ IopWriteAsyncUserIosb(PIRP Irp)
         _SEH2_TRY
         {
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-            PIO_STATUS_BLOCK32 Iosb32 = (PIO_STATUS_BLOCK32)Irp->UserIosb->Pointer;
-
-            /*
-             * If this is a 32-bit process, and UserIosb falls within the
-             * 32-bit address space, assume UserIosb->Pointer is a 32-bit IOSB
-             * that has to be filled.
-             */
             if (Irp->RequestorMode == UserMode &&
-                /*
-                 * This is an APC - we're running in the correct thread context,
-                 * and Irp->Tail is trashed. Don't bother with getting the thread
-                 * from the IRP then. The process mode still should be checked.
-                 */
-                IoIs32bitProcess(NULL) &&
-                Iosb32 != NULL && (ULONG_PTR)Iosb32 <= MAXULONG)
+                (Irp->Flags & IRP_RC95_GUEST_IOSB))
             {
-                InterlockedExchangePointer(&Irp->UserIosb->Pointer, NULL);
-
-                Iosb32->Information = Irp->IoStatus.Information;
+                RC95_WOW64_IOSB32 *Iosb32 = (RC95_WOW64_IOSB32 *)Irp->UserIosb;
+                if (Irp->IoStatus.Information > MAXULONG)
+                {
+                    Irp->IoStatus.Status = STATUS_INTEGER_OVERFLOW;
+                    Irp->IoStatus.Information = 0;
+                }
+                Iosb32->Information = (ULONG)Irp->IoStatus.Information;
+                /* Publish the status last, before the event or IOCP packet. */
+                KeMemoryBarrier();
                 Iosb32->Status = Irp->IoStatus.Status;
             }
             else
@@ -273,7 +406,15 @@ IopWriteAsyncUserIosb(PIRP Irp)
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
-            /* Ignore any error */
+#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
+            /* Report a failed guest publication in the native IOCP packet
+             * rather than claiming successful transfer to an invalid IOSB. */
+            if (Irp->Flags & IRP_RC95_GUEST_IOSB)
+            {
+                Irp->IoStatus.Status = _SEH2_GetExceptionCode();
+                Irp->IoStatus.Information = 0;
+            }
+#endif
         }
         _SEH2_END;
     }
@@ -1373,6 +1514,8 @@ IofCompleteRequest(IN PIRP Irp,
     ASSERT(Irp->IoStatus.Status != STATUS_PENDING);
     ASSERT(Irp->IoStatus.Status != (NTSTATUS)0xFFFFFFFF);
 
+    IopUntrackCancelableIrp(Irp);
+
     /* Get the last stack */
     LastStackPtr = (PIO_STACK_LOCATION)(Irp + 1);
     if (LastStackPtr->Control & SL_ERROR_RETURNED)
@@ -1713,6 +1856,8 @@ IoFreeIrp(IN PIRP Irp)
     ASSERT(Irp->Type == IO_TYPE_IRP);
     ASSERT(IsListEmpty(&Irp->ThreadListEntry));
     ASSERT(Irp->CurrentLocation >= Irp->StackCount);
+
+    if (Irp->Flags & IRP_RC95_CANCEL_TRACKED) IopUntrackCancelableIrp(Irp);
 
     /* Get the PRCB */
     Prcb = KeGetCurrentPrcb();

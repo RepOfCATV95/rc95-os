@@ -82,6 +82,7 @@ RC95_WOW64_INLINE int WowRedirectFile(uint16_t *p, size_t *n, size_t cap,
     {
         if (WowPrefix(p, *n, "\\??\\")) alias = 4;
         else if (WowPrefix(p, *n, "\\DosDevices\\")) alias = 12;
+        else if (WowPrefix(p, *n, "\\GLOBAL??\\")) alias = 10;
         else return 0;
         if (!rootlen || *n <= alias + rootlen) return 0;
         for (i = 0; i < rootlen; ++i)
@@ -105,27 +106,55 @@ RC95_WOW64_INLINE int WowRedirectFile(uint16_t *p, size_t *n, size_t cap,
     }
     return WowRewrite(p, n, cap, pos, 8, "SysWOW64");
 }
-/* Explicit 64-bit view uses the original machine key. Relative paths keep
- * the already-opened physical key; HKCU and explicit Wow6432Node remain
- * unchanged. RC95 shares Classes except selected COM registration trees. */
+/* Public identity spelling only; never guess a registry hive from
+ * arbitrary per-user aliases. RC95 applies the same private COM
+ * split to machine Classes and SID-scoped user Classes hives. */
+RC95_WOW64_INLINE int WowClassesRedirect(uint16_t *p, size_t *n, size_t cap, size_t classes)
+{
+    size_t child = classes + 1;
+    if (*n > classes &&
+        (WowComponent(p + child, *n - child, "CLSID") ||
+         WowComponent(p + child, *n - child, "Interface") ||
+         WowComponent(p + child, *n - child, "TypeLib")))
+        return WowRewrite(p, n, cap, classes, 0, "\\Wow6432Node");
+    return 0;
+}
+
 RC95_WOW64_INLINE int WowRedirectKey(uint16_t *p, size_t *n, size_t cap, int view32)
 {
     const char *prefix = "\\Registry\\Machine\\Software";
+    const char *user = "\\Registry\\User\\";
     size_t pos = WowLiteralLength(prefix), tail = pos + 1;
+    size_t start, end, sid, i;
     if (!WowCanonical(p, *n)) return -1;
-    if (!view32 || !WowComponent(p, *n, prefix)) return 0;
-    if (*n > pos && WowComponent(p + tail, *n - tail, "Wow6432Node")) return 0;
-    if (*n > pos && WowComponent(p + tail, *n - tail, "Classes"))
+    if (!view32) return 0;
+    if (WowComponent(p, *n, prefix))
     {
-        size_t classes = tail + WowLiteralLength("Classes");
-        size_t child = classes + 1;
-        if (*n > classes &&
-            (WowComponent(p + child, *n - child, "CLSID") ||
-             WowComponent(p + child, *n - child, "Interface") ||
-             WowComponent(p + child, *n - child, "TypeLib")))
-            return WowRewrite(p, n, cap, classes, 0, "\\Wow6432Node");
-        return 0;
+        if (*n > pos && WowComponent(p + tail, *n - tail, "Wow6432Node")) return 0;
+        if (*n > pos && WowComponent(p + tail, *n - tail, "Classes"))
+            return WowClassesRedirect(p, n, cap, tail + WowLiteralLength("Classes"));
+        return WowRewrite(p, n, cap, pos, 0, "\\Wow6432Node");
     }
-    return WowRewrite(p, n, cap, pos, 0, "\\Wow6432Node");
+    if (!WowPrefix(p, *n, user)) return 0;
+    start = WowLiteralLength(user);
+    end = start;
+    while (end < *n && p[end] != '\\') ++end;
+    sid = start + 4;
+    if (end <= sid || !WowPrefix(p + start, end - start, "S-1-")) return 0;
+    /* Only numeric hyphen-delimited SID spelling, optionally _Classes. */
+    for (i = sid; i < end && p[i] != '_'; ++i)
+        if (!((p[i] >= '0' && p[i] <= '9') ||
+              (p[i] == '-' && i > sid && i + 1 < end && p[i-1] != '-')))
+            return 0;
+    if (i == sid || p[i-1] == '-') return 0;
+    if (i < end)
+    {
+        if (end - i != WowLiteralLength("_Classes") ||
+            !WowPrefix(p + i, end - i, "_Classes")) return 0;
+        return WowClassesRedirect(p, n, cap, end);
+    }
+    if (*n > end && WowComponent(p + end + 1, *n - end - 1, "Software\\Classes"))
+        return WowClassesRedirect(p, n, cap, end + 1 + WowLiteralLength("Software\\Classes"));
+    return 0;
 }
 #endif

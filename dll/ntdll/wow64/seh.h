@@ -43,7 +43,7 @@ WowSehAbort(WOW_RUN *Run, PCONTEXT Context)
     Context->SegCs = WOW_CS64;
     Context->SegSs = WOW_SS;
     Context->Rip = (ULONG_PTR)Run->Arena + WOW_GATE_RETURN64;
-    Context->Rsp = *(PULONG64)(Run->Arena + PAGE_SIZE + WOW_GATE_HOST_SP);
+    Context->Rsp = *(PULONG64)(Run->Arena + WOW_GATE_STATE_OFFSET + WOW_GATE_HOST_SP);
     Context->Rax = 0;
     Context->EFlags &= ~(0x100u | 0x400u);
 }

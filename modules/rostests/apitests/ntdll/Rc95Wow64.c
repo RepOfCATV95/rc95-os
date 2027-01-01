@@ -14,6 +14,7 @@
 static VOID TestCompatibilityGate(VOID)
 {
     NTSTATUS (NTAPI *RunGuest)(ULONG, ULONG, RC95_WOW64_RUN_RESULT *);
+    NTSTATUS (NTAPI *Dispatch)(ULONG, const ULONG *, ULONG);
     NTSTATUS (NTAPI *RunPe32)(HANDLE, ULONG, RC95_WOW64_RUN_RESULT *);
     RC95_WOW64_RUN_RESULT Result;
     NTSTATUS (NTAPI *GetGuestContext)(HANDLE, PWOW64_CONTEXT);
@@ -90,10 +91,39 @@ static VOID TestCompatibilityGate(VOID)
         0x0c,0x3d,0x03,0x01,0x00,0x00,0x75,0x11,0x8b,0x45,0x08,0x83,0xc0,0x24,0x6a,0x03,
         0x50,0x6a,0x10,0xff,0x55,0x0c,0x83,0xc4,0x0c,0xc9,0xc3,
     };
+    /* 11-slot directory request; long PUSH supports operation IDs >127.
+     * Wait for the separate event only when the syscall returns pending. */
+    BYTE CheckDirectory[] = {
+        0x55,0x89,0xe5,0x8b,0x45,0x08,0x6a,0x0b,0x50,0x68,0,0,0,0,0xff,0x55,0x0c,
+        0x83,0xc4,0x0c,0x3d,0x03,0x01,0x00,0x00,0x75,0x11,0x8b,0x45,0x08,0x83,0xc0,0x2c,
+        0x6a,0x03,0x50,0x6a,Rc95Wow64Wait,0xff,0x55,0x0c,0x83,0xc4,0x0c,0xc9,0xc3
+    };
+    /* Actual guest thread query through INT 2E, using a five-slot frame. */
+    BYTE CheckThreadInfo[] = {0x8b,0x54,0x24,0x04,0xb8,0,0,0,0,0xcd,0x2e,0xc3};
+    /* Native x86 INT 2E path: EDX points to a two-slot SetEvent frame. */
+    BYTE CheckSetEvent[] = {0x8b,0x54,0x24,0x04,0xb8,0,0,0,0,0xcd,0x2e,0xc3};
+    /* Queue a native three-argument guest APC via INT 2E and deliver it
+     * through the intercepted NtTestAlert continuation (no import stub). */
+    BYTE CheckNativeApc[] = {0x8b,0x54,0x24,4,0xb8,0,0,0,0,0xcd,0x2e,
+                             0x85,0xc0,0x75,7,0xb8,0,0,0,0,0xcd,0x2e,0xc3};
+    const BYTE NativeApcRoutine[] = {0x8b,0x44,0x24,4,0x8b,0x4c,0x24,8,
+                                     0x03,0x4c,0x24,12,0x89,0x08,0xc2,12,0};
     BYTE CheckIdentity[] = {0x55,0x89,0xe5,0x83,0xec,8,
         0xc7,0x45,0xf8,0xff,0xff,0xff,0xff,0x8b,0x55,0x08,0x89,0x55,0xfc,
         0x6a,2,0x8d,0x45,0xf8,0x50,0x6a,Rc95Wow64IsWow64Process,
         0xff,0x55,0x0c,0x83,0xc4,0x0c,0xc9,0xc3};
+    /* Allocate, set, get, then either free or leave the value for the
+     * normal thread-exit callback. The callback increments a shared counter. */
+    BYTE CheckFls[] = {
+        0x55,0x89,0xe5,0x83,0xec,0x08,0xc7,0x45,0xfc,0x44,0x33,0x22,0x11,0x6a,0x01,0x8d,
+        0x45,0xfc,0x50,0x6a,0x71,0xff,0x55,0x0c,0x83,0xc4,0x0c,0x83,0xf8,0xff,0x74,0x4f,
+        0x89,0x45,0xf8,0x8b,0x55,0x08,0x89,0x55,0xfc,0x6a,0x02,0x8d,0x45,0xf8,0x50,0x6a,
+        0x72,0xff,0x55,0x0c,0x83,0xc4,0x0c,0x85,0xc0,0x74,0x34,0x6a,0x01,0x8d,0x45,0xf8,
+        0x50,0x6a,0x73,0xff,0x55,0x0c,0x83,0xc4,0x0c,0x3b,0x45,0x08,0x75,0x21,0x8b,0x45,
+        0x08,0x83,0x78,0x04,0x00,0x75,0x11,0xff,0x75,0xf8,0x8b,0x45,0x0c,0x05,0x88,0x77,
+        0x66,0x55,0xff,0xd0,0x85,0xc0,0x74,0x07,0xb8,0x01,0x00,0x00,0x00,0xc9,0xc3,0x31,
+        0xc0,0xc9,0xc3,0x8b,0x44,0x24,0x04,0xff,0x00,0xc2,0x04,0x00,
+    };
     ULONG Offset, InvalidBase = 0x80000000;
     ULONG_PTR NativePeb = 0;
     PIMAGE_BASE_RELOCATION Block;
@@ -177,7 +207,30 @@ static VOID TestCompatibilityGate(VOID)
     CheckIo[10] = Rc95Wow64ReadFile;
     CheckIo[0x22] = Rc95Wow64Wait;
     RtlCopyMemory((PBYTE)Base + 0x800, CheckIo, sizeof(CheckIo));
+    Offset = Rc95Wow64QueryDirectoryFile;
+    RtlCopyMemory(CheckDirectory + 10, &Offset, sizeof(Offset));
+    RtlCopyMemory((PBYTE)Base + 0xb00, CheckDirectory, sizeof(CheckDirectory));
+    Offset = WowX86NtQueryInformationThread;
+    RtlCopyMemory(CheckThreadInfo + 5, &Offset, sizeof(Offset));
+    RtlCopyMemory((PBYTE)Base + 0xb40, CheckThreadInfo, sizeof(CheckThreadInfo));
     RtlCopyMemory((PBYTE)Base + 0x840, CheckIdentity, sizeof(CheckIdentity));
+    Offset = WowX86NtSetEvent;
+    RtlCopyMemory(CheckSetEvent + 5, &Offset, sizeof(Offset));
+    RtlCopyMemory((PBYTE)Base + 0xa00, CheckSetEvent, sizeof(CheckSetEvent));
+    Offset = WowX86NtQueueApcThread;
+    RtlCopyMemory(CheckNativeApc + 5, &Offset, sizeof(Offset));
+    Offset = WowX86NtTestAlert;
+    RtlCopyMemory(CheckNativeApc + 16, &Offset, sizeof(Offset));
+    RtlCopyMemory((PBYTE)Base + 0xa40, CheckNativeApc, sizeof(CheckNativeApc));
+    RtlCopyMemory((PBYTE)Base + 0xa80, NativeApcRoutine, sizeof(NativeApcRoutine));
+    Offset = PtrToUlong((PBYTE)Base + 0x900 + 0x73);
+    RtlCopyMemory(CheckFls + 9, &Offset, sizeof(Offset));
+    CheckFls[0x14] = Rc95Wow64FlsAlloc;
+    CheckFls[0x30] = Rc95Wow64FlsSetValue;
+    CheckFls[0x42] = Rc95Wow64FlsGetValue;
+    Offset = WOW_GATE_FLS32 - WOW_GATE_SERVICE32;
+    RtlCopyMemory(CheckFls + 0x5e, &Offset, sizeof(Offset));
+    RtlCopyMemory((PBYTE)Base + 0x900, CheckFls, sizeof(CheckFls));
     Value = (PULONG)((PBYTE)Base + PAGE_SIZE);
     Protect = Base;
     ProtectSize = PAGE_SIZE;
@@ -220,13 +273,51 @@ static VOID TestCompatibilityGate(VOID)
     Value[0] = 0;
     ok_hex(RunGuest(PtrToUlong(Base) + 0x700, PtrToUlong(Value), &Result), STATUS_SUCCESS);
     ok_eq_ulong(Result.Value, 0x12345678);
+    Value[0] = MAXULONG - 1;
+    Value[1] = PtrToUlong((PBYTE)Base + 0xa80);
+    Value[2] = PtrToUlong(Value + 5); Value[3] = 123; Value[4] = 456; Value[5] = 0;
+    ok_hex(RunGuest(PtrToUlong(Base) + 0xa40, PtrToUlong(Value), &Result), STATUS_SUCCESS);
+    ok_hex(Result.Value, STATUS_SUCCESS);
+    ok_eq_ulong(Value[5], 579);
     Value[0] = 0;
     ok_hex(RunGuest(PtrToUlong(Base) + 0x840, PtrToUlong(Value), &Result), STATUS_SUCCESS);
     ok_eq_ulong(Result.Value, TRUE);
     ok_eq_ulong(Value[0], TRUE);
+    {
+        HANDLE Event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ok(Event != NULL, "Event creation failed\n");
+        if (Event)
+        {
+            Value[0] = PtrToUlong(Event); Value[1] = 0;
+            ok_hex(RunGuest(PtrToUlong(Base) + 0xa00, PtrToUlong(Value), &Result), STATUS_SUCCESS);
+            ok_hex(Result.Value, STATUS_SUCCESS);
+            ok_eq_ulong(WaitForSingleObject(Event, 0), WAIT_OBJECT_0);
+            CloseHandle(Event);
+        }
+    }
+    Value[0] = Value[1] = 0;
+    ok_hex(RunGuest(PtrToUlong(Base) + 0x900, PtrToUlong(Value), &Result), STATUS_SUCCESS);
+    ok_eq_ulong(Result.Value, 1);
+    ok_eq_ulong(Value[0], 1);
+    Value[0] = 0; Value[1] = 1;
+    ok_hex(RunGuest(PtrToUlong(Base) + 0x900, PtrToUlong(Value), &Result), STATUS_SUCCESS);
+    ok_eq_ulong(Result.Value, 1);
+    ok_eq_ulong(Value[0], 1);
     ok_hex(NtQueryInformationProcess(NtCurrentProcess(), ProcessWow64Information,
                                      &NativePeb, sizeof(NativePeb), NULL), STATUS_SUCCESS);
     ok(NativePeb == 0, "Stale native WOW64 identity: %p\n", (PVOID)NativePeb);
+    {
+        RC95_WOW64_THREAD_BASIC32 *Basic = (void *)(Value + 16);
+        Value[0] = (ULONG)-2; Value[1] = ThreadBasicInformation;
+        Value[2] = PtrToUlong(Basic); Value[3] = sizeof(*Basic); Value[4] = PtrToUlong(Value + 8);
+        ok_hex(RunGuest(PtrToUlong(Base) + 0xb40, PtrToUlong(Value), &Result), STATUS_SUCCESS);
+        ok_hex(Result.Value, STATUS_SUCCESS);
+        ok_eq_ulong(Value[8], sizeof(*Basic));
+        ok(Basic->Teb && Rc95Wow64GuestRange(Basic->Teb, 1), "Invalid guest TEB %lx\n", Basic->Teb);
+        ok_eq_ulong(Basic->ThreadId, GetCurrentThreadId());
+        ok_hex(NtQueryInformationThread(NtCurrentThread(), (THREADINFOCLASS)RC95_WOW64_THREAD_BASIC32_CLASS,
+                                         Basic, sizeof(*Basic), NULL), STATUS_NOT_SUPPORTED);
+    }
     /* Complete a file read through the widened IOSB and a guest event. */
     if (GetTempPathW(MAX_PATH, Path) && GetTempFileNameW(Path, L"wio", 0, Name))
     {
@@ -256,9 +347,95 @@ static VOID TestCompatibilityGate(VOID)
                 ok_eq_ulong(Value[17], sizeof(Magic));
                 ok_eq_ulong(Value[18], Magic);
                 ok_eq_ulong(WaitForSingleObject(Event, 0), WAIT_OBJECT_0);
+
+                /* Associate the actual file object via the PE32 adapter,
+                 * then verify the kernel's completion packet and guard
+                 * words next to the eight-byte guest IOSB. */
+                Dispatch = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "Rc95Wow64Dispatch");
+                if (Dispatch)
+                {
+                    HANDLE Completion = NULL;
+                    Status = NtCreateIoCompletion(&Completion, IO_COMPLETION_ALL_ACCESS, NULL, 1);
+                    ok_hex(Status, STATUS_SUCCESS);
+                    if (NT_SUCCESS(Status))
+                    {
+                        ULONG Slots[5];
+                        LARGE_INTEGER Wait;
+                        IO_STATUS_BLOCK Io;
+                        PVOID Key = NULL, Context = NULL;
+                        Value[24] = PtrToUlong(Completion); Value[25] = 0xf0000000u;
+                        Slots[0] = PtrToUlong(File); Slots[1] = PtrToUlong(Value + 26);
+                        Slots[2] = PtrToUlong(Value + 24); Slots[3] = 8; Slots[4] = FileCompletionInformation;
+                        Status = Dispatch(Rc95Wow64SetInformationFile, Slots, 5);
+                        ok_hex(Status, STATUS_SUCCESS);
+                        if (NT_SUCCESS(Status))
+                        {
+                            Value[3] = 0x80000001u;
+                            Value[16] = STATUS_PENDING; Value[17] = 0;
+                            Value[18] = 0; Value[19] = 0x12345678;
+                            ok_hex(RunGuest(PtrToUlong(Base) + 0x800, PtrToUlong(Value), &Result), STATUS_SUCCESS);
+                            ok_hex(Result.Value, STATUS_SUCCESS);
+                            Wait.QuadPart = -50000000;
+                            Status = NtRemoveIoCompletion(Completion, &Key, &Context, &Io, &Wait);
+                            ok_hex(Status, STATUS_SUCCESS);
+                            if (Status == STATUS_SUCCESS)
+                            {
+                                ok((ULONG_PTR)Key == 0xf0000000u, "Unexpected key %p\n", Key);
+                                ok((ULONG_PTR)Context == 0x80000001u, "Unexpected context %p\n", Context);
+                                ok_hex(Io.Status, STATUS_SUCCESS);
+                                ok_eq_ulong(Io.Information, sizeof(Magic));
+                                ok_hex(Value[16], STATUS_SUCCESS);
+                                ok_eq_ulong(Value[17], sizeof(Magic));
+                                ok_eq_ulong(Value[18], Magic);
+                                ok_eq_ulong(Value[19], 0x12345678);
+                            }
+                        }
+                        NtClose(Completion);
+                    }
+                }
             }
             if (Event) CloseHandle(Event);
             if (File != INVALID_HANDLE_VALUE) CloseHandle(File);
+        }
+        /* The file stays present for an actual async directory query. */
+        {
+            HANDLE Directory, Event;
+            WCHAR *Leaf = wcsrchr(Name, L'\\');
+            RC95_WOW64_NAME32 *Pattern = (void *)(Value + 24);
+            PWCHAR PatternText = (PWCHAR)(Value + 32);
+            SIZE_T PathLength = wcslen(Path);
+            /* CreateFileW requires a directory name without a trailing
+             * separator, except at the root of a volume. */
+            if (PathLength > 3 && Path[PathLength - 1] == L'\\')
+                Path[PathLength - 1] = 0;
+            Directory = CreateFileW(Path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+            Event = CreateEventW(NULL, TRUE, FALSE, NULL);
+            ok(Directory != INVALID_HANDLE_VALUE && Event && Leaf,
+               "Directory test preparation failed (error %lu)\n", GetLastError());
+            if (Directory != INVALID_HANDLE_VALUE && Event && Leaf)
+            {
+                RtlZeroMemory(Value, 256 * sizeof(ULONG));
+                ++Leaf;
+                Pattern->Length = Pattern->MaximumLength = (USHORT)(wcslen(Leaf) * sizeof(WCHAR));
+                Pattern->Buffer = PtrToUlong(PatternText);
+                RtlCopyMemory(PatternText, Leaf, Pattern->Length);
+                Value[0] = PtrToUlong(Directory); Value[1] = PtrToUlong(Event);
+                Value[4] = PtrToUlong(Value + 16); Value[5] = PtrToUlong(Value + 128);
+                Value[6] = 512; Value[7] = FileNamesInformation; Value[8] = TRUE;
+                Value[9] = PtrToUlong(Pattern); Value[10] = TRUE;
+                Value[11] = PtrToUlong(Event); Value[13] = PtrToUlong(Value + 20);
+                *(PLONGLONG)(Value + 20) = -50000000;
+                Value[18] = 0x12345678;
+                ok_hex(RunGuest(PtrToUlong(Base) + 0xb00, PtrToUlong(Value), &Result), STATUS_SUCCESS);
+                ok_hex(Result.Value, STATUS_SUCCESS);
+                ok_hex(Value[16], STATUS_SUCCESS);
+                ok(Value[17] >= 12 && Value[17] <= 512, "Unexpected directory length %lu\n", Value[17]);
+                ok_eq_ulong(Value[18], 0x12345678);
+                ok_eq_ulong(Value[130], Pattern->Length);
+            }
+            if (Event) CloseHandle(Event);
+            if (Directory != INVALID_HANDLE_VALUE) CloseHandle(Directory);
         }
         DeleteFileW(Name);
     }
@@ -599,6 +776,10 @@ START_TEST(Rc95Wow64)
         ok_eq_ulong(Values[6], sizeof(*Memory));
         ok_eq_ulong(Memory->AllocationBase, Values[4]);
         ok_eq_ulong(Memory->State, MEM_COMMIT);
+        Slots[1] = Values[4]; Slots[2] = Values[5];
+        ok_hex(Dispatch(Rc95Wow64FlushInstructionCache, Slots, 3), STATUS_SUCCESS);
+        Slots[1] = RC95_WOW64_USER_LIMIT; Slots[2] = PAGE_SIZE;
+        ok_hex(Dispatch(Rc95Wow64FlushInstructionCache, Slots, 3), STATUS_INVALID_PARAMETER);
         Slots[1] = PtrToUlong(Values + 4);
         Slots[2] = PtrToUlong(Values + 5);
         Slots[3] = PAGE_READONLY;
@@ -611,6 +792,72 @@ START_TEST(Rc95Wow64)
         ok_hex(Status, STATUS_SUCCESS);
         if (Status != STATUS_SUCCESS)
             NtFreeVirtualMemory(NtCurrentProcess(), &Allocation, &Release, MEM_RELEASE);
+    }
+
+    /* Native synchronization and completion ports through the PE32-sized
+     * service frames. Keep handle slots separate from return buffers. */
+    {
+        ULONG Event = 0, Semaphore = 0, Completion = 0;
+        RtlZeroMemory(Slots, sizeof(Slots));
+        Slots[0] = PtrToUlong(Values);
+        Slots[1] = EVENT_ALL_ACCESS;
+        Slots[3] = NotificationEvent;
+        Status = Dispatch(Rc95Wow64CreateEvent, Slots, 5);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status)) Event = Values[0];
+        Slots[1] = SEMAPHORE_ALL_ACCESS;
+        Slots[3] = 1; Slots[4] = 2;
+        Status = Dispatch(Rc95Wow64CreateSemaphore, Slots, 5);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status)) Semaphore = Values[0];
+        if (Event && Semaphore)
+        {
+            Values[1] = Event; Values[2] = Semaphore;
+            ((PLARGE_INTEGER)(Values + 10))->QuadPart = 0;
+            Slots[0] = 2; Slots[1] = PtrToUlong(Values + 1);
+            Slots[2] = WaitAny; Slots[3] = 0; Slots[4] = PtrToUlong(Values + 10);
+            ok_hex(Dispatch(Rc95Wow64WaitMultiple, Slots, 5), STATUS_WAIT_1);
+            Slots[0] = Event; Slots[1] = PtrToUlong(Values + 3);
+            ok_hex(Dispatch(Rc95Wow64SetEvent, Slots, 2), STATUS_SUCCESS);
+            ok_eq_ulong(Values[3], 0);
+            Slots[0] = Semaphore; Slots[1] = 1; Slots[2] = PtrToUlong(Values + 3);
+            ok_hex(Dispatch(Rc95Wow64ReleaseSemaphore, Slots, 3), STATUS_SUCCESS);
+            ok_eq_ulong(Values[3], 0);
+            Slots[1] = SemaphoreBasicInformation; Slots[2] = PtrToUlong(Values + 4);
+            Slots[3] = 8; Slots[4] = PtrToUlong(Values + 6);
+            ok_hex(Dispatch(Rc95Wow64QuerySemaphore, Slots, 5), STATUS_SUCCESS);
+            ok_eq_ulong(Values[4], 1);
+            ok_eq_ulong(Values[5], 2);
+        }
+        RtlZeroMemory(Slots, sizeof(Slots));
+        Slots[0] = PtrToUlong(Values); Slots[1] = IO_COMPLETION_ALL_ACCESS; Slots[3] = 1;
+        Status = Dispatch(Rc95Wow64CreateIoCompletion, Slots, 4);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status))
+        {
+            Completion = Values[0];
+            Slots[0] = Completion; Slots[1] = 0xf0000000; Slots[2] = 0x87654321;
+            Slots[3] = STATUS_ACCESS_DENIED; Slots[4] = 44;
+            ok_hex(Dispatch(Rc95Wow64SetIoCompletion, Slots, 5), STATUS_SUCCESS);
+            Slots[1] = IoCompletionBasicInformation; Slots[2] = PtrToUlong(Values + 4);
+            Slots[3] = 4; Slots[4] = PtrToUlong(Values + 6);
+            ok_hex(Dispatch(Rc95Wow64QueryIoCompletion, Slots, 5), STATUS_SUCCESS);
+            ok_eq_ulong(Values[4], 1);
+            Slots[1] = PtrToUlong(Values + 1); Slots[2] = PtrToUlong(Values + 2);
+            Slots[3] = PtrToUlong(Values + 4); Slots[4] = PtrToUlong(Values + 10);
+            ((PLARGE_INTEGER)(Values + 10))->QuadPart = 0;
+            ok_hex(Dispatch(Rc95Wow64RemoveIoCompletion, Slots, 5), STATUS_SUCCESS);
+            ok_eq_ulong(Values[1], 0xf0000000);
+            ok_eq_ulong(Values[2], 0x87654321);
+            ok_hex(Values[4], STATUS_ACCESS_DENIED);
+            ok_eq_ulong(Values[5], 44);
+            Values[1] = 0x1234;
+            ok_hex(Dispatch(Rc95Wow64RemoveIoCompletion, Slots, 5), STATUS_TIMEOUT);
+            ok_eq_ulong(Values[1], 0x1234);
+        }
+        if (Completion) NtClose(UlongToPtr(Completion));
+        if (Semaphore) NtClose(UlongToPtr(Semaphore));
+        if (Event) NtClose(UlongToPtr(Event));
     }
 
     /* Map an ordinary pagefile-backed section below the guest ceiling. */
@@ -626,6 +873,17 @@ START_TEST(Rc95Wow64)
     if (NT_SUCCESS(Status))
     {
         ULONG Section32 = Values[7];
+        RC95_WOW64_SECTION_BASIC32 *SectionInfo = (void *)(Values + 32);
+        RtlZeroMemory(Slots, sizeof(Slots));
+        Slots[0] = Section32;
+        Slots[1] = SectionBasicInformation;
+        Slots[2] = PtrToUlong(SectionInfo);
+        Slots[3] = sizeof(*SectionInfo);
+        Slots[4] = PtrToUlong(Values + 36);
+        ok_hex(Dispatch(Rc95Wow64QuerySection, Slots, 5), STATUS_SUCCESS);
+        ok_eq_ulong(Values[36], sizeof(*SectionInfo));
+        ok_eq_ulong(SectionInfo->SizeLow, PAGE_SIZE);
+        ok_eq_ulong(SectionInfo->SizeHigh, 0);
         RtlZeroMemory(Slots, sizeof(Slots));
         Slots[0] = Section32;
         Slots[1] = MAXULONG;

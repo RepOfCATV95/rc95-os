@@ -1,3 +1,9 @@
+/*
+ * PROJECT:    RC95-OS Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    Native I/O system service declarations
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
+ */
 /*++ NDK Version: 0098
 
 Copyright (c) Alex Ionescu.  All rights reserved.
@@ -98,6 +104,10 @@ NtCancelIoFile(
     _In_ HANDLE FileHandle,
     _Out_ PIO_STATUS_BLOCK IoStatusBlock
 );
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtCancelIoFileEx(HANDLE FileHandle, PIO_STATUS_BLOCK RequestIosb,
+                   PIO_STATUS_BLOCK IoStatusBlock);
 
 __kernel_entry
 NTSYSCALLAPI
@@ -638,6 +648,10 @@ ZwCancelIoFile(
     _In_ HANDLE FileHandle,
     _Out_ PIO_STATUS_BLOCK IoStatusBlock
 );
+
+NTSYSAPI NTSTATUS NTAPI
+ZwCancelIoFileEx(HANDLE FileHandle, PIO_STATUS_BLOCK RequestIosb,
+                   PIO_STATUS_BLOCK IoStatusBlock);
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSYSAPI

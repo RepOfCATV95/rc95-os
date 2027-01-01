@@ -6,6 +6,7 @@
  */
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include <reactos/rc95wow64.h>
 #include "../syscall.h"
 #include "../imports.h"
@@ -25,6 +26,28 @@ int main(void)
     uint32_t Required;
     unsigned Data, Padding;
 
+    {
+        RC95_ALPC_QUEUE_INFORMATION q = {0, 0, RC95_ALPC_QUEUE_MESSAGES, RC95_ALPC_QUEUE_BYTES};
+        assert(sizeof(q) == 16);
+        assert(Rc95AlpcQueueValidLimits(&q, 0));
+        assert(Rc95AlpcQueueCanCharge(&q, RC95_ALPC_QUEUE_BYTES));
+        assert(!Rc95AlpcQueueCanCharge(&q, SIZE_MAX));
+        q.QueuedMessages = q.MessageLimit;
+        assert(!Rc95AlpcQueueCanCharge(&q, 1));
+        q.QueuedMessages = 1;
+        q.QueuedNativeBytes = q.NativeByteLimit;
+        assert(!Rc95AlpcQueueCanCharge(&q, 1));
+        q.QueuedNativeBytes++;
+        assert(!Rc95AlpcQueueCanCharge(&q, 0));
+        assert(!Rc95AlpcQueueValidLimits(&q, 1));
+        q.QueuedMessages = q.QueuedNativeBytes = 0;
+        q.MessageLimit = RC95_ALPC_LISTENER_MESSAGES;
+        q.NativeByteLimit = RC95_ALPC_LISTENER_BYTES;
+        assert(Rc95AlpcQueueValidLimits(&q, 1));
+        assert(!Rc95AlpcQueueValidLimits(&q, 0));
+        q.MessageLimit = 0;
+        assert(!Rc95AlpcQueueValidLimits(&q, 1));
+    }
     assert(Rc95Wow64Handle(0xffffffffu) == UINT64_MAX);
     assert(Rc95Wow64Handle(0xfffffffeu) == UINT64_MAX - 1);
     assert(Rc95Wow64Handle(0x1234u) == 0x1234u);
@@ -50,8 +73,201 @@ int main(void)
     assert(WowX86Service(WowX86NtAlpcCreateResourceReserve) == Rc95Wow64AlpcCreateReserve);
     assert(WowX86Service(WowX86NtContinue) == 0);
     assert(WowX86Service(UINT32_MAX) == 0);
-    assert(WOW_GATE_SIZE + WOW_IMPORT_COUNT * WOW_IMPORT_STUB_SIZE <= 4096);
-    assert(Rc95Wow64LastOperation < 128);
+    assert(WowImportOffset(WOW_IMPORT_COUNT) <= WOW_GATE_CODE_SIZE);
+    assert(Rc95Wow64LastOperation >= 128);
+    assert(WowImportOffset(WOW_IMPORT_COUNT) > 4096);
+    assert(RC95_WOW64_ABI_VERSION == 14);
+    assert(sizeof(RC95_WOW64_SECTION_BASIC32) == 16);
+    assert(sizeof(RC95_ALPC_PORT_SECTION_INFO) == 16);
+    assert(Rc95Wow64AlpcQueryPortSection == Rc95Wow64WinGetFileSizeEx + 1);
+    assert(WowX86Service(WowX86NtRc95AlpcQueryPortSection) == Rc95Wow64AlpcQueryPortSection);
+    assert(WowX86Service(WowX86NtRc95AlpcCloseCompletionList) == Rc95Wow64AlpcCloseCompletionList);
+    assert(WowX86Service(WowX86NtRc95AlpcRevokeRequestCapabilities) == Rc95Wow64AlpcRevokeRequestCapabilities);
+    assert(WowX86Service(WowX86NtQuerySection) == Rc95Wow64QuerySection);
+    assert(WowX86Service(WowX86NtLockVirtualMemory) == Rc95Wow64LockVirtualMemory);
+    assert(WowX86Service(WowX86NtSetContextThread) == Rc95Wow64SetContextThread);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64AlpcCloseCompletionList) == 1);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64QuerySection) == 5);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64WinVirtualAlloc) == 4);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64GetDesktopWindow) == 0);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64GetCursorPos) == 1);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64SetPixel) == 4);
+    assert(Rc95Wow64Win32Operation(Rc95Wow64WinVirtualAlloc));
+    assert(Rc95Wow64Win32Operation(Rc95Wow64GetDesktopWindow));
+    assert(!Rc95Wow64Win32Operation(Rc95Wow64SetContextThread));
+    assert(sizeof(RC95_WOW64_THREAD_BASIC32) == 28);
+    assert(sizeof(RC95_WOW64_CLIENT_ID32) == 8);
+    assert(sizeof(RC95_ALPC_COMPLETION_LIST) == 536);
+    assert(Rc95AlpcCompletionGenerationValid(2, 2));
+    assert(!Rc95AlpcCompletionGenerationValid(1, 1));
+    assert(!Rc95AlpcCompletionGenerationValid(2, 4));
+    assert(WowX86Service(WowX86NtRc95AlpcOpenCompletionList) == Rc95Wow64AlpcOpenCompletionList);
+    assert(WowX86Service(WowX86NtQueryInformationThread) == Rc95Wow64QueryInformationThread);
+    assert(WowX86Service(WowX86NtOpenProcess) == Rc95Wow64OpenProcess);
+    assert(WowX86Service(WowX86NtOpenThread) == Rc95Wow64OpenThread);
+    assert(Rc95Wow64Win32Operation(Rc95Wow64WinOpenProcess));
+    assert(Rc95Wow64Win32Operation(Rc95Wow64WinGetFileSizeEx));
+    assert(!Rc95Wow64Win32Operation(Rc95Wow64QueryInformationThread));
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64WinDuplicateHandle) == 7);
+    assert(Rc95Wow64Win32Operation(Rc95Wow64WinDuplicateHandle));
+    assert(WowX86Service(WowX86NtDuplicateObject) == Rc95Wow64DuplicateObject);
+    assert(Rc95Wow64Win32Operation(Rc95Wow64FlsFree));
+    assert(!Rc95Wow64Win32Operation(Rc95Wow64CreateEvent));
+    assert(!Rc95Wow64Win32Operation(Rc95Wow64RemoveIoCompletion));
+    assert(WowX86Service(WowX86NtCreateEvent) == Rc95Wow64CreateEvent);
+    assert(WowX86Service(WowX86NtWaitForMultipleObjects) == Rc95Wow64WaitMultiple);
+    assert(WowX86Service(WowX86NtWaitForMultipleObjects32) == Rc95Wow64WaitMultiple);
+    assert(WowX86Service(WowX86NtRemoveIoCompletion) == Rc95Wow64RemoveIoCompletion);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64CreateEvent) == 5);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64RemoveIoCompletion) == 5);
+    {
+        RC95_ALPC_REQUEST_INFORMATION requests = {0, RC95_ALPC_REQUEST_LIMIT};
+        assert(sizeof(requests) == 8);
+        assert(Rc95AlpcRequestValidLimit(&requests, 0));
+        assert(Rc95AlpcRequestCanCharge(&requests));
+        requests.OutstandingRequests = requests.RequestLimit;
+        assert(!Rc95AlpcRequestCanCharge(&requests));
+        assert(!Rc95AlpcRequestValidLimit(&requests, 1));
+        requests.OutstandingRequests = 0;
+        requests.RequestLimit = RC95_ALPC_LISTENER_REQUEST_LIMIT;
+        assert(Rc95AlpcRequestValidLimit(&requests, 1));
+        assert(!Rc95AlpcRequestValidLimit(&requests, 0));
+        requests.RequestLimit = 0;
+        assert(!Rc95AlpcRequestValidLimit(&requests, 1));
+    }
+    {
+        uint32_t address;
+        RC95_ALPC_REPLY_INFORMATION replies = {0, 0, RC95_ALPC_REPLY_BYTES};
+        assert(Rc95Wow64DecodeIosb(0x10003, &address) && address == 0x10000);
+        assert(!Rc95Wow64DecodeIosb(0x10001, &address));
+        assert(!Rc95Wow64DecodeIosb(0x100000003ULL, &address));
+        assert(!Rc95Wow64DecodeIosb(RC95_WOW64_USER_LIMIT, &address));
+        assert(!Rc95Wow64DecodeIosb(3, &address));
+        assert(sizeof(replies) == 12 && sizeof(RC95_ALPC_MESSAGE_STATE) == 20);
+        assert(Rc95AlpcReplyValidLimit(&replies, 0));
+        assert(Rc95AlpcReplyCanCharge(&replies, RC95_ALPC_REPLY_BYTES));
+        replies.RetainedReplies = 1; replies.RetainedNativeBytes = RC95_ALPC_REPLY_BYTES - 40;
+        assert(Rc95AlpcReplyCanCharge(&replies, 40));
+        assert(!Rc95AlpcReplyCanCharge(&replies, 41));
+        assert(!Rc95AlpcReplyCanCharge(&replies, SIZE_MAX));
+        assert(!Rc95AlpcReplyValidLimit(&replies, 1));
+        replies.RetainedNativeBytes = replies.RetainedReplies = 0;
+        replies.NativeByteLimit = RC95_ALPC_LISTENER_REPLY_BYTES;
+        assert(Rc95AlpcReplyValidLimit(&replies, 1) && !Rc95AlpcReplyValidLimit(&replies, 0));
+        assert(WowX86Service(WowX86NtQueueApcThread) == Rc95Wow64QueueApcThread);
+        assert(WowX86Service(WowX86NtTestAlert) == Rc95Wow64TestAlert);
+        assert(WowX86Service(WowX86NtSetInformationFile) == Rc95Wow64SetInformationFile);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64QueueApcThread) == 5);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64TestAlert) == 0);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64SetInformationFile) == 5);
+    }
+    {
+        uint8_t code[WOW_GATE_SEH32 - WOW_GATE_APC32 + 1];
+        memset(code, 0xab, sizeof(code));
+        WowApcHelperEx(code, 0xc0, 0);
+        assert(code[sizeof(code)-1] == 0xab);
+        WowApcHelper(code, 0xc0);
+        assert(code[sizeof(code)-1] == 0xab);
+    }
+    {
+        RC95_ALPC_SECTION_INFORMATION sections = {0, 0, RC95_ALPC_SECTION_COUNT, RC95_ALPC_SECTION_CAPACITY};
+        RC95_ALPC_GRANT_INFORMATION grant = {RC95_ALPC_GRANT_OFFERED, 3, RC95_ALPC_GRANT_EVENT};
+        uint32_t address;
+        assert(sizeof(sections) == 16 && sizeof(grant) == 12);
+        assert(Rc95AlpcSectionValidLimit(&sections, 0));
+        assert(Rc95AlpcSectionCanCharge(&sections, RC95_ALPC_SECTION_CAPACITY));
+        sections.RegisteredBytes = RC95_ALPC_SECTION_CAPACITY - 4096;
+        assert(Rc95AlpcSectionCanCharge(&sections, 4096));
+        assert(!Rc95AlpcSectionCanCharge(&sections, 4097));
+        assert(!Rc95AlpcSectionCanCharge(&sections, SIZE_MAX));
+        sections.RegisteredSections = RC95_ALPC_SECTION_COUNT;
+        assert(!Rc95AlpcSectionCanCharge(&sections, 1));
+        sections.RegisteredSections = sections.RegisteredBytes = 0;
+        sections.SectionLimit = RC95_ALPC_LISTENER_SECTION_COUNT;
+        assert(Rc95AlpcSectionValidLimit(&sections, 1) && !Rc95AlpcSectionValidLimit(&sections, 0));
+        assert(Rc95AlpcGrantCanClaim(&grant, 1) && !Rc95AlpcGrantCanClaim(&grant, 4));
+        assert(!Rc95AlpcGrantCanClaim(&grant, 0));
+        grant.State = RC95_ALPC_GRANT_CLAIMED;
+        assert(!Rc95AlpcGrantCanClaim(&grant, 1));
+        assert(Rc95Wow64DecodeIosb(0x10002, &address) && address == 0x10000);
+        assert(Rc95Wow64ControlValid(0x10000, 0x222000, 0x20000, 4, 0x20000, 4));
+        assert(Rc95Wow64ControlValid(0x10000, 0x222001, 0x20000, 4, 0x20000, 4));
+        assert(Rc95Wow64ControlValid(0x10000, 0x222002, 0x20000, 4, 0x20000, 4));
+        assert(!Rc95Wow64ControlValid(0x10000, 0x222003, 0x20000, 4, 0x20000, 4));
+        assert(!Rc95Wow64ControlValid(0x10000, 0x222000, 0x10004, 4, 0x20000, 4));
+        assert(!Rc95Wow64ControlValid(0x10000, 0x222000, 0, 0, RC95_WOW64_USER_LIMIT, 2));
+        assert(!Rc95Wow64ControlValid(0x10000, 0x222000, 0x20000, RC95_WOW64_CONTROL_LIMIT+1, 0, 0));
+        assert(WowX86Service(WowX86NtDeviceIoControlFile) == Rc95Wow64DeviceIoControl);
+        assert(WowX86Service(WowX86NtCancelIoFileEx) == Rc95Wow64CancelIoFileEx);
+        assert(WowX86Service(WowX86NtRc95AlpcRedeemHandle) == Rc95Wow64AlpcRedeemHandle);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64DeviceIoControl) == 10);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64FsControl) == 10);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64AlpcRevokeHandle) == 2);
+    }
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64FlsAlloc) == 1);
+    assert(Rc95Wow64ArgumentCount(Rc95Wow64FlsFree) == 2);
+    {
+        RC95_ALPC_COMPLETION_LOG log = {0};
+        RC95_ALPC_COMPLETION_RECORD records[RC95_ALPC_COMPLETION_LIMIT];
+        unsigned i;
+        assert(sizeof(RC95_ALPC_COMPLETION_SNAPSHOT) == 528);
+        assert(sizeof(RC95_ALPC_COMPLETION_INFORMATION) == 32);
+        assert(!Rc95AlpcCompletionAck(&log, 1));
+        for (i = 0; i < RC95_ALPC_COMPLETION_LIMIT; ++i)
+            Rc95AlpcCompletionPush(&log, i+10, 1, 44);
+        assert(log.Count == RC95_ALPC_COMPLETION_LIMIT && !log.Dropped);
+        Rc95AlpcCompletionPush(&log, 99, 2, 44);
+        assert(log.Dropped == 1 && log.Records[log.First].Sequence == 1);
+        assert(!Rc95AlpcCompletionAck(&log, 2));
+        assert(Rc95AlpcCompletionAck(&log, 1));
+        assert(!Rc95AlpcCompletionAck(&log, 1));
+        Rc95AlpcCompletionPush(&log, 99, 2, 44);
+        assert(log.Count == RC95_ALPC_COMPLETION_LIMIT && log.Records[0].Sequence == RC95_ALPC_COMPLETION_LIMIT+1);
+        assert(Rc95AlpcCompletionCopy(&log, records, 2) == 2);
+        assert(records[0].Sequence == 2 && records[1].Sequence == 3);
+        assert(!Rc95AlpcCompletionAckRange(&log, 3, 2));
+        assert(!Rc95AlpcCompletionAckRange(&log, 2, 0));
+        assert(!Rc95AlpcCompletionAckRange(&log, 2, RC95_ALPC_COMPLETION_LIMIT+1));
+        assert(Rc95AlpcCompletionCopy(&log, records, RC95_ALPC_COMPLETION_LIMIT) == RC95_ALPC_COMPLETION_LIMIT);
+        assert(records[RC95_ALPC_COMPLETION_LIMIT-1].Sequence == RC95_ALPC_COMPLETION_LIMIT+1);
+        assert(Rc95AlpcCompletionAckRange(&log, 2, 2));
+        for (i = 4; i <= RC95_ALPC_COMPLETION_LIMIT+1; ++i)
+            assert(Rc95AlpcCompletionAck(&log, i));
+        assert(!log.Count);
+        log.LastSequence = UINT32_MAX; log.Dropped = UINT32_MAX-1;
+        Rc95AlpcCompletionPush(&log, 99, 2, 44);
+        Rc95AlpcCompletionPush(&log, 99, 2, 44);
+        assert(!log.Count && log.Dropped == UINT32_MAX);
+        assert(WowX86Service(WowX86NtRc95AlpcOfferSection) == Rc95Wow64AlpcOfferSection);
+        assert(WowX86Service(WowX86NtRc95AlpcAckCompletion) == Rc95Wow64AlpcAckCompletion);
+        assert(WowX86Service(WowX86NtRc95AlpcSendWithGrant) == Rc95Wow64AlpcSendWithGrant);
+        assert(WowX86Service(WowX86NtRc95AlpcQueryCompletions) == Rc95Wow64AlpcQueryCompletions);
+        assert(WowX86Service(WowX86NtRc95AlpcCreateCompletionSnapshot) == Rc95Wow64AlpcCreateCompletionSnapshot);
+        assert(WowX86Service(WowX86NtQueryDirectoryFile) == Rc95Wow64QueryDirectoryFile);
+        assert(WowX86Service(WowX86NtQueryKey) == Rc95Wow64QueryKey);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64AlpcSendWithGrant) == 11);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64QueryDirectoryFile) == 11);
+        assert(Rc95Wow64ArgumentCount(Rc95Wow64EnumerateValueKey) == 6);
+    }
+    {
+        uint8_t code[WOW_GATE_SIZE - WOW_GATE_FLS32 + 1];
+        memset(code, 0xcc, sizeof(code));
+        WowFlsFreeHelper(code, 0xc0, 1);
+        assert(code[sizeof(code)-1] == 0xcc);
+        WowFlsFreeHelper(code, 0xc0, 0);
+        assert(code[sizeof(code)-1] == 0xcc);
+    }
+    {
+        uint8_t code[WOW_GATE_CODE_SIZE];
+        uint32_t displacement;
+        uint8_t *stub = code + 4096;
+        WowImportStubAt(stub, 0xc0, Rc95Wow64TestAlert, 1, code);
+        /* 9 bytes of arguments, 7-byte FS call, 3-byte stack adjust,
+         * 5-byte cmp, 2-byte conditional branch, then rel32 call. */
+        assert(stub[26] == 0xe8);
+        memcpy(&displacement, stub + 27, sizeof(displacement));
+        assert((uint32_t)(4096 + 31) + displacement == WOW_GATE_APC32);
+    }
     /* Each descriptor uses a byte-sized signed immediate and a valid slot
      * count; special FS-relative alertable veneers stay inside their slot. */
     {
@@ -59,11 +275,17 @@ int main(void)
         unsigned i;
         for (i = 0; i < WOW_IMPORT_COUNT; ++i)
         {
-            code[WOW_IMPORT_STUB_SIZE] = 0xab;
+            memset(code, 0xab, sizeof(code));
             assert(WowImports[i].Operation <= Rc95Wow64LastOperation);
             assert(Rc95Wow64ArgumentCount(WowImports[i].Operation) <= RC95_WOW64_MAX_ARGS);
             WowImportStubEx(code, 0xc0, WowImports[i].Operation, 1);
-            assert(code[WOW_IMPORT_STUB_SIZE] == 0xab);
+            assert(code[WowImportLength(WowImports[i].Operation, 1)] == 0xab);
+            if (WowImports[i].Operation > 127)
+            {
+                assert(code[7] == 0x68 && code[8] == (uint8_t)WowImports[i].Operation &&
+                       code[9] == 0 && code[10] == 0 && code[11] == 0);
+            }
+            assert(WowImportOffset(i + 1) - WowImportOffset(i) == WowImportLength(WowImports[i].Operation, 1));
         }
     }
     assert(Rc95Wow64RoundedRange(0, 4096, 4096));

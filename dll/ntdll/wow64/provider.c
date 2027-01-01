@@ -16,17 +16,19 @@
 #define WOW_WORKER_LIMIT 32
 #define WOW_ASYNC_LIMIT 16
 #define WOW_APC_LIMIT 16
-typedef struct { ULONG Routine, Argument; } WOW_APC;
+typedef struct { ULONG Routine, Argument, Argument2, Argument3, Count; } WOW_APC;
 typedef struct _WOW_ASYNC WOW_ASYNC;
 
 #define WOW_STACK_SIZE (128 * 1024)
-#define WOW_PEB_OFFSET (2 * PAGE_SIZE)
-#define WOW_TEB_OFFSET (3 * PAGE_SIZE)
+#define WOW_GATE_STATE_OFFSET WOW_GATE_CODE_SIZE
+#define WOW_PEB_OFFSET (WOW_GATE_STATE_OFFSET + PAGE_SIZE)
+#define WOW_TEB_OFFSET (WOW_PEB_OFFSET + PAGE_SIZE)
 #define WOW_TLS_EXPANSION_OFFSET (WOW_TEB_OFFSET + ROUND_TO_PAGES(sizeof(TEB32)))
 #define WOW_TLS_VECTOR_OFFSET (WOW_TLS_EXPANSION_OFFSET + PAGE_SIZE)
 #define WOW_TLS_DATA_OFFSET (WOW_TLS_VECTOR_OFFSET + PAGE_SIZE)
 #define WOW_TLS_TEMPLATE_OFFSET (WOW_TLS_DATA_OFFSET + WOW_TLS_BYTES)
-#define WOW_PARAMS_OFFSET (WOW_TLS_TEMPLATE_OFFSET + WOW_TLS_BYTES)
+#define WOW_FLS_OFFSET (WOW_TLS_TEMPLATE_OFFSET + WOW_TLS_BYTES)
+#define WOW_PARAMS_OFFSET (WOW_FLS_OFFSET + PAGE_SIZE)
 #define WOW_PARAMS_SIZE (512 * 1024u)
 #define WOW_HEAP_OFFSET (WOW_PARAMS_OFFSET + WOW_PARAMS_SIZE)
 #define WOW_HEAP_SIZE (1024 * 1024u)
@@ -55,25 +57,31 @@ typedef struct _WOW_RUN
     BOOLEAN Closing;
     BOOLEAN Initializing;
     BOOLEAN HasStaticTls;
+    BOOLEAN FlsClosing;
     ULONG ImageBase;
     WOW_TLS_IMAGE StaticTls;
     WOW_ASYNC *Requests[WOW_ASYNC_LIMIT];
     HANDLE ApcEvent;
-    ULONG ApcCount;
+    RTL_SRWLOCK ApcLock;
+    ULONG ApcCount, ApcReserved;
     WOW_APC Apcs[WOW_APC_LIMIT];
     PCONTEXT SehNative;
     ULONG SehNext, SehCount;
     BOOLEAN SehActive;
     RC95_WOW64_IOSB32 WinIo;
+    ULONG WinRegion[2];
 } WOW_RUN;
 C_ASSERT(sizeof(WOW_RUN) <= PAGE_SIZE - 2048);
 C_ASSERT(sizeof(PEB32) < PAGE_SIZE);
+C_ASSERT(WOW_FLS_FREE_LIMIT == WOW_WORKER_LIMIT + 1);
+C_ASSERT(2 * WOW_FLS_COUNT * sizeof(ULONG) <= PAGE_SIZE);
 
 static RTL_SRWLOCK WowRunLock = RTL_SRWLOCK_INIT;
 static WOW_RUN *WowRuns;
 
 NTSTATUS WowBindImports(ULONG, PBYTE);
 NTSTATUS NTAPI Rc95Wow64DispatchInternal(ULONG, const ULONG *, ULONG, BOOLEAN);
+NTSTATUS Wow64CancelFileEx(const ULONG *, PIO_STATUS_BLOCK);
 
 static NTSTATUS WowRunImage(ULONG, ULONG, ULONG, const UNICODE_STRING *,
                             const UNICODE_STRING *, RC95_WOW64_RUN_RESULT *, WOW_RUN *);
@@ -108,39 +116,6 @@ WowDispatchRun(WOW_RUN *Run, ULONG Operation, const ULONG *Slots)
         return WowPublish(Slots[0], &Run->Environment, sizeof(Run->Environment));
     if (Operation == Rc95Wow64QueryProcess)
         return WowPublish(Slots[1], &Run->Environment.Peb, sizeof(ULONG));
-    if (Operation == Rc95Wow64QueryInformationProcess)
-    {
-        PROCESS_BASIC_INFORMATION Native;
-        RC95_WOW64_PROCESS_BASIC32 Basic;
-        ULONG Required;
-        NTSTATUS Status;
-        if (Slots[0] != MAXULONG) return STATUS_NOT_SUPPORTED;
-        if (Slots[1] == ProcessWow64Information) Required = sizeof(ULONG);
-        else if (Slots[1] == ProcessBasicInformation) Required = sizeof(Basic);
-        else return STATUS_INVALID_INFO_CLASS;
-        if (Slots[4])
-        {
-            if (!Rc95Wow64Disjoint(Slots[2], min(Slots[3], Required), Slots[4], sizeof(ULONG)))
-                return STATUS_INVALID_PARAMETER;
-            Status = WowPublish(Slots[4], &Required, sizeof(Required));
-            if (!NT_SUCCESS(Status)) return Status;
-        }
-        if (Slots[3] < Required) return STATUS_INFO_LENGTH_MISMATCH;
-        if (Slots[1] == ProcessWow64Information)
-            return WowPublish(Slots[2], &Run->Environment.Peb, sizeof(ULONG));
-        Status = NtQueryInformationProcess(NtCurrentProcess(), ProcessBasicInformation,
-                                           &Native, sizeof(Native), NULL);
-        if (!NT_SUCCESS(Status)) return Status;
-        if (Native.UniqueProcessId > MAXULONG || Native.InheritedFromUniqueProcessId > MAXULONG)
-            return STATUS_INTEGER_OVERFLOW;
-        Basic.ExitStatus = Native.ExitStatus;
-        Basic.Peb = Run->Environment.Peb;
-        Basic.AffinityMask = (ULONG)Native.AffinityMask;
-        Basic.BasePriority = Native.BasePriority;
-        Basic.ProcessId = (ULONG)Native.UniqueProcessId;
-        Basic.ParentProcessId = (ULONG)Native.InheritedFromUniqueProcessId;
-        return WowPublish(Slots[2], &Basic, sizeof(Basic));
-    }
     if (Slots[0] != Run->Environment.Heap) return STATUS_INVALID_HANDLE;
     if (!WowHeapValidate(Heap, WOW_HEAP_SIZE)) return STATUS_INVALID_PARAMETER;
 
@@ -185,8 +160,27 @@ WowDispatchRun(WOW_RUN *Run, ULONG Operation, const ULONG *Slots)
     return WowPublish(Output, &Result, sizeof(Result));
 }
 
+/* A force-terminated guest may die while owning its local queue lock.
+ * Completion workers and remote queue callers must not wait forever on
+ * an abandoned user-mode SRW lock. The thread handle pins identity. */
+static BOOLEAN
+WowLockLiveApcQueue(WOW_RUN *Run)
+{
+    LARGE_INTEGER Poll, Delay;
+    Poll.QuadPart = 0;
+    Delay.QuadPart = -10000;
+    do
+    {
+        if (NtWaitForSingleObject(Run->Thread, FALSE, &Poll) != STATUS_TIMEOUT)
+            return FALSE;
+        if (RtlTryAcquireSRWLockExclusive(&Run->ApcLock)) return TRUE;
+        NtDelayExecution(FALSE, &Delay);
+    } while (TRUE);
+}
+
 #include "async.h"
 #include "win32.h"
+#include "flsruntime.h"
 #include "apc.h"
 #include "seh.h"
 
@@ -208,7 +202,7 @@ WowDispatchGuest(ULONG Operation, const ULONG *Slots, ULONG Count)
         for (Run = WowRuns; Run; Run = Run->Next)
             if (Run->Teb == NtCurrentTeb()) break;
         RtlReleaseSRWLockShared(&WowRunLock);
-        if (Run && Operation >= Rc95Wow64GetLastError)
+        if (Run && Rc95Wow64Win32Operation(Operation))
         {
             if (Operation == Rc95Wow64SehDisposition)
                 Status = WowSehDisposition(Run, Capture[0]);
@@ -216,6 +210,13 @@ WowDispatchGuest(ULONG Operation, const ULONG *Slots, ULONG Count)
                 Status = (NTSTATUS)WowDispatchApc(Run, Operation, Capture);
             else if (Operation == Rc95Wow64CreateThread)
                 Status = (NTSTATUS)WowCreateWorker(Run, Capture);
+            else if (Operation >= Rc95Wow64FlsAlloc && Operation <= Rc95Wow64FlsFree)
+            {
+                RtlAcquireSRWLockExclusive(&Run->Root->SharedLock);
+                _SEH2_TRY { Status = (NTSTATUS)WowDispatchFls(Run, Operation, Capture); }
+                _SEH2_FINALLY { RtlReleaseSRWLockExclusive(&Run->Root->SharedLock); }
+                _SEH2_END;
+            }
             else if ((Operation >= Rc95Wow64WinHeapAlloc && Operation <= Rc95Wow64TlsSetValue))
             {
                 RtlAcquireSRWLockExclusive(&Run->Root->SharedLock);
@@ -226,10 +227,22 @@ WowDispatchGuest(ULONG Operation, const ULONG *Slots, ULONG Count)
             else Status = (NTSTATUS)WowDispatchWin32(Run, Operation, Capture);
             _SEH2_YIELD(return Status);
         }
-        if (Run && (Operation == Rc95Wow64ReadFile || Operation == Rc95Wow64WriteFile) && Capture[1])
-            Status = WowAsyncSubmit(Run, Capture, Operation == Rc95Wow64WriteFile);
+        if (Run && (Operation == Rc95Wow64ReadFile || Operation == Rc95Wow64WriteFile ||
+                    Operation == Rc95Wow64DeviceIoControl || Operation == Rc95Wow64FsControl ||
+                    Operation == Rc95Wow64QueryDirectoryFile) &&
+            (Capture[1] || Capture[2] || Capture[3]))
+            Status = WowAsyncSubmit(Run, Capture, Operation);
+        else if (Run && Operation == Rc95Wow64CancelIoFileEx)
+            Status = WowAsyncCancel(Run, Capture);
+        else if (Run && Operation == Rc95Wow64QueueApcThread)
+            Status = WowQueueGuestApc(Run, Capture[0], Capture[1], Capture[2], Capture[3], Capture[4], 3);
+        else if (Run && (Operation == Rc95Wow64TestAlert ||
+                         (Operation == Rc95Wow64Wait && Capture[1]) ||
+                         (Operation == Rc95Wow64WaitMultiple && Capture[3]) ||
+                         (Operation == Rc95Wow64DelayExecution && Capture[0])))
+            Status = WowNativeAlertable(Run, Operation, Capture);
         else if ((Operation >= Rc95Wow64HeapAllocate && Operation <= Rc95Wow64QueryEnvironment) ||
-            Operation == Rc95Wow64FsRedirection || Operation == Rc95Wow64QueryInformationProcess ||
+            Operation == Rc95Wow64FsRedirection ||
             (Operation == Rc95Wow64QueryProcess && Capture[0] == MAXULONG))
         {
             if (!Run) Status = STATUS_INVALID_PARAMETER;
@@ -248,13 +261,15 @@ WowDispatchGuest(ULONG Operation, const ULONG *Slots, ULONG Count)
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
         Status = _SEH2_GetExceptionCode();
-        if (Run && Operation >= Rc95Wow64GetLastError && Operation != Rc95Wow64SehDisposition)
+        if (Run && Rc95Wow64Win32Operation(Operation) && Operation != Rc95Wow64SehDisposition)
         {
             PTEB32 Teb = UlongToPtr(Run->Environment.Teb);
             Teb->LastErrorValue = RtlNtStatusToDosError(Status);
-            Status = (Operation == Rc95Wow64TlsAlloc || Operation == Rc95Wow64WinHeapSize ||
+            Status = (Operation == Rc95Wow64TlsAlloc || Operation == Rc95Wow64FlsAlloc || Operation == Rc95Wow64WinHeapSize ||
                       Operation == Rc95Wow64GetStdHandle || Operation == Rc95Wow64WinWait ||
-                      Operation == Rc95Wow64WaitEx || Operation == Rc95Wow64GetPixel) ?
+                      Operation == Rc95Wow64WaitEx || Operation == Rc95Wow64GetPixel ||
+                      Operation == Rc95Wow64SetPixel || Operation == Rc95Wow64WinSuspendThread ||
+                      Operation == Rc95Wow64WinResumeThread) ?
                       (NTSTATUS)MAXULONG : 0;
         }
     }
@@ -381,6 +396,17 @@ WowInitializeParameters(WOW_RUN *Run, const UNICODE_STRING *ImageName, const UNI
 /* A terminated thread may not run its normal cleanup. Retain a thread-object
  * handle so a later entry can reclaim its arena without dereferencing a
  * stale native stack or confusing a recycled TEB with an active thread. */
+/* The root arena owns shared PEB/heap/TLS data. Never free it while a
+ * linked descendant may still hold an I/O buffer or root pointer. */
+static BOOLEAN
+WowHasLinkedChildren(WOW_RUN *Root)
+{
+    WOW_RUN *Other;
+    for (Other = WowRuns; Other; Other = Other->Next)
+        if (Other != Root && Other->Root == Root) return TRUE;
+    return FALSE;
+}
+
 static VOID
 WowReapRuns(VOID)
 {
@@ -400,13 +426,25 @@ WowReapRuns(VOID)
                 Link = &Run->Next;
                 continue;
             }
-            /* A forcibly killed primary may still own live guest worker
-             * code, heap and PEB. Keep this arena until process rundown. */
-            if (Run->Root == Run && Run->WorkerCount)
+            if (Run->Root == Run)
             {
-                Run->Teb = NULL;
-                Link = &Run->Next;
-                continue;
+                ULONG i;
+                /* Handles also cover workers that have not yet linked
+                 * their run. A dead owner cannot add more workers. */
+                for (i = 0; i < Run->WorkerCount; ++i)
+                    if (Run->Workers[i] &&
+                        NtWaitForSingleObject(Run->Workers[i], FALSE, &Timeout) == STATUS_SUCCESS)
+                    {
+                        NtClose(Run->Workers[i]);
+                        Run->Workers[i] = NULL;
+                    }
+                for (i = 0; i < Run->WorkerCount && !Run->Workers[i]; ++i) { }
+                if (i != Run->WorkerCount || WowHasLinkedChildren(Run))
+                {
+                    Run->Teb = NULL;
+                    Link = &Run->Next;
+                    continue;
+                }
             }
             *Link = Run->Next;
             NtClose(Run->Thread);
@@ -418,7 +456,7 @@ WowReapRuns(VOID)
 }
 
 static BOOLEAN
-WowInterceptX86Service(PEXCEPTION_RECORD Record, PCONTEXT Context)
+WowInterceptX86Service(WOW_RUN *Run, PEXCEPTION_RECORD Record, PCONTEXT Context)
 {
     ULONG Operation, Count, Slots, Return = 0, Stack = 0;
     const UCHAR *Code;
@@ -461,6 +499,24 @@ WowInterceptX86Service(PEXCEPTION_RECORD Record, PCONTEXT Context)
         Context->Rsp = Stack + sizeof(ULONG);
     }
     else Context->Rip += 2;
+    if ((ULONG)Context->Rax == STATUS_USER_APC && WowApcOperation(Operation))
+    {
+        ULONG Sp = (ULONG)Context->Rsp - sizeof(ULONG);
+        /* Resume the same x86 caller after the guest-mode callback loop.
+         * Never invoke a PE32 routine from a native APC/exception frame. */
+        _SEH2_TRY
+        {
+            if (Context->Rsp > RC95_WOW64_USER_LIMIT ||
+                !Rc95Wow64GuestRange(Sp, sizeof(ULONG)))
+                RtlRaiseStatus(STATUS_ACCESS_VIOLATION);
+            *(PULONG)UlongToPtr(Sp) = (ULONG)Context->Rip;
+            Context->Rsp = Sp;
+            Context->Rip = PtrToUlong(Run->Arena) + WOW_GATE_APC32;
+            if (Operation == Rc95Wow64TestAlert) Context->Rax = STATUS_SUCCESS;
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Context->Rax = (ULONG)_SEH2_GetExceptionCode(); }
+        _SEH2_END;
+    }
     return TRUE;
 }
 
@@ -478,7 +534,7 @@ Rc95Wow64PrepareGuestException(PEXCEPTION_RECORD Record, PCONTEXT Context)
         if (Run->Teb == NtCurrentTeb()) break;
     RtlReleaseSRWLockShared(&WowRunLock);
     if (Run && !Run->Result.Faulted &&
-        WowInterceptX86Service(Record, Context))
+        WowInterceptX86Service(Run, Record, Context))
         return TRUE;
     RtlAcquireSRWLockExclusive(&WowRunLock);
     if (Run && !Run->Result.Faulted)
@@ -576,7 +632,7 @@ WowCallTls(WOW_RUN *Run, ULONG Reason, ULONG (NTAPI *Enter)(VOID))
 {
     WOW_RUN *Root = Run->Root;
     PULONG Stack = (PULONG)(Run->Arena + WOW_ARENA_SIZE - 20);
-    PULONG Target = (PULONG)(Run->Arena + PAGE_SIZE + WOW_GATE_ENTRY_TARGET);
+    PULONG Target = (PULONG)(Run->Arena + WOW_GATE_STATE_OFFSET + WOW_GATE_ENTRY_TARGET);
     ULONG i;
     for (i = 0; i < Root->StaticTls.Count && !Run->Result.Faulted; ++i)
     {
@@ -605,6 +661,7 @@ WowRunImage(ULONG Entry, ULONG Parameter, ULONG ImageBase,
     NTSTATUS Status;
     ULONG (NTAPI *Enter)(VOID);
     CONTEXT SehNative;
+    BOOLEAN RetainArena = FALSE;
 
     if (!Result || !Rc95Wow64GuestRange(Entry, 1) || !NativeTeb->ProcessEnvironmentBlock)
         return STATUS_INVALID_PARAMETER;
@@ -618,13 +675,14 @@ WowRunImage(ULONG Entry, ULONG Parameter, ULONG ImageBase,
         goto Free;
     }
 
-    Run = (WOW_RUN *)((PBYTE)Base + PAGE_SIZE + 2048);
+    Run = (WOW_RUN *)((PBYTE)Base + WOW_GATE_STATE_OFFSET + 2048);
     RtlZeroMemory(Run, sizeof(*Run));
     Run->Arena = Base;
     Run->Teb = NativeTeb;
     Run->Root = Root ? Root : Run;
     Run->SehNative = &SehNative;
     RtlInitializeSRWLock(&Run->SharedLock);
+    RtlInitializeSRWLock(&Run->ApcLock);
 
     /* Separate executable code from saved host state; leave a no-access
      * page below the guest stack. The guest is trusted, not sandboxed. */
@@ -693,17 +751,18 @@ WowRunImage(ULONG Entry, ULONG Parameter, ULONG ImageBase,
     }
     _SEH2_END;
     if (!NT_SUCCESS(Status)) goto Free;
-    WowGateBuild(Base, PtrToUlong(Base), PtrToUlong(Base) + PAGE_SIZE,
+    WowGateBuild(Base, PtrToUlong(Base), PtrToUlong(Base) + WOW_GATE_STATE_OFFSET,
                  PtrToUlong(GuestStack), PtrToUlong(Base) + WOW_GATE_ENTRY32, (ULONG_PTR)WowDispatchGuest, TRUE);
-    WowGateEntry32(Run->Arena + WOW_GATE_ENTRY32, PtrToUlong(Base) + PAGE_SIZE + WOW_GATE_ENTRY_TARGET);
+    WowGateEntry32(Run->Arena + WOW_GATE_ENTRY32, PtrToUlong(Base) + WOW_GATE_STATE_OFFSET + WOW_GATE_ENTRY_TARGET);
     WowApcHelper(Run->Arena + WOW_GATE_APC32, FIELD_OFFSET(TEB32, WOW32Reserved));
     WowSehHelper(Run->Arena + WOW_GATE_SEH32, FIELD_OFFSET(TEB32, WOW32Reserved));
+    WowFlsFreeHelper(Run->Arena + WOW_GATE_FLS32, FIELD_OFFSET(TEB32, WOW32Reserved), TRUE);
     if (ImageBase && !Root)
     {
         Status = WowBindImports(ImageBase, Base);
         if (!NT_SUCCESS(Status)) goto Free;
     }
-    Protect = Base; ProtectSize = PAGE_SIZE;
+    Protect = Base; ProtectSize = WOW_GATE_CODE_SIZE;
     Status = NtProtectVirtualMemory(NtCurrentProcess(), &Protect, &ProtectSize,
                                     PAGE_EXECUTE_READ, &Old);
     if (!NT_SUCCESS(Status)) goto Free;
@@ -711,7 +770,7 @@ WowRunImage(ULONG Entry, ULONG Parameter, ULONG ImageBase,
     Status = NtProtectVirtualMemory(NtCurrentProcess(), &Protect, &ProtectSize,
                                     PAGE_NOACCESS, &Old);
     if (!NT_SUCCESS(Status)) goto Free;
-    Status = NtFlushInstructionCache(NtCurrentProcess(), Base, PAGE_SIZE);
+    Status = NtFlushInstructionCache(NtCurrentProcess(), Base, WOW_GATE_CODE_SIZE);
     if (!NT_SUCCESS(Status)) goto Free;
 
     Status = NtCreateEvent(&Run->ApcEvent, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE);
@@ -756,10 +815,14 @@ WowRunImage(ULONG Entry, ULONG Parameter, ULONG ImageBase,
             GuestStack[1] = Parameter;
             GuestStack[2] = PtrToUlong(Base) + WOW_GATE_SERVICE32;
             GuestStack[3] = TebAddress;
-            *(PULONG)(Run->Arena + PAGE_SIZE + WOW_GATE_ENTRY_TARGET) = Entry;
+            *(PULONG)(Run->Arena + WOW_GATE_STATE_OFFSET + WOW_GATE_ENTRY_TARGET) = Entry;
             Run->Result.Value = Enter();
         }
-        if (Root && !Run->Result.Faulted) WowCallTls(Run, DLL_THREAD_DETACH, Enter);
+        if (Root)
+        {
+            if (!Run->Result.Faulted) WowCallTls(Run, DLL_THREAD_DETACH, Enter);
+            WowFlsCleanup(Run, Enter);
+        }
         WowAsyncDrain(Run);
         if (!Root)
         {
@@ -775,19 +838,15 @@ WowRunImage(ULONG Entry, ULONG Parameter, ULONG ImageBase,
                 NtClose(Run->Workers[i]);
             }
             RtlAcquireSRWLockExclusive(&WowRunLock);
-            for (Other = WowRuns; Other; Other = Other->Next)
-                if (Other != Run && Other->Root == Run)
-                {
-                    /* Only force-terminated guest workers remain linked.
-                     * Their native completion workers never take WowRunLock. */
-                    for (i = 0; i < WOW_ASYNC_LIMIT; ++i)
-                        if (Other->Requests[i] && Other->Requests[i]->Worker)
-                            NtWaitForSingleObject(Other->Requests[i]->Worker, FALSE, NULL);
-                }
+            /* A force-terminated worker may have a request with no
+             * completion worker yet. Reap completed requests only;
+             * retain unresolved descendant arenas instead of freeing
+             * them or waiting indefinitely under the membership lock. */
             WowReapRuns();
             Run->WorkerCount = 0;
             RtlReleaseSRWLockExclusive(&WowRunLock);
             if (!Run->Result.Faulted) WowCallTls(Run, DLL_PROCESS_DETACH, Enter);
+            WowFlsCleanup(Run, Enter);
             WowAsyncDrain(Run);
         }
         Status = NtSetInformationThread(NtCurrentThread(),
@@ -799,10 +858,21 @@ WowRunImage(ULONG Entry, ULONG Parameter, ULONG ImageBase,
     }
 
     RtlAcquireSRWLockExclusive(&WowRunLock);
-    for (Link = &WowRuns; *Link != Run; Link = &(*Link)->Next) { }
-    *Link = Run->Next;
+    RetainArena = WowAsyncPending(Run) || (!Root && WowHasLinkedChildren(Run));
+    if (RetainArena)
+    {
+        /* FS is cleared; no further calls may discover this run by TEB.
+         * Keep its image/arena until all dependent requests are retired. */
+        Run->Teb = NULL;
+        Run->Closing = TRUE;
+    }
+    else
+    {
+        for (Link = &WowRuns; *Link != Run; Link = &(*Link)->Next) { }
+        *Link = Run->Next;
+    }
     RtlReleaseSRWLockExclusive(&WowRunLock);
-    NtClose(Run->Thread);
+    if (!RetainArena) NtClose(Run->Thread);
 
     /* Return a captured guest fault as data, with the guest NTSTATUS. */
     _SEH2_TRY
@@ -814,6 +884,7 @@ WowRunImage(ULONG Entry, ULONG Parameter, ULONG ImageBase,
         Status = _SEH2_GetExceptionCode();
     }
     _SEH2_END;
+    if (RetainArena) return STATUS_DEVICE_BUSY;
 
 Free:
     if (Run && Run->ApcEvent) NtClose(Run->ApcEvent);
@@ -886,12 +957,15 @@ WowCreateWorker(WOW_RUN *Run, const ULONG *A)
             _SEH2_END;
         }
         if (NT_SUCCESS(Status))
-            Status = NtResumeThread(Thread, NULL);
-        if (NT_SUCCESS(Status))
         {
             Root->Workers[Root->WorkerCount++] = Thread;
-            Result = PtrToUlong(Public);
-            goto Unlock;
+            Status = NtResumeThread(Thread, NULL);
+            if (NT_SUCCESS(Status))
+            {
+                Result = PtrToUlong(Public);
+                goto Unlock;
+            }
+            Root->Workers[--Root->WorkerCount] = NULL;
         }
         NtTerminateThread(Thread, Status);
         NtWaitForSingleObject(Thread, FALSE, NULL);
@@ -904,6 +978,23 @@ Unlock:
 Error:
     if (!Result) Teb->LastErrorValue = RtlNtStatusToDosError(Status);
     return Result;
+}
+
+BOOLEAN
+WowImageRetained(ULONG ImageBase)
+{
+    WOW_RUN *Run;
+    BOOLEAN Retained = FALSE;
+    if (!ImageBase) return FALSE;
+    RtlAcquireSRWLockShared(&WowRunLock);
+    for (Run = WowRuns; Run; Run = Run->Next)
+        if (Run->Root == Run && Run->ImageBase == ImageBase)
+        {
+            Retained = TRUE;
+            break;
+        }
+    RtlReleaseSRWLockShared(&WowRunLock);
+    return Retained;
 }
 
 NTSTATUS NTAPI

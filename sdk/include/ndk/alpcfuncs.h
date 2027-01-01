@@ -2,7 +2,7 @@
  * PROJECT:     RC95-OS Native Development Kit
  * PURPOSE:     Vista ALPC native calls
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:   Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #ifndef _ALPCFUNCS_H
@@ -13,6 +13,44 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* RC95-private capability operations; not Windows ALPC view/handle attributes. */
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcOpenPortSection(HANDLE Port, ALPC_HANDLE SectionId, ACCESS_MASK Access, PHANDLE Output);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcOfferHandle(HANDLE Port, PALPC_CONTEXT_ATTR Context, HANDLE Handle, ACCESS_MASK Access);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcRedeemHandle(HANDLE Port, PPORT_MESSAGE Message, ACCESS_MASK Access, PHANDLE Output);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcRevokeHandle(HANDLE Port, PALPC_CONTEXT_ATTR Context);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcOfferSection(HANDLE Port, PALPC_CONTEXT_ATTR Context, ALPC_HANDLE SectionId, ACCESS_MASK Access);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcRevokeSecurity(HANDLE Port, PALPC_CONTEXT_ATTR Context);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcAckCompletion(HANDLE Port, ULONG Sequence);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcSendWithGrant(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
+    PALPC_MESSAGE_ATTRIBUTES SendAttributes, PPORT_MESSAGE Receive, PSIZE_T Length,
+    PALPC_MESSAGE_ATTRIBUTES ReceiveAttributes, PLARGE_INTEGER Timeout,
+    HANDLE GrantHandle, ACCESS_MASK GrantAccess, ULONG Policy);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcQueryCompletions(HANDLE Port, PVOID Records, ULONG Capacity, PULONG Returned);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcAckCompletions(HANDLE Port, ULONG FirstSequence, ULONG Count);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcCreateCompletionSnapshot(HANDLE Port, PHANDLE Output);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcOpenCompletionList(HANDLE Port, PHANDLE Output);
+
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcQueryPortSection(HANDLE Port, ALPC_HANDLE SectionId, PVOID Output);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcRevokeRequestCapabilities(HANDLE Port, PALPC_CONTEXT_ATTR Context, ULONG Flags);
+NTSYSCALLAPI NTSTATUS NTAPI
+NtRc95AlpcCloseCompletionList(HANDLE Port);
+
 
 NTSYSCALLAPI NTSTATUS NTAPI
 NtAlpcImpersonateClientOfPort(HANDLE PortHandle, PPORT_MESSAGE PortMessage, ULONG Flags);
@@ -88,6 +126,44 @@ NtAlpcDisconnectPort(HANDLE PortHandle, ULONG Flags);
 NTSYSCALLAPI NTSTATUS NTAPI
 NtAlpcQueryInformation(HANDLE PortHandle, ALPC_PORT_INFORMATION_CLASS InformationClass,
                        PVOID PortInformation, ULONG Length, PULONG ReturnLength);
+
+/* RC95-private capability operations; not Windows ALPC view/handle attributes. */
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcOpenPortSection(HANDLE Port, ALPC_HANDLE SectionId, ACCESS_MASK Access, PHANDLE Output);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcOfferHandle(HANDLE Port, PALPC_CONTEXT_ATTR Context, HANDLE Handle, ACCESS_MASK Access);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcRedeemHandle(HANDLE Port, PPORT_MESSAGE Message, ACCESS_MASK Access, PHANDLE Output);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcRevokeHandle(HANDLE Port, PALPC_CONTEXT_ATTR Context);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcOfferSection(HANDLE Port, PALPC_CONTEXT_ATTR Context, ALPC_HANDLE SectionId, ACCESS_MASK Access);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcRevokeSecurity(HANDLE Port, PALPC_CONTEXT_ATTR Context);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcAckCompletion(HANDLE Port, ULONG Sequence);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcSendWithGrant(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
+    PALPC_MESSAGE_ATTRIBUTES SendAttributes, PPORT_MESSAGE Receive, PSIZE_T Length,
+    PALPC_MESSAGE_ATTRIBUTES ReceiveAttributes, PLARGE_INTEGER Timeout,
+    HANDLE GrantHandle, ACCESS_MASK GrantAccess, ULONG Policy);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcQueryCompletions(HANDLE Port, PVOID Records, ULONG Capacity, PULONG Returned);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcAckCompletions(HANDLE Port, ULONG FirstSequence, ULONG Count);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcCreateCompletionSnapshot(HANDLE Port, PHANDLE Output);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcOpenCompletionList(HANDLE Port, PHANDLE Output);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcQueryPortSection(HANDLE Port, ALPC_HANDLE SectionId, PVOID Output);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcRevokeRequestCapabilities(HANDLE Port, PALPC_CONTEXT_ATTR Context, ULONG Flags);
+NTSYSAPI NTSTATUS NTAPI
+ZwRc95AlpcCloseCompletionList(HANDLE Port);
+
 
 NTSYSAPI NTSTATUS NTAPI
 ZwAlpcImpersonateClientOfPort(HANDLE PortHandle, PPORT_MESSAGE PortMessage, ULONG Flags);

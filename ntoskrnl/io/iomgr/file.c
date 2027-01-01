@@ -1,4 +1,10 @@
 /*
+ * PROJECT:    RC95-OS Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    File object services and issuing-thread I/O cancellation
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * PROJECT:         ReactOS Kernel
  * LICENSE:         GPL - See COPYING in the top level directory
  * FILE:            ntoskrnl/io/iomgr/file.c
@@ -4142,6 +4148,73 @@ NtCancelIoFile(IN HANDLE FileHandle,
     ObDereferenceObject(FileObject);
     return STATUS_SUCCESS;
 }
+
+/*
+ * RC95 NT6: initiate cancellation of tracked read/write/control IRPs
+ * issued by any thread of this process, then cover the current thread's
+ * remaining IRPs. A non-NULL IOSB is an identity selector, never dereferenced.
+ * Foreign thread IRP lists are never walked.
+ */
+NTSTATUS NTAPI
+NtCancelIoFileEx(IN HANDLE FileHandle, IN PIO_STATUS_BLOCK RequestIosb OPTIONAL,
+                 OUT PIO_STATUS_BLOCK IoStatusBlock)
+{
+    PFILE_OBJECT File;
+    PETHREAD Thread = PsGetCurrentThread();
+    PLIST_ENTRY Head, Link;
+    PIRP Irp;
+    NTSTATUS Status;
+    KIRQL OldIrql;
+    KPROCESSOR_MODE Mode = KeGetPreviousMode();
+    BOOLEAN Found = FALSE;
+
+    PAGED_CODE();
+    if (RequestIosb && RequestIosb == IoStatusBlock) return STATUS_INVALID_PARAMETER;
+    _SEH2_TRY
+    {
+        if (Mode != KernelMode) ProbeForWriteIoStatusBlock(IoStatusBlock);
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+    Status = ObReferenceObjectByHandle(FileHandle, 0, IoFileObjectType, Mode,
+                                       (PVOID*)&File, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    Found = IopCancelFileRequests(File, RequestIosb);
+    if (Found && RequestIosb) goto Publish;
+    KeRaiseIrql(APC_LEVEL, &OldIrql);
+    Head = &Thread->IrpList;
+    Link = Head->Flink;
+    while (Link != Head)
+    {
+        Irp = CONTAINING_RECORD(Link, IRP, ThreadListEntry);
+        if (Irp->Cancel || Irp->Tail.Overlay.OriginalFileObject != File ||
+            (RequestIosb && Irp->UserIosb != RequestIosb))
+        {
+            Link = Link->Flink;
+            continue;
+        }
+        Found = TRUE;
+        IoCancelIrp(Irp);
+        if (RequestIosb) break;
+        Link = Head->Flink;
+    }
+    KeLowerIrql(OldIrql);
+Publish:
+    ObDereferenceObject(File);
+    Status = Found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+    _SEH2_TRY
+    {
+        IoStatusBlock->Information = 0;
+        IoStatusBlock->Status = Status;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Status = _SEH2_GetExceptionCode(); }
+    _SEH2_END;
+    return Status;
+}
+
 
 /*
  * @implemented

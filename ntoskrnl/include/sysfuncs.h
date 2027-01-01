@@ -324,4 +324,21 @@
     SVC_(AlpcDeleteResourceReserve, 3)
     /* RC95 setup/status message service; append without renumbering. */
     SVC_(DisplayMessage, 1)
+    /* NT6 additions; preserve all prior RC95 service IDs. */
+    SVC_(CancelIoFileEx, 3)
+    SVC_(Rc95AlpcOpenPortSection, 4)
+    SVC_(Rc95AlpcOfferHandle, 4)
+    SVC_(Rc95AlpcRedeemHandle, 4)
+    SVC_(Rc95AlpcRevokeHandle, 2)
+    SVC_(Rc95AlpcOfferSection, 4)
+    SVC_(Rc95AlpcRevokeSecurity, 2)
+    SVC_(Rc95AlpcAckCompletion, 2)
+    SVC_(Rc95AlpcSendWithGrant, 11)
+    SVC_(Rc95AlpcQueryCompletions, 4)
+    SVC_(Rc95AlpcAckCompletions, 3)
+    SVC_(Rc95AlpcCreateCompletionSnapshot, 2)
+    SVC_(Rc95AlpcOpenCompletionList, 2)
+    SVC_(Rc95AlpcQueryPortSection, 3)
+    SVC_(Rc95AlpcRevokeRequestCapabilities, 3)
+    SVC_(Rc95AlpcCloseCompletionList, 1)
 #endif

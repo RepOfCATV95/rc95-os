@@ -1,4 +1,10 @@
 /*
+ * PROJECT:    RC95-OS Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    I/O manager internal declarations
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * PROJECT:         ReactOS Kernel
  * LICENSE:         GPL - See COPYING in the top level directory
  * FILE:            ntoskrnl/include/internal/io.h
@@ -7,6 +13,15 @@
  */
 
 #include "ntdddisk.h"
+
+/* RC95 system-service cancellation registry (process/file/IOSB identity).
+ * Registry owns no caller pointer and never walks a foreign thread list. */
+VOID IopTrackCancelableIrp(PIRP Irp, PFILE_OBJECT FileObject);
+VOID IopUntrackCancelableIrp(PIRP Irp);
+BOOLEAN IopCancelFileRequests(PFILE_OBJECT FileObject, PIO_STATUS_BLOCK Selector);
+/* Only explicitly captured RC95 guest asynchronous I/O sets the first flag. */
+#define IRP_RC95_GUEST_IOSB 0x00020000UL
+#define IRP_RC95_CANCEL_TRACKED 0x00040000UL
 
 //
 // Define this if you want debugging support

@@ -28,6 +28,29 @@ NTSTATUS NtCancelIoFile(HANDLE File, PIO_STATUS_BLOCK Io)
     Io->Information = 0;
     return STATUS_SUCCESS;
 }
+static uintptr_t ExpectedSelector;
+NTSTATUS NtCancelIoFileEx(HANDLE File, PIO_STATUS_BLOCK Selector, PIO_STATUS_BLOCK Io)
+{
+    assert((uintptr_t)File == 0x400 && (uintptr_t)Selector == ExpectedSelector);
+    Io->Status = STATUS_SUCCESS; Io->Information = 0;
+    return STATUS_SUCCESS;
+}
+NTSTATUS NtDeviceIoControlFile(HANDLE File, HANDLE Event, PVOID Apc, PVOID Context,
+    PIO_STATUS_BLOCK Io, ULONG Code, PVOID Input, ULONG InLen, PVOID Output, ULONG OutLen)
+{
+    assert((uintptr_t)File == 0x400 && !Event && !Apc && !Context);
+    assert((Code & ~3u) == 0x222000 && (Code & 3u) != 3 && InLen == 4 && OutLen == 4);
+    assert(*(ULONG *)Input == 0x12345678);
+    if (Code & 3u) assert(*(ULONG *)Output == 0x87654321);
+    *(ULONG *)Output = 0xabcdef12;
+    Io->Status = STATUS_SUCCESS; Io->Information = 4;
+    return STATUS_SUCCESS;
+}
+NTSTATUS NtFsControlFile(HANDLE File, HANDLE Event, PVOID Apc, PVOID Context,
+    PIO_STATUS_BLOCK Io, ULONG Code, PVOID Input, ULONG InLen, PVOID Output, ULONG OutLen)
+{
+    return NtDeviceIoControlFile(File, Event, Apc, Context, Io, Code, Input, InLen, Output, OutLen);
+}
 NTSTATUS NtOpenFile(PHANDLE H, ULONG A, POBJECT_ATTRIBUTES O, PIO_STATUS_BLOCK I, ULONG S, ULONG M)
 {
     (void)S; assert(M == FILE_SYNCHRONOUS_IO_NONALERT);
@@ -36,9 +59,77 @@ NTSTATUS NtOpenFile(PHANDLE H, ULONG A, POBJECT_ATTRIBUTES O, PIO_STATUS_BLOCK I
 NTSTATUS NtCreateFile(PHANDLE H, ULONG A, POBJECT_ATTRIBUTES O, PIO_STATUS_BLOCK I, PLARGE_INTEGER Z, ULONG F, ULONG S, ULONG D, ULONG M, PVOID E, ULONG L)
 { (void)Z; (void)F; (void)D; (void)E; (void)L; return NtOpenFile(H,A,O,I,S,M); }
 NTSTATUS NtDuplicateObject(HANDLE P,HANDLE H,HANDLE T,PHANDLE O,ULONG A,ULONG B,ULONG F)
-{ (void)P;(void)T;(void)A;(void)B;assert(F==DUPLICATE_SAME_ACCESS);*O=H;return 0; }
+{ (void)P;(void)A;assert(T==NtCurrentProcess() && (B==0 || B==OBJ_INHERIT));
+  assert(F==DUPLICATE_SAME_ACCESS || F==0);*O=H;return 0; }
+static unsigned MetadataCalls;
+static ULONG FileMode = FILE_SYNCHRONOUS_IO_NONALERT;
+static BOOLEAN BadInformation;
 NTSTATUS NtQueryInformationFile(HANDLE H,PIO_STATUS_BLOCK I,PVOID O,ULONG L,FILE_INFORMATION_CLASS C)
-{ (void)H;(void)I;assert(L==sizeof(FILE_MODE_INFORMATION)&&C==FileModeInformation);((FILE_MODE_INFORMATION *)O)->Mode=FILE_SYNCHRONOUS_IO_NONALERT;return 0; }
+{
+    (void)H;
+    if (C == FileModeInformation)
+    {
+        assert(L == sizeof(FILE_MODE_INFORMATION));
+        ((FILE_MODE_INFORMATION *)O)->Mode = FileMode;
+    }
+    else
+    {
+        assert(C == FileInternalInformation && L == 8);
+        memset(O, 0x42, L); ++MetadataCalls;
+    }
+    I->Status = 0; I->Information = BadInformation ? (SIZE_T)L+1 : L;
+    return 0;
+}
+NTSTATUS NtQueryVolumeInformationFile(HANDLE H,PIO_STATUS_BLOCK I,PVOID O,ULONG L,FS_INFORMATION_CLASS C)
+{
+    assert((uintptr_t)H == 0x400 && C == FileFsDeviceInformation && L == 8);
+    memset(O, 0x43, L); I->Status = 0; I->Information = L; ++MetadataCalls; return 0;
+}
+NTSTATUS NtQueryDirectoryFile(HANDLE H,HANDLE E,PVOID A,PVOID C,PIO_STATUS_BLOCK I,PVOID O,ULONG L,
+                              FILE_INFORMATION_CLASS K,BOOLEAN Single,PUNICODE_STRING N,BOOLEAN Restart)
+{
+    assert((uintptr_t)H == 0x400 && !E && !A && !C && K == FileNamesInformation && L == 16);
+    assert(Single && Restart && N && N->Length == 4 && N->Buffer[0] == 'X');
+    memset(O, 0, L); ((ULONG *)O)[2] = 4; ((WCHAR *)O)[6] = 'X'; ((WCHAR *)O)[7] = 'Y';
+    I->Status = 0; I->Information = L; ++MetadataCalls; return 0;
+}
+NTSTATUS NtFlushBuffersFile(HANDLE H,PIO_STATUS_BLOCK I)
+{
+    assert((uintptr_t)H == 0x400);
+    I->Status = 0; I->Information = 0; ++MetadataCalls; return 0;
+}
+NTSTATUS NtQueryKey(HANDLE H,KEY_INFORMATION_CLASS C,PVOID D,ULONG L,PULONG R)
+{
+    assert((uintptr_t)H == 0x400 && C == KeyBasicInformation);
+    *R = 4; ++MetadataCalls;
+    if (L < 4) return STATUS_BUFFER_TOO_SMALL;
+    memset(D, 0x44, 4); return 0;
+}
+NTSTATUS NtEnumerateKey(HANDLE H,ULONG Index,KEY_INFORMATION_CLASS C,PVOID D,ULONG L,PULONG R)
+{
+    assert(Index == 2); return NtQueryKey(H,C,D,L,R);
+}
+NTSTATUS NtEnumerateValueKey(HANDLE H,ULONG Index,KEY_VALUE_INFORMATION_CLASS C,PVOID D,ULONG L,PULONG R)
+{
+    assert(Index == 2 && C == KeyValueBasicInformation);
+    return NtQueryKey(H,KeyBasicInformation,D,L,R);
+}
+static unsigned FileAssociations;
+NTSTATUS NtSetInformationFile(HANDLE H, PIO_STATUS_BLOCK I, PVOID O, ULONG L, FILE_INFORMATION_CLASS C)
+{
+    FILE_COMPLETION_INFORMATION *Info = O;
+    assert((uintptr_t)H == 0x400);
+    if (C == FilePositionInformation)
+    {
+        assert(L == 8 && ((LARGE_INTEGER *)O)->QuadPart == 123);
+        ++MetadataCalls; I->Status = 0; I->Information = 0; return 0;
+    }
+    assert(L == sizeof(*Info) && C == FileCompletionInformation);
+    assert((uintptr_t)Info->Port == 0x500 && (uintptr_t)Info->Key == 0xf0000000u);
+    ++FileAssociations;
+    I->Status = STATUS_SUCCESS; I->Information = 0;
+    return STATUS_SUCCESS;
+}
 NTSTATUS NtReadFile(HANDLE H,HANDLE E,PVOID A,PVOID C,PIO_STATUS_BLOCK I,PVOID B,ULONG N,PLARGE_INTEGER O,ULONG *K)
 { (void)H;(void)E;(void)A;(void)C;(void)O;(void)K;memset(B,0x5a,N);I->Status=0;I->Information=N;return 0; }
 NTSTATUS NtWriteFile(HANDLE H,HANDLE E,PVOID A,PVOID C,PIO_STATUS_BLOCK I,PVOID B,ULONG N,PLARGE_INTEGER O,ULONG *K)
@@ -77,13 +168,216 @@ NTSTATUS NtClose(HANDLE Handle)
     ++Closes;
     return STATUS_SUCCESS;
 }
-NTSTATUS NtQueryInformationProcess(HANDLE Handle, int Class, PVOID Output, ULONG Size, ULONG *Returned)
+static LONG EventState, SemaphoreCount, SemaphoreMaximum;
+static ULONG CompletionInfo;
+static uintptr_t CompletionKey, CompletionContext;
+static NTSTATUS CompletionStatus, RemoveStatus;
+static NTSTATUS MockCreate(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES Object)
 {
-    (void)Returned;
-    assert((uintptr_t)Handle == UINTPTR_MAX && Class == ProcessWow64Information && Size == sizeof(ULONG_PTR));
-    *(ULONG_PTR *)Output = GuestPeb;
+    assert(Access == 1);
+    if (Object) assert(Object->Length == sizeof(*Object));
+    *H = (HANDLE)NextHandle;
     ++Calls;
     return STATUS_SUCCESS;
+}
+NTSTATUS NtCreateEvent(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O, EVENT_TYPE Type, BOOLEAN State)
+{
+    assert(Type == SynchronizationEvent);
+    EventState = State;
+    return MockCreate(H, Access, O);
+}
+NTSTATUS NtOpenEvent(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O)
+{ assert(O && O->ObjectName); return MockCreate(H, Access, O); }
+NTSTATUS NtSetEvent(HANDLE H, LONG *Previous)
+{
+    assert((uintptr_t)H == 0x400);
+    if (Previous) *Previous = EventState;
+    EventState = 1; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtResetEvent(HANDLE H, LONG *Previous)
+{
+    assert((uintptr_t)H == 0x400);
+    if (Previous) *Previous = EventState;
+    EventState = 0; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtClearEvent(HANDLE H) { return NtResetEvent(H, NULL); }
+NTSTATUS NtQueryEvent(HANDLE H, EVENT_INFORMATION_CLASS C, PVOID O, ULONG L, PULONG R)
+{
+    EVENT_BASIC_INFORMATION *Info = O;
+    assert((uintptr_t)H == 0x400 && C == EventBasicInformation && L == sizeof(*Info));
+    Info->EventType = SynchronizationEvent; Info->EventState = EventState;
+    *R = L; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtCreateSemaphore(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O, LONG Count, LONG Maximum)
+{
+    SemaphoreCount = Count; SemaphoreMaximum = Maximum;
+    return MockCreate(H, Access, O);
+}
+NTSTATUS NtOpenSemaphore(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O)
+{ assert(O && O->ObjectName); return MockCreate(H, Access, O); }
+NTSTATUS NtReleaseSemaphore(HANDLE H, LONG Count, LONG *Previous)
+{
+    assert((uintptr_t)H == 0x400);
+    if (Previous) *Previous = SemaphoreCount;
+    SemaphoreCount += Count;
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtQuerySemaphore(HANDLE H, SEMAPHORE_INFORMATION_CLASS C, PVOID O, ULONG L, PULONG R)
+{
+    SEMAPHORE_BASIC_INFORMATION *Info = O;
+    assert((uintptr_t)H == 0x400 && C == SemaphoreBasicInformation && L == sizeof(*Info));
+    Info->CurrentCount = SemaphoreCount; Info->MaximumCount = SemaphoreMaximum;
+    *R = L; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtWaitForMultipleObjects(ULONG Count, HANDLE *H, WAIT_TYPE Type, BOOLEAN Alertable, PLARGE_INTEGER T)
+{
+    assert(Count == 2 && (uintptr_t)H[0] == 0x400 && (uintptr_t)H[1] == UINTPTR_MAX - 1);
+    assert(Type == WaitAny && !Alertable && T && T->QuadPart == 0);
+    ++Calls; return 1;
+}
+NTSTATUS NtCreateIoCompletion(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O, ULONG Threads)
+{ assert(Threads == 2); return MockCreate(H, Access, O); }
+NTSTATUS NtOpenIoCompletion(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O)
+{ assert(O && O->ObjectName); return MockCreate(H, Access, O); }
+NTSTATUS NtQueryIoCompletion(HANDLE H, IO_COMPLETION_INFORMATION_CLASS C, PVOID O, ULONG L, PULONG R)
+{
+    IO_COMPLETION_BASIC_INFORMATION *Info = O;
+    assert((uintptr_t)H == 0x400 && C == IoCompletionBasicInformation && L == sizeof(*Info));
+    Info->Depth = 1; *R = L; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtSetIoCompletion(HANDLE H, PVOID Key, PVOID Context, NTSTATUS Status, ULONG Info)
+{
+    assert((uintptr_t)H == 0x400);
+    CompletionKey = (uintptr_t)Key; CompletionContext = (uintptr_t)Context;
+    CompletionStatus = Status; CompletionInfo = Info;
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRemoveIoCompletion(HANDLE H, PVOID *Key, PVOID *Context, PIO_STATUS_BLOCK Io, PLARGE_INTEGER T)
+{
+    assert((uintptr_t)H == 0x400 && T && T->QuadPart == 0);
+    ++Calls;
+    if (RemoveStatus != STATUS_SUCCESS) return RemoveStatus;
+    *Key = (PVOID)CompletionKey; *Context = (PVOID)CompletionContext;
+    Io->Status = CompletionStatus; Io->Information = CompletionInfo;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NtQueryInformationProcess(HANDLE Handle, int Class, PVOID Output, ULONG Size, ULONG *Returned)
+{
+    assert((uintptr_t)Handle == UINTPTR_MAX || (uintptr_t)Handle == 0x400);
+    if (Class == ProcessWow64Information)
+    {
+        assert(Size == sizeof(ULONG_PTR)); *(ULONG_PTR *)Output = GuestPeb;
+    }
+    else if (Class == ProcessBasicInformation)
+    {
+        PROCESS_BASIC_INFORMATION *B = Output;
+        assert(Size == sizeof(*B));
+        *B = (PROCESS_BASIC_INFORMATION){0x103, (PVOID)UINT64_C(0x100000000), 7, 8, 42, 41};
+    }
+    else if (Class == ProcessTimes)
+    {
+        assert(Size == sizeof(KERNEL_USER_TIMES)); memset(Output, 0x11, Size);
+    }
+    else
+    {
+        assert((Class == ProcessHandleCount || Class == ProcessSessionInformation || Class == ProcessPriorityBoost || Class == ProcessDefaultHardErrorMode) && Size == 4);
+        *(ULONG *)Output = 9;
+    }
+    if (Returned) *Returned = Size;
+    ++Calls;
+    return STATUS_SUCCESS;
+}
+NTSTATUS NtQueryInformationThread(HANDLE Handle, THREADINFOCLASS Class, PVOID Output, ULONG Size, PULONG Returned)
+{
+    assert((uintptr_t)Handle == 0x400 || Handle == NtCurrentThread());
+    if ((ULONG)Class == RC95_WOW64_THREAD_BASIC32_CLASS)
+    {
+        RC95_WOW64_THREAD_BASIC32 *T = Output;
+        assert(Size == sizeof(*T)); *T = (RC95_WOW64_THREAD_BASIC32){0x103, 0x40000, 42,
+            Handle == NtCurrentThread() ? 99u : 88u, 7, 8, 8};
+    }
+    else if (Class == ThreadPriorityBoost) { assert(Size == 4); *(ULONG *)Output = 1; }
+    else { assert(Class == ThreadTimes && Size == sizeof(KERNEL_USER_TIMES)); memset(Output, 0x22, Size); }
+    if (Returned) *Returned = Size;
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtOpenProcess(PHANDLE Handle, ULONG Access, POBJECT_ATTRIBUTES Object, CLIENT_ID *Client)
+{
+    assert(Access == 1 && !Object->ObjectName && (uintptr_t)Client->UniqueProcess == 0xf0000000u &&
+           !Client->UniqueThread); *Handle = (HANDLE)NextHandle; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtOpenThread(PHANDLE Handle, ULONG Access, POBJECT_ATTRIBUTES Object, CLIENT_ID *Client)
+{
+    assert(Access == 1 && !Object->ObjectName && (uintptr_t)Client->UniqueThread == 0xf0000000u);
+    *Handle = (HANDLE)NextHandle; ++Calls; return STATUS_SUCCESS;
+}
+static ULONG SuspendCount;
+static BOOLEAN ContextFail, BadSectionResult, FlushFail;
+NTSTATUS NtSuspendThread(HANDLE Thread, PULONG Previous)
+{
+    assert((uintptr_t)Thread == 0x400);
+    if (Previous) *Previous = SuspendCount;
+    ++SuspendCount; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtResumeThread(HANDLE Thread, PULONG Previous)
+{
+    assert((uintptr_t)Thread == 0x400 && SuspendCount);
+    if (Previous) *Previous = SuspendCount;
+    --SuspendCount; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS RtlWow64GetThreadContext(HANDLE Thread, WOW64_CONTEXT *Context)
+{
+    assert((uintptr_t)Thread == 0x400 && SuspendCount && Context->ContextFlags == 0x10002);
+    if (ContextFail) return STATUS_NOT_SUPPORTED;
+    Context->Payload[100] = 0xabcdef01; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS RtlWow64SetThreadContext(HANDLE Thread, WOW64_CONTEXT *Context)
+{
+    assert((uintptr_t)Thread == 0x400 && SuspendCount && Context->ContextFlags == 0x10002);
+    assert(Context->Payload[100] == 0xabcdef01); ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtSetInformationThread(HANDLE Thread, THREADINFOCLASS Class, PVOID Input, ULONG Length)
+{
+    assert((uintptr_t)Thread == 0x400);
+    assert(Class == ThreadAffinityMask && Length == sizeof(ULONG_PTR) &&
+           *(ULONG_PTR *)Input == UINT64_C(0x80000000));
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtSetInformationProcess(HANDLE Process, PROCESSINFOCLASS Class, PVOID Input, ULONG Length)
+{
+    assert((uintptr_t)Process == 0x400);
+    assert(Class == ProcessPriorityBoost && Length == sizeof(ULONG) && *(ULONG *)Input == 1);
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtFlushInstructionCache(HANDLE Process, PVOID Base, SIZE_T Size)
+{
+    assert(Process == NtCurrentProcess() && (!Base ? !Size : Size == 4096));
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtLockVirtualMemory(HANDLE Process, PVOID *Base, PSIZE_T Size, ULONG Map)
+{
+    assert(Process == NtCurrentProcess() && (uintptr_t)*Base == 0x40001 && *Size == 4096 && Map == MAP_PROCESS);
+    *Base = (PVOID)0x40000; *Size = 8192; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtUnlockVirtualMemory(HANDLE Process, PVOID *Base, PSIZE_T Size, ULONG Map)
+{
+    assert(Process == NtCurrentProcess() && (uintptr_t)*Base == 0x40000 && *Size == 8192 && Map == MAP_PROCESS);
+    ++Calls; return STATUS_UNSUCCESSFUL;
+}
+NTSTATUS NtFlushVirtualMemory(HANDLE Process, PVOID *Base, PSIZE_T Size, PIO_STATUS_BLOCK Io)
+{
+    assert(Process == NtCurrentProcess() && (uintptr_t)*Base == 0x40000 && *Size == 8192);
+    Io->Status = FlushFail ? STATUS_NOT_IMPLEMENTED : STATUS_SUCCESS;
+    Io->Information = FlushFail ? 0 : 8192; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtQuerySection(HANDLE Handle, SECTION_INFORMATION_CLASS Class, PVOID Output, SIZE_T Size, PSIZE_T Returned)
+{
+    SECTION_BASIC_INFORMATION *Info = Output;
+    assert((uintptr_t)Handle == 0x400 && Class == SectionBasicInformation && Size == sizeof(*Info));
+    Info->BaseAddress = BadSectionResult ? (PVOID)UINT64_C(0x100000000) : (PVOID)0x40000;
+    Info->Attributes = 0x08000000; Info->Size.QuadPart = INT64_C(0x100001000);
+    *Returned = Size; ++Calls; return STATUS_SUCCESS;
 }
 NTSTATUS NtReadVirtualMemory(HANDLE Handle, PVOID Base, PVOID Buffer, SIZE_T Length, PSIZE_T Count)
 {
@@ -179,6 +473,16 @@ NTSTATUS NtAlpcSendWaitReceivePort(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
     if (Receive && *Length >= 44) Context(ReceiveAttributes);
     return Reply(Receive, Length);
 }
+NTSTATUS NtRc95AlpcSendWithGrant(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
+    PALPC_MESSAGE_ATTRIBUTES SA, PPORT_MESSAGE Receive, PSIZE_T Length,
+    PALPC_MESSAGE_ATTRIBUTES RA, PLARGE_INTEGER Timeout, HANDLE Grant, ULONG Access, ULONG Policy)
+{
+    assert(Access == 1);
+    if (Policy & RC95_ALPC_SEND_SECTION_GRANT)
+        assert((uintptr_t)Grant == 0xf0000000u);
+    else assert((uintptr_t)Grant == 0x500 && Policy == RC95_ALPC_SEND_NO_IMPERSONATION);
+    return NtAlpcSendWaitReceivePort(Port, Flags, Send, SA, Receive, Length, RA, Timeout);
+}
 NTSTATUS NtAlpcDisconnectPort(HANDLE Port, ULONG Flags)
 {
     assert((uintptr_t)Port == 0x400 && Flags == 0); ++Calls;
@@ -243,6 +547,37 @@ NTSTATUS NtAlpcQueryInformation(HANDLE Handle, ALPC_PORT_INFORMATION_CLASS Class
         Info->PortContext = (PVOID)ContextValue;
         Info->SequenceNo = 9;
     }
+    else if ((unsigned)Class == RC95_ALPC_REQUEST_INFORMATION_CLASS)
+    {
+        RC95_ALPC_REQUEST_INFORMATION *Info = Output;
+        assert(Size == sizeof(*Info));
+        Info->OutstandingRequests = 3; Info->RequestLimit = 64;
+    }
+    else if ((unsigned)Class == RC95_ALPC_COMPLETION_INFORMATION_CLASS)
+    {
+        RC95_ALPC_COMPLETION_INFORMATION *Info = Output;
+        assert(Size == sizeof(*Info));
+        *Info = (RC95_ALPC_COMPLETION_INFORMATION){1, 3, RC95_ALPC_COMPLETION_LIMIT, 0, {8, 7, 1, 44}};
+    }
+    else if ((unsigned)Class == RC95_ALPC_SECTION_INFORMATION_CLASS)
+    {
+        RC95_ALPC_SECTION_INFORMATION *Info = Output;
+        assert(Size == sizeof(*Info));
+        *Info = (RC95_ALPC_SECTION_INFORMATION){1, 4096, 16, 8192};
+    }
+    else if ((unsigned)Class == RC95_ALPC_REPLY_INFORMATION_CLASS)
+    {
+        RC95_ALPC_REPLY_INFORMATION *Info = Output;
+        assert(Size == sizeof(*Info));
+        Info->RetainedReplies = 1; Info->RetainedNativeBytes = 44; Info->NativeByteLimit = 4096;
+    }
+    else if ((unsigned)Class == RC95_ALPC_QUEUE_INFORMATION_CLASS)
+    {
+        RC95_ALPC_QUEUE_INFORMATION *Info = Output;
+        assert(Size == sizeof(*Info));
+        Info->QueuedMessages = 2; Info->QueuedNativeBytes = 96;
+        Info->MessageLimit = 64; Info->NativeByteLimit = 4096;
+    }
     else if ((unsigned)Class == RC95_ALPC_RESOURCE_INFORMATION_CLASS)
     {
         RC95_ALPC_RESOURCE_INFORMATION *Info = Output;
@@ -272,6 +607,29 @@ NTSTATUS NtAlpcSetInformation(HANDLE Handle, ALPC_PORT_INFORMATION_CLASS Class, 
         ALPC_PORT_ATTRIBUTES *Port = Input;
         assert(Size == sizeof(*Port) && Port->MaxMessageLength == 44);
     }
+    else if ((unsigned)Class == RC95_ALPC_REQUEST_INFORMATION_CLASS)
+    {
+        RC95_ALPC_REQUEST_INFORMATION *Info = Input;
+        assert(Size == sizeof(*Info) && !Info->OutstandingRequests && Info->RequestLimit == 5);
+    }
+    else if ((unsigned)Class == RC95_ALPC_SECTION_INFORMATION_CLASS)
+    {
+        RC95_ALPC_SECTION_INFORMATION *Info = Input;
+        assert(Size == sizeof(*Info) && !Info->RegisteredSections && !Info->RegisteredBytes &&
+               Info->SectionLimit == 2 && Info->ByteLimit == 8192);
+    }
+    else if ((unsigned)Class == RC95_ALPC_REPLY_INFORMATION_CLASS)
+    {
+        RC95_ALPC_REPLY_INFORMATION *Info = Input;
+        assert(Size == sizeof(*Info) && !Info->RetainedReplies &&
+               !Info->RetainedNativeBytes && Info->NativeByteLimit == 256);
+    }
+    else if ((unsigned)Class == RC95_ALPC_QUEUE_INFORMATION_CLASS)
+    {
+        RC95_ALPC_QUEUE_INFORMATION *Info = Input;
+        assert(Size == sizeof(*Info) && !Info->QueuedMessages && !Info->QueuedNativeBytes);
+        assert(Info->MessageLimit == 2 && Info->NativeByteLimit == 256);
+    }
     else
     {
         ALPC_PORT_ASSOCIATE_COMPLETION_PORT *Port = Input;
@@ -280,6 +638,85 @@ NTSTATUS NtAlpcSetInformation(HANDLE Handle, ALPC_PORT_INFORMATION_CLASS Class, 
     }
     ++Calls; return STATUS_SUCCESS;
 }
+NTSTATUS NtRc95AlpcOpenPortSection(HANDLE Port, ALPC_HANDLE Id, ULONG Access, PHANDLE Out)
+{
+    assert((uintptr_t)Port == 0x400 && (uintptr_t)Id == 0xf0000000u && Access == 1);
+    *Out = (HANDLE)NextHandle; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcOfferHandle(HANDLE Port, PALPC_CONTEXT_ATTR Context, HANDLE Handle, ULONG Access)
+{
+    assert((uintptr_t)Port == 0x400 && Context->MessageId == 7 &&
+           (uintptr_t)Handle == 0x500 && Access == 1);
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcRedeemHandle(HANDLE Port, PPORT_MESSAGE Message, ULONG Access, PHANDLE Out)
+{
+    assert((uintptr_t)Port == 0x400 && Message->MessageId == 7 && Access == 1);
+    *Out = (HANDLE)NextHandle; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcRevokeHandle(HANDLE Port, PALPC_CONTEXT_ATTR Context)
+{
+    assert((uintptr_t)Port == 0x400 && Context->MessageId == 7);
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcOfferSection(HANDLE Port, PALPC_CONTEXT_ATTR Context, ALPC_HANDLE Id, ULONG Access)
+{
+    assert((uintptr_t)Port == 0x400 && Context->MessageId == 7 &&
+           (uintptr_t)Id == 0xf0000000u && Access == 1);
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcRevokeSecurity(HANDLE Port, PALPC_CONTEXT_ATTR Context)
+{
+    assert((uintptr_t)Port == 0x400 && Context->MessageId == 7);
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcAckCompletion(HANDLE Port, ULONG Sequence)
+{
+    assert((uintptr_t)Port == 0x400 && Sequence == 8);
+    ++Calls; return STATUS_SUCCESS;
+}
+static BOOLEAN BadCompletionCount;
+NTSTATUS NtRc95AlpcQueryCompletions(HANDLE Port, PVOID Records, ULONG Capacity, PULONG Returned)
+{
+    RC95_ALPC_COMPLETION_RECORD *R = Records;
+    assert((uintptr_t)Port == 0x400 && Capacity == 2);
+    R[0] = (RC95_ALPC_COMPLETION_RECORD){8, 7, 1, 44};
+    R[1] = (RC95_ALPC_COMPLETION_RECORD){9, 8, 2, 44};
+    *Returned = BadCompletionCount ? 3 : 2; ++Calls;
+    return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcAckCompletions(HANDLE Port, ULONG Sequence, ULONG Count)
+{
+    assert((uintptr_t)Port == 0x400 && Sequence == 8 && Count == 2); ++Calls;
+    return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcCreateCompletionSnapshot(HANDLE Port, PHANDLE Output)
+{
+    assert((uintptr_t)Port == 0x400); *Output = (HANDLE)NextHandle; ++Calls;
+    return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcOpenCompletionList(HANDLE Port, PHANDLE Output)
+{
+    return NtRc95AlpcCreateCompletionSnapshot(Port, Output);
+}
+
+NTSTATUS NtRc95AlpcQueryPortSection(HANDLE Port, ALPC_HANDLE Id, PVOID Output)
+{
+    RC95_ALPC_PORT_SECTION_INFO *Info = Output;
+    assert((uintptr_t)Port == 0x400 && (uintptr_t)Id == 0xf0000000u);
+    *Info = (RC95_ALPC_PORT_SECTION_INFO){4096, 5, RC95_ALPC_SECTION_READ_ONLY, 0};
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcRevokeRequestCapabilities(HANDLE Port, PALPC_CONTEXT_ATTR Context, ULONG Flags)
+{
+    assert((uintptr_t)Port == 0x400 && Context->MessageId == 7 && Flags == RC95_ALPC_REVOKE_MASK);
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcCloseCompletionList(HANDLE Port)
+{
+    assert((uintptr_t)Port == 0x400); ++Calls; return STATUS_SUCCESS;
+}
+
 NTSTATUS NtAlpcCreatePortSection(HANDLE Port, ULONG Flags, HANDLE Section, SIZE_T Size, PALPC_HANDLE Id, PSIZE_T Actual)
 {
     assert((uintptr_t)Port == 0x400 && !Flags && !Section && Size == 4096);
@@ -322,7 +759,25 @@ NTSTATUS NtAlpcImpersonateClientOfPort(HANDLE Port, PPORT_MESSAGE Message, ULONG
 }
 NTSTATUS NtAlpcQueryInformationMessage(HANDLE Port, PPORT_MESSAGE Message, ALPC_MESSAGE_INFORMATION_CLASS Class, PVOID Output, ULONG Size, ULONG *Returned)
 {
-    assert((uintptr_t)Port == 0x400 && Message->MessageId == 7 && Class == AlpcMessageTokenModifiedIdInformation);
+    assert((uintptr_t)Port == 0x400 && Message->MessageId == 7);
+    if ((unsigned)Class == RC95_ALPC_MESSAGE_STATE_CLASS)
+    {
+        RC95_ALPC_MESSAGE_STATE *Info = Output;
+        *Returned = sizeof(*Info); ++Calls;
+        if (Size < sizeof(*Info)) return STATUS_BUFFER_TOO_SMALL;
+        *Info = (RC95_ALPC_MESSAGE_STATE){RC95_ALPC_REQUEST_DELIVERED, STATUS_PENDING,
+                                         RC95_ALPC_REQUEST_ASYNC, 0, 0};
+        return STATUS_SUCCESS;
+    }
+    if ((unsigned)Class == RC95_ALPC_MESSAGE_GRANT_CLASS)
+    {
+        RC95_ALPC_GRANT_INFORMATION *Info = Output;
+        *Returned = sizeof(*Info); ++Calls;
+        if (Size < sizeof(*Info)) return STATUS_BUFFER_TOO_SMALL;
+        *Info = (RC95_ALPC_GRANT_INFORMATION){RC95_ALPC_GRANT_OFFERED, 1, RC95_ALPC_GRANT_EVENT};
+        return STATUS_SUCCESS;
+    }
+    assert(Class == AlpcMessageTokenModifiedIdInformation);
     *Returned = 8; ++Calls;
     if (Size < 8) return STATUS_BUFFER_TOO_SMALL;
     memset(Output, 0x5a, 8);
@@ -470,6 +925,15 @@ int main(void)
     assert(Receive->Data == 0x10203040 && Receive->Header.TotalLength == 28);
     assert(Attributes->Context.MessageId == 7 && Attributes->ValidAttributes == RC95_WOW64_CONTEXT_ATTRIBUTE);
 
+    Slots[8] = 0x500; Slots[9] = 1; Slots[10] = RC95_ALPC_SEND_NO_IMPERSONATION;
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendWithGrant, Slots, 11) == STATUS_SUCCESS);
+    Before = Calls;
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendWithGrant, Slots, 10) == STATUS_INVALID_PARAMETER && Calls == Before);
+    Slots[1] = ALPC_MSGFLG_RELEASE_MESSAGE;
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendWithGrant, Slots, 11) == STATUS_INVALID_PARAMETER && Calls == Before);
+    Slots[1] = 0;
+    Slots[8] = 0xf0000000; Slots[10] = RC95_ALPC_SEND_SECTION_GRANT;
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendWithGrant, Slots, 11) == STATUS_SUCCESS);
     ContextValue = UINT64_C(0x100000000);
     assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendReceive, Slots, 8) == STATUS_INTEGER_OVERFLOW);
     assert(Attributes->ValidAttributes == 0);
@@ -530,6 +994,45 @@ int main(void)
     assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPort, Slots, 5) == STATUS_SUCCESS);
     assert(((RC95_ALPC_RESOURCE_INFORMATION *)(Memory + 1600))->RetiredReservations == 2);
     assert(((RC95_ALPC_RESOURCE_INFORMATION *)(Memory + 1600))->ReservedNativeBytes == 192);
+    {
+        RC95_ALPC_QUEUE_INFORMATION *Queue = (RC95_ALPC_QUEUE_INFORMATION *)(Memory + 1600);
+        Slots[1] = RC95_ALPC_QUEUE_INFORMATION_CLASS;
+        Slots[3] = sizeof(*Queue)-1;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPort, Slots, 5) == STATUS_INFO_LENGTH_MISMATCH);
+        assert(*Length == sizeof(*Queue));
+        Slots[3]++;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPort, Slots, 5) == STATUS_SUCCESS);
+        assert(Queue->QueuedMessages == 2 && Queue->QueuedNativeBytes == 96);
+        assert(Queue->NativeByteLimit == 4096);
+        Queue->QueuedMessages = Queue->QueuedNativeBytes = 0;
+        Queue->MessageLimit = 2; Queue->NativeByteLimit = 256;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSetPort, Slots, 4) == STATUS_SUCCESS);
+        Slots[3]--;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSetPort, Slots, 4) == STATUS_INFO_LENGTH_MISMATCH);
+    }
+    {
+        RC95_ALPC_REQUEST_INFORMATION *Requests = (RC95_ALPC_REQUEST_INFORMATION *)(Memory + 1600);
+        Slots[1] = RC95_ALPC_REQUEST_INFORMATION_CLASS;
+        Slots[2] = PtrToUlong(Requests); Slots[3] = sizeof(*Requests);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPort, Slots, 5) == STATUS_SUCCESS);
+        assert(Requests->OutstandingRequests == 3 && Requests->RequestLimit == 64 && *Length == sizeof(*Requests));
+        Requests->OutstandingRequests = 0; Requests->RequestLimit = 5;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSetPort, Slots, 4) == STATUS_SUCCESS);
+        Slots[3] = sizeof(*Requests)-1;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSetPort, Slots, 4) == STATUS_INFO_LENGTH_MISMATCH);
+    }
+    {
+        RC95_ALPC_REPLY_INFORMATION *Replies = (RC95_ALPC_REPLY_INFORMATION *)(Memory + 1600);
+        Slots[1] = RC95_ALPC_REPLY_INFORMATION_CLASS;
+        Slots[2] = PtrToUlong(Replies); Slots[3] = sizeof(*Replies);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPort, Slots, 5) == STATUS_SUCCESS);
+        assert(Replies->RetainedReplies == 1 && Replies->RetainedNativeBytes == 44 &&
+               Replies->NativeByteLimit == 4096 && *Length == sizeof(*Replies));
+        *Replies = (RC95_ALPC_REPLY_INFORMATION){0, 0, 256};
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSetPort, Slots, 4) == STATUS_SUCCESS);
+        Slots[3]--;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSetPort, Slots, 4) == STATUS_INFO_LENGTH_MISMATCH);
+    }
     Slots[1] = AlpcPortInformation; Slots[2] = PtrToUlong(Port); Slots[3] = sizeof(*Port);
 
     assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSetPort, Slots, 4) == STATUS_SUCCESS);
@@ -566,6 +1069,28 @@ int main(void)
     assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryMessage, Slots, 6) == STATUS_BUFFER_TOO_SMALL && *Length == 8);
     Slots[4] = 8;
     assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryMessage, Slots, 6) == STATUS_SUCCESS && *(ULONG *)(Memory + 700) == 0x5a5a5a5a);
+    Slots[2] = RC95_ALPC_MESSAGE_STATE_CLASS;
+    Slots[4] = 4;
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryMessage, Slots, 6) == STATUS_BUFFER_TOO_SMALL &&
+           *Length == sizeof(RC95_ALPC_MESSAGE_STATE));
+    Slots[4] = sizeof(RC95_ALPC_MESSAGE_STATE);
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryMessage, Slots, 6) == STATUS_SUCCESS);
+    assert(((RC95_ALPC_MESSAGE_STATE *)(Memory + 700))->State == RC95_ALPC_REQUEST_DELIVERED);
+    {
+        ULONG *FileInfo = (ULONG *)(Memory + 1600);
+        RC95_WOW64_IOSB32 *Io = (RC95_WOW64_IOSB32 *)(Memory + 1616);
+        FileInfo[0] = 0x500; FileInfo[1] = 0xf0000000u;
+        Slots[0] = 0x400; Slots[1] = PtrToUlong(Io); Slots[2] = PtrToUlong(FileInfo);
+        Slots[3] = 8; Slots[4] = FileCompletionInformation;
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetInformationFile, Slots, 5) == STATUS_SUCCESS &&
+               FileAssociations == 1 && Io->Status == STATUS_SUCCESS && Io->Information == 0);
+        Slots[3] = 7;
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetInformationFile, Slots, 5) == STATUS_INFO_LENGTH_MISMATCH);
+        Slots[3] = 8; Slots[1] = Slots[2];
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetInformationFile, Slots, 5) == STATUS_INVALID_PARAMETER &&
+               FileAssociations == 1);
+    }
+
     memset(Slots, 0, sizeof(Slots));
     Slots[0] = PtrToUlong(Output); Slots[1] = 1; Slots[3] = PtrToUlong(Memory + 720);
     *(int64_t *)(Memory + 720) = 4096; Slots[4] = 4; Slots[5] = 0x8000000;
@@ -627,6 +1152,299 @@ int main(void)
         assert(Rc95Wow64Dispatch(Rc95Wow64QueryValueKey, Slots, 6) == STATUS_BUFFER_TOO_SMALL && *Length == 4);
         Slots[4] = 4;
         assert(Rc95Wow64Dispatch(Rc95Wow64QueryValueKey, Slots, 6) == STATUS_SUCCESS && Memory[1600] == 0x71);
+    }
+    {
+        ULONG *Data = (ULONG *)(Memory + 1600);
+        RC95_WOW64_IOSB32 *Io = (RC95_WOW64_IOSB32 *)(Memory + 1640);
+        memset(Slots, 0, sizeof(Slots));
+        Slots[0] = 0x400; Slots[1] = PtrToUlong(Io); Slots[2] = PtrToUlong(Data);
+        Slots[3] = 8; Slots[4] = FileInternalInformation;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationFile, Slots, 5) == STATUS_SUCCESS);
+        assert(Io->Information == 8 && Data[0] == 0x42424242);
+        BadInformation = TRUE; Data[0] = 0;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationFile, Slots, 5) == STATUS_INTEGER_OVERFLOW);
+        assert(Io->Information == 0 && !Data[0]); BadInformation = FALSE;
+        Slots[4] = FileRenameInformation; Before = MetadataCalls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationFile, Slots, 5) == STATUS_INVALID_INFO_CLASS &&
+               MetadataCalls == Before);
+        Slots[4] = FileFsDeviceInformation;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryVolumeInformationFile, Slots, 5) == STATUS_SUCCESS &&
+               Data[0] == 0x43434343);
+        Slots[4] = FilePositionInformation; *(int64_t *)Data = 123;
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetInformationFile, Slots, 5) == STATUS_SUCCESS);
+        assert(Rc95Wow64Dispatch(Rc95Wow64FlushBuffersFile, Slots, 2) == STATUS_SUCCESS);
+        memset(Slots, 0, sizeof(Slots)); Slots[0] = 0x400;
+        Slots[4] = PtrToUlong(Io); Slots[5] = PtrToUlong(Data);
+        Slots[6] = 16; Slots[7] = FileNamesInformation; Slots[8] = 1;
+        Slots[9] = PtrToUlong(Name); Slots[10] = 1;
+        Name->Length = Name->MaximumLength = 4;
+        ((WCHAR *)(uintptr_t)Name->Buffer)[0] = 'X';
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryDirectoryFile, Slots, 11) == STATUS_SUCCESS &&
+               Io->Information == 16 && Data[2] == 4);
+        FileMode = 0; Before = MetadataCalls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryDirectoryFile, Slots, 11) == STATUS_NOT_SUPPORTED &&
+               MetadataCalls == Before);
+        FileMode = FILE_SYNCHRONOUS_IO_NONALERT;
+        Slots[1] = 0x500;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryDirectoryFile, Slots, 11) == STATUS_NOT_SUPPORTED);
+        Slots[1] = KeyBasicInformation; Slots[2] = PtrToUlong(Data);
+        Slots[3] = 0; Slots[4] = PtrToUlong(Length);
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryKey, Slots, 5) == STATUS_BUFFER_TOO_SMALL && *Length == 4);
+        Slots[3] = 4;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryKey, Slots, 5) == STATUS_SUCCESS && Data[0] == 0x44444444);
+        Slots[1] = 2; Slots[2] = KeyBasicInformation; Slots[3] = PtrToUlong(Data);
+        Slots[4] = 4; Slots[5] = PtrToUlong(Length);
+        assert(Rc95Wow64Dispatch(Rc95Wow64EnumerateKey, Slots, 6) == STATUS_SUCCESS && *Length == 4);
+        assert(Rc95Wow64Dispatch(Rc95Wow64EnumerateValueKey, Slots, 6) == STATUS_SUCCESS);
+        Slots[5] = Slots[3]; Before = MetadataCalls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64EnumerateValueKey, Slots, 6) == STATUS_INVALID_PARAMETER &&
+               MetadataCalls == Before);
+    }
+    /* Native synchronization and IOCP thunks: signed count validation,
+     * preflight, handle rollback, multiwait capture and unsigned tokens. */
+    {
+        ULONG *Data = (ULONG *)(Memory + 2000);
+        RC95_WOW64_IOSB32 *Io = (RC95_WOW64_IOSB32 *)(Memory + 2024);
+        int64_t *Timeout = (int64_t *)(Memory + 2040);
+        *Timeout = 0;
+        Slots[0] = PtrToUlong(Output); Slots[1] = 1; Slots[2] = 0;
+        Slots[3] = SynchronizationEvent; Slots[4] = 0;
+        assert(Rc95Wow64Dispatch(Rc95Wow64CreateEvent, Slots, 5) == STATUS_SUCCESS && *Output == 0x400);
+        Slots[4] = 2; Before = Calls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64CreateEvent, Slots, 5) == STATUS_INVALID_PARAMETER && Before == Calls);
+        Slots[4] = 0; NextHandle = UINT64_C(0x100000000); Before = Closes;
+        assert(Rc95Wow64Dispatch(Rc95Wow64CreateEvent, Slots, 5) == STATUS_INTEGER_OVERFLOW && Closes == Before + 1);
+        NextHandle = 0x400;
+        Slots[2] = PtrToUlong(Object);
+        assert(Rc95Wow64Dispatch(Rc95Wow64OpenEvent, Slots, 3) == STATUS_SUCCESS);
+        Slots[0] = 0x400; Slots[1] = PtrToUlong(Output);
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetEvent, Slots, 2) == STATUS_SUCCESS && !*Output);
+        Slots[1] = 0; Slots[2] = PtrToUlong(Data); Slots[3] = 8; Slots[4] = PtrToUlong(Length);
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryEvent, Slots, 5) == STATUS_SUCCESS && Data[1] == 1 && *Length == 8);
+        Slots[3] = 4;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryEvent, Slots, 5) == STATUS_INFO_LENGTH_MISMATCH && *Length == 8);
+        Slots[3] = 8; Slots[4] = Slots[2];
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryEvent, Slots, 5) == STATUS_INVALID_PARAMETER);
+        Slots[1] = PtrToUlong(Output);
+        assert(Rc95Wow64Dispatch(Rc95Wow64ResetEvent, Slots, 2) == STATUS_SUCCESS && *Output == 1);
+        assert(Rc95Wow64Dispatch(Rc95Wow64ClearEvent, Slots, 1) == STATUS_SUCCESS);
+        Slots[0] = PtrToUlong(Output); Slots[1] = 1; Slots[2] = 0; Slots[3] = 1; Slots[4] = 3;
+        assert(Rc95Wow64Dispatch(Rc95Wow64CreateSemaphore, Slots, 5) == STATUS_SUCCESS);
+        Slots[3] = UINT32_MAX; Before = Calls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64CreateSemaphore, Slots, 5) == STATUS_INVALID_PARAMETER && Before == Calls);
+        Slots[2] = PtrToUlong(Object);
+        assert(Rc95Wow64Dispatch(Rc95Wow64OpenSemaphore, Slots, 3) == STATUS_SUCCESS);
+        Slots[0] = 0x400; Slots[1] = 1; Slots[2] = PtrToUlong(Output);
+        assert(Rc95Wow64Dispatch(Rc95Wow64ReleaseSemaphore, Slots, 3) == STATUS_SUCCESS && *Output == 1);
+        Slots[1] = 0; Slots[2] = PtrToUlong(Data); Slots[3] = 8; Slots[4] = PtrToUlong(Length);
+        assert(Rc95Wow64Dispatch(Rc95Wow64QuerySemaphore, Slots, 5) == STATUS_SUCCESS && Data[0] == 2 && Data[1] == 3);
+        Data[0] = 0x400; Data[1] = UINT32_MAX-1;
+        Slots[0] = 2; Slots[1] = PtrToUlong(Data); Slots[2] = WaitAny; Slots[3] = 0; Slots[4] = PtrToUlong(Timeout);
+        assert(Rc95Wow64Dispatch(Rc95Wow64WaitMultiple, Slots, 5) == 1);
+        Slots[0] = 65; Before = Calls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64WaitMultiple, Slots, 5) == STATUS_INVALID_PARAMETER && Calls == Before);
+        Slots[0] = PtrToUlong(Output); Slots[1] = 1; Slots[2] = 0; Slots[3] = 2;
+        assert(Rc95Wow64Dispatch(Rc95Wow64CreateIoCompletion, Slots, 4) == STATUS_SUCCESS);
+        Slots[2] = PtrToUlong(Object);
+        assert(Rc95Wow64Dispatch(Rc95Wow64OpenIoCompletion, Slots, 3) == STATUS_SUCCESS);
+        Slots[0] = 0x400; Slots[1] = 0; Slots[2] = PtrToUlong(Data); Slots[3] = 4; Slots[4] = PtrToUlong(Length);
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryIoCompletion, Slots, 5) == STATUS_SUCCESS && Data[0] == 1 && *Length == 4);
+        Slots[1] = 0xf0000000; Slots[2] = 0xffffffff; Slots[3] = STATUS_ACCESS_VIOLATION; Slots[4] = 44;
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetIoCompletion, Slots, 5) == STATUS_SUCCESS);
+        assert(CompletionKey == 0xf0000000u && CompletionContext == UINT32_MAX);
+        Slots[1] = PtrToUlong(Data); Slots[2] = PtrToUlong(Data+1); Slots[3] = PtrToUlong(Io); Slots[4] = PtrToUlong(Timeout);
+        assert(Rc95Wow64Dispatch(Rc95Wow64RemoveIoCompletion, Slots, 5) == STATUS_SUCCESS);
+        assert(Data[0] == 0xf0000000u && Data[1] == UINT32_MAX && Io->Status == (ULONG)STATUS_ACCESS_VIOLATION && Io->Information == 44);
+        RemoveStatus = 0x102; Data[0] = 0x123; Io->Information = 0x456;
+        assert(Rc95Wow64Dispatch(Rc95Wow64RemoveIoCompletion, Slots, 5) == 0x102 && Data[0] == 0x123 && Io->Information == 0x456);
+        RemoveStatus = STATUS_SUCCESS;
+        CompletionContext = UINT64_C(0x100000000);
+        assert(Rc95Wow64Dispatch(Rc95Wow64RemoveIoCompletion, Slots, 5) == STATUS_INTEGER_OVERFLOW && Data[0] == 0x123);
+        Slots[2] = Slots[1]; Before = Calls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64RemoveIoCompletion, Slots, 5) == STATUS_INVALID_PARAMETER && Calls == Before);
+    }
+    {
+        RC95_WOW64_IOSB32 *Io = (void *)(Memory + 1600);
+        ULONG *Input = (void *)(Memory + 1620), *Result = Input + 1;
+        RC95_ALPC_SECTION_INFORMATION *Info = (void *)(Memory + 1640);
+        RC95_ALPC_GRANT_INFORMATION *Grant = (void *)(Memory + 1680);
+        RC95_WOW64_CONTEXT32 *Context = (void *)(Memory + 1700);
+        memset(Slots, 0, sizeof(Slots));
+        *Input = 0x12345678;
+        Slots[0] = 0x400; Slots[4] = PtrToUlong(Io); Slots[5] = 0x222000;
+        Slots[6] = PtrToUlong(Input); Slots[7] = 4; Slots[8] = PtrToUlong(Result); Slots[9] = 4;
+        assert(Rc95Wow64Dispatch(Rc95Wow64DeviceIoControl, Slots, 10) == STATUS_SUCCESS &&
+               *Result == 0xabcdef12 && Io->Information == 4);
+        assert(Rc95Wow64Dispatch(Rc95Wow64FsControl, Slots, 10) == STATUS_SUCCESS);
+        Slots[5] |= 1; *Result = 0x87654321;
+        assert(Rc95Wow64Dispatch(Rc95Wow64FsControl, Slots, 10) == STATUS_SUCCESS && *Result == 0x87654321);
+        Slots[5] = 0x222002;
+        assert(Rc95Wow64Dispatch(Rc95Wow64FsControl, Slots, 10) == STATUS_SUCCESS && *Result == 0xabcdef12);
+        Slots[5] |= 3;
+        assert(Rc95Wow64Dispatch(Rc95Wow64FsControl, Slots, 10) == STATUS_NOT_SUPPORTED);
+        Slots[5] &= ~3u; Slots[8] = Slots[4];
+        assert(Rc95Wow64Dispatch(Rc95Wow64FsControl, Slots, 10) == STATUS_INVALID_PARAMETER);
+        Slots[1] = 0; Slots[2] = PtrToUlong(Io);
+        assert(Rc95Wow64Dispatch(Rc95Wow64CancelIoFileEx, Slots, 3) == STATUS_SUCCESS);
+        Slots[1] = Slots[2];
+        assert(Rc95Wow64Dispatch(Rc95Wow64CancelIoFileEx, Slots, 3) == STATUS_INVALID_PARAMETER);
+        Slots[1] = PtrToUlong(Memory + 1800); ExpectedSelector = Slots[1];
+        assert(Rc95Wow64Dispatch(Rc95Wow64CancelIoFileEx, Slots, 3) == STATUS_SUCCESS);
+        ExpectedSelector = 0;
+        Slots[1] = RC95_ALPC_SECTION_INFORMATION_CLASS; Slots[2] = PtrToUlong(Info);
+        Slots[3] = sizeof(*Info); Slots[4] = PtrToUlong(Length);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPort, Slots, 5) == STATUS_SUCCESS &&
+               Info->RegisteredBytes == 4096 && *Length == sizeof(*Info));
+        *Info = (RC95_ALPC_SECTION_INFORMATION){0, 0, 2, 8192};
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSetPort, Slots, 4) == STATUS_SUCCESS);
+        NextHandle = 0x400; Slots[1] = 0xf0000000; Slots[2] = 1; Slots[3] = PtrToUlong(Output);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcOpenPortSection, Slots, 4) == STATUS_SUCCESS && *Output == 0x400);
+        memset(Context, 0, sizeof(*Context)); Context->MessageId = 7;
+        Slots[1] = PtrToUlong(Context); Slots[2] = 0x500; Slots[3] = 1;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcOfferHandle, Slots, 4) == STATUS_SUCCESS);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcRevokeHandle, Slots, 2) == STATUS_SUCCESS);
+        Slots[2] = 0xf0000000; Slots[3] = 1;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcOfferSection, Slots, 4) == STATUS_SUCCESS);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcRevokeSecurity, Slots, 2) == STATUS_SUCCESS);
+        {
+            RC95_ALPC_COMPLETION_INFORMATION *Completion = (void *)(Memory + 1800);
+            Slots[1] = RC95_ALPC_COMPLETION_INFORMATION_CLASS; Slots[2] = PtrToUlong(Completion);
+            Slots[3] = sizeof(*Completion); Slots[4] = PtrToUlong(Length);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPort, Slots, 5) == STATUS_SUCCESS &&
+                   Completion->Head.Sequence == 8 && Completion->Dropped == 3 && *Length == sizeof(*Completion));
+            Slots[1] = Completion->Head.Sequence;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcAckCompletion, Slots, 2) == STATUS_SUCCESS);
+            Slots[1] = PtrToUlong(Completion); Slots[2] = 2; Slots[3] = PtrToUlong(Length);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryCompletions, Slots, 4) == STATUS_SUCCESS &&
+                   *Length == 2 && ((RC95_ALPC_COMPLETION_RECORD *)Completion)[1].Sequence == 9);
+            BadCompletionCount = TRUE;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryCompletions, Slots, 4) == STATUS_INTEGER_OVERFLOW);
+            BadCompletionCount = FALSE;
+            Slots[3] = Slots[1]; Before = Calls;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryCompletions, Slots, 4) == STATUS_INVALID_PARAMETER &&
+                   Calls == Before);
+            Slots[1] = 8;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcAckCompletions, Slots, 3) == STATUS_SUCCESS);
+            Slots[1] = PtrToUlong(Output);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcCreateCompletionSnapshot, Slots, 2) == STATUS_SUCCESS &&
+                   *Output == NextHandle);
+            NextHandle = UINT64_C(0x100000000); Before = Closes;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcCreateCompletionSnapshot, Slots, 2) == STATUS_INTEGER_OVERFLOW &&
+                   Closes == Before + 1);
+            NextHandle = 0x400;
+        }
+        Slots[0] = UINT32_MAX; Slots[1] = 0x500; Slots[2] = UINT32_MAX; Slots[3] = PtrToUlong(Output);
+        Slots[4] = 0; Slots[5] = OBJ_INHERIT; Slots[6] = DUPLICATE_SAME_ACCESS;
+        assert(Rc95Wow64Dispatch(Rc95Wow64DuplicateObject, Slots, 7) == STATUS_SUCCESS && *Output == 0x500);
+        Slots[2] = 0x400;
+        assert(Rc95Wow64Dispatch(Rc95Wow64DuplicateObject, Slots, 7) == STATUS_NOT_SUPPORTED);
+        Slots[0] = 0x400;
+        Init(Send); Send->Header.MessageId = 7;
+        Slots[1] = PtrToUlong(Send); Slots[2] = 1; Slots[3] = PtrToUlong(Output);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcRedeemHandle, Slots, 4) == STATUS_SUCCESS && *Output == 0x400);
+        Slots[3] = Slots[1]; Before = Calls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcRedeemHandle, Slots, 4) == STATUS_INVALID_PARAMETER && Calls == Before);
+        Slots[2] = RC95_ALPC_MESSAGE_GRANT_CLASS; Slots[3] = PtrToUlong(Grant);
+        Slots[4] = sizeof(*Grant); Slots[5] = PtrToUlong(Length);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryMessage, Slots, 6) == STATUS_SUCCESS &&
+               Grant->State == RC95_ALPC_GRANT_OFFERED && *Length == sizeof(*Grant));
+    }
+    {
+        RC95_WOW64_PROCESS_BASIC32 *P = (void *)(Memory + 1700);
+        RC95_WOW64_THREAD_BASIC32 *T = (void *)P;
+        RC95_WOW64_CLIENT_ID32 *Cid = (void *)(Memory + 1760);
+        RC95_WOW64_OBJECT32 *Obj = (void *)(Memory + 1780);
+        memset(Obj, 0, sizeof(*Obj)); Obj->Length = sizeof(*Obj);
+        memset(Slots, 0, sizeof(Slots)); Slots[0] = 0x400;
+        Slots[1] = ProcessBasicInformation; Slots[2] = PtrToUlong(P);
+        Slots[3] = sizeof(*P)-1; Slots[4] = PtrToUlong(Length);
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationProcess, Slots, 5) == STATUS_INFO_LENGTH_MISMATCH &&
+               *Length == sizeof(*P));
+        Slots[3] = sizeof(*P); GuestPeb = 0x12340000;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationProcess, Slots, 5) == STATUS_SUCCESS &&
+               P->Peb == GuestPeb && P->ProcessId == 42);
+        GuestPeb = 0;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationProcess, Slots, 5) == STATUS_NOT_SUPPORTED);
+        Slots[1] = ProcessWow64Information; Slots[3] = 4;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationProcess, Slots, 5) == STATUS_SUCCESS &&
+               *(ULONG *)P == 0);
+        Slots[1] = ThreadBasicInformation; Slots[3] = sizeof(*T);
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationThread, Slots, 5) == STATUS_SUCCESS &&
+               T->Teb == 0x40000 && T->ThreadId == 88 && *Length == sizeof(*T));
+        Slots[1] = ThreadTimes; Slots[3] = sizeof(KERNEL_USER_TIMES);
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationThread, Slots, 5) == STATUS_SUCCESS &&
+               *(ULONG *)P == 0x22222222);
+        Slots[4] = Slots[2]; Before = Calls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QueryInformationThread, Slots, 5) == STATUS_INVALID_PARAMETER && Calls == Before);
+        Cid->ProcessId = 0xf0000000u; Cid->ThreadId = 0;
+        Slots[0] = PtrToUlong(Output); Slots[1] = 1; Slots[2] = PtrToUlong(Obj); Slots[3] = PtrToUlong(Cid);
+        assert(Rc95Wow64Dispatch(Rc95Wow64OpenProcess, Slots, 4) == STATUS_SUCCESS && *Output == NextHandle);
+        Cid->ThreadId = 0xf0000000u; Cid->ProcessId = 0;
+        assert(Rc95Wow64Dispatch(Rc95Wow64OpenThread, Slots, 4) == STATUS_SUCCESS && *Output == NextHandle);
+        NextHandle = UINT64_C(0x100000000); Before = Closes;
+        assert(Rc95Wow64Dispatch(Rc95Wow64OpenThread, Slots, 4) == STATUS_INTEGER_OVERFLOW && Closes == Before+1);
+        NextHandle = 0x400;
+        Slots[0] = 0x400; Slots[1] = PtrToUlong(Output);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcOpenCompletionList, Slots, 2) == STATUS_SUCCESS && *Output == 0x400);
+    }
+    {
+        ULONG *Base = (ULONG *)(Memory + 2000), *Size = Base + 1, *Old = Base + 2;
+        RC95_WOW64_IOSB32 *Io = (void *)(Base + 4);
+        RC95_WOW64_SECTION_BASIC32 *Section = (void *)(Base + 8);
+        RC95_ALPC_PORT_SECTION_INFO *Info = (void *)Section;
+        WOW64_CONTEXT *Context = (void *)(Memory + 2304);
+        RC95_WOW64_CONTEXT32 *MessageContext = (void *)(Memory + 3100);
+        memset(Slots, 0, sizeof(Slots)); Slots[0] = 0x400; Slots[1] = 0xf0000000u;
+        Slots[2] = PtrToUlong(Info);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPortSection, Slots, 3) == STATUS_SUCCESS &&
+               Info->Flags == RC95_ALPC_SECTION_READ_ONLY && Info->Size == 4096);
+        memset(MessageContext, 0, sizeof(*MessageContext)); MessageContext->MessageId = 7;
+        Slots[1] = PtrToUlong(MessageContext); Slots[2] = RC95_ALPC_REVOKE_MASK;
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcRevokeRequestCapabilities, Slots, 3) == STATUS_SUCCESS);
+        assert(Rc95Wow64Dispatch(Rc95Wow64AlpcCloseCompletionList, Slots, 1) == STATUS_SUCCESS);
+        Slots[0] = UINT32_MAX; Slots[1] = 0; Slots[2] = 0;
+        assert(Rc95Wow64Dispatch(Rc95Wow64FlushInstructionCache, Slots, 3) == STATUS_SUCCESS);
+        Slots[1] = RC95_WOW64_USER_LIMIT - 1; Slots[2] = 4096; Before = Calls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64FlushInstructionCache, Slots, 3) == STATUS_INVALID_PARAMETER &&
+               Calls == Before);
+        *Base = 0x40001; *Size = 4096; Slots[1] = PtrToUlong(Base); Slots[2] = PtrToUlong(Size);
+        Slots[3] = MAP_PROCESS;
+        assert(Rc95Wow64Dispatch(Rc95Wow64LockVirtualMemory, Slots, 4) == STATUS_SUCCESS &&
+               *Base == 0x40000 && *Size == 8192);
+        assert(Rc95Wow64Dispatch(Rc95Wow64UnlockVirtualMemory, Slots, 4) == STATUS_UNSUCCESSFUL);
+        Slots[3] = PtrToUlong(Base);
+        assert(Rc95Wow64Dispatch(Rc95Wow64FlushVirtualMemory, Slots, 4) == STATUS_INVALID_PARAMETER);
+        Slots[3] = PtrToUlong(Io); FlushFail = TRUE;
+        assert(Rc95Wow64Dispatch(Rc95Wow64FlushVirtualMemory, Slots, 4) == STATUS_NOT_IMPLEMENTED &&
+               Io->Status == (ULONG)STATUS_NOT_IMPLEMENTED && *Size == 8192);
+        FlushFail = FALSE;
+        assert(Rc95Wow64Dispatch(Rc95Wow64FlushVirtualMemory, Slots, 4) == STATUS_SUCCESS &&
+               Io->Information == 8192);
+        Slots[0] = 0x400; Slots[1] = SectionBasicInformation; Slots[2] = PtrToUlong(Section);
+        Slots[3] = sizeof(*Section); Slots[4] = PtrToUlong(Old);
+        assert(Rc95Wow64Dispatch(Rc95Wow64QuerySection, Slots, 5) == STATUS_SUCCESS &&
+               Section->SizeHigh == 1 && Section->SizeLow == 4096 && *Old == sizeof(*Section));
+        BadSectionResult = TRUE;
+        assert(Rc95Wow64Dispatch(Rc95Wow64QuerySection, Slots, 5) == STATUS_INTEGER_OVERFLOW);
+        BadSectionResult = FALSE;
+        Slots[1] = PtrToUlong(Old);
+        assert(Rc95Wow64Dispatch(Rc95Wow64SuspendThread, Slots, 2) == STATUS_SUCCESS && *Old == 0);
+        assert(Rc95Wow64Dispatch(Rc95Wow64ResumeThread, Slots, 2) == STATUS_SUCCESS && *Old == 1 && !SuspendCount);
+        Slots[1] = ThreadAffinityMask; Slots[2] = PtrToUlong(Old); Slots[3] = sizeof(*Old); *Old = 0x80000000u;
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetInformationThread, Slots, 4) == STATUS_SUCCESS);
+        Slots[1] = RC95_WOW64_THREAD_TEB32_CLASS; Before = Calls;
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetInformationThread, Slots, 4) == STATUS_INVALID_INFO_CLASS && Calls == Before);
+        Slots[1] = ProcessPriorityBoost; *Old = 1;
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetInformationProcess, Slots, 4) == STATUS_SUCCESS);
+        memset(Context, 0, sizeof(*Context)); Context->ContextFlags = 0x10002; Slots[1] = PtrToUlong(Context);
+        assert(Rc95Wow64Dispatch(Rc95Wow64GetContextThread, Slots, 2) == STATUS_SUCCESS &&
+               Context->Payload[100] == 0xabcdef01 && !SuspendCount);
+        ContextFail = TRUE;
+        assert(Rc95Wow64Dispatch(Rc95Wow64GetContextThread, Slots, 2) == STATUS_NOT_SUPPORTED && !SuspendCount);
+        ContextFail = FALSE;
+        assert(Rc95Wow64Dispatch(Rc95Wow64SetContextThread, Slots, 2) == STATUS_SUCCESS && !SuspendCount);
+        Slots[0] = UINT32_MAX - 1;
+        assert(Rc95Wow64Dispatch(Rc95Wow64GetContextThread, Slots, 2) == STATUS_INVALID_PARAMETER && !SuspendCount);
     }
     assert(munmap(Memory, 4096) == 0);
     puts("WOW64 production thunk mock-service tests passed");

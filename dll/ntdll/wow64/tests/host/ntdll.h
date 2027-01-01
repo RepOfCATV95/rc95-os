@@ -14,6 +14,7 @@ typedef uint8_t BOOLEAN, UCHAR;
 typedef uint32_t *PULONG;
 typedef uint16_t USHORT, WCHAR, *PWCHAR;
 typedef uint32_t ULONG;
+typedef int32_t LONG;
 typedef uintptr_t ULONG_PTR;
 typedef size_t SIZE_T;
 typedef int32_t NTSTATUS;
@@ -76,12 +77,18 @@ typedef struct { uint8_t Revision, Reserved; uint16_t AclSize, AceCount, Reserve
 #define STATUS_PENDING 0x103
 #define STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005u)
 #define SYNCHRONIZE 0x100000u
+#define DUPLICATE_CLOSE_SOURCE 1
 #define DUPLICATE_SAME_ACCESS 2
+#define DUPLICATE_SAME_ATTRIBUTES 4
+#define OBJ_INHERIT 2
 #define FILE_SYNCHRONOUS_IO_ALERT 0x10
 #define FILE_SYNCHRONOUS_IO_NONALERT 0x20
 #define KEY_WOW64_32KEY 0x200
 #define KEY_WOW64_64KEY 0x100
 #define NtCurrentProcess() ((HANDLE)(uintptr_t)UINTPTR_MAX)
+#define NtCurrentThread() ((HANDLE)(uintptr_t)(UINTPTR_MAX - 1))
+#define MAP_PROCESS 1u
+#define MAP_SYSTEM 2u
 #define C_ASSERT(x) _Static_assert(x, #x)
 #define FIELD_OFFSET(type, field) offsetof(type, field)
 #define NT_SUCCESS(s) ((s) >= 0)
@@ -114,7 +121,29 @@ typedef struct { uint8_t Revision, Reserved; uint16_t AclSize, AceCount, Reserve
 #define RtlFreeHeap(h,f,p) free(p)
 #define InitializeObjectAttributes(o,n,a,r,s) do { (o)->Length=sizeof(*(o)); (o)->ObjectName=(n); (o)->Attributes=(a); (o)->RootDirectory=(r); (o)->SecurityDescriptor=(s); (o)->SecurityQualityOfService=NULL; } while (0)
 
-enum { ProcessWow64Information = 26, MemoryBasicInformation = 0 };
+typedef enum { ProcessBasicInformation=0, ProcessTimes=4, ProcessDefaultHardErrorMode=12, ProcessHandleCount=20, ProcessAffinityMask=21, ProcessPriorityBoost=22,
+               ProcessSessionInformation=24, ProcessWow64Information=26 } PROCESSINFOCLASS;
+typedef enum { ThreadBasicInformation=0, ThreadTimes=1, ThreadPriority=2,
+               ThreadBasePriority=3, ThreadAffinityMask=4, ThreadPriorityBoost=14 } THREADINFOCLASS;
+typedef enum { SectionBasicInformation=0, SectionImageInformation=1 } SECTION_INFORMATION_CLASS;
+typedef struct { PVOID BaseAddress; ULONG Attributes; LARGE_INTEGER Size; } SECTION_BASIC_INFORMATION;
+/* Opaque test buffer for the public native WOW64_CONTEXT layout. The mock
+ * exercises transfer size and ContextFlags, not register interpretation. */
+typedef struct { ULONG ContextFlags; ULONG Payload[178]; } WOW64_CONTEXT;
+enum { MemoryBasicInformation = 0 };
+typedef struct { HANDLE UniqueProcess, UniqueThread; } CLIENT_ID;
+typedef struct { NTSTATUS ExitStatus; PVOID PebBaseAddress; ULONG_PTR AffinityMask;
+                 LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } PROCESS_BASIC_INFORMATION;
+typedef struct { LARGE_INTEGER CreateTime, ExitTime, KernelTime, UserTime; } KERNEL_USER_TIMES;
+NTSTATUS NtQueryInformationThread(HANDLE, THREADINFOCLASS, PVOID, ULONG, PULONG);
+NTSTATUS NtSuspendThread(HANDLE, PULONG);
+NTSTATUS NtResumeThread(HANDLE, PULONG);
+NTSTATUS NtSetInformationThread(HANDLE, THREADINFOCLASS, PVOID, ULONG);
+NTSTATUS NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG);
+NTSTATUS RtlWow64GetThreadContext(HANDLE, WOW64_CONTEXT *);
+NTSTATUS RtlWow64SetThreadContext(HANDLE, WOW64_CONTEXT *);
+NTSTATUS NtOpenProcess(PHANDLE, ULONG, POBJECT_ATTRIBUTES, CLIENT_ID *);
+NTSTATUS NtOpenThread(PHANDLE, ULONG, POBJECT_ATTRIBUTES, CLIENT_ID *);
 NTSTATUS NtQueryInformationProcess(HANDLE, int, PVOID, ULONG, ULONG *);
 NTSTATUS NtReadVirtualMemory(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
 NTSTATUS NtWriteVirtualMemory(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
@@ -122,6 +151,10 @@ NTSTATUS NtClose(HANDLE);
 NTSTATUS NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
 NTSTATUS NtFreeVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG);
 NTSTATUS NtProtectVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG, ULONG *);
+NTSTATUS NtFlushInstructionCache(HANDLE, PVOID, SIZE_T);
+NTSTATUS NtLockVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG);
+NTSTATUS NtUnlockVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG);
+NTSTATUS NtQuerySection(HANDLE, SECTION_INFORMATION_CLASS, PVOID, SIZE_T, PSIZE_T);
 NTSTATUS NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T, PSIZE_T);
 NTSTATUS NtWaitForSingleObject(HANDLE, BOOLEAN, PLARGE_INTEGER);
 NTSTATUS NtCreateSection(PHANDLE, ULONG, POBJECT_ATTRIBUTES, PLARGE_INTEGER, ULONG, ULONG, HANDLE);
@@ -150,16 +183,58 @@ NTSTATUS Rc95Wow64Dispatch(ULONG, const ULONG *, ULONG);
 
 typedef struct { NTSTATUS Status; SIZE_T Information; } IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
 typedef struct { ULONG Mode; } FILE_MODE_INFORMATION;
-typedef enum { FileModeInformation = 16 } FILE_INFORMATION_CLASS;
+typedef enum {
+    FileBasicInformation=4, FileStandardInformation, FileInternalInformation, FileEaInformation,
+    FileAccessInformation, FileNameInformation, FileRenameInformation, FileNamesInformation=12,
+    FileDispositionInformation, FilePositionInformation, FileModeInformation=16, FileAlignmentInformation,
+    FileAllocationInformation=19, FileEndOfFileInformation, FileAlternateNameInformation,
+    FileCompletionInformation=30, FileNetworkOpenInformation=34
+} FILE_INFORMATION_CLASS;
+typedef enum {
+    FileFsVolumeInformation=1, FileFsLabelInformation, FileFsSizeInformation, FileFsDeviceInformation,
+    FileFsAttributeInformation, FileFsControlInformation, FileFsFullSizeInformation
+} FS_INFORMATION_CLASS;
+typedef struct { LARGE_INTEGER Times[4]; ULONG FileAttributes; } FILE_BASIC_INFORMATION;
+typedef enum { KeyBasicInformation, KeyNodeInformation, KeyFullInformation, KeyNameInformation,
+               KeyCachedInformation } KEY_INFORMATION_CLASS;
+typedef struct { HANDLE Port; PVOID Key; } FILE_COMPLETION_INFORMATION;
 typedef enum { KeyValueBasicInformation, KeyValueFullInformation, KeyValuePartialInformation } KEY_VALUE_INFORMATION_CLASS;
 typedef struct { WCHAR NtSystemRoot[260]; } TEST_SHARED;
 extern TEST_SHARED TestShared;
 #define SharedUserData (&TestShared)
+NTSTATUS NtFlushVirtualMemory(HANDLE, PVOID *, PSIZE_T, PIO_STATUS_BLOCK);
 NTSTATUS NtCancelIoFile(HANDLE, PIO_STATUS_BLOCK);
+NTSTATUS NtCancelIoFileEx(HANDLE, PIO_STATUS_BLOCK, PIO_STATUS_BLOCK);
+NTSTATUS NtDeviceIoControlFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, ULONG, PVOID, ULONG, PVOID, ULONG);
+NTSTATUS NtFsControlFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, ULONG, PVOID, ULONG, PVOID, ULONG);
+NTSTATUS NtRc95AlpcOpenPortSection(HANDLE, ALPC_HANDLE, ULONG, PHANDLE);
+NTSTATUS NtRc95AlpcOfferHandle(HANDLE, PALPC_CONTEXT_ATTR, HANDLE, ULONG);
+NTSTATUS NtRc95AlpcRedeemHandle(HANDLE, PPORT_MESSAGE, ULONG, PHANDLE);
+NTSTATUS NtRc95AlpcRevokeHandle(HANDLE, PALPC_CONTEXT_ATTR);
+NTSTATUS NtRc95AlpcOfferSection(HANDLE, PALPC_CONTEXT_ATTR, ALPC_HANDLE, ULONG);
+NTSTATUS NtRc95AlpcRevokeSecurity(HANDLE, PALPC_CONTEXT_ATTR);
+NTSTATUS NtRc95AlpcAckCompletion(HANDLE, ULONG);
+NTSTATUS NtRc95AlpcSendWithGrant(HANDLE, ULONG, PPORT_MESSAGE, PALPC_MESSAGE_ATTRIBUTES,
+    PPORT_MESSAGE, PSIZE_T, PALPC_MESSAGE_ATTRIBUTES, PLARGE_INTEGER, HANDLE, ULONG, ULONG);
+NTSTATUS NtRc95AlpcQueryCompletions(HANDLE, PVOID, ULONG, PULONG);
+NTSTATUS NtRc95AlpcAckCompletions(HANDLE, ULONG, ULONG);
+NTSTATUS NtRc95AlpcCreateCompletionSnapshot(HANDLE, PHANDLE);
+NTSTATUS NtRc95AlpcOpenCompletionList(HANDLE, PHANDLE);
+NTSTATUS NtRc95AlpcQueryPortSection(HANDLE, ALPC_HANDLE, PVOID);
+NTSTATUS NtRc95AlpcRevokeRequestCapabilities(HANDLE, PALPC_CONTEXT_ATTR, ULONG);
+NTSTATUS NtRc95AlpcCloseCompletionList(HANDLE);
 NTSTATUS NtOpenFile(PHANDLE, ULONG, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG);
 NTSTATUS NtCreateFile(PHANDLE, ULONG, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
 NTSTATUS NtDuplicateObject(HANDLE, HANDLE, HANDLE, PHANDLE, ULONG, ULONG, ULONG);
 NTSTATUS NtQueryInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+NTSTATUS NtQueryVolumeInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FS_INFORMATION_CLASS);
+NTSTATUS NtQueryDirectoryFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG,
+                              FILE_INFORMATION_CLASS, BOOLEAN, PUNICODE_STRING, BOOLEAN);
+NTSTATUS NtFlushBuffersFile(HANDLE, PIO_STATUS_BLOCK);
+NTSTATUS NtQueryKey(HANDLE, KEY_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+NTSTATUS NtEnumerateKey(HANDLE, ULONG, KEY_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+NTSTATUS NtEnumerateValueKey(HANDLE, ULONG, KEY_VALUE_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+NTSTATUS NtSetInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
 NTSTATUS NtReadFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, ULONG *);
 NTSTATUS NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, ULONG *);
 NTSTATUS NtOpenKey(PHANDLE, ULONG, POBJECT_ATTRIBUTES);
@@ -171,3 +246,28 @@ NTSTATUS NtSetValueKey(HANDLE, PUNICODE_STRING, ULONG, ULONG, PVOID, ULONG);
 NTSTATUS NtDelayExecution(BOOLEAN, PLARGE_INTEGER);
 
 int RtlValidAcl(PACL);
+
+typedef enum { NotificationEvent, SynchronizationEvent } EVENT_TYPE;
+typedef enum { EventBasicInformation } EVENT_INFORMATION_CLASS;
+typedef enum { SemaphoreBasicInformation } SEMAPHORE_INFORMATION_CLASS;
+typedef enum { IoCompletionBasicInformation } IO_COMPLETION_INFORMATION_CLASS;
+typedef enum { WaitAll, WaitAny } WAIT_TYPE;
+typedef struct { EVENT_TYPE EventType; LONG EventState; } EVENT_BASIC_INFORMATION;
+typedef struct { LONG CurrentCount, MaximumCount; } SEMAPHORE_BASIC_INFORMATION;
+typedef struct { LONG Depth; } IO_COMPLETION_BASIC_INFORMATION;
+NTSTATUS NtCreateEvent(PHANDLE, ULONG, POBJECT_ATTRIBUTES, EVENT_TYPE, BOOLEAN);
+NTSTATUS NtOpenEvent(PHANDLE, ULONG, POBJECT_ATTRIBUTES);
+NTSTATUS NtSetEvent(HANDLE, LONG *);
+NTSTATUS NtResetEvent(HANDLE, LONG *);
+NTSTATUS NtClearEvent(HANDLE);
+NTSTATUS NtQueryEvent(HANDLE, EVENT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+NTSTATUS NtCreateSemaphore(PHANDLE, ULONG, POBJECT_ATTRIBUTES, LONG, LONG);
+NTSTATUS NtOpenSemaphore(PHANDLE, ULONG, POBJECT_ATTRIBUTES);
+NTSTATUS NtReleaseSemaphore(HANDLE, LONG, LONG *);
+NTSTATUS NtQuerySemaphore(HANDLE, SEMAPHORE_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+NTSTATUS NtWaitForMultipleObjects(ULONG, HANDLE *, WAIT_TYPE, BOOLEAN, PLARGE_INTEGER);
+NTSTATUS NtCreateIoCompletion(PHANDLE, ULONG, POBJECT_ATTRIBUTES, ULONG);
+NTSTATUS NtOpenIoCompletion(PHANDLE, ULONG, POBJECT_ATTRIBUTES);
+NTSTATUS NtQueryIoCompletion(HANDLE, IO_COMPLETION_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+NTSTATUS NtSetIoCompletion(HANDLE, PVOID, PVOID, NTSTATUS, ULONG);
+NTSTATUS NtRemoveIoCompletion(HANDLE, PVOID *, PVOID *, PIO_STATUS_BLOCK, PLARGE_INTEGER);

@@ -2,7 +2,7 @@
  * PROJECT:     RC95-OS Native Development Kit
  * PURPOSE:     Vista ALPC public interface types
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:   Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 
 #ifndef _ALPCTYPES_H
@@ -38,7 +38,12 @@ typedef enum _ALPC_PORT_INFORMATION_CLASS
     AlpcBasicInformation = 0,
     AlpcPortInformation,
     AlpcAssociateCompletionPortInformation,
-    Rc95AlpcResourceInformation = 0x10000
+    Rc95AlpcResourceInformation = 0x10000,
+    Rc95AlpcQueueInformation = 0x10001,
+    Rc95AlpcRequestInformation = 0x10002,
+    Rc95AlpcReplyInformation = 0x10003,
+    Rc95AlpcSectionInformation = 0x10004,
+    Rc95AlpcCompletionInformation = 0x10005
 } ALPC_PORT_INFORMATION_CLASS;
 
 typedef struct _ALPC_BASIC_INFORMATION
@@ -64,7 +69,9 @@ typedef struct _ALPC_CONTEXT_ATTR
 typedef enum _ALPC_MESSAGE_INFORMATION_CLASS
 {
     AlpcMessageSidInformation = 0,
-    AlpcMessageTokenModifiedIdInformation
+    AlpcMessageTokenModifiedIdInformation,
+    Rc95AlpcMessageStateInformation = 0x10000,
+    Rc95AlpcMessageGrantInformation = 0x10001
 } ALPC_MESSAGE_INFORMATION_CLASS;
 
 typedef struct _ALPC_PORT_ASSOCIATE_COMPLETION_PORT

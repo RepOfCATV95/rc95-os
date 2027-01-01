@@ -1402,8 +1402,7 @@ MmFlushVirtualMemory(IN PEPROCESS Process,
     IoStatusBlock->Status = STATUS_NOT_IMPLEMENTED;
     IoStatusBlock->Information = 0;
 
-    // Pretend success.
-    return STATUS_SUCCESS; // STATUS_NOT_IMPLEMENTED
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 ULONG
@@ -4042,7 +4041,7 @@ NtUnlockVirtualMemory(IN HANDLE ProcessHandle,
     //
     // Return status
     //
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 NTSTATUS
@@ -4149,8 +4148,11 @@ NtFlushVirtualMemory(IN HANDLE ProcessHandle,
         //
         // Return data to user
         //
-        *BaseAddress = PAGE_ALIGN(CapturedBaseAddress);
-        *NumberOfBytesToFlush = 0;
+        if (NT_SUCCESS(Status))
+        {
+            *BaseAddress = PAGE_ALIGN(CapturedBaseAddress);
+            *NumberOfBytesToFlush = CapturedBytesToFlush;
+        }
         *IoStatusBlock = LocalStatusBlock;
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)

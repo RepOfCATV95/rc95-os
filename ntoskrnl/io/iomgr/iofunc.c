@@ -1,4 +1,10 @@
 /*
+ * PROJECT:    RC95-OS Kernel
+ * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:    I/O system service IRP creation and RC95 guest capture
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
+ */
+/*
  * PROJECT:         ReactOS Kernel
  * LICENSE:         GPL - See COPYING in the top level directory
  * FILE:            ntoskrnl/io/iomgr/iofunc.c
@@ -13,12 +19,44 @@
 
 #include <ntoskrnl.h>
 #include <ioevent.h>
+#include <reactos/rc95wow64.h>
 #define NDEBUG
 #include <debug.h>
 #include "internal/io_i.h"
 
 volatile LONG IoPageReadIrpAllocationFailure = 0;
 volatile LONG IoPageReadNonPagefileIrpAllocationFailure = 0;
+
+/* Only the guest-aware asynchronous read/write path accepts this tag.
+ * In particular no native status value is interpreted as a user pointer.
+ * Capture/probe the untagged address before handing the IRP to a driver. */
+static NTSTATUS
+IopCaptureGuestIosb(PIO_STATUS_BLOCK *Iosb, KPROCESSOR_MODE Mode,
+                    PFILE_OBJECT File, PIO_APC_ROUTINE Apc, PBOOLEAN Guest)
+{
+    *Guest = FALSE;
+#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
+    if (Mode == UserMode &&
+        (((ULONG_PTR)*Iosb & 3) == RC95_WOW64_IOSB_TAG ||
+         ((ULONG_PTR)*Iosb & 3) == RC95_WOW64_IOSB_APC_TAG))
+    {
+        uint32_t Address;
+        if (!IoIs32bitProcess(NULL) ||
+            !Rc95Wow64DecodeIosb((ULONG_PTR)*Iosb, &Address) ||
+            (File->Flags & FO_SYNCHRONOUS_IO) || Apc ||
+            (((ULONG_PTR)*Iosb & 3) == RC95_WOW64_IOSB_APC_TAG && File->CompletionContext))
+            return STATUS_INVALID_PARAMETER;
+        *Iosb = (PIO_STATUS_BLOCK)UlongToPtr(Address);
+        *Guest = TRUE;
+    }
+#else
+    UNREFERENCED_PARAMETER(Iosb);
+    UNREFERENCED_PARAMETER(Mode);
+    UNREFERENCED_PARAMETER(File);
+    UNREFERENCED_PARAMETER(Apc);
+#endif
+    return STATUS_SUCCESS;
+}
 
 /* PRIVATE FUNCTIONS *********************************************************/
 
@@ -135,6 +173,18 @@ IopPerformSynchronousRequest(IN PDEVICE_OBJECT DeviceObject,
     /* Queue the IRP */
     IopQueueIrpToThread(Irp);
 
+    /* Track user file-transfer/control requests before driver dispatch.
+     * The cancel registry retires at IoCompleteRequest, not at APC delivery. */
+    if (PreviousMode == UserMode)
+    {
+        UCHAR Major = IoGetNextIrpStackLocation(Irp)->MajorFunction;
+        if (Major == IRP_MJ_READ || Major == IRP_MJ_WRITE ||
+            Major == IRP_MJ_DEVICE_CONTROL || Major == IRP_MJ_FILE_SYSTEM_CONTROL ||
+            (Major == IRP_MJ_DIRECTORY_CONTROL &&
+             IoGetNextIrpStackLocation(Irp)->MinorFunction == IRP_MN_QUERY_DIRECTORY))
+            IopTrackCancelableIrp(Irp, FileObject);
+    }
+
     /* Update operation counts */
     IopUpdateOperationCount(TransferType);
 
@@ -212,7 +262,7 @@ IopDeviceFsIoControl(IN HANDLE DeviceHandle,
     PIRP Irp;
     PIO_STACK_LOCATION StackPtr;
     PKEVENT EventObject = NULL;
-    BOOLEAN LockedForSynch = FALSE;
+    BOOLEAN LockedForSynch = FALSE, GuestIosb;
     ULONG AccessType;
     OBJECT_HANDLE_INFORMATION HandleInformation;
     ACCESS_MASK DesiredAccess;
@@ -228,13 +278,32 @@ IopDeviceFsIoControl(IN HANDLE DeviceHandle,
     /* Get the access type */
     AccessType = IO_METHOD_FROM_CTL_CODE(IoControlCode);
 
+    /* Don't check for access rights right now, KernelMode can do anything */
+    Status = ObReferenceObjectByHandle(DeviceHandle,
+                                       0,
+                                       IoFileObjectType,
+                                       PreviousMode,
+                                       (PVOID*)&FileObject,
+                                       &HandleInformation);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    Status = IopCaptureGuestIosb(&IoStatusBlock, PreviousMode, FileObject, UserApcRoutine, &GuestIosb);
+    if (!NT_SUCCESS(Status) || (GuestIosb && AccessType == METHOD_NEITHER))
+    {
+        ObDereferenceObject(FileObject);
+        return NT_SUCCESS(Status) ? STATUS_NOT_SUPPORTED : Status;
+    }
+
     /* Check if we came from user mode */
     if (PreviousMode != KernelMode)
     {
         _SEH2_TRY
         {
             /* Probe the status block */
-            ProbeForWriteIoStatusBlock(IoStatusBlock);
+            if (GuestIosb)
+                ProbeForWrite(IoStatusBlock, sizeof(RC95_WOW64_IOSB32), sizeof(ULONG));
+            else
+                ProbeForWriteIoStatusBlock(IoStatusBlock);
 
             /* Check if this is buffered I/O */
             if (AccessType == METHOD_BUFFERED)
@@ -272,20 +341,11 @@ IopDeviceFsIoControl(IN HANDLE DeviceHandle,
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
-            /* Return the exception code */
+            ObDereferenceObject(FileObject);
             _SEH2_YIELD(return _SEH2_GetExceptionCode());
         }
         _SEH2_END;
     }
-
-    /* Don't check for access rights right now, KernelMode can do anything */
-    Status = ObReferenceObjectByHandle(DeviceHandle,
-                                       0,
-                                       IoFileObjectType,
-                                       PreviousMode,
-                                       (PVOID*)&FileObject,
-                                       &HandleInformation);
-    if (!NT_SUCCESS(Status)) return Status;
 
     /* Can't use an I/O completion port and an APC at the same time */
     if ((FileObject->CompletionContext) && (UserApcRoutine))
@@ -361,7 +421,7 @@ IopDeviceFsIoControl(IN HANDLE DeviceHandle,
     }
 
     /* If this is a device I/O, try to do it with FastIO path */
-    if (IsDevIoCtl)
+    if (IsDevIoCtl && !GuestIosb)
     {
         PFAST_IO_DISPATCH FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
 
@@ -624,6 +684,8 @@ IopDeviceFsIoControl(IN HANDLE DeviceHandle,
             Irp->UserBuffer = OutputBuffer;
             StackPtr->Parameters.DeviceIoControl.Type3InputBuffer = InputBuffer;
     }
+
+    if (GuestIosb) Irp->Flags |= IRP_RC95_GUEST_IOSB;
 
     /* Use deferred completion for FS I/O */
     if (!IsDevIoCtl)
@@ -2010,7 +2072,7 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
     PIO_STACK_LOCATION StackPtr;
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
     NTSTATUS Status;
-    BOOLEAN LockedForSynch = FALSE;
+    BOOLEAN LockedForSynch = FALSE, GuestIosb;
     PKEVENT Event = NULL;
     volatile PVOID AuxBuffer = NULL;
     PMDL Mdl;
@@ -2019,66 +2081,12 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
     PAGED_CODE();
     IOTRACE(IO_API_DEBUG, "FileHandle: %p\n", FileHandle);
 
-    /* Check if we came from user mode */
-    if (PreviousMode != KernelMode)
-    {
-        /* Enter SEH for probing */
-        _SEH2_TRY
-        {
-            /* Probe the I/O Status Block */
-            ProbeForWriteIoStatusBlock(IoStatusBlock);
-
-            /* Probe the file information */
-            ProbeForWrite(FileInformation, Length, sizeof(ULONG));
-
-            /* Check if we have a file name */
-            if (FileName)
-            {
-                /* Capture it */
-                CapturedFileName = ProbeForReadUnicodeString(FileName);
-                if (CapturedFileName.Length)
-                {
-                    /* Probe its buffer */
-                    ProbeForRead(CapturedFileName.Buffer,
-                                 CapturedFileName.Length,
-                                 1);
-                }
-
-                /* Allocate the auxiliary buffer */
-                AuxBuffer = ExAllocatePoolWithTag(NonPagedPool,
-                                                  CapturedFileName.Length +
-                                                  sizeof(UNICODE_STRING),
-                                                  TAG_IOBUF);
-                RtlCopyMemory((PVOID)((ULONG_PTR)AuxBuffer +
-                                      sizeof(UNICODE_STRING)),
-                              CapturedFileName.Buffer,
-                              CapturedFileName.Length);
-
-                /* Setup the search pattern */
-                SearchPattern = (PUNICODE_STRING)AuxBuffer;
-                SearchPattern->Buffer = (PWCHAR)((ULONG_PTR)AuxBuffer +
-                                                 sizeof(UNICODE_STRING));
-                SearchPattern->Length = CapturedFileName.Length;
-                SearchPattern->MaximumLength = CapturedFileName.Length;
-            }
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            /* Free buffer and return the exception code */
-            if (AuxBuffer) ExFreePoolWithTag(AuxBuffer, TAG_IOBUF);
-            _SEH2_YIELD(return _SEH2_GetExceptionCode());
-        }
-        _SEH2_END;
-    }
-
-    /* Check input parameters */
-
+    /* Validate fixed minimum lengths before allocating any name buffer. */
     switch (FileInformationClass)
     {
-#define CHECK_LENGTH(class, struct)                      \
-        case class:                                 \
-            if (Length < sizeof(struct))                         \
-                return STATUS_INFO_LENGTH_MISMATCH; \
+#define CHECK_LENGTH(Class, Struct) \
+        case Class: \
+            if (Length < sizeof(Struct)) return STATUS_INFO_LENGTH_MISMATCH; \
             break
         CHECK_LENGTH(FileDirectoryInformation, FILE_DIRECTORY_INFORMATION);
         CHECK_LENGTH(FileFullDirectoryInformation, FILE_FULL_DIR_INFORMATION);
@@ -2086,24 +2094,64 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
         CHECK_LENGTH(FileNamesInformation, FILE_NAMES_INFORMATION);
         CHECK_LENGTH(FileBothDirectoryInformation, FILE_BOTH_DIR_INFORMATION);
         CHECK_LENGTH(FileIdBothDirectoryInformation, FILE_ID_BOTH_DIR_INFORMATION);
-        default:
-            break;
+        default: break;
 #undef CHECK_LENGTH
     }
 
-    /* Get File Object */
-    Status = ObReferenceObjectByHandle(FileHandle,
-                                       FILE_LIST_DIRECTORY,
-                                       IoFileObjectType,
-                                       PreviousMode,
-                                       (PVOID *)&FileObject,
-                                       NULL);
-    if (!NT_SUCCESS(Status))
+    Status = ObReferenceObjectByHandle(FileHandle, FILE_LIST_DIRECTORY,
+                                       IoFileObjectType, PreviousMode,
+                                       (PVOID *)&FileObject, NULL);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = IopCaptureGuestIosb(&IoStatusBlock, PreviousMode, FileObject, ApcRoutine, &GuestIosb);
+    if (!NT_SUCCESS(Status)) goto CaptureFailed;
+    if (GuestIosb && (!EventHandle || FileInformationClass != FileNamesInformation ||
+        Length > 1024u * 1024u ||
+        (ULONG_PTR)FileInformation > MAXULONG ||
+        !Rc95Wow64GuestRange((ULONG)(ULONG_PTR)FileInformation, Length) ||
+        !Rc95Wow64Disjoint((ULONG)(ULONG_PTR)IoStatusBlock, sizeof(RC95_WOW64_IOSB32),
+                          (ULONG)(ULONG_PTR)FileInformation, Length)))
     {
-        /* Fail */
-        if (AuxBuffer) ExFreePoolWithTag(AuxBuffer, TAG_IOBUF);
-        return Status;
+        Status = STATUS_INVALID_PARAMETER;
+        goto CaptureFailed;
     }
+
+    /* Capture the counted search pattern regardless of caller mode.
+     * Never retain the caller's UNICODE_STRING or its buffer in the IRP. */
+    _SEH2_TRY
+    {
+        if (PreviousMode != KernelMode)
+        {
+            if (GuestIosb)
+                ProbeForWrite(IoStatusBlock, sizeof(RC95_WOW64_IOSB32), sizeof(ULONG));
+            else
+                ProbeForWriteIoStatusBlock(IoStatusBlock);
+            ProbeForWrite(FileInformation, Length, sizeof(ULONG));
+        }
+        if (FileName)
+        {
+            CapturedFileName = PreviousMode != KernelMode ?
+                ProbeForReadUnicodeString(FileName) : *FileName;
+            if ((CapturedFileName.Length & 1) ||
+                CapturedFileName.Length > CapturedFileName.MaximumLength)
+                ExRaiseStatus(STATUS_INVALID_PARAMETER);
+            if (PreviousMode != KernelMode && CapturedFileName.Length)
+                ProbeForRead(CapturedFileName.Buffer, CapturedFileName.Length, sizeof(WCHAR));
+            AuxBuffer = ExAllocatePoolWithTag(NonPagedPool,
+                                              CapturedFileName.Length + sizeof(UNICODE_STRING),
+                                              TAG_IOBUF);
+            if (!AuxBuffer) ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+            SearchPattern = (PUNICODE_STRING)AuxBuffer;
+            SearchPattern->Buffer = (PWCHAR)((ULONG_PTR)AuxBuffer + sizeof(UNICODE_STRING));
+            SearchPattern->Length = CapturedFileName.Length;
+            SearchPattern->MaximumLength = CapturedFileName.Length;
+            if (CapturedFileName.Length)
+                RtlCopyMemory(SearchPattern->Buffer, CapturedFileName.Buffer, CapturedFileName.Length);
+        }
+        Status = STATUS_SUCCESS;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Status = _SEH2_GetExceptionCode(); }
+    _SEH2_END;
+    if (!NT_SUCCESS(Status)) goto CaptureFailed;
 
     /* Are there two associated completion routines? */
     if (FileObject->CompletionContext != NULL && ApcRoutine != NULL)
@@ -2160,7 +2208,7 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
 
     /* Allocate the IRP */
     Irp = IoAllocateIrp(DeviceObject->StackSize, TRUE);
-    if (!Irp) return IopCleanupFailedIrp(FileObject, EventHandle, AuxBuffer);
+    if (!Irp) return IopCleanupFailedIrp(FileObject, Event, AuxBuffer);
 
     /* Set up the IRP */
     Irp->RequestorMode = PreviousMode;
@@ -2173,6 +2221,8 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
     Irp->MdlAddress = NULL;
     Irp->Tail.Overlay.AuxiliaryBuffer = AuxBuffer;
     Irp->AssociatedIrp.SystemBuffer = NULL;
+    Irp->Flags = 0;
+    Irp->UserBuffer = FileInformation;
 
     /* Check if this is buffered I/O */
     if (DeviceObject->Flags & DO_BUFFERED_IO)
@@ -2191,7 +2241,7 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
             if (AuxBuffer) ExFreePoolWithTag(AuxBuffer, TAG_IOBUF);
 
             /* Return the exception code */
-            return _SEH2_GetExceptionCode();
+            _SEH2_YIELD(return _SEH2_GetExceptionCode());
         }
         _SEH2_END;
 
@@ -2214,6 +2264,7 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
         {
             /* Allocating failed, clean up and return the exception code */
             IopCleanupAfterException(FileObject, Irp, Event, NULL);
+            if (AuxBuffer) ExFreePoolWithTag(AuxBuffer, TAG_IOBUF);
             _SEH2_YIELD(return _SEH2_GetExceptionCode());
         }
         _SEH2_END;
@@ -2242,6 +2293,7 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
 
     /* Set deferred I/O */
     Irp->Flags |= IRP_DEFER_IO_COMPLETION;
+    if (GuestIosb) Irp->Flags |= IRP_RC95_GUEST_IOSB;
 
     /* Perform the call */
     return IopPerformSynchronousRequest(DeviceObject,
@@ -2251,6 +2303,11 @@ NtQueryDirectoryFile(IN HANDLE FileHandle,
                                         PreviousMode,
                                         LockedForSynch,
                                         IopOtherTransfer);
+
+CaptureFailed:
+    if (AuxBuffer) ExFreePoolWithTag(AuxBuffer, TAG_IOBUF);
+    ObDereferenceObject(FileObject);
+    return Status;
 }
 
 /*
@@ -2723,7 +2780,7 @@ NtReadFile(IN HANDLE FileHandle,
     PKEVENT EventObject = NULL;
     LARGE_INTEGER CapturedByteOffset;
     ULONG CapturedKey = 0;
-    BOOLEAN Synchronous = FALSE;
+    BOOLEAN Synchronous = FALSE, GuestIosb;
     PMDL Mdl;
     PFAST_IO_DISPATCH FastIoDispatch;
     IO_STATUS_BLOCK KernelIosb;
@@ -2742,6 +2799,13 @@ NtReadFile(IN HANDLE FileHandle,
                                        NULL);
     if (!NT_SUCCESS(Status)) return Status;
 
+    Status = IopCaptureGuestIosb(&IoStatusBlock, PreviousMode, FileObject, ApcRoutine, &GuestIosb);
+    if (!NT_SUCCESS(Status))
+    {
+        ObDereferenceObject(FileObject);
+        return Status;
+    }
+
     /* Get the device object */
     DeviceObject = IoGetRelatedDeviceObject(FileObject);
 
@@ -2751,7 +2815,10 @@ NtReadFile(IN HANDLE FileHandle,
         _SEH2_TRY
         {
             /* Probe the status block */
-            ProbeForWriteIoStatusBlock(IoStatusBlock);
+            if (GuestIosb)
+                ProbeForWrite(IoStatusBlock, sizeof(RC95_WOW64_IOSB32), sizeof(ULONG));
+            else
+                ProbeForWriteIoStatusBlock(IoStatusBlock);
 
             /* Probe the read buffer */
             ProbeForWrite(Buffer, Length, 1);
@@ -3046,6 +3113,8 @@ NtReadFile(IN HANDLE FileHandle,
     Irp->Flags |= (IRP_READ_OPERATION | IRP_DEFER_IO_COMPLETION);
 
     if (FileObject->Flags & FO_NO_INTERMEDIATE_BUFFERING) Irp->Flags |= IRP_NOCACHE;
+
+    if (GuestIosb) Irp->Flags |= IRP_RC95_GUEST_IOSB;
 
     /* Perform the call */
     return IopPerformSynchronousRequest(DeviceObject,
@@ -3781,7 +3850,7 @@ NtWriteFile(IN HANDLE FileHandle,
     PKEVENT EventObject = NULL;
     LARGE_INTEGER CapturedByteOffset;
     ULONG CapturedKey = 0;
-    BOOLEAN Synchronous = FALSE;
+    BOOLEAN Synchronous = FALSE, GuestIosb;
     PMDL Mdl;
     OBJECT_HANDLE_INFORMATION ObjectHandleInfo;
     PFAST_IO_DISPATCH FastIoDispatch;
@@ -3799,6 +3868,13 @@ NtWriteFile(IN HANDLE FileHandle,
                                            &ObjectHandleInfo);
     if (!NT_SUCCESS(Status)) return Status;
 
+    Status = IopCaptureGuestIosb(&IoStatusBlock, PreviousMode, FileObject, ApcRoutine, &GuestIosb);
+    if (!NT_SUCCESS(Status))
+    {
+        ObDereferenceObject(FileObject);
+        return Status;
+    }
+
     /* Get the device object */
     DeviceObject = IoGetRelatedDeviceObject(FileObject);
 
@@ -3808,7 +3884,10 @@ NtWriteFile(IN HANDLE FileHandle,
         _SEH2_TRY
         {
             /* Probe the status block */
-            ProbeForWriteIoStatusBlock(IoStatusBlock);
+            if (GuestIosb)
+                ProbeForWrite(IoStatusBlock, sizeof(RC95_WOW64_IOSB32), sizeof(ULONG));
+            else
+                ProbeForWriteIoStatusBlock(IoStatusBlock);
 
             /* Probe the read buffer */
             ProbeForRead(Buffer, Length, 1);
@@ -4118,6 +4197,8 @@ NtWriteFile(IN HANDLE FileHandle,
     Irp->Flags |= (IRP_WRITE_OPERATION | IRP_DEFER_IO_COMPLETION);
 
     if (FileObject->Flags & FO_NO_INTERMEDIATE_BUFFERING) Irp->Flags |= IRP_NOCACHE;
+
+    if (GuestIosb) Irp->Flags |= IRP_RC95_GUEST_IOSB;
 
     /* Perform the call */
     return IopPerformSynchronousRequest(DeviceObject,

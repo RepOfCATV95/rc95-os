@@ -1592,6 +1592,9 @@ MmUnlockPages(IN PMDL Mdl)
     {
         /* Get the current entry and reference count */
         Pfn1 = (PMMPFN)*MdlPages;
+        /* Writes through a system MDL alias do not dirty the original PTE.
+         * Preserve the modified contents before releasing the page pin. */
+        if (Flags & MDL_WRITE_OPERATION) Pfn1->u3.e1.Modified = 1;
         MiDereferencePfnAndDropLockCount(Pfn1);
     } while (++MdlPages < LastPage);
 

@@ -28,5 +28,7 @@ jobs:
           build/wow64/policy
           "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I sdk/include dll/ntdll/wow64/tests/tls.c -o build/wow64/tls
           build/wow64/tls
+          "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I sdk/include dll/ntdll/wow64/tests/fls.c -o build/wow64/fls
+          build/wow64/fls
           cmake -P sdk/cmake/tests/wow64-toolchain.cmake
           python3 sdk/cmake/tests/wow64-image.py

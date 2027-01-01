@@ -14,12 +14,17 @@
 /* This is an RC95-private ABI, not a Windows syscall-number table.
  * Guest addresses are confined to the RC95 non-large-address-aware range.
  * The CPU provider must capture argument slots before entering native code. */
-#define RC95_WOW64_ABI_VERSION 6u
+#define RC95_WOW64_ABI_VERSION 14u
 #define RC95_WOW64_HEAP_ZERO_MEMORY 8u
 #define RC95_WOW64_HEAP_IN_PLACE_ONLY 16u
 #define RC95_WOW64_PARAMS_NORMALIZED 1u
 /* Private current-thread-only FS binding; not a Windows THREADINFOCLASS. */
 #define RC95_WOW64_THREAD_TEB32_CLASS 0x10000u
+#define RC95_WOW64_THREAD_BASIC32_CLASS 0x10001u
+/* Private read/write syscall IOSB tag. The native kernel captures it before
+ * creating an IRP; it is never inferred from the contents of a native IOSB. */
+#define RC95_WOW64_IOSB_TAG 3u
+#define RC95_WOW64_IOSB_APC_TAG 2u
 #define RC95_WOW64_USER_LIMIT UINT32_C(0x7ffeffff)
 #define RC95_WOW64_ALPC_LIMIT 0x7fffu
 #define RC95_WOW64_MAX_ARGS 11u
@@ -136,7 +141,91 @@ typedef enum _RC95_WOW64_OPERATION
     Rc95Wow64GetOverlappedResult,
     Rc95Wow64MessageBoxW,
     Rc95Wow64IsWow64Process,
-    Rc95Wow64LastOperation = Rc95Wow64IsWow64Process
+    Rc95Wow64FlsAlloc,
+    Rc95Wow64FlsGetValue,
+    Rc95Wow64FlsSetValue,
+    Rc95Wow64FlsFree, /* private index + captured callback frame */
+    Rc95Wow64CreateEvent,
+    Rc95Wow64OpenEvent,
+    Rc95Wow64SetEvent,
+    Rc95Wow64ResetEvent,
+    Rc95Wow64ClearEvent,
+    Rc95Wow64QueryEvent,
+    Rc95Wow64CreateSemaphore,
+    Rc95Wow64OpenSemaphore,
+    Rc95Wow64ReleaseSemaphore,
+    Rc95Wow64QuerySemaphore,
+    Rc95Wow64WaitMultiple,
+    Rc95Wow64CreateIoCompletion,
+    Rc95Wow64OpenIoCompletion,
+    Rc95Wow64QueryIoCompletion,
+    Rc95Wow64SetIoCompletion,
+    Rc95Wow64RemoveIoCompletion,
+    Rc95Wow64SetInformationFile,
+    Rc95Wow64QueueApcThread,
+    Rc95Wow64TestAlert,
+    Rc95Wow64DeviceIoControl,
+    Rc95Wow64FsControl,
+    Rc95Wow64CancelIoFileEx,
+    Rc95Wow64AlpcOpenPortSection,
+    Rc95Wow64AlpcOfferHandle,
+    Rc95Wow64AlpcRedeemHandle,
+    Rc95Wow64AlpcRevokeHandle,
+    Rc95Wow64AlpcOfferSection,
+    Rc95Wow64AlpcRevokeSecurity,
+    Rc95Wow64AlpcAckCompletion,
+    Rc95Wow64DuplicateObject,
+    Rc95Wow64WinCancelIoEx,
+    Rc95Wow64WinDeviceIoControl,
+    Rc95Wow64WinDuplicateHandle,
+    Rc95Wow64AlpcSendWithGrant,
+    Rc95Wow64AlpcQueryCompletions,
+    Rc95Wow64AlpcAckCompletions,
+    Rc95Wow64AlpcCreateCompletionSnapshot,
+    Rc95Wow64QueryInformationFile,
+    Rc95Wow64QueryVolumeInformationFile,
+    Rc95Wow64QueryDirectoryFile,
+    Rc95Wow64EnumerateKey,
+    Rc95Wow64EnumerateValueKey,
+    Rc95Wow64QueryKey,
+    Rc95Wow64FlushBuffersFile,
+    Rc95Wow64AlpcOpenCompletionList,
+    Rc95Wow64OpenProcess,
+    Rc95Wow64OpenThread,
+    Rc95Wow64QueryInformationThread,
+    Rc95Wow64WinOpenProcess,
+    Rc95Wow64WinOpenThread,
+    Rc95Wow64WinGetExitCodeProcess,
+    Rc95Wow64WinGetExitCodeThread,
+    Rc95Wow64WinFlushFileBuffers,
+    Rc95Wow64WinGetFileSizeEx,
+    Rc95Wow64AlpcQueryPortSection,
+    Rc95Wow64AlpcRevokeRequestCapabilities,
+    Rc95Wow64AlpcCloseCompletionList,
+    Rc95Wow64FlushInstructionCache,
+    Rc95Wow64FlushVirtualMemory,
+    Rc95Wow64LockVirtualMemory,
+    Rc95Wow64UnlockVirtualMemory,
+    Rc95Wow64QuerySection,
+    Rc95Wow64SuspendThread,
+    Rc95Wow64ResumeThread,
+    Rc95Wow64SetInformationThread,
+    Rc95Wow64SetInformationProcess,
+    Rc95Wow64GetContextThread,
+    Rc95Wow64SetContextThread,
+    Rc95Wow64WinVirtualAlloc,
+    Rc95Wow64WinVirtualFree,
+    Rc95Wow64WinVirtualProtect,
+    Rc95Wow64WinVirtualQuery,
+    Rc95Wow64WinFlushInstructionCache,
+    Rc95Wow64WinSuspendThread,
+    Rc95Wow64WinResumeThread,
+    Rc95Wow64GetDesktopWindow,
+    Rc95Wow64GetClientRect,
+    Rc95Wow64GetWindowRect,
+    Rc95Wow64GetCursorPos,
+    Rc95Wow64SetPixel,
+    Rc95Wow64LastOperation = Rc95Wow64SetPixel
 } RC95_WOW64_OPERATION;
 
 /* Private native/PE32 ALPC accounting information. All values are
@@ -148,6 +237,134 @@ typedef struct _RC95_ALPC_RESOURCE_INFORMATION
     uint32_t ReservationLimit, ReservationByteLimit;
     uint32_t Sections, SectionBytes;
 } RC95_ALPC_RESOURCE_INFORMATION;
+
+/* Private inline receive-queue policy. Query returns current charges and
+ * limits; set accepts zero charges plus nonzero bounded limits. */
+#define RC95_ALPC_QUEUE_INFORMATION_CLASS 0x10001u
+#define RC95_ALPC_QUEUE_MESSAGES 64u
+#define RC95_ALPC_QUEUE_BYTES (256u * 1024u)
+#define RC95_ALPC_LISTENER_MESSAGES 512u
+#define RC95_ALPC_LISTENER_BYTES (2u * 1024u * 1024u)
+typedef struct _RC95_ALPC_QUEUE_INFORMATION
+{
+    uint32_t QueuedMessages, QueuedNativeBytes;
+    uint32_t MessageLimit, NativeByteLimit;
+} RC95_ALPC_QUEUE_INFORMATION;
+
+/* Outstanding request entries retain sender identity/security and, for a
+ * synchronous reply, the packet until the waiting call takes ownership. */
+#define RC95_ALPC_REQUEST_INFORMATION_CLASS 0x10002u
+#define RC95_ALPC_REQUEST_LIMIT 64u
+#define RC95_ALPC_LISTENER_REQUEST_LIMIT 512u
+typedef struct _RC95_ALPC_REQUEST_INFORMATION
+{
+    uint32_t OutstandingRequests, RequestLimit;
+} RC95_ALPC_REQUEST_INFORMATION;
+
+/* Native-sized bytes held by completed synchronous replies until the
+ * issuing call collects them. Excludes ordinary receive queues. */
+#define RC95_ALPC_REPLY_INFORMATION_CLASS 0x10003u
+#define RC95_ALPC_REPLY_BYTES RC95_ALPC_QUEUE_BYTES
+#define RC95_ALPC_LISTENER_REPLY_BYTES RC95_ALPC_LISTENER_BYTES
+typedef struct _RC95_ALPC_REPLY_INFORMATION
+{
+    uint32_t RetainedReplies, RetainedNativeBytes, NativeByteLimit;
+} RC95_ALPC_REPLY_INFORMATION;
+
+/* Private snapshot of a retained request on an access-checked channel.
+ * State is not a promise that the entry remains after the query returns. */
+#define RC95_ALPC_MESSAGE_STATE_CLASS 0x10000u
+#define RC95_ALPC_REQUEST_QUEUED 1u
+#define RC95_ALPC_REQUEST_DELIVERED 2u
+#define RC95_ALPC_REQUEST_REPLIED 3u
+#define RC95_ALPC_REQUEST_CANCELLED 4u
+#define RC95_ALPC_REQUEST_ASYNC 1u
+typedef struct _RC95_ALPC_MESSAGE_STATE
+{
+    uint32_t State, Status, Flags, SenderSide, NativeReplyBytes;
+} RC95_ALPC_MESSAGE_STATE;
+
+/* Registered section capacity, not the lifetime/size of independently
+ * opened handles or memory manager views. Listener counts both endpoints. */
+#define RC95_ALPC_SECTION_INFORMATION_CLASS 0x10004u
+/* Registration authority is distinct from the backing section's protection.
+ * With this private flag an imported section needs only QUERY/MAP_READ. */
+#define RC95_ALPC_SECTION_READ_ONLY UINT32_C(0x80000000)
+typedef struct _RC95_ALPC_PORT_SECTION_INFO
+{
+    uint32_t Size, Access, Flags, Reserved;
+} RC95_ALPC_PORT_SECTION_INFO;
+#define RC95_ALPC_SECTION_COUNT 16u
+#define RC95_ALPC_SECTION_CAPACITY (16u * 1024u * 1024u)
+#define RC95_ALPC_LISTENER_SECTION_COUNT 64u
+#define RC95_ALPC_LISTENER_SECTION_CAPACITY (64u * 1024u * 1024u)
+typedef struct _RC95_ALPC_SECTION_INFORMATION
+{
+    uint32_t RegisteredSections, RegisteredBytes, SectionLimit, ByteLimit;
+} RC95_ALPC_SECTION_INFORMATION;
+
+/* Explicit one-shot request grant; NOT the Windows ALPC handle attribute.
+ * All participating ports opt in. A live waiter owns at most one grant. */
+#define RC95_ALPC_PORTFLG_HANDLE_GRANTS UINT32_C(0x80000000)
+#define RC95_ALPC_MESSAGE_GRANT_CLASS 0x10001u
+#define RC95_ALPC_SEND_NO_IMPERSONATION 1u
+#define RC95_ALPC_SEND_SECTION_GRANT 2u
+#define RC95_ALPC_SEND_POLICY_MASK (RC95_ALPC_SEND_NO_IMPERSONATION | RC95_ALPC_SEND_SECTION_GRANT)
+#define RC95_ALPC_REVOKE_GRANT 1u
+#define RC95_ALPC_REVOKE_IMPERSONATION 2u
+#define RC95_ALPC_REVOKE_MASK (RC95_ALPC_REVOKE_GRANT | RC95_ALPC_REVOKE_IMPERSONATION)
+#define RC95_ALPC_GRANT_NONE 0u
+#define RC95_ALPC_GRANT_OFFERED 1u
+#define RC95_ALPC_GRANT_CLAIMED 2u
+#define RC95_ALPC_GRANT_REVOKED 3u
+#define RC95_ALPC_GRANT_EVENT 1u
+#define RC95_ALPC_GRANT_SEMAPHORE 2u
+#define RC95_ALPC_GRANT_SECTION 3u
+#define RC95_ALPC_GRANT_COMPLETION 4u
+typedef struct _RC95_ALPC_GRANT_INFORMATION
+{
+    uint32_t State, Access, Kind;
+} RC95_ALPC_GRANT_INFORMATION;
+
+/* Private completion notifications: bounded, acknowledge-by-sequence
+ * journal. Notifications are hints; they never consume transport packets. */
+#define RC95_ALPC_PORTFLG_COMPLETION_LOG UINT32_C(0x40000000)
+#define RC95_ALPC_COMPLETION_INFORMATION_CLASS 0x10005u
+#define RC95_ALPC_COMPLETION_LIMIT 32u
+typedef struct _RC95_ALPC_COMPLETION_RECORD
+{
+    uint32_t Sequence, MessageId, Type, NativeBytes;
+} RC95_ALPC_COMPLETION_RECORD;
+typedef struct _RC95_ALPC_COMPLETION_INFORMATION
+{
+    uint32_t Count, Dropped, Limit, Reserved;
+    RC95_ALPC_COMPLETION_RECORD Head;
+} RC95_ALPC_COMPLETION_INFORMATION;
+
+#define RC95_ALPC_COMPLETION_SNAPSHOT_VERSION 1u
+typedef struct _RC95_ALPC_COMPLETION_SNAPSHOT
+{
+    uint32_t Version, Count, Dropped, Limit;
+    RC95_ALPC_COMPLETION_RECORD Records[RC95_ALPC_COMPLETION_LIMIT];
+} RC95_ALPC_COMPLETION_SNAPSHOT;
+
+/* Read-only live mirror: one writer under the port mutex. Readers sample
+ * an even Generation, copy, issue an acquire barrier, then recheck it.
+ * They must never acknowledge using a stale or inconsistent snapshot. */
+#define RC95_ALPC_COMPLETION_LIST_VERSION 1u
+#define RC95_ALPC_COMPLETION_LIST_CLOSED 1u
+#define RC95_ALPC_COMPLETION_LIST_MAX_PORTS 256u
+typedef struct _RC95_ALPC_COMPLETION_LIST
+{
+    uint32_t Generation, Version, Flags, Count, Dropped, Limit;
+    RC95_ALPC_COMPLETION_RECORD Records[RC95_ALPC_COMPLETION_LIMIT];
+} RC95_ALPC_COMPLETION_LIST;
+
+typedef struct _RC95_ALPC_COMPLETION_LOG
+{
+    uint32_t First, Count, Dropped, LastSequence;
+    RC95_ALPC_COMPLETION_RECORD Records[RC95_ALPC_COMPLETION_LIMIT];
+} RC95_ALPC_COMPLETION_LOG;
 
 /* The private guest frame uses 32-bit slots even on an AMD64 host.
  * Inline payload follows the header at offset 24 or 40 respectively.
@@ -243,6 +460,23 @@ typedef struct _RC95_WOW64_PROCESS_BASIC32
     uint32_t ExitStatus, Peb, AffinityMask, BasePriority, ProcessId, ParentProcessId;
 } RC95_WOW64_PROCESS_BASIC32;
 
+typedef struct _RC95_WOW64_THREAD_BASIC32
+{
+    uint32_t ExitStatus, Teb, ProcessId, ThreadId, AffinityMask, Priority, BasePriority;
+} RC95_WOW64_THREAD_BASIC32;
+
+typedef struct _RC95_WOW64_CLIENT_ID32
+{
+    uint32_t ProcessId, ThreadId;
+} RC95_WOW64_CLIENT_ID32;
+
+/* Fixed RC95 section-basic record: explicit 32-bit address and a
+ * split unsigned 64-bit size, independent of host alignment. */
+typedef struct _RC95_WOW64_SECTION_BASIC32
+{
+    uint32_t BaseAddress, Attributes, SizeLow, SizeHigh;
+} RC95_WOW64_SECTION_BASIC32;
+
 typedef struct _RC95_WOW64_MEMORY32
 {
     uint32_t BaseAddress, AllocationBase, AllocationProtect, RegionSize;
@@ -276,11 +510,144 @@ typedef struct _RC95_WOW64_ATTRIBUTES32
 #define RC95_WOW64_INLINE static inline
 #endif
 
+RC95_WOW64_INLINE void
+Rc95AlpcCompletionPush(RC95_ALPC_COMPLETION_LOG *log, uint32_t id,
+                       uint32_t type, uint32_t bytes)
+{
+    RC95_ALPC_COMPLETION_RECORD *record;
+    if (log->Count == RC95_ALPC_COMPLETION_LIMIT || log->LastSequence == UINT32_MAX)
+    {
+        if (log->Dropped != UINT32_MAX) ++log->Dropped;
+        return;
+    }
+    record = &log->Records[(log->First + log->Count) % RC95_ALPC_COMPLETION_LIMIT];
+    record->Sequence = ++log->LastSequence;
+    record->MessageId = id;
+    record->Type = type;
+    record->NativeBytes = bytes;
+    ++log->Count;
+}
+
+RC95_WOW64_INLINE uint32_t
+Rc95AlpcCompletionCopy(const RC95_ALPC_COMPLETION_LOG *log,
+                      RC95_ALPC_COMPLETION_RECORD *records, uint32_t capacity)
+{
+    uint32_t i, count = capacity < log->Count ? capacity : log->Count;
+    for (i = 0; i < count; ++i)
+        records[i] = log->Records[(log->First + i) % RC95_ALPC_COMPLETION_LIMIT];
+    return count;
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcCompletionGenerationValid(uint32_t before, uint32_t after)
+{
+    return !(before & 1u) && before == after;
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcCompletionAckRange(RC95_ALPC_COMPLETION_LOG *log, uint32_t sequence,
+                          uint32_t count)
+{
+    if (!sequence || !count || count > log->Count ||
+        log->Records[log->First].Sequence != sequence)
+        return 0;
+    log->First = (log->First + count) % RC95_ALPC_COMPLETION_LIMIT;
+    log->Count -= count;
+    return 1;
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcCompletionAck(RC95_ALPC_COMPLETION_LOG *log, uint32_t sequence)
+{
+    return Rc95AlpcCompletionAckRange(log, sequence, 1);
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcQueueCanCharge(const RC95_ALPC_QUEUE_INFORMATION *info, size_t length)
+{
+    return info->QueuedMessages < info->MessageLimit &&
+           info->QueuedNativeBytes <= info->NativeByteLimit &&
+           length <= info->NativeByteLimit - info->QueuedNativeBytes;
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcQueueValidLimits(const RC95_ALPC_QUEUE_INFORMATION *info, int listener)
+{
+    return !info->QueuedMessages && !info->QueuedNativeBytes &&
+           info->MessageLimit && info->NativeByteLimit &&
+           info->MessageLimit <= (listener ? RC95_ALPC_LISTENER_MESSAGES : RC95_ALPC_QUEUE_MESSAGES) &&
+           info->NativeByteLimit <= (listener ? RC95_ALPC_LISTENER_BYTES : RC95_ALPC_QUEUE_BYTES);
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcRequestCanCharge(const RC95_ALPC_REQUEST_INFORMATION *info)
+{
+    return info->OutstandingRequests < info->RequestLimit;
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcRequestValidLimit(const RC95_ALPC_REQUEST_INFORMATION *info, int listener)
+{
+    return !info->OutstandingRequests && info->RequestLimit &&
+           info->RequestLimit <= (listener ? RC95_ALPC_LISTENER_REQUEST_LIMIT : RC95_ALPC_REQUEST_LIMIT);
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcReplyCanCharge(const RC95_ALPC_REPLY_INFORMATION *info, size_t length)
+{
+    return info->RetainedNativeBytes <= info->NativeByteLimit &&
+           length <= info->NativeByteLimit - info->RetainedNativeBytes;
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcReplyValidLimit(const RC95_ALPC_REPLY_INFORMATION *info, int listener)
+{
+    return !info->RetainedReplies && !info->RetainedNativeBytes &&
+           info->NativeByteLimit &&
+           info->NativeByteLimit <= (listener ? RC95_ALPC_LISTENER_REPLY_BYTES : RC95_ALPC_REPLY_BYTES);
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcSectionCanCharge(const RC95_ALPC_SECTION_INFORMATION *info, size_t size)
+{
+    return info->RegisteredSections < info->SectionLimit &&
+           info->RegisteredBytes <= info->ByteLimit &&
+           size <= info->ByteLimit - info->RegisteredBytes;
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcSectionValidLimit(const RC95_ALPC_SECTION_INFORMATION *info, int listener)
+{
+    return !info->RegisteredSections && !info->RegisteredBytes &&
+           info->SectionLimit && info->ByteLimit &&
+           info->SectionLimit <= (listener ? RC95_ALPC_LISTENER_SECTION_COUNT : RC95_ALPC_SECTION_COUNT) &&
+           info->ByteLimit <= (listener ? RC95_ALPC_LISTENER_SECTION_CAPACITY : RC95_ALPC_SECTION_CAPACITY);
+}
+
+RC95_WOW64_INLINE int
+Rc95AlpcGrantCanClaim(const RC95_ALPC_GRANT_INFORMATION *info, uint32_t access)
+{
+    return info->State == RC95_ALPC_GRANT_OFFERED && access && !(access & ~info->Access);
+}
+
+/* Guest-only Win32/FLS operations occupy the original contiguous range.
+ * Later native service opcodes must not be routed through Win32 veneers. */
+RC95_WOW64_INLINE int
+Rc95Wow64Win32Operation(unsigned operation)
+{
+    return (operation >= Rc95Wow64GetLastError && operation <= Rc95Wow64FlsFree) ||
+           (operation >= Rc95Wow64WinCancelIoEx && operation <= Rc95Wow64WinDuplicateHandle) ||
+           (operation >= Rc95Wow64WinOpenProcess && operation <= Rc95Wow64WinGetFileSizeEx) ||
+           (operation >= Rc95Wow64WinVirtualAlloc && operation <= Rc95Wow64SetPixel);
+}
+
 RC95_WOW64_INLINE unsigned
 Rc95Wow64ArgumentCount(unsigned Operation)
 {
     switch (Operation)
     {
+        case Rc95Wow64GetDesktopWindow:
+        case Rc95Wow64TestAlert:
         case Rc95Wow64GetLastError:
         case Rc95Wow64GetCurrentProcess:
         case Rc95Wow64GetCurrentThread:
@@ -289,6 +656,13 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64GetProcessHeap:
         case Rc95Wow64TlsAlloc:
         case Rc95Wow64GetCommandLineW: return 0;
+        case Rc95Wow64AlpcCloseCompletionList:
+        case Rc95Wow64WinSuspendThread:
+        case Rc95Wow64WinResumeThread:
+        case Rc95Wow64GetCursorPos:
+        case Rc95Wow64ClearEvent:
+        case Rc95Wow64FlsAlloc:
+        case Rc95Wow64FlsGetValue:
         case Rc95Wow64PopApc:
         case Rc95Wow64SehDisposition:
         case Rc95Wow64SetLastError:
@@ -304,10 +678,31 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64GetDC:
         case Rc95Wow64GetStockObject:
         case Rc95Wow64DeleteObject:
+        case Rc95Wow64WinFlushFileBuffers:
         case Rc95Wow64Close:
         case Rc95Wow64QueryAbi:
         case Rc95Wow64QueryEnvironment:
         case Rc95Wow64DeleteKey: return 1;
+        case Rc95Wow64SuspendThread:
+        case Rc95Wow64ResumeThread:
+        case Rc95Wow64GetContextThread:
+        case Rc95Wow64SetContextThread:
+        case Rc95Wow64GetClientRect:
+        case Rc95Wow64GetWindowRect:
+        case Rc95Wow64AlpcOpenCompletionList:
+        case Rc95Wow64WinGetExitCodeProcess:
+        case Rc95Wow64WinGetExitCodeThread:
+        case Rc95Wow64WinGetFileSizeEx:
+        case Rc95Wow64AlpcRevokeHandle:
+        case Rc95Wow64AlpcRevokeSecurity:
+        case Rc95Wow64AlpcCreateCompletionSnapshot:
+        case Rc95Wow64FlushBuffersFile:
+        case Rc95Wow64AlpcAckCompletion:
+        case Rc95Wow64WinCancelIoEx:
+        case Rc95Wow64SetEvent:
+        case Rc95Wow64ResetEvent:
+        case Rc95Wow64FlsSetValue:
+        case Rc95Wow64FlsFree:
         case Rc95Wow64IsWow64Process:
         case Rc95Wow64SleepEx:
         case Rc95Wow64TlsSetValue:
@@ -322,6 +717,20 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64DeleteValueKey:
         case Rc95Wow64FsRedirection:
         case Rc95Wow64DelayExecution: return 2;
+        case Rc95Wow64AlpcQueryPortSection:
+        case Rc95Wow64AlpcRevokeRequestCapabilities:
+        case Rc95Wow64FlushInstructionCache:
+        case Rc95Wow64WinVirtualFree:
+        case Rc95Wow64WinVirtualQuery:
+        case Rc95Wow64WinFlushInstructionCache:
+        case Rc95Wow64WinOpenProcess:
+        case Rc95Wow64WinOpenThread:
+        case Rc95Wow64AlpcAckCompletions:
+        case Rc95Wow64CancelIoFileEx:
+        case Rc95Wow64OpenEvent:
+        case Rc95Wow64OpenSemaphore:
+        case Rc95Wow64ReleaseSemaphore:
+        case Rc95Wow64OpenIoCompletion:
         case Rc95Wow64QueueUserApc:
         case Rc95Wow64WaitEx:
         case Rc95Wow64WinHeapAlloc:
@@ -337,6 +746,22 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64OpenSection:
         case Rc95Wow64HeapSize:
         case Rc95Wow64OpenKey: return 3;
+        case Rc95Wow64FlushVirtualMemory:
+        case Rc95Wow64LockVirtualMemory:
+        case Rc95Wow64UnlockVirtualMemory:
+        case Rc95Wow64SetInformationThread:
+        case Rc95Wow64SetInformationProcess:
+        case Rc95Wow64WinVirtualAlloc:
+        case Rc95Wow64WinVirtualProtect:
+        case Rc95Wow64SetPixel:
+        case Rc95Wow64OpenProcess:
+        case Rc95Wow64OpenThread:
+        case Rc95Wow64AlpcQueryCompletions:
+        case Rc95Wow64AlpcOpenPortSection:
+        case Rc95Wow64AlpcOfferHandle:
+        case Rc95Wow64AlpcOfferSection:
+        case Rc95Wow64AlpcRedeemHandle:
+        case Rc95Wow64CreateIoCompletion:
         case Rc95Wow64GetOverlappedResult:
         case Rc95Wow64MessageBoxW:
         case Rc95Wow64WinHeapReAlloc:
@@ -344,6 +769,21 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64FreeMemory:
         case Rc95Wow64AlpcSetPort:
         case Rc95Wow64HeapAllocate: return 4;
+        case Rc95Wow64QuerySection:
+        case Rc95Wow64QueryInformationThread:
+        case Rc95Wow64QueryInformationFile:
+        case Rc95Wow64QueryVolumeInformationFile:
+        case Rc95Wow64QueryKey:
+        case Rc95Wow64SetInformationFile:
+        case Rc95Wow64QueueApcThread:
+        case Rc95Wow64CreateEvent:
+        case Rc95Wow64QueryEvent:
+        case Rc95Wow64CreateSemaphore:
+        case Rc95Wow64QuerySemaphore:
+        case Rc95Wow64WaitMultiple:
+        case Rc95Wow64QueryIoCompletion:
+        case Rc95Wow64SetIoCompletion:
+        case Rc95Wow64RemoveIoCompletion:
         case Rc95Wow64WinReadFile:
         case Rc95Wow64WinWriteFile:
         case Rc95Wow64ProtectMemory:
@@ -351,6 +791,8 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64AlpcQueryPort:
         case Rc95Wow64HeapReallocate:
         case Rc95Wow64QueryInformationProcess: return 5;
+        case Rc95Wow64EnumerateKey:
+        case Rc95Wow64EnumerateValueKey:
         case Rc95Wow64CreateThread:
         case Rc95Wow64AllocateMemory:
         case Rc95Wow64AlpcCreateSection:
@@ -363,13 +805,20 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64QueryVirtualMemory: return 6;
         case Rc95Wow64ReadMemory:
         case Rc95Wow64WriteMemory: return 5;
+        case Rc95Wow64DuplicateObject:
+        case Rc95Wow64WinDuplicateHandle:
         case Rc95Wow64CreateSection:
         case Rc95Wow64CreateKey: return 7;
+        case Rc95Wow64WinDeviceIoControl:
         case Rc95Wow64AlpcSendReceive: return 8;
         case Rc95Wow64AlpcAccept:
         case Rc95Wow64ReadFile:
         case Rc95Wow64WriteFile: return 9;
+        case Rc95Wow64DeviceIoControl:
+        case Rc95Wow64FsControl:
         case Rc95Wow64MapSection: return 10;
+        case Rc95Wow64AlpcSendWithGrant:
+        case Rc95Wow64QueryDirectoryFile:
         case Rc95Wow64AlpcConnect:
         case Rc95Wow64CreateFile: return 11;
         default: return 0;
@@ -394,6 +843,36 @@ Rc95Wow64GuestRange(uint32_t Address, size_t Length)
 
 /* Bounds check a requested range including native page/granularity
  * rounding.  A zero base means a blind reserve, not a valid fixed range. */
+/* A tag is accepted only on the explicit read/write path and only on an
+ * aligned, complete guest IOSB. Native user pointers are not narrowed. */
+RC95_WOW64_INLINE int
+Rc95Wow64DecodeIosb(uint64_t tagged, uint32_t *address)
+{
+    if (((tagged & 3u) != RC95_WOW64_IOSB_TAG &&
+         (tagged & 3u) != RC95_WOW64_IOSB_APC_TAG) ||
+        tagged > UINT32_MAX ||
+        !Rc95Wow64GuestRange((uint32_t)tagged & ~3u, 8))
+        return 0;
+    *address = (uint32_t)tagged & ~3u;
+    return 1;
+}
+
+/* Buffered and MDL-backed direct I/O only. Payloads with embedded
+ * pointers require a separate protocol-specific marshaller. */
+#define RC95_WOW64_CONTROL_LIMIT (1024u * 1024u)
+RC95_WOW64_INLINE int
+Rc95Wow64ControlValid(uint32_t iosb, uint32_t code, uint32_t input,
+                      uint32_t inlen, uint32_t output, uint32_t outlen)
+{
+    return (code & 3u) != 3u &&
+           inlen <= RC95_WOW64_CONTROL_LIMIT && outlen <= RC95_WOW64_CONTROL_LIMIT &&
+           Rc95Wow64GuestRange(iosb, 8) &&
+           (!inlen || Rc95Wow64GuestRange(input, inlen)) &&
+           (!outlen || Rc95Wow64GuestRange(output, outlen)) &&
+           (!inlen || (uint64_t)iosb + 8 <= input || (uint64_t)input + inlen <= iosb) &&
+           (!outlen || (uint64_t)iosb + 8 <= output || (uint64_t)output + outlen <= iosb);
+}
+
 RC95_WOW64_INLINE int
 Rc95Wow64RoundedRange(uint32_t Base, uint32_t Size, uint32_t Alignment)
 {

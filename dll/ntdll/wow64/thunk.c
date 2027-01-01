@@ -40,6 +40,8 @@ typedef struct _WOW64_NATIVE_ATTRIBUTES
 C_ASSERT(FIELD_OFFSET(WOW64_NATIVE_ATTRIBUTES, Context) == sizeof(ALPC_MESSAGE_ATTRIBUTES));
 C_ASSERT(sizeof(SECURITY_QUALITY_OF_SERVICE) == 12);
 
+static NTSTATUS Wow64ProbeSyncOutput(ULONG Address, ULONG Length);
+
 static NTSTATUS
 Wow64ReadGuest(ULONG Address, PVOID Buffer, SIZE_T Length)
 {
@@ -138,6 +140,12 @@ Wow64CaptureRegion(ULONG BaseSlot, ULONG SizeSlot, PVOID *Base, PSIZE_T Size)
     if (!NT_SUCCESS(Status)) return Status;
     Status = Wow64ReadGuest(SizeSlot, &Size32, sizeof(Size32));
     if (!NT_SUCCESS(Status)) return Status;
+    /* Native operations consume in/out slots; catch read-only destinations
+     * before mutating VM state. Concurrent unmap is still the caller's race. */
+    Status = Wow64ProbeSyncOutput(BaseSlot, sizeof(Base32));
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = Wow64ProbeSyncOutput(SizeSlot, sizeof(Size32));
+    if (!NT_SUCCESS(Status)) return Status;
     *Base = UlongToPtr(Base32);
     *Size = Size32;
     return STATUS_SUCCESS;
@@ -227,6 +235,8 @@ Wow64ProtectMemory(const ULONG *Args)
     if (Size > MAXULONG || !Base ||
         !Rc95Wow64RoundedRange(PtrToUlong(Base), (ULONG)Size, 4096))
         return STATUS_INVALID_PARAMETER;
+    Status = Wow64ProbeSyncOutput(Args[4], sizeof(Old));
+    if (!NT_SUCCESS(Status)) return Status;
     Status = NtProtectVirtualMemory(Wow64Handle(Args[0]), &Base, &Size, Args[3], &Old);
     if (!NT_SUCCESS(Status)) return Status;
     Status = Wow64PublishRegion(Args[1], Args[2], Base, Size);
@@ -379,6 +389,7 @@ Wow64CaptureObject(ULONG Address, POBJECT_ATTRIBUTES Object, PUNICODE_STRING Nam
     RC95_WOW64_OBJECT32 Guest;
     NTSTATUS Status;
 
+    RtlZeroMemory(Object, sizeof(*Object));
     if (!Address) return STATUS_SUCCESS;
     Status = Wow64ReadGuest(Address, &Guest, sizeof(Guest));
     if (!NT_SUCCESS(Status)) return Status;
@@ -849,7 +860,7 @@ Wow64AcceptPort(const ULONG *Args)
 static NTSTATUS Wow64CaptureMessageHeader(ULONG, PPORT_MESSAGE);
 
 static NTSTATUS
-Wow64SendReceive(const ULONG *Args)
+Wow64SendReceive(const ULONG *Args, BOOLEAN Extended)
 {
     PPORT_MESSAGE Send = NULL, Receive = NULL;
     WOW64_NATIVE_ATTRIBUTES SendAttributes, ReceiveAttributes;
@@ -861,14 +872,18 @@ Wow64SendReceive(const ULONG *Args)
     if (Args[1] & ALPC_MSGFLG_RELEASE_MESSAGE)
     {
         PORT_MESSAGE Header;
-        if (Args[1] != ALPC_MSGFLG_RELEASE_MESSAGE || !Args[2] ||
+        if (Extended || Args[1] != ALPC_MSGFLG_RELEASE_MESSAGE || !Args[2] ||
             Args[3] || Args[4] || Args[5] || Args[6] || Args[7]) return STATUS_INVALID_PARAMETER;
         Status = Wow64CaptureMessageHeader(Args[2], &Header);
         if (!NT_SUCCESS(Status)) return Status;
         return NtAlpcSendWaitReceivePort(Wow64Handle(Args[0]), Args[1], &Header,
                                          NULL, NULL, NULL, NULL, NULL);
     }
-    if (!!Args[4] != !!Args[5]) return STATUS_INVALID_PARAMETER;
+    if (!!Args[4] != !!Args[5] ||
+        (Extended && (!!Args[8] != !!Args[9] ||
+                      (Args[10] & ~RC95_ALPC_SEND_POLICY_MASK) ||
+                      ((Args[10] & RC95_ALPC_SEND_SECTION_GRANT) && !Args[8]))))
+        return STATUS_INVALID_PARAMETER;
     if (Args[7])
     {
         Status = Wow64ReadGuest(Args[7], &Timeout, sizeof(Timeout));
@@ -882,6 +897,10 @@ Wow64SendReceive(const ULONG *Args)
 
     GuestSendMask = SendAttributes.Header.AllocatedAttributes;
     GuestReceiveMask = ReceiveAttributes.Header.AllocatedAttributes;
+    if (Args[3] && Args[6] &&
+        !Rc95Wow64Disjoint(Args[3], GuestSendMask ? sizeof(RC95_WOW64_ATTRIBUTES32) : 8,
+                           Args[6], GuestReceiveMask ? sizeof(RC95_WOW64_ATTRIBUTES32) : 8))
+        return STATUS_INVALID_PARAMETER;
 
     if (Args[4])
     {
@@ -898,9 +917,7 @@ Wow64SendReceive(const ULONG *Args)
             (Args[3] && !Rc95Wow64Disjoint(Args[3], GuestSendMask ? sizeof(RC95_WOW64_ATTRIBUTES32) : 8,
                                           Args[5], sizeof(ULONG))) ||
             (Args[6] && !Rc95Wow64Disjoint(Args[6], GuestReceiveMask ? sizeof(RC95_WOW64_ATTRIBUTES32) : 8,
-                                          Args[5], sizeof(ULONG))) ||
-            (Args[3] && Args[6] && !Rc95Wow64Disjoint(Args[3], GuestSendMask ? sizeof(RC95_WOW64_ATTRIBUTES32) : 8,
-                                          Args[6], GuestReceiveMask ? sizeof(RC95_WOW64_ATTRIBUTES32) : 8)))
+                                          Args[5], sizeof(ULONG))))
             return STATUS_INVALID_PARAMETER;
         NativeCapacity = Rc95Wow64NativeCapacity(GuestCapacity);
         Receive = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY,
@@ -917,7 +934,16 @@ Wow64SendReceive(const ULONG *Args)
      * retract undelivered sends or cancel outstanding received requests. */
     if (Send) SendAttributes.Header.AllocatedAttributes = ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
     if (Receive) ReceiveAttributes.Header.AllocatedAttributes = ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
-    NativeStatus = NtAlpcSendWaitReceivePort(Wow64Handle(Args[0]), Args[1], Send,
+    if (Extended)
+        NativeStatus = NtRc95AlpcSendWithGrant(Wow64Handle(Args[0]), Args[1], Send,
+                            Send || Args[3] ? &SendAttributes.Header : NULL,
+                            Receive, Receive ? &NativeLength : NULL,
+                            Receive || Args[6] ? &ReceiveAttributes.Header : NULL,
+                            Args[7] ? &Timeout : NULL,
+                            (Args[10] & RC95_ALPC_SEND_SECTION_GRANT) ? UlongToPtr(Args[8]) : Wow64Handle(Args[8]),
+                            Args[9], Args[10]);
+    else
+        NativeStatus = NtAlpcSendWaitReceivePort(Wow64Handle(Args[0]), Args[1], Send,
                                             Send || Args[3] ? &SendAttributes.Header : NULL,
                                             Receive, Receive ? &NativeLength : NULL,
                                             Receive || Args[6] ? &ReceiveAttributes.Header : NULL,
@@ -960,6 +986,11 @@ Wow64QueryPort(const ULONG *Args)
     RC95_WOW64_ALPC_BASIC32 GuestBasic;
     RC95_WOW64_PORT32 GuestPort;
     RC95_ALPC_RESOURCE_INFORMATION Resources;
+    RC95_ALPC_QUEUE_INFORMATION Queue;
+    RC95_ALPC_REQUEST_INFORMATION Requests;
+    RC95_ALPC_REPLY_INFORMATION Replies;
+    RC95_ALPC_SECTION_INFORMATION Sections;
+    RC95_ALPC_COMPLETION_INFORMATION Completion;
     PVOID Guest;
     ULONG Required, Returned = 0;
     NTSTATUS Status;
@@ -1003,6 +1034,51 @@ Wow64QueryPort(const ULONG *Args)
         GuestPort.DupObjectTypes = Port.DupObjectTypes;
         Guest = &GuestPort;
     }
+    else if (Args[1] == RC95_ALPC_QUEUE_INFORMATION_CLASS)
+    {
+        Required = sizeof(Queue);
+        Status = NtAlpcQueryInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                        &Queue, sizeof(Queue), &Returned);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Returned != Required) return STATUS_INFO_LENGTH_MISMATCH;
+        Guest = &Queue;
+    }
+    else if (Args[1] == RC95_ALPC_REQUEST_INFORMATION_CLASS)
+    {
+        Required = sizeof(Requests);
+        Status = NtAlpcQueryInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                        &Requests, sizeof(Requests), &Returned);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Returned != Required) return STATUS_INFO_LENGTH_MISMATCH;
+        Guest = &Requests;
+    }
+    else if (Args[1] == RC95_ALPC_REPLY_INFORMATION_CLASS)
+    {
+        Required = sizeof(Replies);
+        Status = NtAlpcQueryInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                        &Replies, sizeof(Replies), &Returned);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Returned != Required) return STATUS_INFO_LENGTH_MISMATCH;
+        Guest = &Replies;
+    }
+    else if (Args[1] == RC95_ALPC_SECTION_INFORMATION_CLASS)
+    {
+        Required = sizeof(Sections);
+        Status = NtAlpcQueryInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                        &Sections, sizeof(Sections), &Returned);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Returned != Required) return STATUS_INFO_LENGTH_MISMATCH;
+        Guest = &Sections;
+    }
+    else if (Args[1] == RC95_ALPC_COMPLETION_INFORMATION_CLASS)
+    {
+        Required = sizeof(Completion);
+        Status = NtAlpcQueryInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                        &Completion, sizeof(Completion), &Returned);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Returned != Required) return STATUS_INFO_LENGTH_MISMATCH;
+        Guest = &Completion;
+    }
     else if (Args[1] == RC95_ALPC_RESOURCE_INFORMATION_CLASS)
     {
         Required = sizeof(Resources);
@@ -1031,6 +1107,10 @@ Wow64SetPort(const ULONG *Args)
     ALPC_PORT_ATTRIBUTES Port;
     ALPC_PORT_ASSOCIATE_COMPLETION_PORT Association;
     RC95_WOW64_COMPLETION32 Guest;
+    RC95_ALPC_QUEUE_INFORMATION Queue;
+    RC95_ALPC_REQUEST_INFORMATION Requests;
+    RC95_ALPC_REPLY_INFORMATION Replies;
+    RC95_ALPC_SECTION_INFORMATION Sections;
     NTSTATUS Status;
 
     if (Args[1] == AlpcPortInformation)
@@ -1040,6 +1120,38 @@ Wow64SetPort(const ULONG *Args)
         Status = Wow64CapturePort(Args[2], &Port);
         if (!NT_SUCCESS(Status)) return Status;
         return NtAlpcSetInformation(Wow64Handle(Args[0]), AlpcPortInformation, &Port, sizeof(Port));
+    }
+    if (Args[1] == RC95_ALPC_QUEUE_INFORMATION_CLASS)
+    {
+        if (Args[3] != sizeof(Queue)) return STATUS_INFO_LENGTH_MISMATCH;
+        Status = Wow64ReadGuest(Args[2], &Queue, sizeof(Queue));
+        if (!NT_SUCCESS(Status)) return Status;
+        return NtAlpcSetInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                    &Queue, sizeof(Queue));
+    }
+    if (Args[1] == RC95_ALPC_REQUEST_INFORMATION_CLASS)
+    {
+        if (Args[3] != sizeof(Requests)) return STATUS_INFO_LENGTH_MISMATCH;
+        Status = Wow64ReadGuest(Args[2], &Requests, sizeof(Requests));
+        if (!NT_SUCCESS(Status)) return Status;
+        return NtAlpcSetInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                    &Requests, sizeof(Requests));
+    }
+    if (Args[1] == RC95_ALPC_REPLY_INFORMATION_CLASS)
+    {
+        if (Args[3] != sizeof(Replies)) return STATUS_INFO_LENGTH_MISMATCH;
+        Status = Wow64ReadGuest(Args[2], &Replies, sizeof(Replies));
+        if (!NT_SUCCESS(Status)) return Status;
+        return NtAlpcSetInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                    &Replies, sizeof(Replies));
+    }
+    if (Args[1] == RC95_ALPC_SECTION_INFORMATION_CLASS)
+    {
+        if (Args[3] != sizeof(Sections)) return STATUS_INFO_LENGTH_MISMATCH;
+        Status = Wow64ReadGuest(Args[2], &Sections, sizeof(Sections));
+        if (!NT_SUCCESS(Status)) return Status;
+        return NtAlpcSetInformation(Wow64Handle(Args[0]), (ALPC_PORT_INFORMATION_CLASS)Args[1],
+                                    &Sections, sizeof(Sections));
     }
     if (Args[1] == AlpcAssociateCompletionPortInformation)
     {
@@ -1067,6 +1179,10 @@ Wow64CreatePortSection(const ULONG *Args)
         !Rc95Wow64GuestRange(Args[5], sizeof(ULONG)) ||
         !Rc95Wow64Disjoint(Args[4], sizeof(ULONG), Args[5], sizeof(ULONG)))
         return STATUS_INVALID_PARAMETER;
+    Status = Wow64ProbeSyncOutput(Args[4], sizeof(ULONG));
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = Wow64ProbeSyncOutput(Args[5], sizeof(ULONG));
+    if (!NT_SUCCESS(Status)) return Status;
     Status = NtAlpcCreatePortSection(Port, Args[1], Wow64Handle(Args[2]),
                                      Args[3], &Section, &Actual);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1143,7 +1259,9 @@ Wow64QueryMessage(const ULONG *Args)
     ULONG Required = 0, Capacity = min(Args[4], (ULONG)sizeof(Data));
     NTSTATUS Status, CopyStatus;
 
-    if (Args[2] != AlpcMessageSidInformation && Args[2] != AlpcMessageTokenModifiedIdInformation)
+    if (Args[2] != AlpcMessageSidInformation && Args[2] != AlpcMessageTokenModifiedIdInformation &&
+        Args[2] != RC95_ALPC_MESSAGE_STATE_CLASS &&
+        Args[2] != RC95_ALPC_MESSAGE_GRANT_CLASS)
         return STATUS_INVALID_INFO_CLASS;
     Status = Wow64CaptureMessageHeader(Args[1], &Message);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1165,6 +1283,486 @@ Wow64QueryMessage(const ULONG *Args)
 }
 
 #include "io.h"
+#include "sync.h"
+
+/* Flush/cache and working-set operations use native SIZE_T locals. No
+ * zero-size implicit whole-region operation may exceed the guest ceiling. */
+static NTSTATUS
+Wow64MemoryOperation(ULONG Op, const ULONG *A)
+{
+    HANDLE Process = Wow64Handle(A[0]);
+    PVOID Base;
+    SIZE_T Size;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status, Copy;
+    if (Op == Rc95Wow64FlushInstructionCache)
+    {
+        if ((!A[1] && A[2]) || (A[1] && !Rc95Wow64GuestRange(A[1], A[2])))
+            return STATUS_INVALID_PARAMETER;
+        return NtFlushInstructionCache(Process, UlongToPtr(A[1]), A[2]);
+    }
+    if (Op == Rc95Wow64FlushVirtualMemory &&
+        (!Rc95Wow64Disjoint(A[1], sizeof(ULONG), A[3], sizeof(RC95_WOW64_IOSB32)) ||
+         !Rc95Wow64Disjoint(A[2], sizeof(ULONG), A[3], sizeof(RC95_WOW64_IOSB32))))
+        return STATUS_INVALID_PARAMETER;
+    Status = Wow64CaptureRegion(A[1], A[2], &Base, &Size);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (!Base || !Rc95Wow64RoundedRange(PtrToUlong(Base), (ULONG)Size, 4096))
+        return STATUS_INVALID_PARAMETER;
+    if (Op == Rc95Wow64FlushVirtualMemory)
+    {
+        Status = Wow64ProbeSyncOutput(A[3], sizeof(RC95_WOW64_IOSB32));
+        if (!NT_SUCCESS(Status)) return Status;
+        Io.Status = STATUS_PENDING;
+        Io.Information = 0;
+        Status = NtFlushVirtualMemory(Process, &Base, &Size, &Io);
+        if (Io.Status == STATUS_PENDING) Io.Status = Status;
+        /* Some native implementations report the unsupported flush only
+         * via the IOSB. Never turn that failure into guest success. */
+        if (NT_SUCCESS(Status) && !NT_SUCCESS(Io.Status)) Status = Io.Status;
+        Copy = Wow64IoStatus(A[3], &Io);
+        if (!NT_SUCCESS(Copy)) return Copy;
+    }
+    else
+    {
+        if (A[3] != MAP_PROCESS && A[3] != MAP_SYSTEM &&
+            A[3] != (MAP_PROCESS | MAP_SYSTEM)) return STATUS_INVALID_PARAMETER;
+        Status = Op == Rc95Wow64LockVirtualMemory ?
+                    NtLockVirtualMemory(Process, &Base, &Size, A[3]) :
+                    NtUnlockVirtualMemory(Process, &Base, &Size, A[3]);
+    }
+    if (!NT_SUCCESS(Status)) return Status;
+    Copy = Wow64PublishRegion(A[1], A[2], Base, Size);
+    return NT_SUCCESS(Copy) ? Status : Copy;
+}
+
+static NTSTATUS
+Wow64QuerySection(const ULONG *A)
+{
+    SECTION_BASIC_INFORMATION Native;
+    RC95_WOW64_SECTION_BASIC32 Guest;
+    SIZE_T Returned = 0;
+    ULONG Required = sizeof(Guest);
+    NTSTATUS Status;
+    if (A[1] != SectionBasicInformation) return STATUS_INVALID_INFO_CLASS;
+    if (A[4])
+    {
+        if (!Rc95Wow64Disjoint(A[2], min(A[3], Required), A[4], sizeof(ULONG)))
+            return STATUS_INVALID_PARAMETER;
+        Status = Wow64ProbeSyncOutput(A[4], sizeof(ULONG));
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    if (A[3] < Required)
+    {
+        if (A[4])
+        {
+            Status = Wow64WriteGuest(A[4], &Required, sizeof(Required));
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if (!Rc95Wow64GuestRange(A[2], Required)) return STATUS_ACCESS_VIOLATION;
+    RtlZeroMemory(&Native, sizeof(Native));
+    Status = NtQuerySection(Wow64Handle(A[0]), SectionBasicInformation,
+                            &Native, sizeof(Native), &Returned);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Returned != sizeof(Native) || Native.Size.QuadPart < 0 ||
+        (ULONG_PTR)Native.BaseAddress > RC95_WOW64_USER_LIMIT)
+        return STATUS_INTEGER_OVERFLOW;
+    Guest.BaseAddress = PtrToUlong(Native.BaseAddress);
+    Guest.Attributes = Native.Attributes;
+    Guest.SizeLow = (ULONG)Native.Size.QuadPart;
+    Guest.SizeHigh = (ULONG)((uint64_t)Native.Size.QuadPart >> 32);
+    Status = Wow64WriteGuest(A[2], &Guest, sizeof(Guest));
+    if (NT_SUCCESS(Status) && A[4]) Status = Wow64WriteGuest(A[4], &Required, sizeof(Required));
+    return Status;
+}
+
+/* Use native access checks, capture optional output before side effects. */
+static NTSTATUS
+Wow64ChangeSuspend(ULONG Op, const ULONG *A)
+{
+    ULONG Previous = 0;
+    NTSTATUS Status;
+    if (A[1])
+    {
+        Status = Wow64ProbeSyncOutput(A[1], sizeof(Previous));
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    Status = Op == Rc95Wow64SuspendThread ?
+             NtSuspendThread(Wow64Handle(A[0]), &Previous) :
+             NtResumeThread(Wow64Handle(A[0]), &Previous);
+    if (!NT_SUCCESS(Status) || !A[1]) return Status;
+    return Wow64WriteGuest(A[1], &Previous, sizeof(Previous));
+}
+
+/* Only scalar classes with verified RC95 native widths are permitted.
+ * Never forward thread binding, token or arbitrary pointer-bearing classes. */
+static NTSTATUS
+Wow64SetClient(ULONG Op, const ULONG *A)
+{
+    ULONG Value;
+    ULONG_PTR Wide;
+    BOOLEAN Thread = Op == Rc95Wow64SetInformationThread;
+    BOOLEAN Widen = FALSE;
+    NTSTATUS Status;
+    if (Thread)
+    {
+        if (A[1] == ThreadAffinityMask || A[1] == ThreadPriorityBoost) Widen = TRUE;
+        else if (A[1] != ThreadPriority && A[1] != ThreadBasePriority)
+            return STATUS_INVALID_INFO_CLASS;
+    }
+    else
+    {
+        if (A[1] == ProcessAffinityMask) Widen = TRUE;
+        else if (A[1] != ProcessPriorityBoost && A[1] != ProcessDefaultHardErrorMode)
+            return STATUS_INVALID_INFO_CLASS;
+    }
+    if (A[3] != sizeof(Value)) return STATUS_INFO_LENGTH_MISMATCH;
+    Status = Wow64ReadGuest(A[2], &Value, sizeof(Value));
+    if (!NT_SUCCESS(Status)) return Status;
+    if ((Thread && A[1] == ThreadPriorityBoost) ||
+        (!Thread && A[1] == ProcessPriorityBoost))
+    {
+        if (Value > TRUE) return STATUS_INVALID_PARAMETER;
+    }
+    if (((Thread && A[1] == ThreadAffinityMask) ||
+         (!Thread && A[1] == ProcessAffinityMask)) && !Value)
+        return STATUS_INVALID_PARAMETER;
+    Wide = Value;
+    if (Thread)
+        return NtSetInformationThread(Wow64Handle(A[0]), (THREADINFOCLASS)A[1],
+                                      Widen ? (PVOID)&Wide : (PVOID)&Value,
+                                      Widen ? sizeof(Wide) : sizeof(Value));
+    return NtSetInformationProcess(Wow64Handle(A[0]), (PROCESSINFOCLASS)A[1],
+                                   Widen ? (PVOID)&Wide : (PVOID)&Value,
+                                   Widen ? sizeof(Wide) : sizeof(Value));
+}
+
+/* RC95 RTL translates the public WOW64_CONTEXT only while the thread is
+ * actually in compatibility mode. Pin identity, reject self/native-only
+ * threads and balance an additional suspension around the operation. */
+static NTSTATUS
+Wow64ContextThread(ULONG Op, const ULONG *A)
+{
+    WOW64_CONTEXT Context;
+    RC95_WOW64_THREAD_BASIC32 Target, Current;
+    HANDLE Thread = NULL;
+    ULONG Returned = 0, Previous = 0;
+    NTSTATUS Status, Resume;
+    C_ASSERT(sizeof(WOW64_CONTEXT) == 716);
+    Status = Wow64ReadGuest(A[1], &Context, sizeof(Context));
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Op == Rc95Wow64GetContextThread)
+    {
+        Status = Wow64WriteGuest(A[1], &Context, sizeof(Context));
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    Status = NtDuplicateObject(NtCurrentProcess(), Wow64Handle(A[0]), NtCurrentProcess(),
+                               &Thread, 0, 0, DUPLICATE_SAME_ACCESS);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = NtQueryInformationThread(Thread, (THREADINFOCLASS)RC95_WOW64_THREAD_BASIC32_CLASS,
+                                      &Target, sizeof(Target), &Returned);
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (Returned != sizeof(Target)) { Status = STATUS_INFO_LENGTH_MISMATCH; goto Done; }
+    Status = NtQueryInformationThread(NtCurrentThread(), (THREADINFOCLASS)RC95_WOW64_THREAD_BASIC32_CLASS,
+                                      &Current, sizeof(Current), &Returned);
+    if (!NT_SUCCESS(Status)) goto Done;
+    if (Returned != sizeof(Current)) { Status = STATUS_INFO_LENGTH_MISMATCH; goto Done; }
+    if (Target.ProcessId == Current.ProcessId && Target.ThreadId == Current.ThreadId)
+    { Status = STATUS_INVALID_PARAMETER; goto Done; }
+    Status = NtSuspendThread(Thread, &Previous);
+    if (!NT_SUCCESS(Status)) goto Done;
+    _SEH2_TRY
+    {
+        Status = Op == Rc95Wow64GetContextThread ?
+                 RtlWow64GetThreadContext(Thread, &Context) :
+                 RtlWow64SetThreadContext(Thread, &Context);
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Status = _SEH2_GetExceptionCode(); }
+    _SEH2_END;
+    Resume = NtResumeThread(Thread, NULL);
+    if (NT_SUCCESS(Status))
+    {
+        Status = Resume;
+        if (NT_SUCCESS(Status) && Op == Rc95Wow64GetContextThread)
+            Status = Wow64WriteGuest(A[1], &Context, sizeof(Context));
+    }
+Done:
+    NtClose(Thread);
+    return Status;
+}
+
+/* Open process/thread IDs are integer tokens, not sign-extended handles.
+ * The native object manager enforces access; named objects are excluded. */
+static NTSTATUS
+Wow64OpenClient(const ULONG *A, BOOLEAN Thread)
+{
+    RC95_WOW64_CLIENT_ID32 Guest;
+    CLIENT_ID Client;
+    OBJECT_ATTRIBUTES Object;
+    UNICODE_STRING Name;
+    SECURITY_QUALITY_OF_SERVICE Qos;
+    ULONG Sd[WOW_SD_BYTES / sizeof(ULONG)];
+    HANDLE Handle = NULL;
+    NTSTATUS Status;
+    if (!A[2] || !A[3] ||
+        !Rc95Wow64Disjoint(A[0], sizeof(ULONG), A[2], sizeof(RC95_WOW64_OBJECT32)) ||
+        !Rc95Wow64Disjoint(A[0], sizeof(ULONG), A[3], sizeof(Guest)))
+        return STATUS_INVALID_PARAMETER;
+    Status = Wow64CaptureObject(A[2], &Object, &Name, &Qos, Sd);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Object.ObjectName || Object.RootDirectory) return STATUS_NOT_SUPPORTED;
+    Status = Wow64ReadGuest(A[3], &Guest, sizeof(Guest));
+    if (!NT_SUCCESS(Status)) return Status;
+    if ((Thread && !Guest.ThreadId) || (!Thread && (!Guest.ProcessId || Guest.ThreadId)))
+        return STATUS_INVALID_PARAMETER;
+    Client.UniqueProcess = UlongToPtr(Guest.ProcessId);
+    Client.UniqueThread = UlongToPtr(Guest.ThreadId);
+    Status = Wow64ProbeSyncOutput(A[0], sizeof(ULONG));
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = Thread ? NtOpenThread(&Handle, A[1], &Object, &Client) :
+                      NtOpenProcess(&Handle, A[1], &Object, &Client);
+    if (!NT_SUCCESS(Status)) return Status;
+    return Wow64PublishHandle(A[0], Handle);
+}
+
+static NTSTATUS
+Wow64QueryClient(const ULONG *A, BOOLEAN Thread)
+{
+    union
+    {
+        RC95_WOW64_PROCESS_BASIC32 Process;
+        RC95_WOW64_THREAD_BASIC32 Thread;
+        KERNEL_USER_TIMES Times;
+        ULONG Value;
+    } Guest;
+    PROCESS_BASIC_INFORMATION Basic;
+    ULONG_PTR Peb32 = 0;
+    ULONG Required, Returned = 0;
+    HANDLE Handle = NULL;
+    NTSTATUS Status;
+    if (Thread)
+    {
+        if (A[1] == ThreadBasicInformation) Required = sizeof(Guest.Thread);
+        else if (A[1] == ThreadTimes) Required = sizeof(Guest.Times);
+        else if (A[1] == ThreadPriorityBoost) Required = sizeof(ULONG);
+        else return STATUS_INVALID_INFO_CLASS;
+    }
+    else
+    {
+        switch (A[1])
+        {
+            case ProcessBasicInformation: Required = sizeof(Guest.Process); break;
+            case ProcessTimes: Required = sizeof(Guest.Times); break;
+            case ProcessWow64Information:
+            case ProcessHandleCount:
+            case ProcessPriorityBoost:
+            case ProcessDefaultHardErrorMode:
+            case ProcessSessionInformation: Required = sizeof(ULONG); break;
+            default: return STATUS_INVALID_INFO_CLASS;
+        }
+    }
+    if (A[4])
+    {
+        if (A[3] && !Rc95Wow64Disjoint(A[2], min(A[3], Required), A[4], sizeof(ULONG)))
+            return STATUS_INVALID_PARAMETER;
+        Status = Wow64ProbeSyncOutput(A[4], sizeof(ULONG));
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    if (A[3] < Required)
+    {
+        if (A[4])
+        {
+            Status = Wow64WriteGuest(A[4], &Required, sizeof(Required));
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if (!Rc95Wow64GuestRange(A[2], Required)) return STATUS_ACCESS_VIOLATION;
+    RtlZeroMemory(&Guest, sizeof(Guest));
+    Status = NtDuplicateObject(NtCurrentProcess(), Wow64Handle(A[0]), NtCurrentProcess(),
+                               &Handle, 0, 0, DUPLICATE_SAME_ACCESS);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Thread)
+        Status = NtQueryInformationThread(Handle,
+                    (THREADINFOCLASS)(A[1] == ThreadBasicInformation ?
+                        RC95_WOW64_THREAD_BASIC32_CLASS : A[1]),
+                    &Guest, Required, &Returned);
+    else if (A[1] == ProcessBasicInformation || A[1] == ProcessWow64Information)
+    {
+        Status = NtQueryInformationProcess(Handle, ProcessWow64Information,
+                                           &Peb32, sizeof(Peb32), NULL);
+        if (NT_SUCCESS(Status))
+        {
+            if (Peb32 > RC95_WOW64_USER_LIMIT) Status = STATUS_INTEGER_OVERFLOW;
+            else if (A[1] == ProcessWow64Information) Guest.Value = (ULONG)Peb32;
+            else if (!Peb32) Status = STATUS_NOT_SUPPORTED;
+            else
+            {
+                Status = NtQueryInformationProcess(Handle, ProcessBasicInformation,
+                                                   &Basic, sizeof(Basic), NULL);
+                if (NT_SUCCESS(Status))
+                {
+                    if (Basic.UniqueProcessId > MAXULONG || Basic.InheritedFromUniqueProcessId > MAXULONG)
+                        Status = STATUS_INTEGER_OVERFLOW;
+                    else
+                    {
+                        Guest.Process.ExitStatus = Basic.ExitStatus;
+                        Guest.Process.Peb = (ULONG)Peb32;
+                        Guest.Process.AffinityMask = (ULONG)Basic.AffinityMask;
+                        Guest.Process.BasePriority = Basic.BasePriority;
+                        Guest.Process.ProcessId = (ULONG)Basic.UniqueProcessId;
+                        Guest.Process.ParentProcessId = (ULONG)Basic.InheritedFromUniqueProcessId;
+                    }
+                }
+            }
+        }
+        Returned = Required;
+    }
+    else
+        Status = NtQueryInformationProcess(Handle, (PROCESSINFOCLASS)A[1],
+                                           &Guest, Required, &Returned);
+    NtClose(Handle);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Returned != Required) return STATUS_INFO_LENGTH_MISMATCH;
+    Status = Wow64WriteGuest(A[2], &Guest, Required);
+    if (NT_SUCCESS(Status) && A[4])
+        Status = Wow64WriteGuest(A[4], &Required, sizeof(Required));
+    return Status;
+}
+
+static NTSTATUS
+Wow64AlpcCompletion(ULONG Operation, const ULONG *A)
+{
+    RC95_ALPC_COMPLETION_RECORD Records[RC95_ALPC_COMPLETION_LIMIT];
+    ULONG Returned = 0;
+    HANDLE Handle = NULL;
+    NTSTATUS Status;
+    if (Operation == Rc95Wow64AlpcAckCompletions)
+        return NtRc95AlpcAckCompletions(Wow64Handle(A[0]), A[1], A[2]);
+    if (Operation == Rc95Wow64AlpcCreateCompletionSnapshot || Operation == Rc95Wow64AlpcOpenCompletionList)
+    {
+        Status = Wow64ProbeSyncOutput(A[1], sizeof(ULONG));
+        if (!NT_SUCCESS(Status)) return Status;
+        Status = Operation == Rc95Wow64AlpcOpenCompletionList ?
+            NtRc95AlpcOpenCompletionList(Wow64Handle(A[0]), &Handle) :
+            NtRc95AlpcCreateCompletionSnapshot(Wow64Handle(A[0]), &Handle);
+        if (!NT_SUCCESS(Status)) return Status;
+        return Wow64PublishHandle(A[1], Handle);
+    }
+    if (!A[2] || A[2] > RC95_ALPC_COMPLETION_LIMIT ||
+        !Rc95Wow64GuestRange(A[1], A[2] * sizeof(Records[0])) ||
+        !Rc95Wow64Disjoint(A[1], A[2] * sizeof(Records[0]), A[3], sizeof(ULONG)))
+        return STATUS_INVALID_PARAMETER;
+    Status = Wow64ProbeSyncOutput(A[3], sizeof(ULONG));
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlZeroMemory(Records, sizeof(Records));
+    Status = NtRc95AlpcQueryCompletions(Wow64Handle(A[0]), Records, A[2], &Returned);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Returned > A[2]) return STATUS_INTEGER_OVERFLOW;
+    if (Returned)
+    {
+        Status = Wow64WriteGuest(A[1], Records, Returned * sizeof(Records[0]));
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    return Wow64WriteGuest(A[3], &Returned, sizeof(Returned));
+}
+
+static NTSTATUS
+Wow64AlpcCapability(ULONG Operation, const ULONG *A)
+{
+    HANDLE Handle = NULL;
+    ALPC_CONTEXT_ATTR Context;
+    RC95_WOW64_CONTEXT32 Guest;
+    PORT_MESSAGE Message;
+    NTSTATUS Status;
+
+    if (Operation == Rc95Wow64AlpcOpenPortSection ||
+        Operation == Rc95Wow64AlpcRedeemHandle)
+    {
+        if (Operation == Rc95Wow64AlpcRedeemHandle)
+        {
+            if (!Rc95Wow64Disjoint(A[1], sizeof(RC95_WOW64_MESSAGE32), A[3], sizeof(ULONG)))
+                return STATUS_INVALID_PARAMETER;
+            Status = Wow64CaptureMessageHeader(A[1], &Message);
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        Status = Wow64ProbeSyncOutput(A[3], sizeof(ULONG));
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Operation == Rc95Wow64AlpcOpenPortSection)
+            Status = NtRc95AlpcOpenPortSection(Wow64Handle(A[0]), UlongToPtr(A[1]), A[2], &Handle);
+        else
+            Status = NtRc95AlpcRedeemHandle(Wow64Handle(A[0]), &Message, A[2], &Handle);
+        if (Status != STATUS_SUCCESS) return Status;
+        return Wow64PublishHandle(A[3], Handle);
+    }
+    if (Operation == Rc95Wow64AlpcQueryPortSection)
+    {
+        RC95_ALPC_PORT_SECTION_INFO Info;
+        if (!Rc95Wow64GuestRange(A[2], sizeof(Info))) return STATUS_ACCESS_VIOLATION;
+        Status = NtRc95AlpcQueryPortSection(Wow64Handle(A[0]), UlongToPtr(A[1]), &Info);
+        if (!NT_SUCCESS(Status)) return Status;
+        return Wow64WriteGuest(A[2], &Info, sizeof(Info));
+    }
+    if (Operation == Rc95Wow64AlpcCloseCompletionList)
+        return NtRc95AlpcCloseCompletionList(Wow64Handle(A[0]));
+    if (Operation == Rc95Wow64AlpcAckCompletion)
+        return NtRc95AlpcAckCompletion(Wow64Handle(A[0]), A[1]);
+    Status = Wow64ReadGuest(A[1], &Guest, sizeof(Guest));
+    if (!NT_SUCCESS(Status)) return Status;
+    RtlZeroMemory(&Context, sizeof(Context));
+    Context.PortContext = UlongToPtr(Guest.PortContext);
+    Context.MessageContext = UlongToPtr(Guest.MessageContext);
+    Context.Sequence = Guest.Sequence;
+    Context.MessageId = Guest.MessageId;
+    Context.CallbackId = Guest.CallbackId;
+    if (Operation == Rc95Wow64AlpcOfferHandle)
+        return NtRc95AlpcOfferHandle(Wow64Handle(A[0]), &Context, Wow64Handle(A[2]), A[3]);
+    if (Operation == Rc95Wow64AlpcOfferSection)
+        return NtRc95AlpcOfferSection(Wow64Handle(A[0]), &Context, UlongToPtr(A[2]), A[3]);
+    if (Operation == Rc95Wow64AlpcRevokeRequestCapabilities)
+        return NtRc95AlpcRevokeRequestCapabilities(Wow64Handle(A[0]), &Context, A[2]);
+    if (Operation == Rc95Wow64AlpcRevokeSecurity)
+        return NtRc95AlpcRevokeSecurity(Wow64Handle(A[0]), &Context);
+    return NtRc95AlpcRevokeHandle(Wow64Handle(A[0]), &Context);
+}
+
+/* Restrict destination to the issuing process, so handle rollback after a
+ * guest output fault is safe. Source process/handle access is enforced by
+ * NtDuplicateObject, not inferred from the numeric guest handles. */
+static NTSTATUS
+Wow64DuplicateObject(const ULONG *A)
+{
+    HANDLE Duplicate = NULL;
+    NTSTATUS Status;
+    if (A[2] != MAXULONG || (A[5] & ~OBJ_INHERIT) ||
+        (A[6] & ~(DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS)))
+        return STATUS_NOT_SUPPORTED;
+    Status = Wow64ProbeSyncOutput(A[3], sizeof(ULONG));
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = NtDuplicateObject(Wow64Handle(A[0]), Wow64Handle(A[1]), NtCurrentProcess(),
+                               &Duplicate, A[4], A[5], A[6]);
+    if (!NT_SUCCESS(Status)) return Status;
+    return Wow64PublishHandle(A[3], Duplicate);
+}
+
+NTSTATUS
+Wow64CancelFileEx(const ULONG *A, PIO_STATUS_BLOCK Selector)
+{
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status, Copy;
+    RC95_WOW64_IOSB32 Preflight;
+    if (A[1] && !Rc95Wow64Disjoint(A[1], sizeof(Preflight), A[2], sizeof(Preflight)))
+        return STATUS_INVALID_PARAMETER;
+    Status = Wow64ProbeSyncOutput(A[2], sizeof(Preflight));
+    if (!NT_SUCCESS(Status)) return Status;
+    Io.Status = STATUS_PENDING; Io.Information = 0;
+    Status = NtCancelIoFileEx(Wow64Handle(A[0]), Selector, &Io);
+    if (Io.Status == STATUS_PENDING) Io.Status = Status;
+    Copy = Wow64IoStatus(A[2], &Io);
+    return NT_SUCCESS(Copy) ? Status : Copy;
+}
 
 /* Native CPU provider entry point, not a Windows WOW64 export or syscall.
  * Arguments is a native pointer to captured guest argument slots. All memory
@@ -1204,13 +1802,41 @@ Rc95Wow64DispatchInternal(ULONG Operation, const ULONG *Arguments, ULONG Argumen
         case Rc95Wow64AlpcCancel:
             return Wow64CancelMessage(Slots);
         case Rc95Wow64AlpcSendReceive:
-            return Wow64SendReceive(Slots);
+        case Rc95Wow64AlpcSendWithGrant:
+            return Wow64SendReceive(Slots, Operation == Rc95Wow64AlpcSendWithGrant);
+        case Rc95Wow64AlpcQueryCompletions:
+        case Rc95Wow64AlpcAckCompletions:
+        case Rc95Wow64AlpcCreateCompletionSnapshot:
+        case Rc95Wow64AlpcOpenCompletionList:
+            return Wow64AlpcCompletion(Operation, Slots);
+        case Rc95Wow64OpenProcess:
+        case Rc95Wow64OpenThread:
+            return Wow64OpenClient(Slots, Operation == Rc95Wow64OpenThread);
+        case Rc95Wow64QueryInformationProcess:
+        case Rc95Wow64QueryInformationThread:
+            return Wow64QueryClient(Slots, Operation == Rc95Wow64QueryInformationThread);
         case Rc95Wow64AlpcCreate:
             return Wow64CreatePort(Slots);
         case Rc95Wow64AlpcConnect:
             return Wow64ConnectPort(Slots);
         case Rc95Wow64AlpcAccept:
             return Wow64AcceptPort(Slots);
+        case Rc95Wow64FlushInstructionCache:
+        case Rc95Wow64FlushVirtualMemory:
+        case Rc95Wow64LockVirtualMemory:
+        case Rc95Wow64UnlockVirtualMemory:
+            return Wow64MemoryOperation(Operation, Slots);
+        case Rc95Wow64QuerySection:
+            return Wow64QuerySection(Slots);
+        case Rc95Wow64SuspendThread:
+        case Rc95Wow64ResumeThread:
+            return Wow64ChangeSuspend(Operation, Slots);
+        case Rc95Wow64SetInformationThread:
+        case Rc95Wow64SetInformationProcess:
+            return Wow64SetClient(Operation, Slots);
+        case Rc95Wow64GetContextThread:
+        case Rc95Wow64SetContextThread:
+            return Wow64ContextThread(Operation, Slots);
         case Rc95Wow64AllocateMemory:
             return Wow64AllocateMemory(Slots);
         case Rc95Wow64FreeMemory:
@@ -1227,6 +1853,29 @@ Rc95Wow64DispatchInternal(ULONG Operation, const ULONG *Arguments, ULONG Argumen
         }
         case Rc95Wow64Wait:
             return Wow64Wait(Slots);
+        case Rc95Wow64CreateEvent:
+        case Rc95Wow64OpenEvent:
+        case Rc95Wow64CreateSemaphore:
+        case Rc95Wow64OpenSemaphore:
+        case Rc95Wow64CreateIoCompletion:
+        case Rc95Wow64OpenIoCompletion:
+            return Wow64SyncCreate(Slots, Operation);
+        case Rc95Wow64SetEvent:
+        case Rc95Wow64ResetEvent:
+        case Rc95Wow64ClearEvent:
+        case Rc95Wow64ReleaseSemaphore:
+            return Wow64SyncChange(Slots, Operation);
+        case Rc95Wow64QueryEvent:
+        case Rc95Wow64QuerySemaphore:
+        case Rc95Wow64QueryIoCompletion:
+            return Wow64SyncQuery(Slots, Operation);
+        case Rc95Wow64WaitMultiple:
+            return Wow64WaitMultiple(Slots);
+        case Rc95Wow64SetIoCompletion:
+            return NtSetIoCompletion(Wow64Handle(Slots[0]), UlongToPtr(Slots[1]),
+                                     UlongToPtr(Slots[2]), (NTSTATUS)Slots[3], Slots[4]);
+        case Rc95Wow64RemoveIoCompletion:
+            return Wow64RemoveCompletion(Slots);
         case Rc95Wow64AlpcQueryPort:
             return Wow64QueryPort(Slots);
         case Rc95Wow64AlpcSetPort:
@@ -1264,6 +1913,17 @@ Rc95Wow64DispatchInternal(ULONG Operation, const ULONG *Arguments, ULONG Argumen
         case Rc95Wow64AlpcOpenSenderProcess:
         case Rc95Wow64AlpcOpenSenderThread:
             return Wow64OpenSender(Slots, Operation == Rc95Wow64AlpcOpenSenderThread);
+        case Rc95Wow64AlpcQueryPortSection:
+        case Rc95Wow64AlpcRevokeRequestCapabilities:
+        case Rc95Wow64AlpcCloseCompletionList:
+        case Rc95Wow64AlpcOpenPortSection:
+        case Rc95Wow64AlpcOfferHandle:
+        case Rc95Wow64AlpcRedeemHandle:
+        case Rc95Wow64AlpcRevokeHandle:
+        case Rc95Wow64AlpcOfferSection:
+        case Rc95Wow64AlpcRevokeSecurity:
+        case Rc95Wow64AlpcAckCompletion:
+            return Wow64AlpcCapability(Operation, Slots);
         case Rc95Wow64AlpcQueryMessage:
             return Wow64QueryMessage(Slots);
         case Rc95Wow64CreateSection:
@@ -1274,12 +1934,30 @@ Rc95Wow64DispatchInternal(ULONG Operation, const ULONG *Arguments, ULONG Argumen
         case Rc95Wow64UnmapSection:
             if (!Rc95Wow64GuestRange(Slots[1], 1)) return STATUS_ACCESS_VIOLATION;
             return NtUnmapViewOfSection(Wow64Handle(Slots[0]), UlongToPtr(Slots[1]));
+        case Rc95Wow64DeviceIoControl:
+        case Rc95Wow64FsControl:
+            return Wow64ControlFile(Slots, Operation == Rc95Wow64FsControl);
+        case Rc95Wow64CancelIoFileEx:
+            if (Slots[1] && !Rc95Wow64GuestRange(Slots[1], sizeof(RC95_WOW64_IOSB32)))
+                return STATUS_INVALID_PARAMETER;
+            return Wow64CancelFileEx(Slots, (PIO_STATUS_BLOCK)UlongToPtr(Slots[1]));
+        case Rc95Wow64DuplicateObject:
+            return Wow64DuplicateObject(Slots);
+        case Rc95Wow64SetInformationFile:
+            return Wow64SetInformationFile(Slots);
+        case Rc95Wow64QueryInformationFile:
+        case Rc95Wow64QueryVolumeInformationFile:
+        case Rc95Wow64QueryDirectoryFile:
+        case Rc95Wow64FlushBuffersFile:
+            return Wow64FileInformation(Slots, Operation);
         case Rc95Wow64CancelIoFile:
         {
             IO_STATUS_BLOCK Io = {0};
             NTSTATUS Status, Copy;
             if (!Rc95Wow64GuestRange(Slots[1], sizeof(RC95_WOW64_IOSB32)))
                 return STATUS_INVALID_PARAMETER;
+            Status = Wow64ProbeSyncOutput(Slots[1], sizeof(RC95_WOW64_IOSB32));
+            if (!NT_SUCCESS(Status)) return Status;
             Status = NtCancelIoFile(Wow64Handle(Slots[0]), &Io);
             Copy = Wow64IoStatus(Slots[1], &Io);
             return NT_SUCCESS(Copy) ? Status : Copy;
@@ -1293,6 +1971,10 @@ Rc95Wow64DispatchInternal(ULONG Operation, const ULONG *Arguments, ULONG Argumen
         case Rc95Wow64OpenKey:
         case Rc95Wow64CreateKey:
             return Wow64OpenKey(Slots, Operation == Rc95Wow64CreateKey);
+        case Rc95Wow64EnumerateKey:
+        case Rc95Wow64EnumerateValueKey:
+        case Rc95Wow64QueryKey:
+            return Wow64KeyInformation(Slots, Operation);
         case Rc95Wow64QueryValueKey:
         case Rc95Wow64SetValueKey:
         case Rc95Wow64DeleteValueKey:

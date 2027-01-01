@@ -38,6 +38,22 @@ static NTSTATUS (NTAPI *pCancel)(HANDLE, ULONG, PALPC_CONTEXT_ATTR);
 static NTSTATUS (NTAPI *pSet)(HANDLE, ALPC_PORT_INFORMATION_CLASS, PVOID, ULONG);
 static NTSTATUS (NTAPI *pCreateSection)(HANDLE, ULONG, HANDLE, SIZE_T, PALPC_HANDLE, PSIZE_T);
 static NTSTATUS (NTAPI *pDeleteSection)(HANDLE, ULONG, ALPC_HANDLE);
+static NTSTATUS (NTAPI *pOpenSection)(HANDLE, ALPC_HANDLE, ACCESS_MASK, PHANDLE);
+static NTSTATUS (NTAPI *pOffer)(HANDLE, PALPC_CONTEXT_ATTR, HANDLE, ACCESS_MASK);
+static NTSTATUS (NTAPI *pRedeem)(HANDLE, PPORT_MESSAGE, ACCESS_MASK, PHANDLE);
+static NTSTATUS (NTAPI *pRevoke)(HANDLE, PALPC_CONTEXT_ATTR);
+static NTSTATUS (NTAPI *pOfferSection)(HANDLE, PALPC_CONTEXT_ATTR, ALPC_HANDLE, ACCESS_MASK);
+static NTSTATUS (NTAPI *pRevokeSecurity)(HANDLE, PALPC_CONTEXT_ATTR);
+static NTSTATUS (NTAPI *pAckCompletion)(HANDLE, ULONG);
+static NTSTATUS (NTAPI *pSendGrant)(HANDLE, ULONG, PPORT_MESSAGE, PALPC_MESSAGE_ATTRIBUTES,
+    PPORT_MESSAGE, PSIZE_T, PALPC_MESSAGE_ATTRIBUTES, PLARGE_INTEGER, HANDLE, ACCESS_MASK, ULONG);
+static NTSTATUS (NTAPI *pQueryCompletions)(HANDLE, PVOID, ULONG, PULONG);
+static NTSTATUS (NTAPI *pAckCompletions)(HANDLE, ULONG, ULONG);
+static NTSTATUS (NTAPI *pSnapshot)(HANDLE, PHANDLE);
+static NTSTATUS (NTAPI *pOpenList)(HANDLE, PHANDLE);
+static NTSTATUS (NTAPI *pQueryPortSection)(HANDLE, ALPC_HANDLE, PVOID);
+static NTSTATUS (NTAPI *pRevokeCapabilities)(HANDLE, PALPC_CONTEXT_ATTR, ULONG);
+static NTSTATUS (NTAPI *pCloseList)(HANDLE);
 static NTSTATUS (NTAPI *pCreateReserve)(HANDLE, ULONG, SIZE_T, PALPC_HANDLE);
 static NTSTATUS (NTAPI *pDeleteReserve)(HANDLE, ULONG, ALPC_HANDLE);
 static NTSTATUS (NTAPI *pOpenProcess)(PHANDLE, HANDLE, PPORT_MESSAGE, ULONG, ACCESS_MASK, POBJECT_ATTRIBUTES);
@@ -54,6 +70,8 @@ InitContext(TEST_ALPC_ATTRIBUTES *Attributes)
 }
 
 static UNICODE_STRING Name;
+static HANDLE RequestDelivered, RequestChecked;
+static BOOLEAN TestGrants;
 static ULONG ServerSid[(SECURITY_MAX_SID_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG)];
 
 static VOID
@@ -61,6 +79,8 @@ InitPortAttributes(PALPC_PORT_ATTRIBUTES Attributes)
 {
     RtlZeroMemory(Attributes, sizeof(*Attributes));
     Attributes->Flags = ALPC_PORFLG_WAITABLE_PORT | ALPC_PORFLG_ALLOW_IMPERSONATION;
+    if (TestGrants) Attributes->Flags |= RC95_ALPC_PORTFLG_HANDLE_GRANTS;
+    if (pAckCompletion) Attributes->Flags |= RC95_ALPC_PORTFLG_COMPLETION_LOG;
     Attributes->SecurityQos.Length = sizeof(Attributes->SecurityQos);
     Attributes->SecurityQos.ImpersonationLevel = SecurityImpersonation;
     Attributes->SecurityQos.ContextTrackingMode = SECURITY_STATIC_TRACKING;
@@ -104,12 +124,41 @@ InitMessage(TEST_ALPC_MESSAGE *Message, ULONG Value)
     Message->Value = Value;
 }
 
+static VOID
+CheckQueue(HANDLE Port, ULONG Count, ULONG Bytes)
+{
+    RC95_ALPC_QUEUE_INFORMATION Info;
+    ULONG Returned = 0;
+    NTSTATUS Status = pQuery(Port, Rc95AlpcQueueInformation, &Info, sizeof(Info), &Returned);
+    ok_hex(Status, STATUS_SUCCESS);
+    if (NT_SUCCESS(Status))
+    {
+        ok_eq_ulong(Returned, sizeof(Info));
+        ok_eq_ulong(Info.QueuedMessages, Count);
+        ok_eq_ulong(Info.QueuedNativeBytes, Bytes);
+    }
+}
+
+static VOID
+CheckRequests(HANDLE Port, ULONG Count)
+{
+    RC95_ALPC_REQUEST_INFORMATION Info;
+    ULONG Returned = 0;
+    NTSTATUS Status = pQuery(Port, Rc95AlpcRequestInformation, &Info, sizeof(Info), &Returned);
+    ok_hex(Status, STATUS_SUCCESS);
+    if (NT_SUCCESS(Status))
+    {
+        ok_eq_ulong(Returned, sizeof(Info));
+        ok_eq_ulong(Info.OutstandingRequests, Count);
+    }
+}
+
 static DWORD WINAPI
 ClientThread(PVOID Parameter)
 {
     NTSTATUS Status;
-    HANDLE Client = NULL;
-    ALPC_HANDLE Reserve = NULL;
+    HANDLE Client = NULL, GrantEvent = NULL;
+    ALPC_HANDLE Reserve = NULL, DisconnectSection = NULL;
     TEST_ALPC_MESSAGE Message, Reply;
     TEST_ALPC_ATTRIBUTES Context;
     ALPC_PORT_ATTRIBUTES PortAttributes;
@@ -131,6 +180,12 @@ ClientThread(PVOID Parameter)
     ok_hex(Status, STATUS_SUCCESS);
     if (Status != STATUS_SUCCESS) return 1;
     ok_eq_ulong(Message.Value, Magic + 1);
+    {
+        RC95_ALPC_QUEUE_INFORMATION Queue = {0, 0, 1, 4096};
+        RC95_ALPC_REQUEST_INFORMATION Requests = {0, 2};
+        ok_hex(pSet(Client, Rc95AlpcQueueInformation, &Queue, sizeof(Queue)), STATUS_SUCCESS);
+        ok_hex(pSet(Client, Rc95AlpcRequestInformation, &Requests, sizeof(Requests)), STATUS_SUCCESS);
+    }
 
     /* A reserved packet remains reusable after the receive consumes it. */
     if (pCreateReserve && pDeleteReserve)
@@ -162,11 +217,14 @@ ClientThread(PVOID Parameter)
                           (Reserve ? RC95_ALPC_MSGFLG_USE_RESERVE : 0), &Message.Header, NULL,
                           &Reply.Header, &Size, NULL, &Timeout);
     ok_hex(Status, STATUS_BUFFER_TOO_SMALL);
-    ok_eq_ulong(Size, sizeof(Reply));
+    ok_eq_ulong(Size, sizeof(PORT_MESSAGE) + sizeof(ULONG));
+    CheckQueue(Client, 1, sizeof(PORT_MESSAGE) + sizeof(ULONG));
     Size = sizeof(Reply);
     Status = pSendReceive(Client, 0, NULL, NULL, &Reply.Header, &Size, NULL, &Timeout);
     ok_hex(Status, STATUS_SUCCESS);
     if (Status == STATUS_SUCCESS) ok_eq_ulong(Reply.Value, Magic + 3);
+    CheckQueue(Client, 0, 0);
+    CheckRequests(Client, 0);
 
     /* The server queued and cancelled datagrams while this thread was
      * blocked on its synchronous request. Neither data nor readiness remains. */
@@ -180,15 +238,149 @@ ClientThread(PVOID Parameter)
     InitMessage(&Message, Magic + 6);
     Message.Header.u2.s2.Type = LPC_REQUEST;
     InitContext(&Context);
-    Status = pSendReceive(Client, 0, &Message.Header, &Context.Header,
-                          NULL, NULL, NULL, NULL);
+    if (TestGrants && pSendGrant)
+    {
+        GrantEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ok(GrantEvent != NULL, "Grant event allocation failed\n");
+        /* Invalid policy must not enqueue anything. The subsequent valid
+         * request must carry its grant before any receiver can dequeue it. */
+        ok_hex(pSendGrant(Client, 0, &Message.Header, &Context.Header, NULL, NULL,
+                          NULL, NULL, GrantEvent, EVENT_MODIFY_STATE, 4), STATUS_INVALID_PARAMETER);
+        Status = pSendGrant(Client, 0, &Message.Header, &Context.Header, NULL, NULL,
+                            NULL, NULL, GrantEvent, GrantEvent ? EVENT_MODIFY_STATE : 0,
+                            RC95_ALPC_SEND_NO_IMPERSONATION);
+    }
+    else
+        Status = pSendReceive(Client, 0, &Message.Header, &Context.Header,
+                              NULL, NULL, NULL, NULL);
     ok_hex(Status, STATUS_SUCCESS);
     ok_eq_ulong(Context.Header.ValidAttributes, ALPC_MESSAGE_CONTEXT_ATTRIBUTE);
     ok(Context.Context.MessageId != 0, "Missing sender context\n");
+    if (RequestDelivered && RequestChecked)
+    {
+        DWORD Wait = WaitForSingleObject(RequestDelivered, 5000);
+        ok_eq_ulong(Wait, WAIT_OBJECT_0);
+        if (Wait == WAIT_OBJECT_0)
+        {
+            CheckRequests(Client, 1);
+            if (TestGrants)
+            {
+                if (!pSendGrant)
+                {
+                    GrantEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    ok(GrantEvent != NULL, "Grant event allocation failed\n");
+                    if (GrantEvent)
+                        ok_hex(pOffer(Client, &Context.Context, GrantEvent, EVENT_MODIFY_STATE), STATUS_SUCCESS);
+                }
+                if (GrantEvent)
+                    ok_hex(pOffer(Client, &Context.Context, GrantEvent, EVENT_MODIFY_STATE), STATUS_ALREADY_REGISTERED);
+            }
+            /* Listener quota is one, endpoint quota two, and the server
+             * has already dequeued the request. Only the retained waiter
+             * should prevent another async request. */
+            InitMessage(&Message, Magic + 60);
+            Message.Header.u2.s2.Type = LPC_REQUEST;
+            ok_hex(pSendReceive(Client, 0, &Message.Header, NULL, NULL, NULL, NULL, NULL),
+                   STATUS_QUOTA_EXCEEDED);
+        }
+        SetEvent(RequestChecked);
+    }
     Size = sizeof(Reply);
     Status = pSendReceive(Client, 0, NULL, NULL, &Reply.Header, &Size, NULL, &Timeout);
     ok_hex(Status, STATUS_SUCCESS);
     if (Status == STATUS_SUCCESS) ok_eq_ulong(Reply.Value, Magic + 7);
+    if (GrantEvent)
+    {
+        ok_eq_ulong(WaitForSingleObject(GrantEvent, 0), WAIT_OBJECT_0);
+        ok_hex(pRevoke(Client, &Context.Context), STATUS_NOT_FOUND);
+        CloseHandle(GrantEvent);
+    }
+    CheckRequests(Client, 0);
+
+    if (TestGrants && pOfferSection && pRevokeSecurity && pOpenSection && RequestChecked)
+    {
+        ALPC_HANDLE SectionId = NULL;
+        HANDLE Section = NULL;
+        PVOID View = NULL;
+        SIZE_T ViewSize = 4096;
+        Status = pCreateSection(Client, 0, NULL, 4096, &SectionId, &Size);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status))
+        {
+            Status = pOpenSection(Client, SectionId, SECTION_MAP_READ | SECTION_MAP_WRITE, &Section);
+            ok_hex(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+            {
+                Status = NtMapViewOfSection(Section, NtCurrentProcess(), &View, 0, 0, NULL,
+                                            &ViewSize, ViewUnmap, 0, PAGE_READWRITE);
+                ok_hex(Status, STATUS_SUCCESS);
+                if (NT_SUCCESS(Status))
+                {
+                    *(ULONG *)View = Magic + 61;
+                    NtUnmapViewOfSection(NtCurrentProcess(), View);
+                }
+                NtClose(Section);
+            }
+        }
+        InitMessage(&Message, Magic + 61);
+        Message.Header.u2.s2.Type = LPC_REQUEST;
+        InitContext(&Context);
+        if (pSendGrant && SectionId)
+            Status = pSendGrant(Client, 0, &Message.Header, &Context.Header, NULL, NULL, NULL,
+                                NULL, SectionId, SECTION_MAP_READ, RC95_ALPC_SEND_SECTION_GRANT);
+        else
+            Status = pSendReceive(Client, 0, &Message.Header, &Context.Header, NULL, NULL, NULL, NULL);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (Status == STATUS_SUCCESS)
+        {
+            if (SectionId)
+                ok_hex(pOfferSection(Client, &Context.Context, SectionId, SECTION_MAP_READ),
+                       pSendGrant ? STATUS_ALREADY_REGISTERED : STATUS_SUCCESS);
+            if (pRevokeCapabilities)
+            {
+                ok_hex(pRevokeCapabilities(Client, &Context.Context, 0), STATUS_INVALID_PARAMETER);
+                ok_hex(pRevokeCapabilities(Client, &Context.Context, RC95_ALPC_REVOKE_IMPERSONATION), STATUS_SUCCESS);
+                ok_hex(pRevokeCapabilities(Client, &Context.Context, RC95_ALPC_REVOKE_IMPERSONATION), STATUS_NOT_FOUND);
+            }
+            else ok_hex(pRevokeSecurity(Client, &Context.Context), STATUS_SUCCESS);
+            ok_hex(pRevokeSecurity(Client, &Context.Context), STATUS_NOT_FOUND);
+        }
+        /* The retained grant owns its object independently of registration. */
+        if (SectionId) ok_hex(pDeleteSection(Client, 0, SectionId), STATUS_SUCCESS);
+        SetEvent(RequestChecked);
+        Size = sizeof(Reply);
+        Status = pSendReceive(Client, 0, NULL, NULL, &Reply.Header, &Size, NULL, &Timeout);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (Status == STATUS_SUCCESS) ok_eq_ulong(Reply.Value, Magic + 62);
+    }
+
+    if (TestGrants && pRevokeCapabilities && pSendGrant && RequestChecked)
+    {
+        HANDLE Event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ResetEvent(RequestChecked);
+        ok(Event != NULL, "Failed to allocate revocation test event\n");
+        InitMessage(&Message, Magic + 63);
+        Message.Header.u2.s2.Type = LPC_REQUEST;
+        InitContext(&Context);
+        Status = pSendGrant(Client, 0, &Message.Header, &Context.Header, NULL, NULL, NULL,
+                            NULL, Event, Event ? EVENT_MODIFY_STATE : 0, 0);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status))
+        {
+            ok_hex(pRevokeCapabilities(Client, &Context.Context, RC95_ALPC_REVOKE_MASK), STATUS_SUCCESS);
+            ok_hex(pRevokeCapabilities(Client, &Context.Context, RC95_ALPC_REVOKE_MASK), STATUS_NOT_FOUND);
+        }
+        SetEvent(RequestChecked);
+        Size = sizeof(Reply);
+        Status = pSendReceive(Client, 0, NULL, NULL, &Reply.Header, &Size, NULL, &Timeout);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (Status == STATUS_SUCCESS) ok_eq_ulong(Reply.Value, Magic + 64);
+        if (Event)
+        {
+            ok_eq_ulong(WaitForSingleObject(Event, 0), WAIT_TIMEOUT);
+            CloseHandle(Event);
+        }
+    }
 
     /* The receiver cancels a delivered synchronous request explicitly. */
     InitMessage(&Message, Magic + 8);
@@ -196,6 +388,7 @@ ClientThread(PVOID Parameter)
     Status = pSendReceive(Client, ALPC_MSGFLG_SYNC_REQUEST, &Message.Header, NULL,
                           &Reply.Header, &Size, NULL, &Timeout);
     ok_hex(Status, STATUS_CANCELLED);
+    CheckRequests(Client, 0);
 
     /* A datagram is delivered to the server communication endpoint. */
     InitMessage(&Message, Magic + 4);
@@ -230,7 +423,13 @@ ClientThread(PVOID Parameter)
     Status = pSendReceive(Client, ALPC_MSGFLG_SYNC_REQUEST, &Message.Header, NULL,
                           &Reply.Header, &Size, NULL, &Timeout);
     ok_hex(Status, STATUS_TIMEOUT);
+    CheckRequests(Client, 0);
 
+    if (pOfferSection)
+    {
+        Size = 0;
+        ok_hex(pCreateSection(Client, 0, NULL, 4096, &DisconnectSection, &Size), STATUS_SUCCESS);
+    }
     /* The client exits only after the server disconnects, waking this wait. */
     Timeout.QuadPart = -50000000;
     Size = sizeof(Reply);
@@ -239,6 +438,15 @@ ClientThread(PVOID Parameter)
     if (Status == STATUS_PORT_DISCONNECTED)
     {
         ALPC_HANDLE SectionId = NULL;
+        if (DisconnectSection)
+        {
+            RC95_ALPC_SECTION_INFORMATION Accounting;
+            ULONG SectionReturned;
+            ok_hex(pQuery(Client, Rc95AlpcSectionInformation, &Accounting, sizeof(Accounting),
+                          &SectionReturned), STATUS_SUCCESS);
+            ok_eq_ulong(Accounting.RegisteredSections, 0);
+            ok_eq_ulong(Accounting.RegisteredBytes, 0);
+        }
         Status = pCreateSection(Client, 0, NULL, 4096, &SectionId, &Size);
         ok_hex(Status, STATUS_PORT_DISCONNECTED);
         if (Status == STATUS_SUCCESS) pDeleteSection(Client, 0, SectionId);
@@ -278,6 +486,7 @@ START_TEST(NtAlpc)
     SIZE_T Size;
     ULONG Returned;
     PVOID Context = (PVOID)(ULONG_PTR)0x1234;
+    PVOID LiveView = NULL;
     HANDLE CompetingThread = NULL;
     BOOL CompletionReady = FALSE;
     ULONG Index;
@@ -292,6 +501,22 @@ START_TEST(NtAlpc)
     pSet = (void *)GetProcAddress(Ntdll, "NtAlpcSetInformation");
     pCreateSection = (void *)GetProcAddress(Ntdll, "NtAlpcCreatePortSection");
     pDeleteSection = (void *)GetProcAddress(Ntdll, "NtAlpcDeletePortSection");
+    pOpenSection = (void *)GetProcAddress(Ntdll, "NtRc95AlpcOpenPortSection");
+    pOffer = (void *)GetProcAddress(Ntdll, "NtRc95AlpcOfferHandle");
+    pRedeem = (void *)GetProcAddress(Ntdll, "NtRc95AlpcRedeemHandle");
+    pRevoke = (void *)GetProcAddress(Ntdll, "NtRc95AlpcRevokeHandle");
+    TestGrants = pOffer && pRedeem && pRevoke;
+    pOfferSection = (void *)GetProcAddress(Ntdll, "NtRc95AlpcOfferSection");
+    pRevokeSecurity = (void *)GetProcAddress(Ntdll, "NtRc95AlpcRevokeSecurity");
+    pAckCompletion = (void *)GetProcAddress(Ntdll, "NtRc95AlpcAckCompletion");
+    pSendGrant = (void *)GetProcAddress(Ntdll, "NtRc95AlpcSendWithGrant");
+    pQueryCompletions = (void *)GetProcAddress(Ntdll, "NtRc95AlpcQueryCompletions");
+    pAckCompletions = (void *)GetProcAddress(Ntdll, "NtRc95AlpcAckCompletions");
+    pSnapshot = (void *)GetProcAddress(Ntdll, "NtRc95AlpcCreateCompletionSnapshot");
+    pOpenList = (void *)GetProcAddress(Ntdll, "NtRc95AlpcOpenCompletionList");
+    pQueryPortSection = (void *)GetProcAddress(Ntdll, "NtRc95AlpcQueryPortSection");
+    pRevokeCapabilities = (void *)GetProcAddress(Ntdll, "NtRc95AlpcRevokeRequestCapabilities");
+    pCloseList = (void *)GetProcAddress(Ntdll, "NtRc95AlpcCloseCompletionList");
     pCreateReserve = (void *)GetProcAddress(Ntdll, "NtAlpcCreateResourceReserve");
     pDeleteReserve = (void *)GetProcAddress(Ntdll, "NtAlpcDeleteResourceReserve");
     pOpenProcess = (void *)GetProcAddress(Ntdll, "NtAlpcOpenSenderProcess");
@@ -336,6 +561,14 @@ START_TEST(NtAlpc)
     Status = pCreate(&Listener, &Attributes, &PortAttributes);
     ok_hex(Status, STATUS_SUCCESS);
     if (Status != STATUS_SUCCESS) return;
+    {
+        RC95_ALPC_REQUEST_INFORMATION Requests = {0, 1};
+        ok_hex(pSet(Listener, Rc95AlpcRequestInformation, &Requests, sizeof(Requests)), STATUS_SUCCESS);
+        CheckRequests(Listener, 0);
+        RequestDelivered = CreateEventW(NULL, FALSE, FALSE, NULL);
+        RequestChecked = CreateEventW(NULL, FALSE, FALSE, NULL);
+        ok(RequestDelivered && RequestChecked, "Request quota test events unavailable\n");
+    }
 
     Status = pInitAttributes(ALPC_MESSAGE_CONTEXT_ATTRIBUTE, NULL, 0, &Size);
     ok_hex(Status, STATUS_BUFFER_TOO_SMALL);
@@ -380,6 +613,41 @@ START_TEST(NtAlpc)
     if (Status == STATUS_SUCCESS)
     {
         ok(Size >= 4096, "Section too small: %lu\n", (ULONG)Size);
+        if (pOpenSection)
+        {
+            HANDLE Section = NULL;
+            RC95_ALPC_SECTION_INFORMATION Accounting, Limit = {0, 0, 1, 4096};
+            ULONG SectionReturned;
+            ALPC_HANDLE Excess = NULL;
+            SIZE_T ExcessSize;
+            PVOID Base = NULL;
+            SIZE_T View = 4096;
+            ok_hex(pQuery(Listener, Rc95AlpcSectionInformation, &Accounting, sizeof(Accounting),
+                          &SectionReturned), STATUS_SUCCESS);
+            ok_eq_ulong(Accounting.RegisteredSections, 1);
+            ok_eq_ulong(Accounting.RegisteredBytes, Size);
+            ok_hex(pSet(Listener, Rc95AlpcSectionInformation, &Limit, sizeof(Limit)), STATUS_SUCCESS);
+            ok_hex(pCreateSection(Listener, 0, NULL, 4096, &Excess, &ExcessSize), STATUS_QUOTA_EXCEEDED);
+            Limit.SectionLimit = RC95_ALPC_LISTENER_SECTION_COUNT;
+            Limit.ByteLimit = RC95_ALPC_LISTENER_SECTION_CAPACITY;
+            ok_hex(pSet(Listener, Rc95AlpcSectionInformation, &Limit, sizeof(Limit)), STATUS_SUCCESS);
+            ok_hex(pOpenSection(Listener, SectionId, SECTION_MAP_EXECUTE, &Section), STATUS_ACCESS_DENIED);
+            Status = pOpenSection(Listener, SectionId, SECTION_MAP_READ | SECTION_MAP_WRITE, &Section);
+            ok_hex(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+            {
+                Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Base, 0, 0, NULL,
+                                            &View, ViewUnmap, 0, PAGE_READWRITE);
+                ok_hex(Status, STATUS_SUCCESS);
+                if (NT_SUCCESS(Status))
+                {
+                    *(volatile ULONG *)Base = Magic;
+                    ok_eq_ulong(*(volatile ULONG *)Base, Magic);
+                    NtUnmapViewOfSection(NtCurrentProcess(), Base);
+                }
+                NtClose(Section);
+            }
+        }
         Status = pCreate(&OtherPort, NULL, NULL);
         ok_hex(Status, STATUS_SUCCESS);
         if (Status == STATUS_SUCCESS)
@@ -392,8 +660,58 @@ START_TEST(NtAlpc)
         }
         ok_hex(pDeleteSection(Listener, 0, SectionId), STATUS_SUCCESS);
         ok_hex(pDeleteSection(Listener, 0, SectionId), STATUS_INVALID_HANDLE);
+        if (pOpenSection)
+        {
+            RC95_ALPC_SECTION_INFORMATION Accounting;
+            HANDLE Section = NULL;
+            ULONG SectionReturned;
+            ok_hex(pOpenSection(Listener, SectionId, SECTION_MAP_READ, &Section), STATUS_INVALID_HANDLE);
+            ok_hex(pQuery(Listener, Rc95AlpcSectionInformation, &Accounting, sizeof(Accounting),
+                          &SectionReturned), STATUS_SUCCESS);
+            ok_eq_ulong(Accounting.RegisteredSections, 0);
+            ok_eq_ulong(Accounting.RegisteredBytes, 0);
+        }
         SectionId = NULL;
     }
+    if (pQueryPortSection && pOpenSection)
+    {
+        RC95_ALPC_PORT_SECTION_INFO Info;
+        HANDLE ReadOnly = NULL, Writer = NULL, Imported = NULL;
+        LARGE_INTEGER SectionSize;
+        ALPC_HANDLE ReadId = NULL;
+        SIZE_T Actual;
+        SectionSize.QuadPart = 4096;
+        Status = NtCreateSection(&Writer, SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE,
+                                  NULL, &SectionSize, PAGE_READWRITE, SEC_COMMIT, NULL);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status))
+        {
+            Status = NtDuplicateObject(NtCurrentProcess(), Writer, NtCurrentProcess(), &Imported,
+                                       SECTION_QUERY | SECTION_MAP_READ, 0, 0);
+            ok_hex(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+            {
+                ok_hex(pCreateSection(Listener, 0, Imported, 4096, &ReadId, &Actual), STATUS_ACCESS_DENIED);
+                Status = pCreateSection(Listener, RC95_ALPC_SECTION_READ_ONLY, Imported, 4096, &ReadId, &Actual);
+                ok_hex(Status, STATUS_SUCCESS);
+                if (NT_SUCCESS(Status))
+                {
+                    ok_hex(pQueryPortSection(Listener, ReadId, &Info), STATUS_SUCCESS);
+                    ok_eq_ulong(Info.Size, Actual);
+                    ok_eq_ulong(Info.Access, SECTION_QUERY | SECTION_MAP_READ);
+                    ok_eq_ulong(Info.Flags, RC95_ALPC_SECTION_READ_ONLY);
+                    ok_hex(pOpenSection(Listener, ReadId, SECTION_MAP_WRITE, &ReadOnly), STATUS_ACCESS_DENIED);
+                    ok_hex(pOpenSection(Listener, ReadId, SECTION_MAP_READ, &ReadOnly), STATUS_SUCCESS);
+                    if (ReadOnly) NtClose(ReadOnly);
+                    ok_hex(pDeleteSection(Listener, 0, ReadId), STATUS_SUCCESS);
+                    ok_hex(pQueryPortSection(Listener, ReadId, &Info), STATUS_INVALID_HANDLE);
+                }
+                NtClose(Imported);
+            }
+            NtClose(Writer);
+        }
+    }
+
 
     Timeout.QuadPart = -50000000;
     Poll.QuadPart = 0;
@@ -496,10 +814,12 @@ START_TEST(NtAlpc)
 
     /* A waitable port stays signaled until the queued message is consumed. */
     ok_hex(NtWaitForSingleObject(Listener, FALSE, &Timeout), STATUS_SUCCESS);
+    CheckQueue(Listener, 1, sizeof(PORT_MESSAGE) + sizeof(ULONG));
     Size = sizeof(PORT_MESSAGE);
     Status = pSendReceive(Listener, 0, NULL, NULL, &Message.Header, &Size, NULL, &Timeout);
     ok_hex(Status, STATUS_BUFFER_TOO_SMALL);
     ok_eq_ulong(Size, sizeof(PORT_MESSAGE) + sizeof(ULONG));
+    CheckQueue(Listener, 1, sizeof(PORT_MESSAGE) + sizeof(ULONG));
     ok_hex(NtWaitForSingleObject(Listener, FALSE, &Poll), STATUS_SUCCESS);
     Size = sizeof(Message);
     Status = pSendReceive(Listener, 0, NULL, NULL, &Message.Header, &Size, NULL, &Timeout);
@@ -539,11 +859,21 @@ START_TEST(NtAlpc)
             }
         }
     }
+    ok_hex(NtWaitForSingleObject(Listener, FALSE, &Timeout), STATUS_SUCCESS);
+    CheckQueue(Server, 1, sizeof(PORT_MESSAGE) + sizeof(ULONG));
+    CheckQueue(Listener, CompetingThread ? 2 : 1,
+               (CompetingThread ? 2 : 1) * (sizeof(PORT_MESSAGE) + sizeof(ULONG)));
+    if (CompetingThread)
+    {
+        RC95_ALPC_QUEUE_INFORMATION Queue = {0, 0, 1, 4096};
+        ok_hex(pSet(Listener, Rc95AlpcQueueInformation, &Queue, sizeof(Queue)), STATUS_DEVICE_BUSY);
+    }
     Size = sizeof(Message);
     Status = pSendReceive(Listener, 0, NULL, NULL, &Message.Header, &Size, NULL, &Timeout);
     ok_hex(Status, STATUS_SUCCESS);
     if (Status != STATUS_SUCCESS) goto Cleanup;
     ok_eq_ulong(Message.Header.u2.s2.Type, LPC_REQUEST);
+    CheckQueue(Server, 0, 0);
     if (Message.Header.u2.s2.Type != LPC_REQUEST) goto Cleanup;
     ok_eq_ulong(Message.Value, Magic + 2);
     if (CompetingThread)
@@ -601,6 +931,10 @@ START_TEST(NtAlpc)
         ok_hex(Status, STATUS_SUCCESS);
         if (Status != STATUS_SUCCESS) goto Cleanup;
         ok_eq_ulong(MessageAttributes.Header.ValidAttributes, ALPC_MESSAGE_CONTEXT_ATTRIBUTE);
+        /* The client set a one-message receive quota before its sync
+         * request. A second datagram cannot be queued until cancellation. */
+        ok_hex(pSendReceive(Server, 0, &Datagram.Header, NULL, NULL, NULL, NULL, NULL),
+               STATUS_QUOTA_EXCEEDED);
         Forged = MessageAttributes.Context;
         Forged.Sequence++;
         ok_hex(pCancel(Server, 0, &Forged), STATUS_INVALID_PARAMETER);
@@ -610,6 +944,30 @@ START_TEST(NtAlpc)
         ok_hex(pCancel(Server, 0, &MessageAttributes.Context), STATUS_NOT_FOUND);
     }
 
+    {
+        RC95_ALPC_REPLY_INFORMATION Replies = {0, 0, sizeof(PORT_MESSAGE)};
+        RC95_ALPC_MESSAGE_STATE State;
+        PORT_MESSAGE Forged = Message.Header;
+        ULONG ReplyReturned;
+        ok_hex(pQueryMessage(Listener, &Message.Header, Rc95AlpcMessageStateInformation,
+                             &State, sizeof(State), &ReplyReturned), STATUS_SUCCESS);
+        ok_eq_ulong(State.State, RC95_ALPC_REQUEST_DELIVERED);
+        ok_eq_ulong(State.Status, STATUS_PENDING);
+        ok_eq_ulong(State.Flags, 0);
+        Forged.ClientId.UniqueThread = NULL;
+        ok_hex(pQueryMessage(Listener, &Forged, Rc95AlpcMessageStateInformation,
+                             &State, sizeof(State), &ReplyReturned), STATUS_NOT_FOUND);
+        /* The first reply exceeds the storage limit, but the same
+         * outstanding delivered request remains eligible for retry. */
+        ok_hex(pSet(Listener, Rc95AlpcReplyInformation, &Replies, sizeof(Replies)), STATUS_SUCCESS);
+        ok_hex(pSendReceive(Listener, ALPC_MSGFLG_REPLY_MESSAGE, &Message.Header,
+                            NULL, NULL, NULL, NULL, NULL), STATUS_QUOTA_EXCEEDED);
+        ok_hex(pQuery(Listener, Rc95AlpcReplyInformation, &Replies, sizeof(Replies), &ReplyReturned), STATUS_SUCCESS);
+        ok_eq_ulong(Replies.RetainedReplies, 0);
+        ok_eq_ulong(Replies.RetainedNativeBytes, 0);
+        Replies.NativeByteLimit = RC95_ALPC_LISTENER_REPLY_BYTES;
+        ok_hex(pSet(Listener, Rc95AlpcReplyInformation, &Replies, sizeof(Replies)), STATUS_SUCCESS);
+    }
     Message.Value++;
     InitContext(&MessageAttributes);
     Status = pSendReceive(Listener, ALPC_MSGFLG_REPLY_MESSAGE, &Message.Header,
@@ -629,7 +987,70 @@ START_TEST(NtAlpc)
     ok_hex(Status, STATUS_SUCCESS);
     if (Status != STATUS_SUCCESS) goto Cleanup;
     ok_eq_ulong(Message.Value, Magic + 6);
-    CheckImpersonation(Listener, &Message.Header);
+    CheckQueue(Listener, 0, 0);
+    CheckRequests(Listener, 1);
+    {
+        RC95_ALPC_MESSAGE_STATE State;
+        ULONG StateReturned;
+        ok_hex(pQueryMessage(Listener, &Message.Header, Rc95AlpcMessageStateInformation,
+                             NULL, 0, &StateReturned), STATUS_BUFFER_TOO_SMALL);
+        ok_eq_ulong(StateReturned, sizeof(State));
+        ok_hex(pQueryMessage(Server, &Message.Header, Rc95AlpcMessageStateInformation,
+                             &State, sizeof(State), &StateReturned), STATUS_SUCCESS);
+        ok_eq_ulong(State.State, RC95_ALPC_REQUEST_DELIVERED);
+        ok_eq_ulong(State.Flags, RC95_ALPC_REQUEST_ASYNC);
+    }
+    if (RequestDelivered && RequestChecked)
+    {
+        if (TestGrants && pSendGrant)
+        {
+            RC95_ALPC_GRANT_INFORMATION Grant;
+            ULONG GrantReturned;
+            /* This precedes the sender's delivered notification, so a
+             * post-submission offer could not satisfy this assertion. */
+            ok_hex(pQueryMessage(Server, &Message.Header, Rc95AlpcMessageGrantInformation,
+                                 &Grant, sizeof(Grant), &GrantReturned), STATUS_SUCCESS);
+            ok_eq_ulong(Grant.State, RC95_ALPC_GRANT_OFFERED);
+            ok_eq_ulong(Grant.Kind, RC95_ALPC_GRANT_EVENT);
+        }
+        SetEvent(RequestDelivered);
+        ok_eq_ulong(WaitForSingleObject(RequestChecked, 5000), WAIT_OBJECT_0);
+        if (TestGrants)
+        {
+            RC95_ALPC_GRANT_INFORMATION Grant;
+            ULONG GrantReturned;
+            HANDLE Event = NULL;
+            PORT_MESSAGE Forged = Message.Header;
+            Forged.ClientId.UniqueThread = NULL;
+            ok_hex(pQueryMessage(Listener, &Message.Header, Rc95AlpcMessageGrantInformation,
+                                 &Grant, sizeof(Grant), &GrantReturned), STATUS_SUCCESS);
+            ok_eq_ulong(Grant.State, RC95_ALPC_GRANT_OFFERED);
+            ok_eq_ulong(Grant.Kind, RC95_ALPC_GRANT_EVENT);
+            ok_hex(pRedeem(Server, &Forged, EVENT_MODIFY_STATE, &Event), STATUS_NOT_FOUND);
+            ok_hex(pRedeem(Server, &Message.Header, EVENT_ALL_ACCESS, &Event), STATUS_ACCESS_DENIED);
+            Status = pRedeem(Server, &Message.Header, EVENT_MODIFY_STATE, &Event);
+            ok_hex(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+            {
+                ok_hex(NtSetEvent(Event, NULL), STATUS_SUCCESS);
+                NtClose(Event);
+                Event = NULL;
+            }
+            ok_hex(pRedeem(Listener, &Message.Header, EVENT_MODIFY_STATE, &Event), STATUS_NOT_FOUND);
+            ok_hex(pQueryMessage(Server, &Message.Header, Rc95AlpcMessageGrantInformation,
+                                 &Grant, sizeof(Grant), &GrantReturned), STATUS_SUCCESS);
+            ok_eq_ulong(Grant.State, RC95_ALPC_GRANT_CLAIMED);
+        }
+    }
+    if (TestGrants && pSendGrant)
+    {
+        HANDLE NoToken = NULL;
+        Status = pImpersonate(Listener, &Message.Header, 0);
+        ok_hex(Status, STATUS_ACCESS_DENIED);
+        if (NT_SUCCESS(Status)) NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken,
+                                                      &NoToken, sizeof(NoToken));
+    }
+    else CheckImpersonation(Listener, &Message.Header);
     ok_eq_ulong(MessageAttributes.Header.ValidAttributes, ALPC_MESSAGE_CONTEXT_ATTRIBUTE);
     ok(MessageAttributes.Context.PortContext == Context, "Incorrect communication context\n");
     ok_eq_ulong(MessageAttributes.Context.MessageId, Message.Header.MessageId);
@@ -637,6 +1058,202 @@ START_TEST(NtAlpc)
     Status = pSendReceive(Listener, ALPC_MSGFLG_REPLY_MESSAGE, &Message.Header, NULL,
                           NULL, NULL, NULL, NULL);
     ok_hex(Status, STATUS_SUCCESS);
+
+    if (pAckCompletion)
+    {
+        RC95_ALPC_COMPLETION_INFORMATION Notification, Again;
+        ULONG ReturnedBytes;
+        Status = pQuery(Listener, Rc95AlpcCompletionInformation, &Notification,
+                        sizeof(Notification), &ReturnedBytes);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status) && Notification.Count)
+        {
+            ok_eq_ulong(ReturnedBytes, sizeof(Notification));
+            ok(Notification.Head.Sequence != 0, "Zero journal sequence\n");
+            ok_hex(pQuery(Listener, Rc95AlpcCompletionInformation, &Again,
+                          sizeof(Again), NULL), STATUS_SUCCESS);
+            ok_eq_ulong(Again.Head.Sequence, Notification.Head.Sequence);
+            if (pOpenList)
+            {
+                HANDLE LiveSection = NULL, AgainSection = NULL;
+                SIZE_T LiveSize = 4096;
+                Status = pOpenList(Listener, &LiveSection);
+                ok_hex(Status, STATUS_SUCCESS);
+                if (NT_SUCCESS(Status))
+                {
+                    Status = pOpenList(Listener, &AgainSection);
+                    ok_hex(Status, STATUS_SUCCESS);
+                    if (NT_SUCCESS(Status)) NtClose(AgainSection);
+                    Status = NtMapViewOfSection(LiveSection, NtCurrentProcess(), &LiveView,
+                                                0, 0, NULL, &LiveSize, ViewUnmap, 0, PAGE_READWRITE);
+                    ok(Status == STATUS_ACCESS_DENIED || Status == STATUS_SECTION_PROTECTION,
+                       "Unexpected writable map status %lx\n", Status);
+                    if (NT_SUCCESS(Status)) NtUnmapViewOfSection(NtCurrentProcess(), LiveView);
+                    LiveView = NULL;
+                    LiveSize = 4096;
+                    Status = NtMapViewOfSection(LiveSection, NtCurrentProcess(), &LiveView,
+                                                0, 0, NULL, &LiveSize, ViewUnmap, 0, PAGE_READONLY);
+                    ok_hex(Status, STATUS_SUCCESS);
+                    if (NT_SUCCESS(Status))
+                    {
+                        PVOID Protect = LiveView;
+                        SIZE_T ProtectSize = 4096;
+                        ULONG Old;
+                        RC95_ALPC_COMPLETION_LIST *Live = LiveView;
+                        ok_eq_ulong(Live->Version, RC95_ALPC_COMPLETION_LIST_VERSION);
+                        ok_eq_ulong(Live->Limit, RC95_ALPC_COMPLETION_LIMIT);
+                        ok_hex(NtProtectVirtualMemory(NtCurrentProcess(), &Protect, &ProtectSize,
+                                                      PAGE_READWRITE, &Old), STATUS_INVALID_PAGE_PROTECTION);
+                    }
+                    else LiveView = NULL;
+                    NtClose(LiveSection);
+                }
+            }
+            if (pQueryCompletions && pAckCompletions && pSnapshot)
+            {
+                RC95_ALPC_COMPLETION_RECORD Records[RC95_ALPC_COMPLETION_LIMIT];
+                RC95_ALPC_COMPLETION_SNAPSHOT *Snapshot;
+                HANDLE Section = NULL;
+                PVOID Base = NULL;
+                SIZE_T ViewSize = 4096;
+                ULONG Count = 0;
+                ok_hex(pQueryCompletions(Listener, Records, 0, &Count), STATUS_INVALID_PARAMETER);
+                ok_hex(pQueryCompletions(Listener, Records, 2, (PULONG)Records), STATUS_INVALID_PARAMETER);
+                ok_hex(pQueryCompletions(Listener, Records, 2, &Count), STATUS_SUCCESS);
+                ok(Count && Count <= 2, "Unexpected record count %lu\n", Count);
+                if (Count) ok_eq_ulong(Records[0].Sequence, Notification.Head.Sequence);
+                Status = pSnapshot(Listener, &Section);
+                ok_hex(Status, STATUS_SUCCESS);
+                if (NT_SUCCESS(Status))
+                {
+                    Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Base, 0, 0, NULL,
+                                                &ViewSize, ViewUnmap, 0, PAGE_READWRITE);
+                    ok_hex(Status, STATUS_ACCESS_DENIED);
+                    if (NT_SUCCESS(Status)) NtUnmapViewOfSection(NtCurrentProcess(), Base);
+                    Base = NULL;
+                    ViewSize = 4096;
+                    Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Base, 0, 0, NULL,
+                                                &ViewSize, ViewUnmap, 0, PAGE_READONLY);
+                    ok_hex(Status, STATUS_SUCCESS);
+                    if (NT_SUCCESS(Status))
+                    {
+                        Snapshot = Base;
+                        ok_eq_ulong(Snapshot->Version, RC95_ALPC_COMPLETION_SNAPSHOT_VERSION);
+                        ok_eq_ulong(Snapshot->Limit, RC95_ALPC_COMPLETION_LIMIT);
+                        ok(Snapshot->Count >= Count, "Snapshot count is too small\n");
+                        ok_eq_ulong(Snapshot->Records[0].Sequence, Notification.Head.Sequence);
+                        if (Count)
+                        {
+                            ULONG Generation = LiveView ?
+                                ((volatile RC95_ALPC_COMPLETION_LIST *)LiveView)->Generation : 0;
+                            ok_hex(pAckCompletions(Listener, Notification.Head.Sequence + 1, Count), STATUS_NOT_FOUND);
+                            ok_hex(pAckCompletions(Listener, Notification.Head.Sequence, Count), STATUS_SUCCESS);
+                            if (LiveView)
+                                ok(((volatile RC95_ALPC_COMPLETION_LIST *)LiveView)->Generation != Generation,
+                                   "Live mirror did not publish acknowledgement\n");
+                            ok_hex(pAckCompletions(Listener, Notification.Head.Sequence, Count), STATUS_NOT_FOUND);
+                            /* The mapped snapshot must remain unchanged after acknowledgement. */
+                            ok_eq_ulong(Snapshot->Records[0].Sequence, Notification.Head.Sequence);
+                        }
+                        NtUnmapViewOfSection(NtCurrentProcess(), Base);
+                    }
+                    NtClose(Section);
+                }
+            }
+            else
+            {
+                ok_hex(pAckCompletion(Listener, Notification.Head.Sequence + 1), STATUS_NOT_FOUND);
+                ok_hex(pAckCompletion(Listener, Notification.Head.Sequence), STATUS_SUCCESS);
+                ok_hex(pAckCompletion(Listener, Notification.Head.Sequence), STATUS_NOT_FOUND);
+            }
+        }
+        else ok(0, "Missing completion notification\n");
+    }
+    if (pCloseList && LiveView)
+    {
+        RC95_ALPC_COMPLETION_LIST *OldMirror = LiveView;
+        HANDLE NewSection = NULL;
+        SIZE_T NewSize = 4096;
+        ULONG Frozen;
+        ok_hex(pCloseList(Listener), STATUS_SUCCESS);
+        ok_eq_ulong(OldMirror->Flags, RC95_ALPC_COMPLETION_LIST_CLOSED);
+        Frozen = OldMirror->Generation;
+        ok_hex(pCloseList(Listener), STATUS_NOT_FOUND);
+        Status = pOpenList(Listener, &NewSection);
+        ok_hex(Status, STATUS_SUCCESS);
+        LiveView = NULL;
+        if (NT_SUCCESS(Status))
+        {
+            Status = NtMapViewOfSection(NewSection, NtCurrentProcess(), &LiveView,
+                                        0, 0, NULL, &NewSize, ViewUnmap, 0, PAGE_READONLY);
+            ok_hex(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+                ok_eq_ulong(((RC95_ALPC_COMPLETION_LIST *)LiveView)->Flags, 0);
+            else LiveView = NULL;
+            NtClose(NewSection);
+        }
+        ok_eq_ulong(OldMirror->Generation, Frozen);
+        ok_eq_ulong(OldMirror->Flags, RC95_ALPC_COMPLETION_LIST_CLOSED);
+        NtUnmapViewOfSection(NtCurrentProcess(), OldMirror);
+    }
+    if (TestGrants && pOfferSection && pRevokeSecurity && pOpenSection && RequestChecked)
+    {
+        HANDLE Section = NULL, NoToken = NULL;
+        PVOID View = NULL;
+        SIZE_T ViewSize = 4096;
+        InitContext(&MessageAttributes);
+        Size = sizeof(Message);
+        Status = pSendReceive(Listener, 0, NULL, NULL, &Message.Header, &Size,
+                              &MessageAttributes.Header, &Timeout);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (Status != STATUS_SUCCESS) goto Cleanup;
+        ok_eq_ulong(Message.Value, Magic + 61);
+        ok_eq_ulong(WaitForSingleObject(RequestChecked, 5000), WAIT_OBJECT_0);
+        Status = pImpersonate(Listener, &Message.Header, 0);
+        ok_hex(Status, STATUS_ACCESS_DENIED);
+        if (NT_SUCCESS(Status)) NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken,
+                                                      &NoToken, sizeof(NoToken));
+        ok_hex(pRedeem(Server, &Message.Header, SECTION_MAP_WRITE, &Section), STATUS_ACCESS_DENIED);
+        Status = pRedeem(Server, &Message.Header, SECTION_MAP_READ, &Section);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (NT_SUCCESS(Status))
+        {
+            Status = NtMapViewOfSection(Section, NtCurrentProcess(), &View, 0, 0, NULL,
+                                        &ViewSize, ViewUnmap, 0, PAGE_READONLY);
+            ok_hex(Status, STATUS_SUCCESS);
+            if (NT_SUCCESS(Status))
+            {
+                ok_eq_ulong(*(ULONG *)View, Magic + 61);
+                NtUnmapViewOfSection(NtCurrentProcess(), View);
+            }
+            NtClose(Section);
+        }
+        Message.Value++;
+        ok_hex(pSendReceive(Listener, ALPC_MSGFLG_REPLY_MESSAGE, &Message.Header, NULL,
+                            NULL, NULL, NULL, NULL), STATUS_SUCCESS);
+    }
+
+    if (TestGrants && pRevokeCapabilities && pSendGrant && RequestChecked)
+    {
+        HANDLE Granted = NULL, NoToken = NULL;
+        InitContext(&MessageAttributes);
+        Size = sizeof(Message);
+        Status = pSendReceive(Listener, 0, NULL, NULL, &Message.Header, &Size,
+                              &MessageAttributes.Header, &Timeout);
+        ok_hex(Status, STATUS_SUCCESS);
+        if (Status != STATUS_SUCCESS) goto Cleanup;
+        ok_eq_ulong(Message.Value, Magic + 63);
+        ok_eq_ulong(WaitForSingleObject(RequestChecked, 5000), WAIT_OBJECT_0);
+        ok_hex(pRedeem(Server, &Message.Header, EVENT_MODIFY_STATE, &Granted), STATUS_NOT_FOUND);
+        if (Granted) NtClose(Granted);
+        Status = pImpersonate(Listener, &Message.Header, 0);
+        ok_hex(Status, STATUS_ACCESS_DENIED);
+        if (NT_SUCCESS(Status)) NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken,
+                                                        &NoToken, sizeof(NoToken));
+        Message.Value++;
+        ok_hex(pSendReceive(Listener, ALPC_MSGFLG_REPLY_MESSAGE, &Message.Header, NULL,
+                            NULL, NULL, NULL, NULL), STATUS_SUCCESS);
+    }
 
     InitContext(&MessageAttributes);
     Size = sizeof(Message);
@@ -680,6 +1297,7 @@ START_TEST(NtAlpc)
     ok_hex(Status, STATUS_REPLY_MESSAGE_MISMATCH);
 
 Cleanup:
+    if (RequestDelivered) SetEvent(RequestDelivered);
     if (Server)
     {
         Status = pDisconnect(Server, 0);
@@ -692,6 +1310,14 @@ Cleanup:
         pDisconnect(Listener, 0);
         NtClose(Listener);
     }
+    if (LiveView)
+    {
+        RC95_ALPC_COMPLETION_LIST *Live = LiveView;
+        ok_eq_ulong(Live->Flags, RC95_ALPC_COMPLETION_LIST_CLOSED);
+        ok_eq_ulong(Live->Count, 0);
+        ok(!(Live->Generation & 1), "Unstable frozen mirror\n");
+        ok_hex(NtUnmapViewOfSection(NtCurrentProcess(), LiveView), STATUS_SUCCESS);
+    }
     if (Completion) CloseHandle(Completion);
     if (CompetingThread)
     {
@@ -703,4 +1329,7 @@ Cleanup:
         ok_eq_ulong(WaitForSingleObject(Thread, 6000), WAIT_OBJECT_0);
         CloseHandle(Thread);
     }
+    if (RequestDelivered) CloseHandle(RequestDelivered);
+    if (RequestChecked) CloseHandle(RequestChecked);
+    RequestDelivered = RequestChecked = NULL;
 }

@@ -53,6 +53,11 @@ int main(void)
     check("\\Registry\\Machine\\Software\\Classes\\Wow6432Node\\CLSID","\\Registry\\Machine\\Software\\Classes\\Wow6432Node\\CLSID",1,1,0);
     check("\\Registry\\Machine\\Software\\Wow6432Node\\App","\\Registry\\Machine\\Software\\Wow6432Node\\App",1,1,0);
     check("\\Registry\\User\\Software\\App","\\Registry\\User\\Software\\App",1,1,0);
+    check("\\GLOBAL??\\C:\\RC95\\System32\\a","\\GLOBAL??\\C:\\RC95\\SysWOW64\\a",1,0,1);
+    check("\\Registry\\User\\S-1-5-21-1\\Software\\Classes\\CLSID\\X","\\Registry\\User\\S-1-5-21-1\\Software\\Classes\\Wow6432Node\\CLSID\\X",1,1,1);
+    check("\\Registry\\User\\S-1-5-21-1_Classes\\Interface","\\Registry\\User\\S-1-5-21-1_Classes\\Wow6432Node\\Interface",1,1,1);
+    check("\\Registry\\User\\S-1-5-21-1_Classes\\App","\\Registry\\User\\S-1-5-21-1_Classes\\App",1,1,0);
+    check("\\Registry\\User\\S-1-5-21-1_Classes\\TypeLib","\\Registry\\User\\S-1-5-21-1_Classes\\TypeLib",0,1,0);
     assert(family("InstallShield 5.0")==Rc95InstallerInstallShield);
     assert(family("InstallShield v12")==Rc95InstallerInstallShield);
     assert(!family("InstallShield 4.9") && !family("InstallShield"));

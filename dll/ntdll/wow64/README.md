@@ -1,4 +1,4 @@
-# RC95 WOW64 — syscall veneers, namespace policy and controlled startup, phase 6
+# RC95 WOW64 — syscall veneers, namespace policy and controlled startup, phase 31
 
 This is an original RC95 implementation of the i386-on-AMD64
 compatibility-layer boundary. It does **not** implement Microsoft's private
@@ -18,7 +18,7 @@ The AMD64 NT6+ NTDLL exports the private entry
 `Rc95Wow64Dispatch(Operation, Arguments, ArgumentCount)`. Its CPU provider
 supplies an already-captured array of 32-bit guest argument slots in native
 memory. Each operation has an exact slot count; unknown operations fail closed.
-ABI version 6 adds the fixed-width ALPC resource accounting query. Version 5 appends selected Win32, APC, SEH, cancellation and ALPC resource reserve operations without renumbering earlier slots.
+ABI version 14 adds restricted ALPC registration/revocation/mirror lifecycle, VM and context services, scalar process/thread settings and additional Win32 imports. ABI version 13 adds live ALPC completion mirrors, process/thread queries and handle opens, asynchronous directory queries and additional Win32 veneers. ABI version 12 adds atomic ALPC request grants, batch completion snapshots/acknowledgements and pointer-free file and registry metadata operations. ABI version 11 adds cross-thread cancellation for tracked I/O, direct controls, private ALPC notifications and security/section operations, and handle duplication/Win32 veneers. Version 10 appends buffered control I/O, issuing-thread cancellation and RC95-private ALPC capabilities. Version 9 appends file completion association, guest native APC queue/test operations and ALPC reply/state policy. Version 8 appends native synchronization and I/O completion operations plus the fixed-width ALPC request policy. Version 7 appends the guest FLS operations and fixed-width ALPC queue policy query/set. Version 6 adds the fixed-width ALPC resource accounting query. Version 5 appends selected Win32, APC, SEH, cancellation and ALPC resource reserve operations without renumbering earlier slots.
 The bridge itself executes in normal user mode and invokes RC95's native NT
 services with the caller's own access checks, not privileged Zw calls.
 
@@ -211,7 +211,7 @@ The import resolver accepts whitelisted name imports from ntdll.dll,
 kernel32.dll, user32.dll and gdi32.dll in the PE32 image. A bounded import walk validates each descriptor, thunk and name and
 patches the IAT using temporary non-executable writable protection, then
 restores it. Generated x86 stdcall veneers capture the original argument
-slots and invoke the native cdecl gate. They are emitted in the RX gate page; FS-relative calls select the current
+slots and invoke the native cdecl gate. They are emitted in the RX gate arena; FS-relative calls select the current
 thread's gateway, including workers sharing the primary IAT. RC95's own
 x86 syscall table also supports selected direct instruction interception;
 arbitrary Windows service numbers are not assumed. Ordinals, bound imports,
@@ -232,8 +232,8 @@ other DLLs and unknown names fail closed. See imports.h.
 File I/O supports synchronous nonalertable transfers and scoped event-based
 asynchronous reads/writes through the guest gate; native direct dispatch is
 still synchronous. Transfer buffers are bounded to 1 MiB and native IOSBs
-are converted to two 32-bit words. Guest I/O APCs, EAs and completion-port
-association are not supported. Value queries support Basic/Full/Partial information with
+are converted to two 32-bit words. Guest EAs remain unsupported; see phases 18–20 for scoped I/O APC support; the scoped completion-port
+association path is described in phase 14. Value queries support Basic/Full/Partial information with
 bounded native staging and guest length conversion. Registry create/open
 preserve native access checks. No rollback of completed file/registry
 mutation is implied if publishing its output later fails.
@@ -257,7 +257,7 @@ specific Windows registry reflection/redirection table or a security boundary.
 The PEB32 has independently backed TLS/FLS bitmap descriptors and reserved
 bits. Dynamic TLS allocation uses 63 inline slots and 1024 expansion slots
 (slot 0 is reserved by RC95); free clears the corresponding slot across live workers.
-FLS callbacks are not implemented.
+The controlled runtime also implements thread-backed FLS (see phase 9).
 The guest TEB tracks native last status and separate Win32 last error.
 
 ## Cross-build application startup and installer fallback
@@ -395,16 +395,15 @@ gate test does not execute RC95's selector 0x53 or kernel scheduler path.
   bounded queues and native wake events. An x86 helper invokes callbacks
   in guest mode at alertable wait completion; it never submits an x86
   callback pointer to the native kernel. Only active same-root threads
-  can receive these cooperative APCs. Native APC interception, I/O APCs
-  and startup APCs are not implemented.
+  can receive these cooperative APCs. See phase 15 for the native-shaped guest APC services. Startup and arbitrary host-to-guest APC injection remain unsupported; phases 18–20 add cooperative I/O callbacks.
 - Asynchronous file transfers stage native IOSBs, bounce buffers, file
   references and separate native/guest events. The completion worker
   copies output and signals the guest event only after publication.
   At most 16 requests of up to 1 MiB are outstanding per guest thread.
   Callers must retain distinct guest buffers, IOSBs and events until
   completion; cancellation and normal thread exit drain retained I/O.
-  Overlapped Win32 calls require an explicit event without low-bit flags;
-  IOCP and APC completions remain unsupported.
+  Phase 14 adds the file-backed IOCP path and event low-bit packet
+  suppression. See phase 20 for cooperative I/O callbacks.
 - Native ALPC reserve create/delete and guest marshalling use an opaque
   per-port resource token, bounded preallocated reusable packet storage
   and in-flight references. RC95_ALPC_MSGFLG_USE_RESERVE is an explicitly
@@ -427,19 +426,480 @@ The private ALPC resource information class (0x10000) returns the same
 fixed-width structure to native and guest callers, including live and
 retired reservation counts, native capacity charges and section totals.
 
+## Runtime phase 9
+
+Guest KERNEL32 name veneers expose FlsAlloc, FlsGetValue, FlsSetValue and
+FlsFree. Each controlled guest thread owns one private FLS value array;
+the root shares its 127 allocatable indices, bitmap and callback table.
+FlsFree atomically captures and clears the index across all live guest
+threads and invokes captured non-null callbacks on the freeing guest
+thread. The private gate helper has a bounded stack-local callback frame
+so recursive frees do not overwrite a shared pending callback list.
+Normal thread exit captures and clears each remaining value before
+calling the corresponding x86 stdcall callback outside the shared lock.
+Callbacks are suppressed after a guest fault, force-terminated threads
+cannot execute exit callbacks, and setting values during exit cleanup is
+rejected. Fibers and their switching semantics, arbitrary Windows FLS
+internals and per-fiber loader integration remain unimplemented.
+
+## Runtime phase 10
+
+The bridge queries and sets the private fixed-width ALPC receive-queue
+policy (0x10001). Native queue counts, byte charges and policy limits
+are identical in native and guest requests: do not convert them to
+guest-header units. The existing ALPC message-size marshalling remains
+unchanged. See the kernel ALPC documentation for listener-wide limits.
+
+## Runtime phase 11
+
+The guest syscall table and restricted NTDLL imports now route NtCreateEvent,
+NtOpenEvent, NtSetEvent, NtResetEvent, NtClearEvent, NtQueryEvent,
+NtCreateSemaphore, NtOpenSemaphore, NtReleaseSemaphore, NtQuerySemaphore
+and NtWaitForMultipleObjects through native object-manager and dispatcher
+calls. Capture object attributes using the existing 32-bit capture path;
+signed semaphore counts, event type and Boolean arguments are validated,
+and handle publication rolls back on failure. Basic event/semaphore query
+layouts contain only 32-bit fields. Wait captures up to 64 guest handle
+slots and an optional signed 64-bit timeout before conversion. Wait status
+indices and alert results are returned unchanged. The RC95 x86
+WaitForMultipleObjects32 ordinal uses the same capture path.
+Ordinary import stubs are compacted and APC-capable veneers
+retain the larger slots; at phase 11 all fit on the original RX gate page (expanded to two pages in phase 45). The
+appended native operations bypass the existing Win32-only dispatch range.
+
+## Runtime phase 12
+
+NtCreateIoCompletion, NtOpenIoCompletion, NtQueryIoCompletion,
+NtSetIoCompletion and NtRemoveIoCompletion are exposed through the same
+guest call paths. Manual completion packets and ALPC completion
+notifications are supported. Keys and contexts are opaque unsigned 32-bit
+values, never sign-extended handles. The completion IOSB is narrowed only
+after checking size and both opaque fields; timeout/APC status does not
+publish outputs. Independent output slots must not alias and are
+preflighted before dequeue. A mixed native packet with unrepresentable
+values is consumed by the native remove syscall but fails guest publication
+with STATUS_INTEGER_OVERFLOW (it is not truncated or reordered by requeue).
+ALPC notification byte counts remain native sizes. Phase 14 extends this
+with file association and an explicit guest-format kernel completion path;
+no native bounce-buffer or request pointer is returned to x86.
+
+## Runtime phase 13
+
+The bridge queries and sets the RC95-private outstanding ALPC request
+policy (0x10002). Unlike queued-message accounting, these charges remain
+while a delivered request retains sender resources. Endpoints are charged
+for their submitted requests and the listener is charged for requests in
+both directions on all its channels. The fixed-width query/set layout
+needs no pointer or byte-size conversion.
+
+## Runtime phase 14: file-backed completion ports
+
+The NtSetInformationFile veneer accepts only FileCompletionInformation
+(public two-pointer layout, 8 bytes for PE32); handle widening, unsigned
+key conversion, IOSB narrowing and preflight are performed before native
+association. The normal I/O manager validates the file object, rejects
+synchronous files and repeat associations, and references the IOCP object
+with its usual modify-access check. The association follows the file object,
+not a user-mode handle-index table.
+
+For asynchronous NtReadFile/NtWriteFile (including event-only requests since phase 25),
+the provider passes the validated guest buffer and a private tagged guest
+IOSB address. The AMD64 WOW64-enabled kernel checks user mode, active guest
+process, exact tag, 4-byte alignment and a full 8-byte guest range, rejects
+synchronous objects and I/O callbacks, strips the tag and sets a private
+per-IRP layout flag. The completion routine publishes information then
+status before event signaling or queuing a real kernel IOCP packet.
+The old heuristic treating the initial contents of a native IOSB as a
+guest pointer is removed. Native untagged IOSBs remain native, including
+those used by a guest runtime's own native services.
+
+The gate retains the issuing file and a private native completion event
+until native completion. The worker never rereads the guest IOSB or buffer
+after IOCP consumption; they may already be reused. Optional guest events
+are signaled by the worker and can lag the IOCP packet. The previous event-only bounce path is retained for synchronous nonalertable
+file objects; asynchronous files now use the tagged guest IOSB. Win32 overlapped read/write uses OVERLAPPED as the unsigned
+completion context and masks the event low bit (set bit suppresses the
+packet). No-event GetOverlappedResult waits remain unsupported. Phases 18–20 extend control I/O, cancellation and cooperative callbacks as described below. A caller
+must retain its direct buffers/IOSB until the native I/O is completed.
+Cancellation still follows the issuing thread/file-object semantics of
+NtCancelIoFile; the cancellation result is preflighted before issuing it.
+The private IOSB tag is RC95-specific, not a Windows system-call ABI.
+
+## Runtime phase 15: native-shaped guest APCs
+
+NtQueueApcThread queues three unsigned guest arguments to an active
+same-root guest thread after checking THREAD_SET_CONTEXT and native thread
+identity using a stable duplicated handle. The same bounded FIFO holds
+one-argument Win32 APCs. The x86 dispatcher captures a stack-local
+five-word frame and calls the proper stdcall arity, preserving the wait
+result and stack. Native-shaped alertable NtWaitForSingleObject,
+NtWaitForMultipleObjects (WaitAny up to 63 handles), NtDelayExecution and
+NtTestAlert check the cooperative event, preserve object/abandoned wait
+indices and dispatch via import veneers or the x86 raw-syscall continuation.
+NtTestAlert returns success after draining guest callbacks. Multi-object
+alertable WaitAll and 64-object alertable WaitAny fail closed; nonalertable
+waits retain their previous 64-handle support. This is cooperative
+same-process guest APC delivery, not arbitrary native-to-guest APC injection,
+early/startup APCs or full Windows alert semantics.
+
+## Runtime phases 16–17: ALPC reply state
+
+The bridge queries/sets RC95-private reply accounting (port class 0x10003)
+and queries retained request state (message class 0x10000). The payloads are
+fixed-width; bytes describe native inline packets without PE32 header
+conversion. The reply byte limit is distinct from both queued-message
+limits and outstanding-request counts. The request state snapshots only
+live channel waiters whose message and client IDs match, not historical
+message records; see the kernel transport documentation.
+
+## Runtime phases 18–20: control I/O, cancellation and callbacks (historical baseline)
+
+ABI 10 appends NtDeviceIoControlFile/NtFsControlFile (10 slots), scoped
+NtCancelIoFileEx (3 slots), and four private ALPC capability operations.
+Earlier private operation IDs and NT service numbers are unchanged. Only
+METHOD_BUFFERED control codes with input/output lengths up to 1 MiB are
+forwarded. The synchronous nonalertable path snapshots input and stages
+output, checks the result length, and publishes the two-word guest IOSB.
+The async provider uses the existing per-IRP guest layout and retained
+file/event lifetime, including optional IOCP context. The generic bridge
+does not translate pointers or architecture-specific fields inside opaque
+control buffers; callers must use compatible payload layouts. Direct and
+neither methods are intentionally unsupported.
+
+The native cancellation subset initiates cancellation on the issuing native
+thread and matching file object; an optional IOSB selects an exact IRP,
+rather than cancelling unrelated requests. The provider resolves a guest
+IOSB to the retained native shadow or stripped guest address, and refuses
+specific cancellation when no record is retained. A null selector cancels
+matching requests on the issuing thread. No process-wide or cross-thread
+CancelIoFileEx semantics, and no guarantee that cancellation wins a race
+with normal completion. The result is not a completion barrier.
+
+For asynchronous files, a nonzero guest APC routine reserves a FIFO slot
+before submission. The kernel rejects the APC-tagged IOSB on a synchronous
+file or a file already associated with a completion port. The private
+worker waits for native completion and enqueues the three guest arguments
+(APC context, guest IOSB, zero reserved); it never calls i386 code directly
+or reads completed guest storage. Callbacks run cooperatively at the
+supported guest alertable wait/test-alert boundaries, not as arbitrary
+native APCs. Guest buffers and IOSB must remain valid through delivery.
+Duplicate in-flight IOSB identities on one issuing run are rejected;
+records remain retained until the completion worker is reaped. Forced
+termination, cross-thread cancellation and comprehensive I/O APC ordering
+still need native target validation.
+
+## Runtime phases 21–24: ALPC registered sections and one-shot grants
+
+The following **RC95-private** syscalls are available via the native-shaped
+guest veneers and raw syscall mapping:
+
+| Operation | Guest slots |
+| --- | --- |
+| NtRc95AlpcOpenPortSection | port, unsigned section ID, access, handle output |
+| NtRc95AlpcOfferHandle | port, context attribute, object handle, access |
+| NtRc95AlpcRedeemHandle | port, delivered message header, access, handle output |
+| NtRc95AlpcRevokeHandle | port, context attribute |
+
+The section capability creates an ordinary access-checked section handle
+for the process that registered it; existing native section mapping
+operations can then map below the guest address ceiling. Registration
+deletion is independent of opened handles or memory-manager views.
+Port information class 0x10004 returns/sets a fixed 16-byte section
+accounting policy. Message information class 0x10001 returns a fixed
+12-byte grant snapshot. The explicit grants are opt-in on all three ports,
+limited to one object per retained request, and one-shot; the kernel
+checks sender handle rights and recipient access, with rollback of a
+handle whose guest publication fails. No Windows ALPC handle-attribute
+layout or automatic cross-process mapped-view mechanism is implied.
+See the ALPC kernel README for quota and grant details.
+
+## Runtime phases 25–27: cross-thread cancellation, direct controls and rundown
+
+The native NtCancelIoFileEx service now indexes user read/write/device-
+control/filesystem-control IRPs by referenced request process, file object
+and IOSB address. Entries are inserted before dispatch, retired when
+IoCompleteRequest begins, and covered by the cancel spin lock: cancellation
+claims the driver's cancel routine under that lock and follows the normal
+driver ownership protocol. It never traverses a foreign thread IRP list.
+An all-request cancel is bounded to the sequence existing when the call
+starts. Allocation failure and services not using this registry retain
+the issuing-thread fallback; an IRP whose completion is intercepted and
+reissued by a driver is not automatically re-registered. Cancellation
+remains an initiation, not a completion barrier.
+
+All true asynchronous guest file requests use the actual guest IOSB
+identity, even event-only I/O. Thus cancellation on another guest thread
+can use the stripped guest address without sharing native shadow pointers.
+Synchronous bounce buffers still have issuing-run shadow identities and
+do not provide general cross-thread guest cancellation. Concurrent reuse
+of the same guest IOSB is unsupported.
+
+METHOD_IN_DIRECT and METHOD_OUT_DIRECT join METHOD_BUFFERED in the generic
+control subset (1 MiB per buffer); METHOD_NEITHER remains unsupported.
+The kernel locks direct pages using the existing native MDL path. For
+synchronous controls the staging buffer preserves the direct buffer's
+initial contents; the read-only IN_DIRECT buffer is not copied back and
+OUT_DIRECT publishes the reported bytes. This is for architecture-neutral
+payloads only: pointer-bearing driver data, direct-buffer side effects
+outside the reported length and protocol-specific layouts are not generally
+marshalled.
+
+The provider verifies the private completion event independently of the
+completion worker's thread state, including after a worker is killed.
+Abandoned guest IRP cleanup signals the native private event only after
+buffer/MDL teardown and does not write guest memory from the wrong
+process. APC publication avoids waiting indefinitely on an abandoned
+per-run queue lock after the guest thread exits. Root memory is retained
+while a descendant or unresolved request still owns it; outstanding
+image-backed buffers retain the PE32 mapping until process exit rather
+than risking address reuse. Unresolved submissions can therefore retain
+memory conservatively, and the global user-mode membership/shared locks
+are not robust against arbitrary thread termination. Normal teardown
+still waits for completion and releases mappings.
+
+## Runtime phases 28–31: ALPC capabilities and Win32 veneers
+
+ABI 11 appends the private ALPC operations below, plus NtDuplicateObject
+and controlled kernel32 CancelIoEx, DeviceIoControl and DuplicateHandle.
+
+| Operation | Guest slots |
+| --- | --- |
+| NtRc95AlpcOfferSection | port, context, unsigned section ID, access |
+| NtRc95AlpcRevokeSecurity | port, context |
+| NtRc95AlpcAckCompletion | port, journal head sequence |
+| NtDuplicateObject | source process, source handle, current-process pseudo handle, output, access, attributes, options |
+
+Registered sections can be granted directly to an opted-in peer and
+redeemed through the phase-23 grant mechanism as ordinary section handles.
+Deletion of the registration no longer strands listener quota after
+endpoint disconnect; independent granted handles or views have normal
+object/memory-manager lifetime. The sender can retire the request's
+impersonation snapshot before the receiver takes a reference.
+Port information class 0x10005 snapshots a 32-byte private completion
+notification journal. Acknowledge-by-sequence removes a hint only, never
+an ALPC message, and overflow does not prevent actual queue delivery.
+
+Current-process duplicate publication is preflighted and rolls back the
+new handle on copy/narrowing failure; source close (if requested) remains
+a native side effect. Arbitrary remote destination processes and
+same-attributes duplication are not accepted. The new Win32 veneers
+marshal OVERLAPPED control I/O, cancellation and handle duplication;
+they do not load arbitrary guest DLLs or implement Win32k/CSR/RPC
+protocols. Operation IDs beyond 127 use a full 32-bit PUSH immediate,
+with bounded per-veneer sizes. Old operation IDs and service slots remain
+unchanged.
+
+## Runtime phases 32–37: atomic requests, completion snapshots and metadata
+
+ABI 12 appends operation IDs (no previous ID or native service ordinal is
+renumbered). The new native services are exposed by both the restricted
+PE32 import veneers and the RC95 x86 syscall-instruction dispatcher.
+
+| Phase | Operations |
+| --- | --- |
+| 32 | NtRc95AlpcSendWithGrant (eight send/receive slots, grant handle, access, policy) |
+| 33 | NtRc95AlpcQueryCompletions (port, records, capacity, count output), NtRc95AlpcAckCompletions (port, head sequence, count) |
+| 34 | NtRc95AlpcCreateCompletionSnapshot (port, section handle output) |
+| 35 | NtQueryInformationFile, NtQueryVolumeInformationFile, NtQueryDirectoryFile |
+| 36 | NtEnumerateKey, NtEnumerateValueKey, NtQueryKey |
+| 37 | NtFlushBuffersFile and additional NtSetInformationFile classes |
+
+Atomic grants apply only to requests (asynchronous LPC_REQUEST or
+synchronous request); the grant is attached before the receiver can
+dequeue the message. Grant handle and access must both be present or
+absent. RC95_ALPC_SEND_NO_IMPERSONATION omits the static client
+impersonation context from the outset without suppressing independent
+sender identity. The ordinary send service is unchanged. Completion
+batches contain at most 32 fixed-width 16-byte records; querying never
+acknowledges. A snapshot section contains a 528-byte versioned,
+point-in-time structure and zero padding, mapped by the ordinary
+section API with read access only. The handle is independent of the port
+lifetime; failed guest handle publication closes it. It is not a live
+Windows ALPC completion list.
+
+File information permits architecture-neutral Basic, Standard,
+Internal, EA, Access, Name, Position, Mode, Alignment, AlternateName
+and NetworkOpen records. Volume information allows Volume, Size, Device,
+Attribute and FullSize. Directory enumeration supports only
+FileNamesInformation on a nonalertable synchronous file handle, with no
+event or APC; search patterns are captured as counted names, not paths.
+SetInformationFile additionally accepts Basic, Position, Allocation,
+EndOfFile and Disposition, using fixed-size native staging; completion
+association retains its explicit 32-to-64-bit conversion. Flush uses a
+native IOSB. A stable duplicate pins the file for each staged call,
+the IOSB is preflighted, lengths and output overlaps are checked, and
+native byte counts are bounded before guest publication. State changes
+or directory cursor movement cannot be rolled back if the caller
+concurrently unmaps its output.
+
+Registry calls operate on the already-selected key view. EnumerateKey
+allows Basic/Node/Full; QueryKey also allows Name and Cached;
+EnumerateValueKey allows Basic/Full/Partial. QueryValueKey uses the same
+bounded output and count policy; query, set and delete value names are
+snapshotted without path redirection. Pointer-bearing and unverified
+layouts, Align64 classes, and arbitrary directory information classes
+are rejected. Metadata staging is bounded to 1 MiB.
+
+The host layout and mock-service regressions exercise all new slot
+counts, import capacity, wrapping/stale completion acknowledgement,
+grant forwarding, handle rollback, invalid overlap, overreported
+lengths and unsupported I/O modes. The native NtAlpc test additionally
+checks immediate grant visibility, suppression of impersonation,
+read-only snapshot mapping and immutable snapshot contents after
+acknowledgement. Native VM/target compiler testing remains necessary.
+
+## Runtime phases 38–45: live notifications and process/thread integration
+
+ABI 13 appends ten guest operation IDs and one RC95-private native syscall.
+Existing guest IDs, native service ordinals and earlier structure layouts
+are unchanged.
+
+| Phase | Implementation |
+| --- | --- |
+| 38 | NtRc95AlpcOpenCompletionList: opt-in read-only live completion journal |
+| 39 | RC95_ALPC_SEND_SECTION_GRANT: atomic registered-section request grants |
+| 40 | NtQueryInformationProcess and NtQueryInformationThread: bounded fixed-width queries |
+| 41 | NtOpenProcess and NtOpenThread: captured OBJECT_ATTRIBUTES32 and CLIENT_ID32 |
+| 42 | NtQueryDirectoryFile: tagged asynchronous FileNamesInformation, event/APC/IOCP and cancellation routing |
+| 43 | Filesystem GLOBAL?? and per-user COM registry view selection |
+| 44 | Kernel32 OpenProcess, OpenThread, GetExitCodeProcess, GetExitCodeThread, FlushFileBuffers and GetFileSizeEx veneers |
+| 45 | Two-page RX guest import arena, separate RW state page and relocated TLS/FLS/SEH references |
+
+The private live completion list has a 536-byte pointer-free header and
+record array, with an even/odd generation counter. Readers must sample
+an even generation, read with acquire ordering, and verify that the
+generation is unchanged. Acknowledgement still uses the ordinary
+sequence-checked journal services. The same read-only maximum-protection
+section backing is used for the immutable version-1 snapshot. A section
+grant uses a registered section ID (not a process handle) when the new
+policy bit is set. Both are deliberately RC95-private contracts, not
+claims of binary compatibility with the Windows ALPC completion ring.
+
+Process basic queries require a registered guest PEB32; thread basic
+queries require a registered guest TEB32 and use a private kernel
+information class. Native PEB/TEB pointers are not truncated into guest
+records. Supported additional classes are ProcessWow64Information,
+ProcessTimes, ProcessHandleCount, ProcessSessionInformation and
+ThreadTimes. IDs that cannot be represented in 32 bits fail; affinity
+masks are narrowed to the available guest width. Handle-open requests
+capture the guest IDs and object attributes and roll back a native handle
+if guest publication fails. Named process/thread opens are not supported.
+
+Asynchronous directory queries use the existing kernel IOSB tagging and
+guest request ownership; only FileNamesInformation is enabled, with a
+1 MiB limit, a captured counted search name, disjoint guest output/IOSB
+ranges and separate native completion event. Cancellation tracks the
+directory IRP alongside read/write/control IRPs. Arbitrary directory
+record classes and complete Windows APC semantics remain unsupported.
+
+Filesystem redirection recognizes the GLOBAL?? DOS-device namespace.
+Selected CLSID, Interface and TypeLib subtrees in both per-user Classes
+forms are redirected to Wow6432Node; shared subtrees and explicit native
+views remain unchanged. An explicit registry view selector on a
+relative key open is rejected rather than silently selecting the wrong
+view. This is a bounded redirection policy, not full registry reflection.
+
+The extended import arena preserves W^X separation and existing veneer
+entry IDs. Host tests cover second-page veneer relocation, new syscall
+argument layouts, process/thread query and open contracts, ALPC fixed-width
+lists and grant forwarding, and redirection. Native tests add live
+completion protection, acknowledgement and disconnect checks, guest
+thread basic information and asynchronous directory completion. The
+native tests require a target build/VM; host tests alone do not validate
+kernel mapping, multithreaded I/O or Windows ABI behavior.
+
+## Runtime phases 46–55: section authority, memory and context operations
+
+ABI 14 appends 26 guest operations and three RC95-private native service
+ordinals without renumbering earlier slots.
+
+| Phase | Implemented work |
+| --- | --- |
+| 46 | Read-only ALPC registration authority and NtRc95AlpcQueryPortSection |
+| 47 | NtRc95AlpcRevokeRequestCapabilities: atomic retirement of unclaimed grant and/or impersonation snapshot |
+| 48 | NtRc95AlpcCloseCompletionList: freeze a live mirror and release its kernel writer; retain quota until cleanup |
+| 49 | NtFlushInstructionCache, NtLockVirtualMemory, NtUnlockVirtualMemory, NtFlushVirtualMemory and NtQuerySection marshalling |
+| 50 | NtSuspendThread and NtResumeThread with optional 32-bit previous suspend count |
+| 51 | NtGetContextThread/NtSetContextThread through the RC95 RTL compatibility-context helpers |
+| 52 | Kernel32 VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, FlushInstructionCache, SuspendThread and ResumeThread |
+| 53 | User32 GetDesktopWindow, GetClientRect, GetWindowRect, GetCursorPos; Gdi32 SetPixel |
+| 54 | Fixed-width process/thread priority-boost queries and selected scalar setters |
+| 55 | VM status propagation, output preflight, native/host regressions and ABI/veneer validation |
+
+The new ALPC interfaces retain unsigned registration IDs in the guest
+bridge. A read-only registration permits only QUERY and MAP_READ
+authority through this transport even when the imported section itself
+is writable. Explicit completion-list retirement freezes the previous
+generation and section, without acknowledging journal records. The
+next open can create a separate live mirror. Revocation flags retire
+any selected still-unclaimed request capabilities under the same
+transport lock; previously claimed handles and impersonation references
+are unaffected. See the kernel ALPC documentation for details.
+
+Memory calls capture guest base/size slots, preflight both output words,
+validate page-rounded ranges below the guest ceiling and use native
+SIZE_T staging. SectionBasicInformation is converted into a 16-byte
+record with a checked 32-bit base, attributes and two 32-bit size words;
+SectionImageInformation and other unverified classes are rejected.
+The instruction cache service accepts NULL/zero for a whole-cache
+request. Working-set locks validate MAP_PROCESS/MAP_SYSTEM and retain
+the native access/privilege checks. FlushVirtualMemory has a real
+marshalling path but the current ARM3 backing implementation is still
+unimplemented: the service now reports STATUS_NOT_IMPLEMENTED rather
+than advertising false success. Unlock propagates the existing native
+operation's actual status. Output preflight cannot prevent concurrent
+guest unmap after a state-changing native operation.
+
+Context get/set captures the public fixed-size WOW64_CONTEXT, duplicates
+the target handle, verifies registered guest thread identity and
+rejects self-context changes. The bridge takes and balances an
+additional native suspension around the RTL call. It therefore requires
+query/context/suspend-resume access, and the target must actually be in
+AMD64 compatibility mode when captured; a native-mode gate frame is
+not fabricated as a guest context. Existing RTL restrictions apply
+(control, integer, debug and unchanged segment state only). x87/SSE,
+XSAVE and arbitrary native-mode suspended guest state remain unsupported.
+Callers must coordinate debugger operations; a competing resume or
+force-termination of a manipulating thread is not made atomic by this
+user-mode bridge.
+
+Selected thread setters allow Priority, BasePriority, AffinityMask and
+PriorityBoost, and selected process setters allow AffinityMask,
+PriorityBoost and DefaultHardErrorMode. Affinity and RC95 native thread
+boost widths are converted explicitly. Private registration, token,
+arbitrary pointer-bearing or unknown classes are never forwarded.
+ProcessPriorityBoost, ProcessDefaultHardErrorMode and ThreadPriorityBoost
+queries return fixed-width ULONG records.
+
+The Win32 virtual-memory and thread wrappers reuse the checked native
+operations. USER/GDI additions use scalar handles and staged 32-bit
+RECT/POINT coordinates, not guest window procedures or native pointers.
+The two-page RX import arena remains sufficient. Full Win32k, CSR,
+message pump, window creation, loader startup and general Windows
+debugger behavior are still outside this controlled subset.
+
+Host validation includes new slot counts and service mapping, unsigned
+registration IDs, section query overflow, overlapping VM outputs,
+native flush error propagation, affinity widening and balanced
+context suspension including an error path and self rejection. Native
+NtAlpc tests add read-only imported-section authority, combined request
+capability revocation and mirror close/reopen; Rc95Wow64 adds cache
+flush and section basic queries. The native regressions require target
+build and VM validation. No Windows-private ABI equivalence is claimed.
+
 ## Remaining work for general 32-bit applications
 
-- Full Windows-style process/thread startup, native APC delivery, complete
+- Full Windows-style process/thread startup, arbitrary native-to-guest APC delivery, complete
   unwind/SEH and context APIs, and comprehensive thread teardown.
 - General guest bootstrap/loader and DLL initialization, Windows-compatible
   i386 heap and parameter semantics, NLS fallback, general multi-module TLS,
-  FLS and full SysWOW64 initialization.
+  fibers and full SysWOW64 initialization.
 - Guest syscall dispatch coverage (additional memory services, process/thread,
-  IOCP/I/O APC marshalling, synchronization, Win32k, CSR, and other pointer-bearing
+  wider file/IOCP coverage, full I/O APC and cancellation semantics, additional synchronization, Win32k, CSR, and other pointer-bearing
   structures), complete filesystem/registry redirection, context APIs and debugger
   integration.
-- Complete ALPC features: shared sections/views, handle/security attributes,
-  completion lists and RPC/COM integration; payload-specific marshaling
+- Complete ALPC features: automatically managed shared views, standard handle/security attributes,
+  Windows-compatible mapped completion rings and RPC/COM integration; payload-specific marshaling
   belongs to each protocol rather than this generic transport.
 - Real NT target builds with GCC, MSVC and Clang, boot/guest execution and
   Windows public-ABI conformance testing.

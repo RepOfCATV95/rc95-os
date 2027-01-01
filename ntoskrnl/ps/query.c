@@ -3082,6 +3082,60 @@ NtQueryInformationThread(
 
     PAGED_CODE();
 
+#ifdef _M_AMD64
+    if ((ULONG)ThreadInformationClass == RC95_WOW64_THREAD_BASIC32_CLASS)
+    {
+        RC95_WOW64_THREAD_BASIC32 Basic;
+        if (ThreadInformationLength != sizeof(Basic)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (PreviousMode != UserMode) return STATUS_NOT_SUPPORTED;
+        if (ReturnLength &&
+            ((ULONG_PTR)ReturnLength <= (ULONG_PTR)ThreadInformation ?
+                (ULONG_PTR)ThreadInformation - (ULONG_PTR)ReturnLength < sizeof(ULONG) :
+                (ULONG_PTR)ReturnLength - (ULONG_PTR)ThreadInformation < sizeof(Basic)))
+            return STATUS_INVALID_PARAMETER;
+        _SEH2_TRY
+        {
+            ProbeForWrite(ThreadInformation, sizeof(Basic), sizeof(ULONG));
+            if (ReturnLength) ProbeForWrite(ReturnLength, sizeof(ULONG), sizeof(ULONG));
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { _SEH2_YIELD(return _SEH2_GetExceptionCode()); }
+        _SEH2_END;
+        Status = ObReferenceObjectByHandle(ThreadHandle, THREAD_QUERY_LIMITED_INFORMATION,
+                                           PsThreadType, PreviousMode, (PVOID*)&Thread, NULL);
+        if (!NT_SUCCESS(Status)) return Status;
+        Process = Thread->ThreadsProcess;
+        KeEnterCriticalRegion();
+        ExAcquirePushLockShared(&Process->ProcessLock);
+        if (!Thread->Rc95Wow64Teb32) Status = STATUS_NOT_SUPPORTED;
+        else if ((ULONG_PTR)Thread->Cid.UniqueProcess > MAXULONG ||
+                 (ULONG_PTR)Thread->Cid.UniqueThread > MAXULONG)
+            Status = STATUS_INTEGER_OVERFLOW;
+        else
+        {
+            Basic.ExitStatus = Thread->ExitStatus;
+            Basic.Teb = Thread->Rc95Wow64Teb32;
+            Basic.ProcessId = (ULONG)(ULONG_PTR)Thread->Cid.UniqueProcess;
+            Basic.ThreadId = (ULONG)(ULONG_PTR)Thread->Cid.UniqueThread;
+            Basic.AffinityMask = (ULONG)Thread->Tcb.Affinity;
+            Basic.Priority = Thread->Tcb.Priority;
+            Basic.BasePriority = KeQueryBasePriorityThread(&Thread->Tcb);
+            Status = STATUS_SUCCESS;
+        }
+        ExReleasePushLockShared(&Process->ProcessLock);
+        KeLeaveCriticalRegion();
+        ObDereferenceObject(Thread);
+        if (!NT_SUCCESS(Status)) return Status;
+        _SEH2_TRY
+        {
+            *(RC95_WOW64_THREAD_BASIC32 *)ThreadInformation = Basic;
+            if (ReturnLength) *ReturnLength = sizeof(Basic);
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { Status = _SEH2_GetExceptionCode(); }
+        _SEH2_END;
+        return Status;
+    }
+#endif
+
     /* Validate the information class */
     Status = DefaultQueryInfoBufferCheck(ThreadInformationClass,
                                          PsThreadInfoClass,
