@@ -13,7 +13,7 @@ if /I "%1" == "/?" (
 :help
     echo Help for configure script
     echo Syntax: path\to\source\configure.cmd [script-options] [Cmake-options]
-    echo Available script-options: Codeblocks, Eclipse, Makefiles, clang (LLVM 24.0.0), VSSolution
+    echo Available script-options: Codeblocks, Eclipse, Makefiles, LLVM 24.0.0, VSSolution
     echo Cmake-options: -DVARIABLE:TYPE=VALUE
     goto quit
 )
