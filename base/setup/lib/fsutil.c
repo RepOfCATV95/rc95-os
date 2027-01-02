@@ -451,16 +451,32 @@ FormatFileSystem(
 /* Restore the complete overwritten range on failed or short writes.
  * Only raw in-place installation has an original destination to restore. */
 static NTSTATUS
-WriteBootImageWithUndo(HANDLE Destination, HANDLE Root, PBOOTCODE Image, PBOOTCODE Original)
+WriteBootImageWithUndo(HANDLE Destination, HANDLE Root, PBOOTCODE Image, PBOOTCODE Original, BOOLEAN LockVolume)
 {
     IO_STATUS_BLOCK IoStatus;
     LARGE_INTEGER Offset;
     NTSTATUS Status, Restore;
+    BOOLEAN Locked = FALSE;
+
+    /* WinPE and mounted native filesystems may reject raw sector writes
+     * without an exclusive volume lock. Read the source image first: it
+     * can reside on the same partition. Do not lock file destinations. */
+    if (LockVolume && Destination == Root)
+    {
+        Status = NtFsControlFile(Destination, NULL, NULL, NULL, &IoStatus,
+                                 FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Locked = TRUE;
+    }
+
     Offset.QuadPart = 0;
     Status = NtWriteFile(Destination, NULL, NULL, NULL, &IoStatus,
                          Image->BootCode, Image->Length, &Offset, NULL);
     if (NT_SUCCESS(Status) && IoStatus.Information != Image->Length)
         Status = STATUS_DISK_FULL;
+    if (NT_SUCCESS(Status) && Destination == Root)
+        Status = NtFlushBuffersFile(Destination, &IoStatus);
     if (!NT_SUCCESS(Status) && Destination == Root)
     {
         Offset.QuadPart = 0;
@@ -468,6 +484,14 @@ WriteBootImageWithUndo(HANDLE Destination, HANDLE Root, PBOOTCODE Image, PBOOTCO
                               Original->BootCode, Original->Length, &Offset, NULL);
         if (!NT_SUCCESS(Restore) || IoStatus.Information != Original->Length)
             DPRINT1("Boot image restoration failed: 0x%08lx\n", Restore);
+        else
+            NtFlushBuffersFile(Destination, &IoStatus);
+    }
+    if (Locked)
+    {
+        Restore = NtFsControlFile(Destination, NULL, NULL, NULL, &IoStatus,
+                                  FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0);
+        if (NT_SUCCESS(Status)) Status = Restore;
     }
     return Status;
 }
@@ -507,7 +531,7 @@ InstallFatBootCode(
                   FIELD_OFFSET(FAT_BOOTSECTOR, BootCodeAndData) -
                   FIELD_OFFSET(FAT_BOOTSECTOR, OemName));
 
-    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &OrigBootSector);
+    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &OrigBootSector, TRUE);
     FreeBootCode(&OrigBootSector);
 
     /* Free the new bootsector */
@@ -731,7 +755,7 @@ InstallBtrfsBootCode(
 
     Status = ReadBootCodeByHandle(&Original, RootPartition, NewBootSector.Length);
     if (!NT_SUCCESS(Status)) goto Quit;
-    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &Original);
+    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &Original, FALSE);
     FreeBootCode(&Original);
 
 Quit:
@@ -792,7 +816,7 @@ InstallNtfsBootCode(
                   &((PNTFS_BOOTSECTOR)OrigBootSector.BootCode)->OEMID,
                   FIELD_OFFSET(NTFS_BOOTSECTOR, BootStrap) - FIELD_OFFSET(NTFS_BOOTSECTOR, OEMID));
 
-    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &OrigBootSector);
+    Status = WriteBootImageWithUndo(DstPath, RootPartition, &NewBootSector, &OrigBootSector, TRUE);
     FreeBootCode(&OrigBootSector);
 
     /* Free the new bootsector */

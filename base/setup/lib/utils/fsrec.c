@@ -28,8 +28,18 @@ GetFileSystemNameWorker(
     IN SIZE_T FileSystemNameSize)
 {
     NTSTATUS Status;
-    UCHAR Buffer[sizeof(FILE_FS_ATTRIBUTE_INFORMATION) + MAX_PATH * sizeof(WCHAR)];
-    PFILE_FS_ATTRIBUTE_INFORMATION FileFsAttribute = (PFILE_FS_ATTRIBUTE_INFORMATION)Buffer;
+    union
+    {
+        FILE_FS_ATTRIBUTE_INFORMATION Align;
+        UCHAR Bytes[sizeof(FILE_FS_ATTRIBUTE_INFORMATION) + MAX_PATH * sizeof(WCHAR)];
+    } Buffer;
+    PFILE_FS_ATTRIBUTE_INFORMATION FileFsAttribute = &Buffer.Align;
+    const SIZE_T NameOffset = FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName);
+
+    if (!FileSystemName || FileSystemNameSize < sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+    *FileSystemName = UNICODE_NULL;
+    IoStatusBlock->Information = 0;
 
     /* Retrieve the FS attributes */
     Status = NtQueryVolumeInformationFile(PartitionHandle,
@@ -43,7 +53,14 @@ GetFileSystemNameWorker(
         return Status;
     }
 
-    if (FileSystemNameSize < FileFsAttribute->FileSystemNameLength + sizeof(WCHAR))
+    if (IoStatusBlock->Information < NameOffset ||
+        IoStatusBlock->Information > sizeof(Buffer) ||
+        !FileFsAttribute->FileSystemNameLength ||
+        FileFsAttribute->FileSystemNameLength % sizeof(WCHAR) ||
+        FileFsAttribute->FileSystemNameLength > IoStatusBlock->Information - NameOffset)
+        return STATUS_UNRECOGNIZED_VOLUME;
+
+    if (FileFsAttribute->FileSystemNameLength > FileSystemNameSize - sizeof(WCHAR))
         return STATUS_BUFFER_TOO_SMALL;
 
     return RtlStringCbCopyNW(FileSystemName, FileSystemNameSize,
@@ -75,11 +92,11 @@ GetFileSystemName_UStr(
                                    NULL,
                                    NULL);
         Status = NtOpenFile(&PartitionHandle,
-                            FILE_GENERIC_READ /* | SYNCHRONIZE */,
+                            FILE_GENERIC_READ,
                             &ObjectAttributes,
                             &IoStatusBlock,
                             FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            0 /* FILE_SYNCHRONOUS_IO_NONALERT */);
+                            FILE_SYNCHRONOUS_IO_NONALERT);
         if (!NT_SUCCESS(Status))
         {
             DPRINT1("Failed to open partition '%wZ', Status 0x%08lx\n",

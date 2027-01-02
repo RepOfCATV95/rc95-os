@@ -884,12 +884,15 @@ KiDispatchException(IN PEXCEPTION_RECORD ExceptionRecord,
             goto Handled;
         }
 
-        /* Third strike; you're out */
-        KeBugCheckEx(KMODE_EXCEPTION_NOT_HANDLED,
-                     ExceptionRecord->ExceptionCode,
-                     (ULONG_PTR)ExceptionRecord->ExceptionAddress,
-                     (ULONG_PTR)TrapFrame,
-                     0);
+        /* Keep the exception parameters intact, as on AMD64. */
+        KeBugCheckWithTf(KMODE_EXCEPTION_NOT_HANDLED,
+                         ExceptionRecord->ExceptionCode,
+                         (ULONG_PTR)ExceptionRecord->ExceptionAddress,
+                         ExceptionRecord->NumberParameters > 0 ?
+                             ExceptionRecord->ExceptionInformation[0] : 0,
+                         ExceptionRecord->NumberParameters > 1 ?
+                             ExceptionRecord->ExceptionInformation[1] : 0,
+                         TrapFrame);
     }
     else
     {

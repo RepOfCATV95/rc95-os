@@ -5,12 +5,23 @@
 # COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 
 source = Path(__file__).with_name("rc95sup.c").read_text()
-code = source[source.index("size_t\nLoadAllocStringW("):source.index("INT\nDisplayMessageV(")]
-fixture = r'''
+# A partial neutral string-table block masks the translated slots on Windows.
+# All languages actually included by the resource script carry recovery IDs.
+resource = Path(__file__).with_name("rc95sup.rc").read_text()
+assert not re.search(r"LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL\s+STRINGTABLE", resource)
+for locale in re.findall(r'#include "(lang/[^"]+\.rc)"', resource):
+    translated = (Path(__file__).parent / locale).read_text(encoding="utf-8-sig")
+    for ident in ("IDS_CHECK_RECOVERY", "IDS_ERROR_RECOVERY_STARTUP",
+                  "IDS_ERROR_RECOVERY_PARTITIONS", "IDS_ERROR_RECOVERY_CLEANUP",
+                  "IDS_WARN_IRREVERSIBLE_PARTITIONS", "IDS_ERROR_CLEAN_INSTALL_REQUIRED"):
+        assert ident in translated, (locale, ident)
+code = source[source.index("static PCWSTR\nSetupFallbackString("):source.index("INT\nDisplayMessageV(")]
+fixture = "#include \""+str(Path(__file__).with_name("resource.h").resolve())+"\"\n"+r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -34,7 +45,7 @@ static void *HeapAlloc(void *h,int flags,size_t n) {(void)h;(void)flags;void *p=
 static void HeapFree(void *h,int flags,void *p) {(void)h;(void)flags;assert(live);--live;free(p);}
 static INT LoadStringW(HINSTANCE h,UINT id,PWSTR b,INT cap) {
     (void)h;assert(cap>0);
-    if(id==0)return 0;
+    if(id==0 || id==IDS_ERROR_BOOTLDR_FAILED || id==IDS_INSTALL_BOOTLOADER)return 0;
     size_t n=wcslen(message);if(n>=(size_t)cap)n=cap-1;
     wmemcpy(b,message,n);b[n]=0;return (INT)n;
 }
@@ -59,6 +70,12 @@ int main(void) {
     p=stack;assert(fmt(&p,16,L"%ls %u",L"Error",22u)==8 && p==stack);
     p=stack;assert(fmt(&p,16,L"%ls %u",message,123u)==553 && p!=stack && live==1);
     assert(wcscmp(p+549,L" 123")==0);HeapFree(NULL,0,p);
+    p=stack;assert(LoadAllocStringW(NULL,IDS_ERROR_BOOTLDR_FAILED,&p,16)>16 && p!=stack);
+    WCHAR diagnostic[128]; PWSTR d=diagnostic;
+    assert(fmt(&d,128,p,0xc0000022ul) && wcsstr(d,L"0xc0000022"));
+    HeapFree(NULL,0,p);
+    p=stack;assert(LoadAllocStringW(NULL,IDS_INSTALL_BOOTLOADER,&p,16)>16 && p!=stack);
+    assert(wcscmp(p,L"Installing the bootloader...")==0);HeapFree(NULL,0,p);
     assert(!live);
     puts("Setup UI: missing resources, bounded string expansion and reusable varargs passed.");
 }

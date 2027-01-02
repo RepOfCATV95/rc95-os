@@ -1371,17 +1371,27 @@ NtInitializeRegistry(IN USHORT Flag)
     if (!CmFirstTime) return STATUS_ACCESS_DENIED;
     CmFirstTime = FALSE;
 
+#ifdef _M_AMD64
+    KiRc95RememberBootPhase("RC95: Session Manager initializing registry hives");
+#endif
+
     /* Lock the registry exclusively */
     CmpLockRegistryExclusive();
 
     /* Initialize the hives and lazy flusher */
     CmpCmdInit(SetupBoot);
 
+#ifdef _M_AMD64
+    KiRc95RememberBootPhase("RC95: Session Manager saving registry version data");
+#endif
     /* Save version data */
     CmpSetVersionData();
 
     /* Release the registry lock */
     CmpUnlockRegistry();
+#ifdef _M_AMD64
+    KiRc95RememberBootPhase("RC95: Session Manager registry initialization complete");
+#endif
     return STATUS_SUCCESS;
 }
 

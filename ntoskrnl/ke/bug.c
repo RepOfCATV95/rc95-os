@@ -608,6 +608,57 @@ KiDumpParameterImages(IN PCHAR Message,
     }
 }
 
+/* Report a stable module-relative location and the failing address for
+ * low-address data faults; the last executive checkpoint alone does not
+ * identify which thread or routine faulted. */
+static VOID
+KiDescribeLowAccessViolation(
+    ULONG BugCheckCode,
+    ULONG_PTR Code,
+    ULONG_PTR Pc,
+    ULONG_PTR Access,
+    ULONG_PTR Address,
+    PCHAR Buffer,
+    SIZE_T BufferSize)
+{
+    PLDR_DATA_TABLE_ENTRY Entry;
+    PVOID Base;
+    BOOLEAN InKernel;
+    CHAR Name[32];
+
+    if (BugCheckCode != KMODE_EXCEPTION_NOT_HANDLED ||
+        (NTSTATUS)Code != STATUS_ACCESS_VIOLATION || !Pc ||
+        Address >= PAGE_SIZE)
+        return;
+
+    _SEH2_TRY
+    {
+        RtlStringCbPrintfA(Buffer, BufferSize,
+                           "RC95: low-address fault %p (%s)\r\n",
+                           (PVOID)Address,
+                           Access == 0 ? "read" : Access == 1 ? "write" :
+                           Access == 8 ? "execute" : "unknown access");
+        Base = KiPcToFileHeader((PVOID)Pc, &Entry, FALSE, &InKernel);
+        if (Base)
+        {
+            KeBugCheckUnicodeToAnsi(&Entry->BaseDllName, Name, sizeof(Name));
+            RtlStringCbPrintfA(Buffer, BufferSize,
+                               "RC95: %s+0x%lx, %s at %p\r\n"
+                               "Process %.15s\r\n",
+                               Name, (ULONG)(Pc - (ULONG_PTR)Base),
+                               Access == 0 ? "read" : Access == 1 ? "write" :
+                               Access == 8 ? "execute" : "unknown access",
+                               (PVOID)Address,
+                               PsGetCurrentProcess()->ImageFileName);
+        }
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        /* Preserve the original bugcheck if diagnostics are unavailable. */
+    }
+    _SEH2_END;
+}
+
 #ifdef _M_AMD64
 /* Capture a possible CALL return address while the crashing thread's stack
  * is still accessible. This is evidence, not proof of driver responsibility. */
@@ -1146,6 +1197,14 @@ KeBugCheckWithTf(IN ULONG BugCheckCode,
                                   KeBugCheckUnicodeToAnsi);
         }
     }
+
+    KiDescribeLowAccessViolation(BugCheckCode,
+                                 BugCheckParameter1,
+                                 BugCheckParameter2,
+                                 BugCheckParameter3,
+                                 BugCheckParameter4,
+                                 Diagnostic,
+                                 sizeof(Diagnostic));
 
 #ifdef _M_AMD64
     KiDescribeNullExecution(BugCheckCode,

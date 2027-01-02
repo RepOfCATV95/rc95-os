@@ -1493,8 +1493,12 @@ CmpLoadHiveThread(IN PVOID StartContext)
                 {
                     if (!HvWriteAlternateHive((PHHIVE)CmHive))
                     {
-                        DPRINT1("Failed to write to alternate hive\n");
-                        goto Exit;
+                        /* The primary is already usable. Do not silently
+                         * abandon its hive-list registration on backup
+                         * failure. Keep the validated primary mounted and
+                         * report the optional alternate write failure. */
+                        DPRINT1("Failed to write to alternate hive %wZ: %08lx\n",
+                                &FileName, STATUS_REGISTRY_IO_FAILED);
                     }
                 }
             }
@@ -1505,7 +1509,6 @@ CmpLoadHiveThread(IN PVOID StartContext)
         }
     }
 
-Exit:
     /* We're done */
     CmpMachineHiveList[i].ThreadFinished = TRUE;
 
@@ -1610,14 +1613,16 @@ CmpInitializeHiveList(VOID)
     for (i = 0; i < CM_NUMBER_OF_MACHINE_HIVES; i++)
     {
         /* Make sure the thread ran and finished */
-        ASSERT(CmpMachineHiveList[i].ThreadFinished == TRUE);
-        ASSERT(CmpMachineHiveList[i].ThreadStarted == TRUE);
+        if (!CmpMachineHiveList[i].ThreadFinished ||
+            !CmpMachineHiveList[i].ThreadStarted)
+            KeBugCheckEx(BAD_SYSTEM_CONFIG_INFO, 9, 5, i, STATUS_UNSUCCESSFUL);
 
         /* Check if this was a new hive */
         if (!CmpMachineHiveList[i].CmHive)
         {
             /* Make sure we allocated something */
-            ASSERT(CmpMachineHiveList[i].CmHive2 != NULL);
+            if (!CmpMachineHiveList[i].CmHive2)
+                KeBugCheckEx(BAD_SYSTEM_CONFIG_INFO, 9, 6, i, STATUS_REGISTRY_CORRUPT);
 
             /* Build the base name */
             RegName.Length = RegStart;

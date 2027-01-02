@@ -54,6 +54,23 @@ TrimTrailingPathSeparators_UStr(
     }
 }
 
+/* File paths use a trailing separator, but raw volume handles must not:
+ * opening the filesystem root makes sector I/O and storage IOCTLs fail. */
+static NTSTATUS
+OpenRawBootDevice(
+    PCWSTR Path,
+    PHANDLE DeviceHandle,
+    ACCESS_MASK DesiredAccess,
+    ULONG ShareAccess)
+{
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, Path);
+    TrimTrailingPathSeparators_UStr(&Name);
+    if (!Name.Length)
+        return STATUS_INVALID_PARAMETER;
+    return pOpenDeviceEx_UStr(&Name, DeviceHandle, DesiredAccess, ShareAccess);
+}
+
 static BOOLEAN
 IsThereAValidBootSector(
     _In_ PCWSTR DevicePath)
@@ -63,10 +80,8 @@ IsThereAValidBootSector(
     LARGE_INTEGER FileOffset;
     HANDLE DeviceHandle;
     UCHAR BootSector[SECTORSIZE];
-    UNICODE_STRING DeviceName;
 
-    RtlInitUnicodeString(&DeviceName, DevicePath);
-    Status = pOpenDeviceEx_UStr(&DeviceName, &DeviceHandle,
+    Status = OpenRawBootDevice(DevicePath, &DeviceHandle,
                                 GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
     if (!NT_SUCCESS(Status))
         return FALSE;
@@ -90,7 +105,7 @@ SaveBootSector(
     IO_STATUS_BLOCK IoStatusBlock;
     LARGE_INTEGER FileOffset;
     OBJECT_ATTRIBUTES ObjectAttributes;
-    UNICODE_STRING DeviceName, FileName;
+    UNICODE_STRING FileName;
     HANDLE DeviceHandle = NULL, FileHandle = NULL;
     PVOID Buffer = NULL;
 
@@ -101,8 +116,7 @@ SaveBootSector(
     if (!Buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    RtlInitUnicodeString(&DeviceName, DevicePath);
-    Status = pOpenDeviceEx_UStr(&DeviceName, &DeviceHandle,
+    Status = OpenRawBootDevice(DevicePath, &DeviceHandle,
                                 GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
     if (!NT_SUCCESS(Status))
         goto Cleanup;
@@ -159,10 +173,8 @@ InstallBootCodeToDisk(
 {
     NTSTATUS Status;
     HANDLE DeviceHandle;
-    UNICODE_STRING DeviceName;
 
-    RtlInitUnicodeString(&DeviceName, DestinationDevicePath);
-    Status = pOpenDeviceEx_UStr(&DeviceName, &DeviceHandle,
+    Status = OpenRawBootDevice(DestinationDevicePath, &DeviceHandle,
                                 GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE);
     if (!NT_SUCCESS(Status))
@@ -599,7 +611,8 @@ InstallBootloaderFiles(
                       GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath),
                                        SourceRootPath, L"rc95ldr.sys");
     if (!NT_SUCCESS(Status)) return Status;
-    CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, L"rc95ldr.sys");
+    Status = CombinePaths(DstPath, ARRAYSIZE(DstPath), 2, SystemRootPath->Buffer, L"rc95ldr.sys");
+    if (!NT_SUCCESS(Status)) return Status;
 
     DPRINT("Copy: %S ==> %S\n", SrcPath, DstPath);
     Status = SetupCopyFile(SrcPath, DstPath, FALSE);
@@ -608,14 +621,16 @@ InstallBootloaderFiles(
         DPRINT1("SetupCopyFile(rc95ldr.sys) failed (Status 0x%08lx)\n", Status);
         return Status;
     }
-    SetupSetFileAttributes(DstPath, ProtectAttribs);
+    Status = SetupSetFileAttributes(DstPath, ProtectAttribs);
+    if (!NT_SUCCESS(Status)) return Status;
 
     if (OsPath) return STATUS_SUCCESS;
 
     /* Legacy removable-media caller. */
     Status = GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath), SourceRootPath, L"winload.exe");
     if (!NT_SUCCESS(Status)) return Status;
-    CombinePaths(DstPath, ARRAYSIZE(DstPath), 3, SystemRootPath->Buffer, L"system32", L"winload.exe");
+    Status = CombinePaths(DstPath, ARRAYSIZE(DstPath), 3, SystemRootPath->Buffer, L"system32", L"winload.exe");
+    if (!NT_SUCCESS(Status)) return Status;
 
     DPRINT("Copy: %S ==> %S\n", SrcPath, DstPath);
     Status = SetupCopyFile(SrcPath, DstPath, FALSE);
@@ -624,9 +639,7 @@ InstallBootloaderFiles(
         DPRINT1("SetupCopyFile(system32\\winload.exe) failed (Status 0x%08lx)\n", Status);
         return Status;
     }
-    SetupSetFileAttributes(DstPath, ProtectAttribs);
-
-    return STATUS_SUCCESS;
+    return SetupSetFileAttributes(DstPath, ProtectAttribs);
 }
 
 /* Copy an extracted boot asset (or legacy media file) to its firmware-visible
@@ -1197,7 +1210,7 @@ InstallRc95Fat32BootCode(
     BOOTCODE OriginalVbr = {0};
     BOOTCODE NewVbr = {0};
     UCHAR OriginalBackup[SECTORSIZE];
-    BOOLEAN PrimaryAttempted = FALSE, BackupAttempted = FALSE;
+    BOOLEAN PrimaryAttempted = FALSE, BackupAttempted = FALSE, Locked = FALSE;
     NTSTATUS RestoreStatus;
 
     Status = ReadBootCodeByHandle(&OriginalVbr, RootPartition, SECTORSIZE);
@@ -1228,6 +1241,16 @@ InstallRc95Fat32BootCode(
     {
         FreeBootCode(&OriginalVbr);
         return Status;
+    }
+
+    /* At this point the image file is closed, so a same-volume source
+     * does not prevent taking an exclusive lock. */
+    if (DstPath == RootPartition)
+    {
+        Status = NtFsControlFile(DstPath, NULL, NULL, NULL, &IoStatusBlock,
+                                 FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
+        if (!NT_SUCCESS(Status)) goto Cleanup;
+        Locked = TRUE;
     }
 
     /* Capture the secondary sector before modifying either sector. */
@@ -1267,6 +1290,9 @@ InstallRc95Fat32BootCode(
             Status = STATUS_DISK_FULL;
     }
 
+    if (NT_SUCCESS(Status) && Locked)
+        Status = NtFlushBuffersFile(DstPath, &IoStatusBlock);
+
 Cleanup:
     if (!NT_SUCCESS(Status))
     {
@@ -1286,6 +1312,14 @@ Cleanup:
             if (!NT_SUCCESS(RestoreStatus) || IoStatusBlock.Information != OriginalVbr.Length)
                 DPRINT1("FAT32 primary VBR restoration failed: 0x%08lx\n", RestoreStatus);
         }
+    }
+    if (Locked)
+    {
+        if (!NT_SUCCESS(Status) && (PrimaryAttempted || BackupAttempted))
+            NtFlushBuffersFile(DstPath, &IoStatusBlock);
+        RestoreStatus = NtFsControlFile(DstPath, NULL, NULL, NULL, &IoStatusBlock,
+                                        FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0);
+        if (NT_SUCCESS(Status)) Status = RestoreStatus;
     }
     FreeBootCode(&NewVbr);
     FreeBootCode(&OriginalVbr);
@@ -1945,8 +1979,10 @@ CaptureBootRange(BOOT_RECOVERY_RECORD **Head, PCWSTR Path, LONGLONG Offset, ULON
     Status = RtlStringCchCopyW(Record->Path, _countof(Record->Path), Path);
     if (!NT_SUCCESS(Status)) { RtlFreeHeap(ProcessHeap, 0, Record); return Status; }
     Record->LockVolume = LockVolume;
-    RtlInitUnicodeString(&Name, Path);
-    Status = pOpenDeviceEx_UStr(&Name, &Device, GENERIC_READ | GENERIC_WRITE,
+    RtlInitUnicodeString(&Name, Record->Path);
+    TrimTrailingPathSeparators_UStr(&Name);
+    Record->Path[Name.Length / sizeof(WCHAR)] = UNICODE_NULL;
+    Status = OpenRawBootDevice(Record->Path, &Device, GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE);
     if (NT_SUCCESS(Status))
     {
@@ -2374,8 +2410,9 @@ InstallBootManagerAndBootEntriesWorker(
     }
 
     /* Refuse to overwrite an interrupted installation's recovery data. */
-    CombinePaths(JournalPath, ARRAYSIZE(JournalPath), 2,
-                 SystemRootPath->Buffer, L"rc95boot.recovery");
+    Status = CombinePaths(JournalPath, ARRAYSIZE(JournalPath), 2,
+                          SystemRootPath->Buffer, L"rc95boot.recovery");
+    if (!NT_SUCCESS(Status)) return Status;
     NtClose(*SystemVolumeHandle);
     *SystemVolumeHandle = NULL;
     Status = InspectBootJournal(JournalPath, &PreviousState);
@@ -2444,7 +2481,7 @@ InstallBootManagerAndBootEntriesWorker(
         if (_wcsicmp(FileSystem, L"BTRFS") == 0) Length = BTRFS_BOOTSECTOR_SIZE;
         /* Recovery records retain bytes, not volume handles. */
         {
-            Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer, 0, Length, _wcsicmp(FileSystem, L"BTRFS") == 0, JournalPath);
+            Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer, 0, Length, TRUE, JournalPath);
             if (!NT_SUCCESS(Status)) goto RecoveryDone;
             if (_wcsicmp(FileSystem, L"FAT32") == 0)
             {
@@ -2454,7 +2491,7 @@ InstallBootManagerAndBootEntriesWorker(
                 {
                     if (Backup >= Reserved) { Status = STATUS_INVALID_PARAMETER; goto RecoveryDone; }
                     Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer,
-                                              (LONGLONG)Backup * SECTORSIZE, SECTORSIZE, FALSE, JournalPath);
+                                              (LONGLONG)Backup * SECTORSIZE, SECTORSIZE, TRUE, JournalPath);
                     if (!NT_SUCCESS(Status)) goto RecoveryDone;
                 }
             }
@@ -2513,7 +2550,7 @@ InstallBootManagerAndBootEntriesWorker(
         if (!NT_SUCCESS(Status)) goto RecoveryDone;
 
         DPRINT1("Install FAT12 bootcode: %S ==> %S\n", SrcPath, SystemRootPath->Buffer);
-        Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer, 0, SECTORSIZE, FALSE, JournalPath);
+        Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer, 0, SECTORSIZE, TRUE, JournalPath);
         if (!NT_SUCCESS(Status)) goto RecoveryDone;
         Status = InstallBootCodeToDisk(SrcPath, SystemRootPath->Buffer, InstallFat12BootCode);
         if (!NT_SUCCESS(Status))
@@ -2696,7 +2733,9 @@ InstallBootManagerAndBootEntriesEx(
     /* Retrieve the volume file system (it will also be mounted) */
     Status = GetFileSystemName_UStr(NULL, DeviceHandle,
                                     FileSystem, sizeof(FileSystem));
-    if (!NT_SUCCESS(Status) || !*FileSystem)
+    if (NT_SUCCESS(Status) && !*FileSystem)
+        Status = STATUS_UNRECOGNIZED_VOLUME;
+    if (!NT_SUCCESS(Status))
     {
         DPRINT1("GetFileSystemName() failed (Status 0x%08lx)\n", Status);
         goto Quit;
@@ -2734,18 +2773,8 @@ InstallBootManagerAndBootEntriesEx(
         IO_STATUS_BLOCK IoStatusBlock;
         STORAGE_DEVICE_NUMBER DeviceNumber;
 
-        /* The maximum information a DISK_GEOMETRY_EX dynamic structure can contain */
-        typedef struct _DISK_GEOMETRY_EX_INTERNAL
-        {
-            DISK_GEOMETRY Geometry;
-            LARGE_INTEGER DiskSize;
-            DISK_PARTITION_INFO Partition;
-            /* Followed by: DISK_DETECTION_INFO Detection; unused here */
-        } DISK_GEOMETRY_EX_INTERNAL, *PDISK_GEOMETRY_EX_INTERNAL;
-
-        DISK_GEOMETRY_EX_INTERNAL DiskGeoEx;
+        PARTITION_INFORMATION_EX PartEx;
         PARTITION_INFORMATION PartitionInfo;
-        ULONGLONG DiskSize;
 
         /* Retrieve the disk number. NOTE: Fails for floppy disks. */
         Status = NtDeviceIoControlFile(DeviceHandle,
@@ -2756,7 +2785,12 @@ InstallBootManagerAndBootEntriesEx(
                                        &DeviceNumber, sizeof(DeviceNumber));
         if (!NT_SUCCESS(Status))
             goto Quit; /* This may be a dynamic volume, which is unsupported */
-        ASSERT(DeviceNumber.DeviceType == DeviceInfo.DeviceType);
+        if (IoStatusBlock.Information < sizeof(DeviceNumber) ||
+            DeviceNumber.DeviceType != DeviceInfo.DeviceType)
+        {
+            Status = STATUS_DATA_ERROR;
+            goto Quit;
+        }
         if (DeviceNumber.DeviceNumber == ULONG_MAX)
         {
             DPRINT1("Invalid disk number reported, bail out\n");
@@ -2764,49 +2798,55 @@ InstallBootManagerAndBootEntriesEx(
             goto Quit;
         }
 
-        /* Retrieve the drive geometry. NOTE: Fails for floppy disks;
-         * use IOCTL_DISK_GET_DRIVE_GEOMETRY instead. */
-        Status = NtDeviceIoControlFile(DeviceHandle,
-                                       NULL, NULL, NULL,
-                                       &IoStatusBlock,
-                                       IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-                                       NULL, 0,
-                                       &DiskGeoEx,
-                                       sizeof(DiskGeoEx));
-        if (!NT_SUCCESS(Status))
+        /* A GEOMETRY_EX query may return only the fixed geometry header.
+         * It does not guarantee a DISK_PARTITION_INFO extension on a volume.
+         * Query the volume's partition style directly. Only legacy MBR
+         * implementations may fall back to the non-EX partition request. */
+        Status = NtDeviceIoControlFile(DeviceHandle, NULL, NULL, NULL,
+                                       &IoStatusBlock, IOCTL_DISK_GET_PARTITION_INFO_EX,
+                                       NULL, 0, &PartEx, sizeof(PartEx));
+        if (BootIdentityLegacyIoctl(Status))
+            PartitionStyle = PARTITION_STYLE_MBR;
+        else
         {
-            DPRINT1("IOCTL_DISK_GET_DRIVE_GEOMETRY_EX failed (Status 0x%08lx)\n", Status);
-            goto Quit;
+            if (!NT_SUCCESS(Status)) goto Quit;
+            if (IoStatusBlock.Information < sizeof(PartEx))
+            {
+                Status = STATUS_DATA_ERROR;
+                goto Quit;
+            }
+            PartitionStyle = PartEx.PartitionStyle;
         }
 
-        /*
-         * Retrieve the volume's partition information.
-         * NOTE: Fails for floppy disks.
-         *
-         * NOTE: We can use the non-EX IOCTL because the super-floppy test will
-         * fail anyway if the disk is NOT MBR-partitioned. (If the disk is GPT,
-         * the IOCTL would return only the MBR protective partition, but the
-         * super-floppy test would fail due to the wrong partitioning style.)
-         */
-        Status = NtDeviceIoControlFile(DeviceHandle,
-                                       NULL, NULL, NULL,
-                                       &IoStatusBlock,
-                                       IOCTL_DISK_GET_PARTITION_INFO,
-                                       NULL, 0,
-                                       &PartitionInfo,
-                                       sizeof(PartitionInfo));
-        if (!NT_SUCCESS(Status))
+        if (PartitionStyle != PARTITION_STYLE_MBR &&
+            PartitionStyle != PARTITION_STYLE_GPT)
         {
-            DPRINT1("IOCTL_DISK_GET_PARTITION_INFO failed (Status 0x%08lx)\n", Status);
+            Status = STATUS_NOT_SUPPORTED;
             goto Quit;
         }
 
         DiskNumber = DeviceNumber.DeviceNumber;
-        PartitionStyle = DiskGeoEx.Partition.PartitionStyle;
-        DiskSize = (ULONGLONG)DiskGeoEx.DiskSize.QuadPart;
-        IsSuperFloppy = IsDiskSuperFloppy2(&DiskGeoEx.Partition,
-                                           &DiskSize,
-                                           &PartitionInfo);
+        IsSuperFloppy = FALSE;
+        if (PartitionStyle == PARTITION_STYLE_MBR)
+        {
+            Status = NtDeviceIoControlFile(DeviceHandle, NULL, NULL, NULL,
+                                           &IoStatusBlock, IOCTL_DISK_GET_PARTITION_INFO,
+                                           NULL, 0, &PartitionInfo, sizeof(PartitionInfo));
+            if (!NT_SUCCESS(Status)) goto Quit;
+            if (IoStatusBlock.Information < sizeof(PartitionInfo))
+            {
+                Status = STATUS_DATA_ERROR;
+                goto Quit;
+            }
+            /* A protective MBR is not a legacy MBR disk. */
+            if (PartitionInfo.PartitionType == 0xEE)
+            {
+                Status = STATUS_NOT_SUPPORTED;
+                goto Quit;
+            }
+            IsSuperFloppy = PartitionInfo.StartingOffset.QuadPart == 0 &&
+                            PartitionInfo.HiddenSectors == 0;
+        }
     }
 
     Status = InstallBootManagerAndBootEntriesWorker(

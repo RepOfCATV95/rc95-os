@@ -56,7 +56,6 @@ extern ULONG KiRc95LoaderValidationDetail;
  * phase-one INIT code may already have been discarded. */
 CHAR KiRc95LastBootPhase[96];
 
-CODE_SEG("INIT")
 VOID NTAPI
 KiRc95RememberBootPhase(const CHAR *Message)
 {

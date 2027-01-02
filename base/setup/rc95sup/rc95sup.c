@@ -116,6 +116,30 @@ CreateTitleFont(
     return CreateBoldFont(hOrigFont, 12);
 }
 
+/* Always retain meaningful progress and boot error diagnostics even if
+ * host user32 cannot locate the localized string-table block. */
+static PCWSTR
+SetupFallbackString(UINT Id)
+{
+    switch (Id)
+    {
+        case IDS_CREATE_REGISTRY: return L"Creating the registry...";
+        case IDS_UPDATE_REGISTRY: return L"Updating the registry...";
+        case IDS_INSTALL_BOOTLOADER: return L"Installing the bootloader...";
+        case IDS_ERROR_WRITE_BOOT: return L"Setup failed to install the %s bootcode on the system partition.";
+        case IDS_ERROR_INSTALL_BOOTCODE: return L"Setup failed to install the %s bootcode on the boot disk.";
+        case IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED: return L"Setup does not support installing the bootloader on this computer.";
+        case IDS_ERROR_BOOTLDR_FAILED: return L"Setup could not install the bootloader (NTSTATUS 0x%08lx).";
+        case IDS_CHECK_RECOVERY: return L"Checking previous installation recovery journals...";
+        case IDS_ERROR_RECOVERY_STARTUP: return L"Previous installation recovery failed (0x%08lx). Setup cannot safely continue. No partition changes have been applied.";
+        case IDS_ERROR_RECOVERY_PARTITIONS: return L"Boot recovery failed (0x%08lx). Partition changes and formatting have been blocked. Preserve the recovery journal.";
+        case IDS_ERROR_RECOVERY_CLEANUP: return L"Some file rollback or backup cleanup operations failed. Recovery backups may remain on disk.";
+        case IDS_ERROR_CLEAN_INSTALL_REQUIRED: return L"This installation cannot be upgraded. A clean installation is required. Back up your personal files before proceeding.";
+        case IDS_WARN_IRREVERSIBLE_PARTITIONS: return L"Installation failed. Partition changes, including formatting, cannot be reversed.";
+        default: return NULL;
+    }
+}
+
 size_t
 LoadAllocStringW(
     _In_opt_ HINSTANCE hInstance,
@@ -140,7 +164,18 @@ LoadAllocStringW(
         Buffer[0] = L'\0';
         Length = LoadStringW(hInstance, uID, Buffer, (INT)Capacity);
         if (Length <= 0)
-            break;
+        {
+            PCWSTR Fallback = SetupFallbackString(uID);
+            size_t Count;
+            if (!Fallback)
+                break;
+            Count = wcslen(Fallback);
+            if (Count >= Capacity)
+                Count = Capacity - 1;
+            RtlCopyMemory(Buffer, Fallback, Count * sizeof(WCHAR));
+            Buffer[Count] = L'\0';
+            Length = (INT)Count;
+        }
         if ((size_t)Length < Capacity - 1)
         {
             if (Buffer == Local)
@@ -235,9 +270,10 @@ DisplayMessageV(
     INT iRes;
     HINSTANCE hInstance = NULL;
     MSGBOXPARAMSW mb = {0};
-    PWSTR Format;
+    PCWSTR Format;
+    PWSTR AllocatedFormat = NULL;
     WCHAR StaticBuffer[256];
-    PWSTR Buffer = StaticBuffer; // Use the static buffer by default.
+    PCWSTR Buffer = StaticBuffer; // Use the static buffer by default.
 
     /* We need to retrieve the current module's instance handle if either
      * the title or the format message is specified by a resource ID */
@@ -247,17 +283,17 @@ DisplayMessageV(
     /* Retrieve the format message string if this is a resource */
     if (pszFormatMessage && IS_INTRESOURCE(pszFormatMessage))
     {
-        Format = NULL;
-        (void)LoadAllocStringW(hInstance, PtrToUlong(pszFormatMessage), &Format, 0);
+        (void)LoadAllocStringW(hInstance, PtrToUlong(pszFormatMessage), &AllocatedFormat, 0);
+        Format = AllocatedFormat ? AllocatedFormat : SetupFallbackString(PtrToUlong(pszFormatMessage));
     }
     else
     {
-        Format = (PWSTR)pszFormatMessage;
+        Format = pszFormatMessage;
     }
 
     if (Format)
     {
-        PWSTR Formatted = Buffer;
+        PWSTR Formatted = StaticBuffer;
         size_t Length;
 
         /* Preserve the allocated pointer even if formatting fails, so it
@@ -290,7 +326,7 @@ DisplayMessageV(
     if (!Buffer || !*Buffer)
     {
         if (Buffer && Buffer != StaticBuffer && Buffer != Format)
-            HeapFree(GetProcessHeap(), 0, Buffer);
+            HeapFree(GetProcessHeap(), 0, (PWSTR)Buffer);
         StringCchCopyW(StaticBuffer, ARRAYSIZE(StaticBuffer), L"Setup encountered an error.");
         Buffer = StaticBuffer;
     }
@@ -307,10 +343,10 @@ DisplayMessageV(
 
     /* Free the buffers if needed */
     if ((Buffer != StaticBuffer) && (Buffer != Format))
-        HeapFree(GetProcessHeap(), 0, Buffer);
+        HeapFree(GetProcessHeap(), 0, (PWSTR)Buffer);
 
-    if (Format && (Format != pszFormatMessage))
-        HeapFree(GetProcessHeap(), 0, Format);
+    if (AllocatedFormat)
+        HeapFree(GetProcessHeap(), 0, AllocatedFormat);
 
     return iRes;
 }
@@ -2966,14 +3002,14 @@ PrepareAndDoCopyThread(
                              0, // Default to "Error"
                              IDS_ERROR_BOOTLDR_ARCH_UNSUPPORTED);
             }
-            else if (!NT_SUCCESS(Status))
+            else
             {
-                /* Any other NTSTATUS failure code */
+                /* Preserve any other non-success NTSTATUS. */
                 DPRINT1("InstallBootManagerAndBootEntries() failed: Status 0x%lx\n", Status);
                 DisplayError(hWndParent,
                              0, // Default to "Error"
                              IDS_ERROR_BOOTLDR_FAILED,
-                             Status);
+                             (ULONG)Status);
             }
             Success = FALSE;
             goto Quit;

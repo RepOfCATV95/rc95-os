@@ -132,16 +132,16 @@ int Rc95LdrNativeCpuThermalCritical(void)
     uint32_t A,B,C,D,Features;
     uint64_t Status;
 #if defined(__GNUC__) || (defined(__clang__) && !defined(_MSC_VER))
-    unsigned short Cs;
-    __asm__ volatile("mov %%cs,%0" : "=r"(Cs));
-    if (Cs & 3u) return 0;
+    unsigned short CodeSegment;
+    __asm__ volatile("mov %%cs,%0" : "=r"(CodeSegment));
+    if (CodeSegment & 3u) return 0;
 #elif defined(_MSC_VER) && defined(_M_IX86)
-    unsigned short Cs;
+    unsigned short CodeSegment;
     __asm {
         mov ax, cs
-        mov Cs, ax
+        mov CodeSegment, ax
     }
-    if (Cs & 3u) return 0;
+    if (CodeSegment & 3u) return 0;
 #endif
     if(!Rc95LdrCpuidAvailable()) return 0;
     Rc95LdrCpuid(0,0,&A,&B,&C,&D);

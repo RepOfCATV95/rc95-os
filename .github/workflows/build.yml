@@ -81,6 +81,7 @@ jobs:
       run: |
         set -eu
         python3 base/setup/rc95sup/registry_ui_tests.py
+        python3 base/setup/rc95sup/boot_device_tests.py
         python3 base/setup/rc95sup/upgrade_registry_tests.py
         "$CC" -std=gnu11 -Wall -Wextra -Werror base/setup/rc95sup/upgrade_hardware_tests.c -o /tmp/rc95-setup-hardware
         /tmp/rc95-setup-hardware
