@@ -386,7 +386,7 @@ add_custom_target(installwim
         "-DSTAGING_DIR=${CMAKE_CURRENT_BINARY_DIR}/installwim-root"
         "-DWIMAGE=$<TARGET_FILE:${_wimage_target}>"
         "-DOUTPUT=${_install_wim}"
-        "-DIMAGE_NAME=RC95-OS Installation"
+        "-DIMAGE_NAME=${RC95_PRODUCT_NAME}"
         "-DINSTALL_IMAGE=ON"
         "-DIMAGE_ARCH=${ARCH}"
         -P ${_boot_wim_script}

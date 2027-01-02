@@ -115,7 +115,21 @@ set(USE_DUMMY_PSEH FALSE CACHE BOOL
 "Whether to disable PSEH support.")
 
 set(RC95_PRODUCT_TYPE "Client" CACHE STRING
-"Choose the appropriate product type (Client, Server)")
+"Product type to build. Specify one of:
+ Client = Republic of CATV 95 Professional (index 1)
+ Server = Republic of CATV 95 Server Family (index 2)")
+set_property(CACHE RC95_PRODUCT_TYPE PROPERTY STRINGS Client Server)
+
+if(RC95_PRODUCT_TYPE STREQUAL "Client")
+    set(RC95_PRODUCT_INDEX 1)
+    set(RC95_PRODUCT_NAME "Republic of CATV 95 Professional")
+elseif(RC95_PRODUCT_TYPE STREQUAL "Server")
+    set(RC95_PRODUCT_INDEX 2)
+    set(RC95_PRODUCT_NAME "Republic of CATV 95 Server Family")
+else()
+    message(FATAL_ERROR "Invalid RC95_PRODUCT_TYPE '${RC95_PRODUCT_TYPE}'. Use Client or Server.")
+endif()
+message(STATUS "Product: ${RC95_PRODUCT_NAME} (index ${RC95_PRODUCT_INDEX})")
 
 # DLL_EXPORT_VERSION was the public build selector before REACTOS_TARGET_NT.
 # Accept it on a fresh configuration, but use one selector thereafter.
