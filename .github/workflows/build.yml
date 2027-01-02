@@ -374,7 +374,7 @@ jobs:
         for compiler in gcc g++; do
           test "$(i686-w64-mingw32-$compiler -dumpfullversion -dumpversion)" = "$GCC_VERSION"
         done
-        cmake -S src -B build-wow64 -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=i386 -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=OFF -DCMAKE_SYSROOT:PATH="$GITHUB_WORKSPACE/gcc-guest-cross" ${{env.D_CLANG_VERSION}}
+        cmake -S src -B build-wow64 -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=i386 -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=OFF -DRC95_PRODUCT_TYPE:STRING=Client -DCMAKE_SYSROOT:PATH="$GITHUB_WORKSPACE/gcc-guest-cross" ${{env.D_CLANG_VERSION}}
         grep -Fx 'RC95_WOW64_GUEST_BUILD:BOOL=ON' build-wow64/CMakeCache.txt
         cmake --build build-wow64 --target rc95_wow64_guest
         for dll in ntdll kernel32 user32 gdi32; do test -f "build-wow64/wow64-guest/$dll.dll"; done
@@ -384,7 +384,7 @@ jobs:
         if [[ "${{matrix.arch}}" == amd64 ]]; then
           guest=(-DRC95_WOW64_GUEST_NTDLL:FILEPATH="$GITHUB_WORKSPACE/build-wow64/wow64-guest/ntdll.dll" -DRC95_WOW64_GUEST_WIN32_DIR:PATH="$GITHUB_WORKSPACE/build-wow64/wow64-guest")
         fi
-        cmake -S "$GITHUB_WORKSPACE/src" -B "$GITHUB_WORKSPACE/build" -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_CCACHE=1 -DENABLE_ROSTESTS:BOOL=${{env.ENABLE_ROSTESTS}} -DCMAKE_SYSROOT:PATH="$GITHUB_WORKSPACE/gcc-cross" ${{env.D_CLANG_VERSION}} "${guest[@]}"
+        cmake -S "$GITHUB_WORKSPACE/src" -B "$GITHUB_WORKSPACE/build" -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-${{matrix.compiler}}.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_CCACHE=1 -DENABLE_ROSTESTS:BOOL=${{env.ENABLE_ROSTESTS}} -DRC95_PRODUCT_TYPE:STRING=Client -DCMAKE_SYSROOT:PATH="$GITHUB_WORKSPACE/gcc-cross" ${{env.D_CLANG_VERSION}} "${guest[@]}"
         if [[ "${{matrix.arch}}" == amd64 ]]; then
           grep -Fx 'RC95_WOW64_APPLICATION_STARTUP:BOOL=ON' build/CMakeCache.txt
         fi
@@ -456,7 +456,7 @@ jobs:
     - name: Configure and build the PE32 WOW64 guest (x64_x86)
       shell: pwsh
       run: |
-        cmake -S src -B build-wow64 -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=i386 -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=0
+        cmake -S src -B build-wow64 -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=i386 -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=0 -DRC95_PRODUCT_TYPE:STRING=Client
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         if (-not (Select-String -LiteralPath build-wow64/CMakeCache.txt -Pattern '^RC95_WOW64_GUEST_BUILD:BOOL=ON$')) { throw "Expected x64-hosted x86 guest build" }
         cmake --build build-wow64 --target rc95_wow64_guest -- -k0
@@ -560,7 +560,7 @@ jobs:
         if ("${{matrix.arch}}" -eq "amd64") {
           $Guest = @("-DRC95_WOW64_GUEST_NTDLL:FILEPATH=$((Resolve-Path build-wow64/wow64-guest/ntdll.dll).Path)", "-DRC95_WOW64_GUEST_WIN32_DIR:PATH=$((Resolve-Path build-wow64/wow64-guest).Path)")
         }
-        cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=1 @Guest @Bootsect
+        cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=1 -DRC95_PRODUCT_TYPE:STRING=Client @Guest @Bootsect
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         if ("${{matrix.arch}}" -eq "amd64" -and -not (Select-String -LiteralPath build/CMakeCache.txt -Pattern '^RC95_WOW64_GUEST_BUILD:BOOL=OFF$')) { throw "AMD64 OS build incorrectly selected guest toolchain" }
         if ("${{matrix.arch}}" -eq "amd64" -and -not (Select-String -LiteralPath build/CMakeCache.txt -Pattern '^RC95_WOW64_APPLICATION_STARTUP:BOOL=ON$')) { throw "Cross-built AMD64 OS did not enable controlled WOW64 startup" }
@@ -635,7 +635,7 @@ jobs:
     - name: Configure problem matchers
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Configure
-      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1
+      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1 -DRC95_PRODUCT_TYPE:STRING=Client
     - name: Build some applications (arm64)
       if: ${{ matrix.arch == 'arm64' }}
       run: cmake --build build --target calc magnify mstsc notepad osk regedit taskmgr winmine wordpad base/applications/screensavers/all -- -k0
@@ -701,6 +701,6 @@ jobs:
         cd build
         $GENERATOR = "Visual Studio 17 2022"
         if ($env:VisualStudioVersion -ge "18") { $GENERATOR = "Visual Studio 18 2026" }
-        cmake -G $GENERATOR -A Win32 -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=i386 -DENABLE_ROSTESTS=1 ${{github.workspace}}\src
+        cmake -G $GENERATOR -A Win32 -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=i386 -DENABLE_ROSTESTS=1 -DRC95_PRODUCT_TYPE:STRING=Client ${{github.workspace}}\src
     - name: Build
       run: cmake --build ${{github.workspace}}\build --target bootcd
