@@ -28,8 +28,15 @@ extern "C" __declspec(noinline) void* __cdecl _recalloc_base(
     // Ensure that (count * size) does not overflow
     _VALIDATE_RETURN_NOEXC(count == 0 || (_HEAP_MAXREQ / count) >= size, ENOMEM, nullptr);
 
-    size_t const old_block_size = block != nullptr ? _msize_base(block) : 0;
     size_t const new_block_size = count * size;
+
+    // Zero-size realloc frees an existing block without querying its size.
+    if (block != nullptr && new_block_size == 0)
+        return _realloc_base(block, 0);
+
+    size_t const old_block_size = block != nullptr ? _msize_base(block) : 0;
+    if (old_block_size == static_cast<size_t>(-1))
+        return nullptr; // _msize_base has already reported the error.
 
     void* const new_block = _realloc_base(block, new_block_size);
 

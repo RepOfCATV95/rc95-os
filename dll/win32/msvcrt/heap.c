@@ -483,14 +483,30 @@ void* CDECL _recalloc(void *mem, size_t num, size_t size)
     size_t old_size;
     void *ret;
 
-    if(!mem)
+    /* Reject overflow before touching the original allocation. */
+    if (num && size > (size_t)-1 / num)
+    {
+        *_errno() = ENOMEM;
+        return NULL;
+    }
+
+    if (!mem)
         return calloc(num, size);
 
-    size = num*size;
+    size *= num;
+    if (!size)
+    {
+        free(mem);
+        return NULL;
+    }
+
     old_size = _msize(mem);
+    if (old_size == (size_t)-1)
+        return NULL;
 
     ret = realloc(mem, size);
-    if(!ret) {
+    if (!ret)
+    {
         *_errno() = ENOMEM;
         return NULL;
     }
@@ -563,7 +579,7 @@ void * CDECL _aligned_offset_malloc(size_t size, size_t alignment, size_t offset
     TRACE("(%Iu, %Iu, %Iu)\n", size, alignment, offset);
 
     /* alignment must be a power of 2 */
-    if ((alignment & (alignment - 1)) != 0)
+    if (!alignment || (alignment & (alignment - 1)) != 0)
     {
         *_errno() = EINVAL;
         return NULL;
@@ -580,7 +596,13 @@ void * CDECL _aligned_offset_malloc(size_t size, size_t alignment, size_t offset
     if (alignment < sizeof(void *))
         alignment = sizeof(void *);
 
-    /* allocate enough space for void pointer and alignment */
+    /* Add the alignment/header overhead without wrapping the request. */
+    if (alignment > (size_t)-1 - sizeof(void *) ||
+        size > (size_t)-1 - sizeof(void *) - alignment)
+    {
+        *_errno() = ENOMEM;
+        return NULL;
+    }
     temp = malloc(size + alignment + sizeof(void *));
 
     if (!temp)
@@ -619,8 +641,14 @@ void * CDECL _aligned_offset_realloc(void *memblock, size_t size,
     if (!memblock)
         return _aligned_offset_malloc(size, alignment, offset);
 
+    if (!size)
+    {
+        _aligned_free(memblock);
+        return NULL;
+    }
+
     /* alignment must be a power of 2 */
-    if ((alignment & (alignment - 1)) != 0)
+    if (!alignment || (alignment & (alignment - 1)) != 0)
     {
         *_errno() = EINVAL;
         return NULL;
@@ -633,15 +661,16 @@ void * CDECL _aligned_offset_realloc(void *memblock, size_t size,
         return NULL;
     }
 
-    if (size == 0)
-    {
-        _aligned_free(memblock);
-        return NULL;
-    }
-
     /* don't align to less than void pointer size */
     if (alignment < sizeof(void *))
         alignment = sizeof(void *);
+
+    if (alignment > (size_t)-1 - sizeof(void *) ||
+        size > (size_t)-1 - sizeof(void *) - alignment)
+    {
+        *_errno() = ENOMEM;
+        return NULL;
+    }
 
     /* make sure alignment and offset didn't change */
     saved = SAVED_PTR(memblock);
@@ -655,7 +684,7 @@ void * CDECL _aligned_offset_realloc(void *memblock, size_t size,
 
     /* Get previous size of block */
     old_size = _msize(*saved);
-    if (old_size == -1)
+    if (old_size == (size_t)-1)
     {
         /* It seems this function was called with an invalid pointer. Bail out. */
         return NULL;

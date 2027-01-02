@@ -2761,6 +2761,49 @@ DEFINE_TEST(test_PSEH3_bug2)
     return (status == STATUS_ACCESS_VIOLATION);
 }
 
+/* A continuable exception must leave its filter frame reusable; after
+ * selecting a later handler, the next try block must still be registered. */
+DEFINE_TEST(test_repeated_filter_and_cleanup)
+{
+    volatile unsigned int resumed = 0, handled = 0, finalized = 0;
+    _SEH2_TRY
+    {
+        _SEH2_TRY
+        {
+            RaiseException(0xe1234001, 0, 0, NULL);
+            ++resumed;
+            RaiseException(0xe1234001, 0, 0, NULL);
+            ++resumed;
+            RaiseException(0xe1234002, 0, 0, NULL);
+        }
+        _SEH2_EXCEPT(_SEH2_GetExceptionCode() == 0xe1234001 ?
+                     EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_EXECUTE_HANDLER)
+        {
+            if (_SEH2_GetExceptionCode() == 0xe1234002)
+                ++handled;
+        }
+        _SEH2_END;
+    }
+    _SEH2_FINALLY
+    {
+        ++finalized;
+    }
+    _SEH2_END;
+
+    _SEH2_TRY
+    {
+        RaiseException(0xe1234003, 0, 0, NULL);
+    }
+    _SEH2_EXCEPT(256) /* Any positive filter result executes the handler. */
+    {
+        if (_SEH2_GetExceptionCode() == 0xe1234003)
+            ++handled;
+    }
+    _SEH2_END;
+
+    return resumed == 2 && handled == 2 && finalized == 1;
+}
+
 #define USE_TEST_NAME_(NAME_) # NAME_
 #define USE_TEST_NAME(NAME_) USE_TEST_NAME_(NAME_)
 #define USE_TEST(NAME_) { USE_TEST_NAME(NAME_), NAME_ }
@@ -3158,6 +3201,7 @@ START_TEST(pseh)
 		USE_TEST(test_nested_exception),
 		USE_TEST(test_PSEH3_bug),
 		USE_TEST(test_PSEH3_bug2),
+		USE_TEST(test_repeated_filter_and_cleanup),
 	};
 
 	size_t i;

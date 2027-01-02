@@ -25,15 +25,26 @@
 
 #define __USE_PSEH2__
 
-#if defined(_USE_NATIVE_SEH) || defined(_MSC_VER)
+/* Clang can emit native Win64 SEH tables for its Windows SEH target.
+ * Retain the explicit dummy override for diagnostic/non-SEH configurations. */
+#if defined(_USE_NATIVE_SEH) || defined(_MSC_VER) || \
+    (defined(__clang__) && defined(__SEH__) && defined(_M_AMD64) && \
+     !defined(_USE_DUMMY_PSEH))
+
+#if defined(__clang__) && !defined(_MSC_VER)
+#undef __try
+#undef __except
+#undef __finally
+#undef __leave
+#endif
 
 #define _SEH2_TRY __try
 #define _SEH2_FINALLY __finally
 #define _SEH2_EXCEPT(...) __except(__VA_ARGS__)
 #define _SEH2_END
-#define _SEH2_GetExceptionInformation() (GetExceptionInformation())
-#define _SEH2_GetExceptionCode() (GetExceptionCode())
-#define _SEH2_AbnormalTermination() (AbnormalTermination())
+#define _SEH2_GetExceptionInformation() ((struct _EXCEPTION_POINTERS*)_exception_info())
+#define _SEH2_GetExceptionCode() (_exception_code())
+#define _SEH2_AbnormalTermination() (_abnormal_termination())
 #define _SEH2_YIELD(STMT_) STMT_
 #define _SEH2_LEAVE __leave
 #define _SEH2_VOLATILE

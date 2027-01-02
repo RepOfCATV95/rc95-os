@@ -90,24 +90,15 @@ _SEH3$_except_handler(
 /* Prevent gcc from inlining functions that use SEH. */
 static inline __attribute__((always_inline)) __attribute__((returns_twice)) void _SEH3$_PreventInlining() {}
 
-/* Unregister the root frame */
-extern inline __attribute__((always_inline,gnu_inline))
-void _SEH3$_UnregisterFrame(volatile SEH3$_REGISTRATION_FRAME *RegistrationFrame)
-{
-    asm volatile ("movl %k[NewHead], %%fs:0"
-                  : : [NewHead] "ir" (RegistrationFrame->Next) : "memory");
-}
+/* A selected handler is removed during unwind, before its lexical cleanup.
+ * Keep the detached record identifiable without changing its Next pointer
+ * (the unwind walker still needs that link). */
+#define _SEH3$_DETACHED ((unsigned long)-1)
 
-/* Unregister a trylevel frame */
-extern inline __attribute__((always_inline,gnu_inline))
-void _SEH3$_UnregisterTryLevel(
-    volatile SEH3$_REGISTRATION_FRAME *TrylevelFrame)
-{
-    volatile SEH3$_REGISTRATION_FRAME *RegistrationFrame;
-    asm volatile ("movl %%fs:0, %k[RegistrationFrame]"
-                  : [RegistrationFrame] "=r" (RegistrationFrame) : );
-    RegistrationFrame->EndOfChain = TrylevelFrame->Next;
-}
+void
+__attribute__((regparm(1)))
+_SEH3$_Unregister(volatile SEH3$_REGISTRATION_FRAME *Frame);
+
 
 enum
 {
@@ -330,7 +321,9 @@ _Pragma("GCC diagnostic pop") \
         for (; ; (void)({ _SEH3$FILTER_RESULT seh3$result; seh3$result.Value = 0; return seh3$result; 0;}))
 
 #define _SEH3$_FILTER(_Filter, _FilterExpression) \
-    (__builtin_constant_p(_FilterExpression) ? (void*)(unsigned long)(unsigned char)(unsigned long)(_FilterExpression) : _Filter)
+    (__builtin_constant_p(_FilterExpression) ? \
+     (void*)(unsigned long)(unsigned char)((long)(_FilterExpression) < 0 ? -1 : \
+                                           (long)(_FilterExpression) > 0 ? 1 : 0) : _Filter)
 
 #define _SEH3$_FINALLY(_Finally) (_Finally)
 
@@ -345,8 +338,8 @@ _Pragma("GCC diagnostic pop") \
     { \
         (void)p; \
         /* Unregister the frame */ \
-        if (_SEH3$_TryLevel == 0) _SEH3$_UnregisterFrame(&_SEH3$_TrylevelFrame); \
-        else _SEH3$_UnregisterTryLevel(&_SEH3$_TrylevelFrame); \
+        if (_SEH3$_TrylevelFrame.TryLevel == _SEH3$_DETACHED) return; \
+        _SEH3$_Unregister(&_SEH3$_TrylevelFrame); \
 \
         /* Invoke the finally function (an inline dummy in the __except case) */ \
         _SEH3$_FinallyFunction(1); \

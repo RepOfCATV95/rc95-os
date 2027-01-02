@@ -78,6 +78,9 @@ _SEH3$_Unregister(
 {
     volatile SEH3$_REGISTRATION_FRAME *CurrentFrame;
 
+    if (Frame->TryLevel == _SEH3$_DETACHED)
+        return;
+
     /* Check if the frame has a handler (then it's the registered frame) */
     if (Frame->Handler != NULL)
     {
@@ -92,12 +95,17 @@ _SEH3$_Unregister(
         {
             /* The target frame is the first installed frame, remove it */
             __writefsdword(0, (ULONG)Frame->Next);
+            Frame->TryLevel = _SEH3$_DETACHED;
             return;
         }
 
         /* Loop to find the frame that links the target frame */
-        while (CurrentFrame->Next != Frame)
+        for (;;)
         {
+            ASSERT(CurrentFrame != NULL &&
+                   CurrentFrame != (SEH3$_REGISTRATION_FRAME *)(ULONG_PTR)-1);
+            if (CurrentFrame->Next == Frame)
+                break;
             CurrentFrame = CurrentFrame->Next;
         }
 
@@ -119,6 +127,8 @@ _SEH3$_Unregister(
         /* Remove this frame from the internal linked list */
         CurrentFrame->EndOfChain = Frame->Next;
     }
+
+    Frame->TryLevel = _SEH3$_DETACHED;
 }
 
 static inline
@@ -196,6 +206,8 @@ __attribute__((regparm(1)))
 _SEH3$_C_AutoCleanup(
     volatile SEH3$_REGISTRATION_FRAME *Frame)
 {
+    if (Frame->TryLevel == _SEH3$_DETACHED)
+        return;
     _SEH3$_Unregister(Frame);
 
     /* Check for __finally frames */
@@ -214,15 +226,18 @@ __attribute__((regparm(1)))
 _SEH3$_CPP_AutoCleanup(
     volatile SEH3$_REGISTRATION_FRAME *Frame)
 {
-    if (Frame->Handler)
-        _SEH3$_UnregisterFrame(Frame);
-    else
-        _SEH3$_UnregisterTryLevel(Frame);
+    if (Frame->TryLevel == _SEH3$_DETACHED)
+        return;
+    _SEH3$_Unregister(Frame);
 
-    /* Check for __finally frames */
+    /* Clang C++ uses the same return-twice registration as C. */
     if (Frame->ScopeTable->Target == NULL)
     {
-       _SEH3$_InvokeFilter(Frame, Frame->ScopeTable->Filter, _SEH3$_CPP_HANDLER);
+#ifdef __clang__
+        _SEH3$_InvokeFilter(Frame, Frame->ScopeTable->Filter, _SEH3$_CLANG_HANDLER);
+#else
+        _SEH3$_InvokeFilter(Frame, Frame->ScopeTable->Filter, _SEH3$_CPP_HANDLER);
+#endif
     }
 }
 
@@ -263,51 +278,23 @@ _SEH3$_CallFinally(
     _SEH3$_InvokeFilter(Record, Record->ScopeTable->Filter, HandlerType);
 }
 
-__attribute__((noreturn))
-static inline
-void
-_SEH3$_JumpToTarget(
-    PSEH3$_REGISTRATION_FRAME RegistrationFrame)
+/* The transfer routines share the assembler's checked frame offsets.
+ * Clang must return from its original returns_twice registration with 2;
+ * GCC's asm-goto registration instead transfers to the scope-table label. */
+void __attribute__((regparm(1), noreturn))
+_SEH3$_JumpToTargetClang(PSEH3$_REGISTRATION_FRAME Frame);
+
+void __attribute__((regparm(1), noreturn))
+_SEH3$_JumpToTargetGcc(PSEH3$_REGISTRATION_FRAME Frame);
+
+static inline __attribute__((noreturn)) void
+_SEH3$_JumpToTarget(PSEH3$_REGISTRATION_FRAME Frame)
 {
 #ifdef __clang__
-        asm volatile (
-            /* Load the registers */
-            "movl 24(%%ecx), %%esp\n\t"
-            "movl 28(%%ecx), %%ebp\n\t"
-
-            "movl 36(%%ecx), %%ebx\n\t"
-            "movl 40(%%ecx), %%esi\n\t"
-            "movl 44(%%ecx), %%edi\n\t"
-
-            /* Stack pointer is 4 off from the call to __SEH3$_RegisterFrame */
-            "addl $4, %%esp\n\t"
-
-            /* Jump into the exception handler */
-            "jmp *%[Target]"
-            : :
-            "c" (RegistrationFrame),
-            "a" (RegistrationFrame->ScopeTable),
-             [Target] "m" (RegistrationFrame->ScopeTable->Target)
-        );
+    _SEH3$_JumpToTargetClang(Frame);
 #else
-        asm volatile (
-            /* Load the registers */
-            "movl 24(%%ecx), %%esp\n\t"
-            "movl 28(%%ecx), %%ebp\n\t"
-
-            /* Stack pointer is 4 off from the call to __SEH3$_RegisterFrame */
-            "addl $4, %%esp\n\t"
-
-            /* Jump into the exception handler */
-            "jmp *%[Target]"
-            : :
-            "c" (RegistrationFrame),
-            "a" (RegistrationFrame->ScopeTable),
-             [Target] "m" (RegistrationFrame->ScopeTable->Target)
-        );
+    _SEH3$_JumpToTargetGcc(Frame);
 #endif
-
-    __builtin_unreachable();
 }
 
 void
@@ -407,15 +394,13 @@ _SEH3$_common_except_handler(
     }
 
     /* Check if this was an unwind */
-    if (ExceptionRecord->ExceptionFlags & EXCEPTION_UNWINDING)
+    if (IS_UNWINDING(ExceptionRecord->ExceptionFlags))
     {
         return ExceptionContinueSearch;
     }
 
-    /* Unregister the frame. It will be unregistered again at the end of the
-       __except block, due to auto cleanup, but that doesn't hurt.
-       All we do is set either fs:[0] or EstablisherFrame->EndOfChain to
-       CurrentFrame->Next, which will not change it's value. */
+    /* Detach the selected frame before running its handler. Lexical cleanup
+     * recognizes the detached marker and cannot remove the frame twice. */
     _SEH3$_Unregister(CurrentFrame);
 
     /* Jump to the __except block (does not return) */
@@ -445,7 +430,11 @@ _SEH3$_CPP_except_handler(
     struct _CONTEXT* ContextRecord,
     void* DispatcherContext)
 {
+#ifdef __clang__
+    return _SEH3$_common_except_handler(ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext, _SEH3$_CLANG_HANDLER);
+#else
     return _SEH3$_common_except_handler(ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext, _SEH3$_CPP_HANDLER);
+#endif
 }
 
 void
@@ -468,28 +457,25 @@ _SEH3$_longjmp_unwind(_JUMP_BUFFER* _Buf)
         return;
     }
 
-    /* Loop all frames for this registration */
+    /* The saved registration is retained; only its newer local try levels
+     * are left. Remove them as we go so a later exception cannot revisit
+     * a dead stack frame after longjmp. */
     for (CurrentFrame = RegisteredFrame->EndOfChain;
+         CurrentFrame != RegisteredFrame &&
          CurrentFrame->TryLevel != _Buf->TryLevel;
          CurrentFrame = CurrentFrame->Next)
     {
-        /* Check if this is a termination handler */
+        _SEH3$_Unregister(CurrentFrame);
+
         if (CurrentFrame->ScopeTable->Target == NULL)
         {
-            /* Call the termination handler */
-            if (RegisteredFrame->Handler == _SEH3$_C_except_handler)
-            {
 #ifdef __clang__
-                _SEH3$_CallFinally(CurrentFrame, _SEH3$_CLANG_HANDLER);
+            _SEH3$_CallFinally(CurrentFrame, _SEH3$_CLANG_HANDLER);
 #else
-                _SEH3$_CallFinally(CurrentFrame, _SEH3$_NESTED_HANDLER);
+            _SEH3$_CallFinally(CurrentFrame,
+                RegisteredFrame->Handler == _SEH3$_C_except_handler ?
+                _SEH3$_NESTED_HANDLER : _SEH3$_CPP_HANDLER);
 #endif
-            }
-            else
-            {
-                ASSERT(CurrentFrame->Handler == _SEH3$_CPP_except_handler);
-                _SEH3$_CallFinally(CurrentFrame, _SEH3$_CPP_HANDLER);
-            }
         }
     }
 }

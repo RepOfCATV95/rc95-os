@@ -22,7 +22,10 @@ extern "C" __declspec(noinline) size_t __cdecl _msize_base(void* const block) no
     // Validation section
     _VALIDATE_RETURN(block != nullptr, EINVAL, static_cast<size_t>(-1));
 
-    return static_cast<size_t>(HeapSize(__acrt_heap, 0, block));
+    size_t const result = static_cast<size_t>(HeapSize(__acrt_heap, 0, block));
+    if (result == static_cast<size_t>(-1))
+        errno = EINVAL;
+    return result;
 }
 
 // Calculates the size of the specified block in the heap.  'block' must be a

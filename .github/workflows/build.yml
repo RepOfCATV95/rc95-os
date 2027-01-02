@@ -248,6 +248,8 @@ jobs:
         test "$(clang++-"$major" -dumpversion)" = "$LLVM_VERSION"
         echo "CC=clang-$major" >> "$GITHUB_ENV"
         echo "CXX=clang++-$major" >> "$GITHUB_ENV"
+    - name: CRT, UCRT and PSEH host regressions
+      run: python3 sdk/lib/crt/tests/runtime_host.py
     - name: Build and run non-ROSTESTS host suite
       run: bash sdk/tools/run-non-rostests-host.sh build/non-rostests
 

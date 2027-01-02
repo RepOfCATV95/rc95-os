@@ -120,6 +120,30 @@ __SEH3$_RegisterTryLevel:
     ret
 
 
+/* Transfer to the selected except block. Only Clang uses the saved
+ * return address and the registration's second-return convention. */
+.global __SEH3$_JumpToTargetClang
+__SEH3$_JumpToTargetClang:
+    mov edx, [eax + SEH3_REGISTRATION_FRAME_ReturnAddress]
+    mov ebx, [eax + SEH3_REGISTRATION_FRAME_Ebx]
+    mov esi, [eax + SEH3_REGISTRATION_FRAME_Esi]
+    mov edi, [eax + SEH3_REGISTRATION_FRAME_Edi]
+    mov ebp, [eax + SEH3_REGISTRATION_FRAME_Ebp]
+    mov esp, [eax + SEH3_REGISTRATION_FRAME_Esp]
+    add esp, 4
+    mov eax, 2
+    jmp edx
+
+.global __SEH3$_JumpToTargetGcc
+__SEH3$_JumpToTargetGcc:
+    mov edx, [eax + SEH3_REGISTRATION_FRAME_ScopeTable]
+    mov edx, [edx + SEH3_SCOPE_TABLE_Target]
+    mov ebp, [eax + SEH3_REGISTRATION_FRAME_Ebp]
+    mov esp, [eax + SEH3_REGISTRATION_FRAME_Esp]
+    add esp, 4
+    jmp edx
+
+
 .global __SEH3$_InvokeEmbeddedFilterFromRegistration
 __SEH3$_InvokeEmbeddedFilterFromRegistration:
 
@@ -129,8 +153,11 @@ __SEH3$_InvokeEmbeddedFilterFromRegistration:
     push esi
     push edi
 
-    /* Save the registration frame pointer */
+    /* Save both the registration pointer and its original stack-layout
+     * value. A filter can be invoked again after CONTINUE_EXECUTION. */
     push eax
+    push dword ptr [eax + SEH3_REGISTRATION_FRAME_AllocaFrame]
+    sub esp, 12
 
     /* Load the non-volatiles from the registration invocation */
     mov ebx, [eax + SEH3_REGISTRATION_FRAME_Ebx]
@@ -162,14 +189,12 @@ __SEH3$_InvokeEmbeddedFilterFromRegistration:
     /* We return to this label with a cleaned up stack */
 __SEH3$_InvokeEmbeddedFilterReturnClang:
 
-    /* Restore the registration frame pointer */
+    /* Keep the registration's original non-volatiles and stack layout:
+     * the filter's temporary values are not the saved caller context. */
+    add esp, 12
+    pop edx
     pop ecx
-
-    /* Save the non-volatiles back in the registration frame */
-    mov [ecx + SEH3_REGISTRATION_FRAME_Ebx], ebx
-    mov [ecx + SEH3_REGISTRATION_FRAME_Esi], esi
-    mov [ecx + SEH3_REGISTRATION_FRAME_Edi], edi
-    mov [ecx + SEH3_REGISTRATION_FRAME_Ebp], ebp
+    mov [ecx + SEH3_REGISTRATION_FRAME_AllocaFrame], edx
 
     /* Restore the current non-volatiles */
     pop edi
@@ -188,6 +213,11 @@ __SEH3$_InvokeEmbeddedFilter:
     push ebx
     push esi
     push edi
+
+    /* Preserve the reusable original stack layout and alignment. */
+    push eax
+    push dword ptr [eax + SEH3_REGISTRATION_FRAME_AllocaFrame]
+    sub esp, 8
 
     /* Load ebp from the registration invocation */
     mov ebp, [eax + SEH3_REGISTRATION_FRAME_Ebp]
@@ -213,6 +243,11 @@ __SEH3$_InvokeEmbeddedFilter:
 
     /* We return to this label with a cleaned up stack */
 __SEH3$_InvokeEmbeddedFilterReturn:
+
+    add esp, 8
+    pop edx
+    pop ecx
+    mov [ecx + SEH3_REGISTRATION_FRAME_AllocaFrame], edx
 
     /* Restore the current non-volatiles */
     pop edi

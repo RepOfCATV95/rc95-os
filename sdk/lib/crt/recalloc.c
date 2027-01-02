@@ -8,14 +8,30 @@ void* __cdecl recalloc(void *mem, size_t num, size_t size)
     size_t old_size;
     void *ret;
 
-    if(!mem)
+    /* Reject overflow before touching the original allocation. */
+    if (num && size > (size_t)_HEAP_MAXREQ / num)
+    {
+        *_errno() = ENOMEM;
+        return NULL;
+    }
+
+    if (!mem)
         return calloc(num, size);
 
-    size = num*size;
+    size *= num;
+    if (!size)
+    {
+        free(mem);
+        return NULL;
+    }
+
     old_size = _msize(mem);
+    if (old_size == (size_t)-1)
+        return NULL;
 
     ret = realloc(mem, size);
-    if(!ret) {
+    if (!ret)
+    {
         *_errno() = ENOMEM;
         return NULL;
     }

@@ -163,8 +163,9 @@ static __forceinline void* __cdecl _aligned_offset_malloc_base(
     gap = (0 - offset)&(PTR_SZ -1);
 
     nonuser_size = PTR_SZ +gap +align;
+    _VALIDATE_RETURN_NOEXC(nonuser_size <= _HEAP_MAXREQ &&
+                           size <= _HEAP_MAXREQ - nonuser_size, ENOMEM, nullptr);
     block_size = nonuser_size + size;
-    _VALIDATE_RETURN_NOEXC(size <= block_size, ENOMEM, nullptr)
 
     if ( (ptr =(uintptr_t)malloc(block_size)) == (uintptr_t)nullptr)
         return nullptr;
@@ -321,15 +322,17 @@ static __forceinline void* __cdecl _aligned_offset_realloc_base(
     diff = (uintptr_t)block - stptr;
     /* Mov size is min of the size of data available and sizw requested.
      */
-    #pragma warning(push)
-    #pragma warning(disable: 22018) // Silence prefast about overflow/underflow
-    movsz = _msize_base((void *)stptr) - ((uintptr_t)block - stptr);
-    #pragma warning(pop)
-
+    movsz = _msize_base((void *)stptr);
+    if (movsz == static_cast<size_t>(-1))
+        return nullptr;
+    _VALIDATE_RETURN(diff <= movsz, EINVAL, nullptr);
+    movsz -= diff;
     movsz = movsz > size ? size : movsz;
-    reqsz = PTR_SZ + gap + align + size;
 
-    _VALIDATE_RETURN_NOEXC(size <= reqsz, ENOMEM, nullptr);
+    reqsz = PTR_SZ + gap + align;
+    _VALIDATE_RETURN_NOEXC(reqsz <= _HEAP_MAXREQ &&
+                           size <= _HEAP_MAXREQ - reqsz, ENOMEM, nullptr);
+    reqsz += size;
 
     /* First check if we can expand(reducing or expanding using expand) data
      * safely, ie no data is lost. eg, reducing alignment and keeping size
@@ -409,6 +412,7 @@ static __forceinline size_t __cdecl _aligned_msize_base(
     uintptr_t ptr      = 0; /* computes the beginning of the allocated block */
 
     _VALIDATE_RETURN(block != nullptr, EINVAL, static_cast<size_t>(-1));
+    _VALIDATE_RETURN(IS_2_POW_N(align), EINVAL, static_cast<size_t>(-1));
 
     /* HEADER SIZE + FOOTER SIZE = GAP + ALIGN + SIZE OF A POINTER*/
     /* HEADER SIZE + USER SIZE + FOOTER SIZE = TOTAL SIZE */
@@ -419,10 +423,17 @@ static __forceinline size_t __cdecl _aligned_msize_base(
     ptr = *((uintptr_t *)ptr);            /* after dereference ptr points to the beginning of the allocated block */
 
     total_size = _msize_base((void*)ptr);
+    if (total_size == static_cast<size_t>(-1))
+        return total_size;
     header_size = (uintptr_t) block - ptr;
     gap = (0 - offset) & (PTR_SZ - 1);
     /* Alignment cannot be less than sizeof(void*) */
     align = (align > PTR_SZ ? align : PTR_SZ) -1;
+    // The supplied alignment/offset must describe a header that fits
+    // within the backing allocation; never wrap the subtraction.
+    _VALIDATE_RETURN(header_size <= gap + align + PTR_SZ &&
+                     gap + align + PTR_SZ <= total_size,
+                     EINVAL, static_cast<size_t>(-1));
     footer_size = gap + align + PTR_SZ - header_size;
     user_size = total_size - header_size - footer_size;
 
@@ -481,7 +492,11 @@ static __forceinline void* __cdecl _aligned_offset_recalloc_base(
 
     if (block != nullptr)
     {
+        if (user_size == 0)
+            return _aligned_offset_realloc_base(block, 0, align, offset);
         start_fill = _aligned_msize_base(block, align, offset);
+        if (start_fill == static_cast<size_t>(-1))
+            return nullptr;
     }
 
     retptr = _aligned_offset_realloc_base(block, user_size, align, offset);

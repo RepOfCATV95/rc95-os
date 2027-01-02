@@ -17,6 +17,46 @@ struct _SEH$$_EXCEPTION_POINTERS
     struct _CONTEXT *ContextRecord;
 };
 
+/* Win64 exception funclets may use the nonvolatile SIMD registers, even
+ * though they are entered outside the compiler's ordinary call graph.
+ * Preserve them in the unwindable trampoline for SSE-enabled translation
+ * units. Kernel units built without SSE must not execute SIMD instructions. */
+#ifdef __SSE__
+#define _SEH2_XMM_PROLOGUE \
+    "\tsub $200, %rsp\n" \
+    "\t.seh_stackalloc 200\n" \
+    "\tmovaps %xmm6, 32(%rsp)\n\t.seh_savexmm %xmm6, 32\n" \
+    "\tmovaps %xmm7, 48(%rsp)\n\t.seh_savexmm %xmm7, 48\n" \
+    "\tmovaps %xmm8, 64(%rsp)\n\t.seh_savexmm %xmm8, 64\n" \
+    "\tmovaps %xmm9, 80(%rsp)\n\t.seh_savexmm %xmm9, 80\n" \
+    "\tmovaps %xmm10, 96(%rsp)\n\t.seh_savexmm %xmm10, 96\n" \
+    "\tmovaps %xmm11, 112(%rsp)\n\t.seh_savexmm %xmm11, 112\n" \
+    "\tmovaps %xmm12, 128(%rsp)\n\t.seh_savexmm %xmm12, 128\n" \
+    "\tmovaps %xmm13, 144(%rsp)\n\t.seh_savexmm %xmm13, 144\n" \
+    "\tmovaps %xmm14, 160(%rsp)\n\t.seh_savexmm %xmm14, 160\n" \
+    "\tmovaps %xmm15, 176(%rsp)\n\t.seh_savexmm %xmm15, 176\n"
+#define _SEH2_XMM_EPILOGUE \
+    "\tmovaps 32(%rsp), %xmm6\n" \
+    "\tmovaps 48(%rsp), %xmm7\n" \
+    "\tmovaps 64(%rsp), %xmm8\n" \
+    "\tmovaps 80(%rsp), %xmm9\n" \
+    "\tmovaps 96(%rsp), %xmm10\n" \
+    "\tmovaps 112(%rsp), %xmm11\n" \
+    "\tmovaps 128(%rsp), %xmm12\n" \
+    "\tmovaps 144(%rsp), %xmm13\n" \
+    "\tmovaps 160(%rsp), %xmm14\n" \
+    "\tmovaps 176(%rsp), %xmm15\n" \
+    "\tadd $200, %rsp\n"
+#define _SEH2_XMM_CLOBBERS \
+    , "%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5" \
+    , "%xmm6", "%xmm7", "%xmm8", "%xmm9", "%xmm10", "%xmm11" \
+    , "%xmm12", "%xmm13", "%xmm14", "%xmm15"
+#else
+#define _SEH2_XMM_PROLOGUE "\tsub $40, %rsp\n\t.seh_stackalloc 40\n"
+#define _SEH2_XMM_EPILOGUE "\tadd $40, %rsp\n"
+#define _SEH2_XMM_CLOBBERS
+#endif
+
 /* Declare our global trampoline function for filter and unwinder */
 __asm__(
     ".p2align 4, 0x90\n"
@@ -41,8 +81,7 @@ __asm__(
     "\t.seh_pushreg %r14\n"
     "\tpush %r15\n"
     "\t.seh_pushreg %r15\n"
-    "\tsub $40, %rsp\n"
-    "\t.seh_stackalloc 40\n"
+    _SEH2_XMM_PROLOGUE
     "\t.seh_endprologue\n"
     /* rdx is the original stack pointer, fix it up to be the frame pointer */
     "\tsub %rax, %rdx\n"
@@ -52,7 +91,7 @@ __asm__(
     "\tjmp *%r8\n"
     "__seh2_global_filter_func_exit:\n"
     "\t.p2align 4\n"
-    "\tadd $40, %rsp\n"
+    _SEH2_XMM_EPILOGUE
     "\tpop %r15\n"
     "\tpop %r14\n"
     "\tpop %r13\n"
@@ -71,7 +110,7 @@ __asm__(
     EMIT_PRAGMA_(REACTOS seh(type,line))
 
 #define _SEH3$_EMIT_DEFS_AND_PRAGMA__(Line, Type)                                   \
-    /* Emit assembler constants with line number to be individual */                \
+    /* Emit assembler constants with a unique expansion ID */                \
     __asm__ __volatile__ goto ("\n"                                                 \
         "\t__seh2$$begin_try__" #Line "=%l0\n" /* Begin of tried code */            \
         "\t__seh2$$end_try__" #Line "=%l1 + 1\n" /* End of tried code */            \
@@ -88,7 +127,7 @@ __asm__(
     EMIT_PRAGMA(Type,Line)
 
 #define _SEH3$_EMIT_DEFS_AND_PRAGMA_(Line, Type) _SEH3$_EMIT_DEFS_AND_PRAGMA__(Line, Type)
-#define _SEH3$_EMIT_DEFS_AND_PRAGMA(Type) _SEH3$_EMIT_DEFS_AND_PRAGMA_(__LINE__, Type)
+#define _SEH3$_EMIT_DEFS_AND_PRAGMA(Type) _SEH3$_EMIT_DEFS_AND_PRAGMA_(__COUNTER__, Type)
 
 #define _SEH2_TRY                                                                   \
 {                                                                                   \
@@ -116,7 +155,7 @@ __seh2$$end_try__:(void)0;                                                      
     if (0)                                                                                      \
     {                                                                                           \
         __label__ __seh2$$leave_scope__;                                                        \
-        long __MINGW_ATTRIB_UNUSED __seh2$$exception_code__;                                    \
+        volatile long __MINGW_ATTRIB_UNUSED __seh2$$exception_code__;                                    \
         /* Add our handlers to the list */                                                      \
         if (0)                                                                                  \
         {                                                                                       \
@@ -139,7 +178,7 @@ __seh2$$end_try__:(void)0;                                                      
                 : /* No input */                                                                \
                 : /* Everything */                                                              \
                 "%rax", "%rbx","%rdx", "%rdi", "%rsi",                                          \
-                "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15");                  \
+                "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15", "memory", "cc" _SEH2_XMM_CLOBBERS);                  \
             /* Save exception code */                                                           \
             __seh2$$exception_code__ = __seh2$$exception_ptr__->ExceptionRecord->ExceptionCode; \
             /* Actually evaluate our filter and return via eax */                               \
@@ -147,7 +186,7 @@ __seh2$$end_try__:(void)0;                                                      
             /* Go back to the global filter function with result in eax */                      \
             __asm__ __volatile__("jmp __seh2_global_filter_func_exit"                           \
                 : /* No output */                                                               \
-                : "a"(__seh2$$filter_funclet_ret));                                             \
+                : "a"(__seh2$$filter_funclet_ret) : "memory");                                             \
         }                                                                                       \
         /* Protect us from emitting instructions to jump back to the filter function */         \
         enum                                                                                    \
@@ -191,7 +230,7 @@ __seh2$$begin_except__: __MINGW_ATTRIB_UNUSED;                                  
             : /* No input */                                                                \
             : /* Everything - We might come from __C_specific_handler here */               \
             "%rax", "%rbx", "%rcx", "%rdx", "%rdi", "%rsi",                                 \
-            "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15");                  \
+            "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15", "memory", "cc" _SEH2_XMM_CLOBBERS);                  \
         /* Actually declare our finally funclet */                                          \
         __seh2$$begin_finally__:                                                            \
         __asm__ __volatile__(""                                                             \
