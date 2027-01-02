@@ -18,7 +18,7 @@ The AMD64 NT6+ NTDLL exports the private entry
 `Rc95Wow64Dispatch(Operation, Arguments, ArgumentCount)`. Its CPU provider
 supplies an already-captured array of 32-bit guest argument slots in native
 memory. Each operation has an exact slot count; unknown operations fail closed.
-ABI version 14 adds restricted ALPC registration/revocation/mirror lifecycle, VM and context services, scalar process/thread settings and additional Win32 imports. ABI version 13 adds live ALPC completion mirrors, process/thread queries and handle opens, asynchronous directory queries and additional Win32 veneers. ABI version 12 adds atomic ALPC request grants, batch completion snapshots/acknowledgements and pointer-free file and registry metadata operations. ABI version 11 adds cross-thread cancellation for tracked I/O, direct controls, private ALPC notifications and security/section operations, and handle duplication/Win32 veneers. Version 10 appends buffered control I/O, issuing-thread cancellation and RC95-private ALPC capabilities. Version 9 appends file completion association, guest native APC queue/test operations and ALPC reply/state policy. Version 8 appends native synchronization and I/O completion operations plus the fixed-width ALPC request policy. Version 7 appends the guest FLS operations and fixed-width ALPC queue policy query/set. Version 6 adds the fixed-width ALPC resource accounting query. Version 5 appends selected Win32, APC, SEH, cancellation and ALPC resource reserve operations without renumbering earlier slots.
+ABI version 16 adds explicit ALPC security registrations, direct section-grant acceptance, timing and nonalertable signal-and-wait services. ABI version 15 adds managed ALPC pagefile views and callback-free native mutex/timer marshalling. ABI version 14 adds restricted ALPC registration/revocation/mirror lifecycle, VM and context services, scalar process/thread settings and additional Win32 imports. ABI version 13 adds live ALPC completion mirrors, process/thread queries and handle opens, asynchronous directory queries and additional Win32 veneers. ABI version 12 adds atomic ALPC request grants, batch completion snapshots/acknowledgements and pointer-free file and registry metadata operations. ABI version 11 adds cross-thread cancellation for tracked I/O, direct controls, private ALPC notifications and security/section operations, and handle duplication/Win32 veneers. Version 10 appends buffered control I/O, issuing-thread cancellation and RC95-private ALPC capabilities. Version 9 appends file completion association, guest native APC queue/test operations and ALPC reply/state policy. Version 8 appends native synchronization and I/O completion operations plus the fixed-width ALPC request policy. Version 7 appends the guest FLS operations and fixed-width ALPC queue policy query/set. Version 6 adds the fixed-width ALPC resource accounting query. Version 5 appends selected Win32, APC, SEH, cancellation and ALPC resource reserve operations without renumbering earlier slots.
 The bridge itself executes in normal user mode and invokes RC95's native NT
 services with the caller's own access checks, not privileged Zw calls.
 
@@ -887,6 +887,109 @@ capability revocation and mirror close/reopen; Rc95Wow64 adds cache
 flush and section basic queries. The native regressions require target
 build and VM validation. No Windows-private ABI equivalence is claimed.
 
+## Phases 56–60: managed views and synchronization
+
+ABI 15 appends twelve guest operations and three RC95-private native
+service ordinals, leaving earlier values unchanged.
+
+| Phase | Implemented work |
+| --- | --- |
+| 56 | ARM3 pagefile mapping identity and atomic identity-checked unmap |
+| 57 | Owner-scoped ALPC managed section view map/query/delete and bounded retirement |
+| 58 | Fixed 24-byte guest view records, import and syscall routing, stable-handle rollback |
+| 59 | Native mutant create/open/query/release and callback-free timer create/open/query/set/cancel |
+| 60 | Host and native regression coverage, ABI and lifecycle documentation |
+
+A managed view is a distinct RC95-private resource, not an ordinary
+section handle or a Windows ALPC data-view attribute. Map accepts an
+owner's committed pagefile-backed registration and read-only or
+read-write protection; the MM selects a noninherited low address.
+The guest output is preflighted and staged, and a duplicated port
+handle remains valid through the copy/rollback. Native registration
+and view IDs are unsigned 32-bit values. Explicit deletion, section
+retirement and disconnect cannot unmap an unrelated replacement VAD,
+even when it mapped the same section at the same address.
+
+MutantBasicInformation uses an eight-byte x86 record. TimerBasicInformation
+uses a sixteen-byte x86 record with explicitly zeroed padding. Mutation
+and query paths check widths, lengths, output overlap and guest address
+ranges. Timer previous-state output is one byte; a timer's signed 64-bit
+due time and signed period are captured before the native call. Guest
+timer APC routine/context pointers are rejected, not passed into native
+execution. MutantOwnerInformation and other unverified information classes
+are likewise rejected. Named objects reuse the checked OBJECT_ATTRIBUTES
+translation; no new kernel32 mutex/timer veneers are implied.
+
+Host regressions exercise native service mapping, malformed view output
+rollback, guest address rejection, mutex state and timer padding/boolean
+widths. Native NtAlpc adds managed view registration, protection, manual
+unmap/address reuse, and section deletion retirement checks. The latter
+requires an actual target OS build and execution; host mocks do not prove
+MM, scheduler, or teardown behavior.
+
+## Phases 61–71: explicit security, grant acceptance and timing
+
+ABI 16 appends twelve guest operations and six RC95-private native
+service ordinals without changing earlier values.
+
+| Phase | Implemented work |
+| --- | --- |
+| 61 | Bounded client security-context registration and query |
+| 62 | Thread/effective-token identity and modification-ID validation |
+| 63 | Revocation/deletion, outstanding-request retirement and disconnect cleanup |
+| 64 | Atomic explicit-security request submission |
+| 65 | Fixed-width security context guest marshalling and import/syscall routing |
+| 66 | Receiver-owned section registration directly from a one-shot grant |
+| 67 | Guest section-grant marshalling and managed-view output validation |
+| 68 | Nonalertable native signal-and-wait without a split signal/wait race |
+| 69 | System time, performance counter, timer resolution and zero-argument native yield |
+| 70 | Separate process and kernel timer-resolution vote accounting |
+| 71 | Native/host regressions, error propagation and documentation |
+
+Security registrations use a fixed 16-byte metadata record and an
+unsigned ID, not an impersonation token handle. Creation uses a stable
+operation-owned duplicate for guest copy-fault rollback; query, revoke
+and deletion are scoped to the creating process. Attachment to a
+request additionally requires the creating thread and unchanged
+captured effective token/modified ID. Explicit submission is a separate
+nine-slot operation; it reuses the existing inline message/context
+conversion and cancellation rules. A blocking send deliberately does
+not duplicate the port handle across the wait: last-handle close must
+remain capable of disconnecting the channel.
+
+A delivered section grant can be accepted directly into a registration
+on the receiving communication endpoint. The 16-byte result describes
+the new registration with attenuated access, not a sender's virtual
+address. The receiver can map it using ABI 15 managed views. A failed
+guest result copy retires the new registration using an operation-owned
+duplicate. The grant is one-shot after claim even if subsequent access,
+quota or output checks fail. Both map and query paths now validate
+returned managed view metadata before exposing it to the guest.
+
+NtSignalAndWaitForSingleObject is supported for nonalertable calls only;
+the atomic native operation is never split. Alertable signal-and-wait
+needs further guest APC integration. NtQuerySystemTime,
+NtQueryPerformanceCounter, NtQueryTimerResolution and
+NtSetTimerResolution use staged fixed-width outputs with overlap and
+access preflight. The timer-resolution-not-set status still returns its
+native actual-resolution output. NtYieldExecution is specifically
+recognized as a zero-argument native operation. The timer resolution
+kernel fix counts one vote per process and one aggregate kernel vote;
+repeated sets cannot leak references, and an unregistered process
+cannot release another caller's vote. The smallest applied increment
+is retained until the final vote is released; this is not a per-vote
+minimum recomputation implementation.
+
+Host tests cover the new operation counts, unsigned context IDs, security
+record state, invalid flags, grant attenuation/rollback, 64-bit clock
+results, overlapping outputs, native status preservation and zero-argument
+dispatch. Native NtAlpc tests exercise same-process wrong-thread and
+changed-token rejection, quota, receiver impersonation, revocation,
+direct section acceptance and read-only managed mapping. Native Timer
+adds output-fault accounting coverage. Target kernel execution, actual
+cross-process stress, guest timer APCs, full x87/SSE contexts and Windows
+public-ABI verification remain necessary.
+
 ## Remaining work for general 32-bit applications
 
 - Full Windows-style process/thread startup, arbitrary native-to-guest APC delivery, complete
@@ -898,7 +1001,7 @@ build and VM validation. No Windows-private ABI equivalence is claimed.
   wider file/IOCP coverage, full I/O APC and cancellation semantics, additional synchronization, Win32k, CSR, and other pointer-bearing
   structures), complete filesystem/registry redirection, context APIs and debugger
   integration.
-- Complete ALPC features: automatically managed shared views, standard handle/security attributes,
+- Complete ALPC features: standard shared-view negotiation and handle/security message attributes,
   Windows-compatible mapped completion rings and RPC/COM integration; payload-specific marshaling
   belongs to each protocol rather than this generic transport.
 - Real NT target builds with GCC, MSVC and Clang, boot/guest execution and

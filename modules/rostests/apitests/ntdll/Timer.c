@@ -43,6 +43,12 @@ START_TEST(TimerResolution)
     /* These two values should be the same */
     ok_hex(CurrentResolution, CurrentResolution2);
 
+    /* An output probe failure must not create a per-process vote. */
+    Status = NtSetTimerResolution(MaximumResolution, TRUE, NULL);
+    ok_hex(Status, STATUS_ACCESS_VIOLATION);
+    Status = NtSetTimerResolution(0, FALSE, &CurrentResolution);
+    ok_hex(Status, STATUS_TIMER_RESOLUTION_NOT_SET);
+
     /*
      * Even if you give it invalid values,
      * NtSetTimerResolution will return STATUS_SUCCESS,

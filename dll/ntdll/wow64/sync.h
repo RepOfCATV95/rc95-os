@@ -35,7 +35,8 @@ Wow64SyncCreate(const ULONG *A, ULONG Op)
     UNICODE_STRING Name;
     HANDLE Handle = NULL;
     BOOLEAN Open = Op == Rc95Wow64OpenEvent || Op == Rc95Wow64OpenSemaphore ||
-                   Op == Rc95Wow64OpenIoCompletion;
+                   Op == Rc95Wow64OpenIoCompletion || Op == Rc95Wow64OpenMutant ||
+                   Op == Rc95Wow64OpenTimer;
     NTSTATUS Status, Copy;
 
     if (Open && !A[2]) return STATUS_INVALID_PARAMETER;
@@ -62,6 +63,20 @@ Wow64SyncCreate(const ULONG *A, ULONG Op)
             break;
         case Rc95Wow64OpenSemaphore:
             Status = NtOpenSemaphore(&Handle, A[1], &Object);
+            break;
+        case Rc95Wow64CreateMutant:
+            if (A[3] > TRUE) return STATUS_INVALID_PARAMETER;
+            Status = NtCreateMutant(&Handle, A[1], A[2] ? &Object : NULL, (BOOLEAN)A[3]);
+            break;
+        case Rc95Wow64OpenMutant:
+            Status = NtOpenMutant(&Handle, A[1], &Object);
+            break;
+        case Rc95Wow64CreateTimer:
+            if (A[3] > SynchronizationTimer) return STATUS_INVALID_PARAMETER;
+            Status = NtCreateTimer(&Handle, A[1], A[2] ? &Object : NULL, (TIMER_TYPE)A[3]);
+            break;
+        case Rc95Wow64OpenTimer:
+            Status = NtOpenTimer(&Handle, A[1], &Object);
             break;
         case Rc95Wow64CreateIoCompletion:
             Status = NtCreateIoCompletion(&Handle, A[1], A[2] ? &Object : NULL, A[3]);
@@ -94,6 +109,8 @@ Wow64SyncChange(const ULONG *A, ULONG Op)
         Status = NtSetEvent(Handle, Output ? &Previous : NULL);
     else if (Op == Rc95Wow64ResetEvent)
         Status = NtResetEvent(Handle, Output ? &Previous : NULL);
+    else if (Op == Rc95Wow64ReleaseMutant)
+        Status = NtReleaseMutant(Handle, Output ? &Previous : NULL);
     else
     {
         if ((LONG)A[1] <= 0) return STATUS_INVALID_PARAMETER;
@@ -141,6 +158,171 @@ Wow64SyncQuery(const ULONG *A, ULONG Op)
     Status = Wow64WriteGuest(A[2], &Info, Required);
     if (!NT_SUCCESS(Status) || !A[4]) return Status;
     return Wow64WriteGuest(A[4], &Returned, sizeof(Returned));
+}
+
+/* Timer callbacks require guest APC delivery, not a native function
+ * pointer. Only the explicitly callback-free timer contract is accepted. */
+static NTSTATUS
+Wow64TimerChange(const ULONG *A, ULONG Op)
+{
+    BOOLEAN Previous = FALSE;
+    ULONG Output = A[Op == Rc95Wow64SetTimer ? 6 : 1];
+    LARGE_INTEGER DueTime;
+    NTSTATUS Status, Copy;
+    if (Op == Rc95Wow64SetTimer)
+    {
+        if (A[2] || A[3]) return STATUS_NOT_SUPPORTED;
+        if (A[4] > TRUE || (LONG)A[5] < 0) return STATUS_INVALID_PARAMETER;
+        if (Output && !Rc95Wow64Disjoint(A[1], sizeof(DueTime), Output, sizeof(Previous)))
+            return STATUS_INVALID_PARAMETER;
+        Status = Wow64ReadGuest(A[1], &DueTime, sizeof(DueTime));
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    if (Output)
+    {
+        Status = Wow64ProbeSyncOutput(Output, sizeof(Previous));
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    if (Op == Rc95Wow64SetTimer)
+        Status = NtSetTimer(Wow64Handle(A[0]), &DueTime, NULL, NULL,
+                            (BOOLEAN)A[4], (LONG)A[5], Output ? &Previous : NULL);
+    else
+        Status = NtCancelTimer(Wow64Handle(A[0]), Output ? &Previous : NULL);
+    if (NT_SUCCESS(Status) && Output)
+    {
+        Copy = Wow64WriteGuest(Output, &Previous, sizeof(Previous));
+        if (!NT_SUCCESS(Copy)) return Copy;
+    }
+    return Status;
+}
+
+static NTSTATUS
+Wow64QueryMutexTimer(const ULONG *A, ULONG Op)
+{
+    union
+    {
+        RC95_WOW64_MUTANT_BASIC32 Mutant;
+        RC95_WOW64_TIMER_BASIC32 Timer;
+    } Guest;
+    MUTANT_BASIC_INFORMATION Mutant;
+    TIMER_BASIC_INFORMATION Timer;
+    ULONG Returned = 0, Required = Op == Rc95Wow64QueryMutant ?
+                                    sizeof(Guest.Mutant) : sizeof(Guest.Timer);
+    NTSTATUS Status;
+    if (A[1]) return STATUS_INVALID_INFO_CLASS;
+    if (A[4] && !Rc95Wow64Disjoint(A[2], min(A[3], Required), A[4], sizeof(ULONG)))
+        return STATUS_INVALID_PARAMETER;
+    if (A[3] != Required)
+    {
+        if (A[4])
+        {
+            Status = Wow64WriteGuest(A[4], &Required, sizeof(Required));
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    RtlZeroMemory(&Guest, sizeof(Guest));
+    if (Op == Rc95Wow64QueryMutant)
+    {
+        Status = NtQueryMutant(Wow64Handle(A[0]), MutantBasicInformation,
+                               &Mutant, sizeof(Mutant), &Returned);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Returned != sizeof(Mutant)) return STATUS_INFO_LENGTH_MISMATCH;
+        Guest.Mutant.CurrentCount = Mutant.CurrentCount;
+        Guest.Mutant.OwnedByCaller = Mutant.OwnedByCaller;
+        Guest.Mutant.AbandonedState = Mutant.AbandonedState;
+    }
+    else
+    {
+        Status = NtQueryTimer(Wow64Handle(A[0]), TimerBasicInformation,
+                              &Timer, sizeof(Timer), &Returned);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Returned != sizeof(Timer)) return STATUS_INFO_LENGTH_MISMATCH;
+        Guest.Timer.TimeRemaining = Timer.TimeRemaining.QuadPart;
+        Guest.Timer.SignalState = Timer.SignalState;
+    }
+    Status = Wow64WriteGuest(A[2], &Guest, Required);
+    if (!NT_SUCCESS(Status) || !A[4]) return Status;
+    return Wow64WriteGuest(A[4], &Required, sizeof(Required));
+}
+
+/* A signal-and-wait is atomic in the native object manager. Do not split
+ * it to emulate guest APC delivery; only nonalertable operation is supported. */
+static NTSTATUS
+Wow64SignalAndWait(const ULONG *A)
+{
+    LARGE_INTEGER Timeout;
+    NTSTATUS Status;
+    if (A[2]) return STATUS_NOT_SUPPORTED;
+    if (A[3])
+    {
+        Status = Wow64ReadGuest(A[3], &Timeout, sizeof(Timeout));
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    return NtSignalAndWaitForSingleObject(Wow64Handle(A[0]), Wow64Handle(A[1]),
+                                          FALSE, A[3] ? &Timeout : NULL);
+}
+
+static NTSTATUS
+Wow64NativeTime(const ULONG *A, ULONG Op)
+{
+    LARGE_INTEGER Counter, Frequency;
+    ULONG Minimum, Maximum, Actual;
+    NTSTATUS Status, Copy;
+    if (Op == Rc95Wow64QuerySystemTime || Op == Rc95Wow64QueryPerformanceCounter)
+    {
+        if (Op == Rc95Wow64QueryPerformanceCounter && A[1] &&
+            !Rc95Wow64Disjoint(A[0], sizeof(Counter), A[1], sizeof(Frequency)))
+            return STATUS_INVALID_PARAMETER;
+        Status = Wow64ProbeSyncOutput(A[0], sizeof(Counter));
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Op == Rc95Wow64QueryPerformanceCounter && A[1])
+        {
+            Status = Wow64ProbeSyncOutput(A[1], sizeof(Frequency));
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        Status = Op == Rc95Wow64QuerySystemTime ? NtQuerySystemTime(&Counter) :
+                 NtQueryPerformanceCounter(&Counter, A[1] ? &Frequency : NULL);
+        if (!NT_SUCCESS(Status)) return Status;
+        Copy = Wow64WriteGuest(A[0], &Counter, sizeof(Counter));
+        if (!NT_SUCCESS(Copy)) return Copy;
+        if (Op == Rc95Wow64QueryPerformanceCounter && A[1])
+        {
+            Copy = Wow64WriteGuest(A[1], &Frequency, sizeof(Frequency));
+            if (!NT_SUCCESS(Copy)) return Copy;
+        }
+        return Status;
+    }
+    if (Op == Rc95Wow64SetTimerResolution)
+    {
+        if (A[1] > TRUE) return STATUS_INVALID_PARAMETER;
+        Status = Wow64ProbeSyncOutput(A[2], sizeof(Actual));
+        if (!NT_SUCCESS(Status)) return Status;
+        Status = NtSetTimerResolution(A[0], (BOOLEAN)A[1], &Actual);
+        if (NT_SUCCESS(Status) || Status == STATUS_TIMER_RESOLUTION_NOT_SET)
+        {
+            Copy = Wow64WriteGuest(A[2], &Actual, sizeof(Actual));
+            if (!NT_SUCCESS(Copy)) return Copy;
+        }
+        return Status;
+    }
+    if (!Rc95Wow64Disjoint(A[0], sizeof(ULONG), A[1], sizeof(ULONG)) ||
+        !Rc95Wow64Disjoint(A[0], sizeof(ULONG), A[2], sizeof(ULONG)) ||
+        !Rc95Wow64Disjoint(A[1], sizeof(ULONG), A[2], sizeof(ULONG)))
+        return STATUS_INVALID_PARAMETER;
+    Status = Wow64ProbeSyncOutput(A[0], sizeof(Minimum));
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = Wow64ProbeSyncOutput(A[1], sizeof(Maximum));
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = Wow64ProbeSyncOutput(A[2], sizeof(Actual));
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = NtQueryTimerResolution(&Minimum, &Maximum, &Actual);
+    if (!NT_SUCCESS(Status)) return Status;
+    Copy = Wow64WriteGuest(A[0], &Minimum, sizeof(Minimum));
+    if (!NT_SUCCESS(Copy)) return Copy;
+    Copy = Wow64WriteGuest(A[1], &Maximum, sizeof(Maximum));
+    if (!NT_SUCCESS(Copy)) return Copy;
+    return Wow64WriteGuest(A[2], &Actual, sizeof(Actual));
 }
 
 static NTSTATUS

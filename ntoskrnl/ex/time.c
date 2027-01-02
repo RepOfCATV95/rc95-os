@@ -220,90 +220,52 @@ ExReleaseTimeRefreshLock(VOID)
  *              TimeRefreshLock.
  *
  *--*/
+/* Serialize clock changes with the existing power/time-refresh lock.
+ * Retain the smallest requested increment until the last request goes away;
+ * the kernel request group and each process each contribute one reference. */
+static ULONG
+ExpApplyTimerResolutionLocked(ULONG DesiredTime, BOOLEAN SetResolution)
+{
+    ULONG Current = KeTimeIncrement;
+    if (SetResolution)
+    {
+        if (DesiredTime < KeMinimumIncrement) DesiredTime = KeMinimumIncrement;
+        if (DesiredTime >= Current) return Current;
+    }
+    else
+    {
+        if (ExpTimerResolutionCount || Current == KeMaximumIncrement) return Current;
+        DesiredTime = KeMaximumIncrement;
+    }
+    KeSetSystemAffinityThread(1);
+    Current = HalSetTimeIncrement(DesiredTime);
+    KeRevertToUserAffinityThread();
+    KeTimeIncrement = Current;
+    return Current;
+}
+
 ULONG
 NTAPI
 ExSetTimerResolution(IN ULONG DesiredTime,
                      IN BOOLEAN SetResolution)
 {
-    ULONG CurrentIncrement;
-
-    /* Wait for clock interrupt frequency and power requests to synchronize */
+    ULONG Current;
     ExAcquireTimeRefreshLock(TRUE);
-
-    /* Obey remark 2*/
-    CurrentIncrement = KeTimeIncrement;
-
-    /* Check the type of operation this is */
     if (SetResolution)
     {
-        /*
-         * If this is the first kernel change, bump the timer resolution change
-         * count, then bump the kernel change count as well.
-         *
-         * These two variables are tracked differently since user-mode processes
-         * can also change the timer resolution through the NtSetTimerResolution
-         * system call. A per-process flag in the EPROCESS then stores the per-
-         * process change state.
-         *
-         */
-        if (!ExpKernelResolutionCount++) ExpTimerResolutionCount++;
-
-        /* Obey remark 3 */
-        if (DesiredTime < KeMinimumIncrement) DesiredTime = KeMinimumIncrement;
-
-        /* Obey remark 1 */
-        if (DesiredTime < KeTimeIncrement)
+        if (ExpKernelResolutionCount != MAXULONG)
         {
-            /* Force this thread on CPU zero, since we don't want it to drift */
-            KeSetSystemAffinityThread(1);
-
-            /* Now call the platform driver (HAL) to make the change */
-            CurrentIncrement = HalSetTimeIncrement(DesiredTime);
-
-            /* Put the thread back to its original affinity */
-            KeRevertToUserAffinityThread();
-
-            /* Finally, keep track of the new value in the kernel */
-            KeTimeIncrement = CurrentIncrement;
+            if (!ExpKernelResolutionCount++) ++ExpTimerResolutionCount;
         }
     }
-    else
+    else if (ExpKernelResolutionCount && !--ExpKernelResolutionCount)
     {
-        /* First, make sure that a driver has actually changed the resolution */
-        if (ExpKernelResolutionCount)
-        {
-            /* Obey remark 4 */
-            if (--ExpKernelResolutionCount)
-            {
-                /*
-                 * All kernel drivers have requested the original frequency to
-                 * be restored, but there might still be user processes with an
-                 * ongoing clock interrupt frequency change, so make sure that
-                 * this isn't the case.
-                 */
-                if (--ExpTimerResolutionCount)
-                {
-                    /* Force this thread on one CPU so that it doesn't drift */
-                    KeSetSystemAffinityThread(1);
-
-                    /* Call the HAL to restore the frequency to its default */
-                    CurrentIncrement = HalSetTimeIncrement(KeMaximumIncrement);
-
-                    /* Put the thread back to its original affinity */
-                    KeRevertToUserAffinityThread();
-
-                    /* Finally, keep track of the new value in the kernel */
-                    KeTimeIncrement = CurrentIncrement;
-                }
-            }
-        }
+        ASSERT(ExpTimerResolutionCount);
+        --ExpTimerResolutionCount;
     }
-
-    /* Release the clock interrupt frequency lock since changes are done */
+    Current = ExpApplyTimerResolutionLocked(DesiredTime, SetResolution);
     ExReleaseTimeRefreshLock();
-
-    /* And return the current value -- which could reflect the new frequency */
-    return CurrentIncrement;
+    return Current;
 }
 
 VOID
@@ -736,8 +698,29 @@ NtSetTimerResolution(IN ULONG DesiredResolution,
         _SEH2_END;
     }
 
-    /* Set and return the new resolution */
-    NewResolution = ExSetTimerResolution(DesiredResolution, SetResolution);
+    /* Process requests do not acquire or release a driver's reference.
+     * Update the flag and aggregate under the same lock, even when an
+     * output pointer later faults. Repeated set is a single process vote. */
+    ExAcquireTimeRefreshLock(TRUE);
+    Status = STATUS_SUCCESS;
+    if (SetResolution)
+    {
+        if (!Process->SetTimerResolution)
+        {
+            ++ExpTimerResolutionCount;
+            Process->SetTimerResolution = TRUE;
+        }
+    }
+    else if (Process->SetTimerResolution)
+    {
+        ASSERT(ExpTimerResolutionCount);
+        --ExpTimerResolutionCount;
+        Process->SetTimerResolution = FALSE;
+    }
+    else Status = STATUS_TIMER_RESOLUTION_NOT_SET;
+    NewResolution = NT_SUCCESS(Status) ? ExpApplyTimerResolutionLocked(DesiredResolution, SetResolution) :
+                                          KeTimeIncrement;
+    ExReleaseTimeRefreshLock();
 
     if (PreviousMode != KernelMode)
     {
@@ -756,20 +739,6 @@ NtSetTimerResolution(IN ULONG DesiredResolution,
     {
         *CurrentResolution = NewResolution;
     }
-
-    if (SetResolution || Process->SetTimerResolution)
-    {
-        /* The resolution has been changed now or in an earlier call */
-        Status = STATUS_SUCCESS;
-    }
-    else
-    {
-        /* The resolution hasn't been changed */
-        Status = STATUS_TIMER_RESOLUTION_NOT_SET;
-    }
-
-    /* Update the flag */
-    Process->SetTimerResolution = SetResolution;
 
     return Status;
 }

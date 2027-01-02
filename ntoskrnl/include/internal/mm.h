@@ -1811,6 +1811,13 @@ MmGrowKernelStack(
 /* Version-aware address creation lock helpers. */
 VOID MiInitializeAddressCreationLock(PEPROCESS Process);
 PKTHREAD MiAddressCreationOwner(PEPROCESS Process);
+/* RC95 ALPC managed pagefile views. Identity is checked while the same
+ * address-creation lock protects lookup and removal. */
+NTSTATUS NTAPI MmMapRc95AlpcView(PVOID Section, PEPROCESS Process, PVOID *Base,
+                                PSIZE_T Size, ULONG Protection, ULONG ViewId);
+NTSTATUS NTAPI MmUnmapRc95AlpcView(PEPROCESS Process, PVOID Base, ULONG ViewId);
+BOOLEAN NTAPI MmIsRc95AlpcViewMapped(PEPROCESS Process, PVOID Base, ULONG ViewId);
+
 VOID MiAcquireAddressCreationLock(PEPROCESS Process);
 BOOLEAN MiTryAddressCreationLock(PEPROCESS Process);
 VOID MiReleaseAddressCreationLock(PEPROCESS Process);

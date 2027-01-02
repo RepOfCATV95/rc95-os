@@ -341,4 +341,13 @@
     SVC_(Rc95AlpcQueryPortSection, 3)
     SVC_(Rc95AlpcRevokeRequestCapabilities, 3)
     SVC_(Rc95AlpcCloseCompletionList, 1)
+    SVC_(Rc95AlpcMapSectionView, 5)
+    SVC_(Rc95AlpcQuerySectionView, 3)
+    SVC_(Rc95AlpcDeleteSectionView, 2)
+    SVC_(Rc95AlpcCreateSecurityContext, 2)
+    SVC_(Rc95AlpcQuerySecurityContext, 3)
+    SVC_(Rc95AlpcRevokeSecurityContext, 2)
+    SVC_(Rc95AlpcDeleteSecurityContext, 2)
+    SVC_(Rc95AlpcSendWithSecurity, 9)
+    SVC_(Rc95AlpcAcceptSectionGrant, 4)
 #endif

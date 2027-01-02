@@ -229,6 +229,63 @@ NTSTATUS NtQuerySemaphore(HANDLE H, SEMAPHORE_INFORMATION_CLASS C, PVOID O, ULON
     Info->CurrentCount = SemaphoreCount; Info->MaximumCount = SemaphoreMaximum;
     *R = L; ++Calls; return STATUS_SUCCESS;
 }
+static BOOLEAN MutexOwned, TimerArmed;
+NTSTATUS NtCreateMutant(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O, BOOLEAN Owner)
+{ MutexOwned = Owner; return MockCreate(H, Access, O); }
+NTSTATUS NtOpenMutant(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O)
+{ return MockCreate(H, Access, O); }
+NTSTATUS NtReleaseMutant(HANDLE H, LONG *Previous)
+{
+    assert((uintptr_t)H == 0x400 && MutexOwned);
+    if (Previous) *Previous = 0;
+    MutexOwned = FALSE; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtQueryMutant(HANDLE H, MUTANT_INFORMATION_CLASS C, PVOID O, ULONG L, PULONG R)
+{
+    MUTANT_BASIC_INFORMATION *Info = O;
+    assert((uintptr_t)H == 0x400 && C == MutantBasicInformation && L == sizeof(*Info));
+    memset(O, 0xab, L);
+    Info->CurrentCount = MutexOwned ? 0 : 1; Info->OwnedByCaller = MutexOwned;
+    Info->AbandonedState = FALSE; *R = L; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtCreateTimer(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O, TIMER_TYPE Type)
+{ assert(Type == SynchronizationTimer); TimerArmed = FALSE; return MockCreate(H, Access, O); }
+NTSTATUS NtOpenTimer(PHANDLE H, ULONG Access, POBJECT_ATTRIBUTES O)
+{ return MockCreate(H, Access, O); }
+NTSTATUS NtSetTimer(HANDLE H, PLARGE_INTEGER Due, PVOID Apc, PVOID Context,
+                    BOOLEAN Wake, LONG Period, BOOLEAN *Previous)
+{
+    assert((uintptr_t)H == 0x400 && Due->QuadPart == -100000 && !Apc && !Context && !Wake && Period == 5);
+    if (Previous) *Previous = TimerArmed;
+    TimerArmed = TRUE; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtCancelTimer(HANDLE H, BOOLEAN *Previous)
+{
+    assert((uintptr_t)H == 0x400);
+    if (Previous) *Previous = TimerArmed;
+    TimerArmed = FALSE; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtQueryTimer(HANDLE H, TIMER_INFORMATION_CLASS C, PVOID O, ULONG L, PULONG R)
+{
+    TIMER_BASIC_INFORMATION *Info = O;
+    assert((uintptr_t)H == 0x400 && C == TimerBasicInformation && L == sizeof(*Info));
+    memset(O, 0xab, L); Info->TimeRemaining.QuadPart = 12345;
+    Info->SignalState = TimerArmed; *R = L; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtSignalAndWaitForSingleObject(HANDLE Signal, HANDLE Wait, BOOLEAN Alert, PLARGE_INTEGER Timeout)
+{
+    assert((uintptr_t)Signal == 0x400 && (uintptr_t)Wait == 0x500 && !Alert && Timeout->QuadPart == -100000);
+    ++Calls; return 0x102;
+}
+NTSTATUS NtQuerySystemTime(PLARGE_INTEGER Time)
+{ Time->QuadPart = INT64_C(0x123456789abcdef); ++Calls; return STATUS_SUCCESS; }
+NTSTATUS NtQueryPerformanceCounter(PLARGE_INTEGER Counter, PLARGE_INTEGER Frequency)
+{ Counter->QuadPart = INT64_C(0x123456789); if (Frequency) Frequency->QuadPart = 10000000; ++Calls; return STATUS_SUCCESS; }
+NTSTATUS NtQueryTimerResolution(PULONG Minimum, PULONG Maximum, PULONG Actual)
+{ *Minimum = 156250; *Maximum = 5000; *Actual = 10000; ++Calls; return STATUS_SUCCESS; }
+NTSTATUS NtSetTimerResolution(ULONG Requested, BOOLEAN Set, PULONG Actual)
+{ assert(Requested == 10000); *Actual = 10000; ++Calls; return Set ? STATUS_SUCCESS : STATUS_TIMER_RESOLUTION_NOT_SET; }
+NTSTATUS NtYieldExecution(void) { ++Calls; return 0x40000024; }
 NTSTATUS NtWaitForMultipleObjects(ULONG Count, HANDLE *H, WAIT_TYPE Type, BOOLEAN Alertable, PLARGE_INTEGER T)
 {
     assert(Count == 2 && (uintptr_t)H[0] == 0x400 && (uintptr_t)H[1] == UINTPTR_MAX - 1);
@@ -472,6 +529,13 @@ NTSTATUS NtAlpcSendWaitReceivePort(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
     Context(SendAttributes);
     if (Receive && *Length >= 44) Context(ReceiveAttributes);
     return Reply(Receive, Length);
+}
+NTSTATUS NtRc95AlpcSendWithSecurity(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
+    PALPC_MESSAGE_ATTRIBUTES SA, PPORT_MESSAGE Receive, PSIZE_T Length,
+    PALPC_MESSAGE_ATTRIBUTES RA, PLARGE_INTEGER Timeout, ULONG Id)
+{
+    assert(Id == 0xf0000011u);
+    return NtAlpcSendWaitReceivePort(Port, Flags, Send, SA, Receive, Length, RA, Timeout);
 }
 NTSTATUS NtRc95AlpcSendWithGrant(HANDLE Port, ULONG Flags, PPORT_MESSAGE Send,
     PALPC_MESSAGE_ATTRIBUTES SA, PPORT_MESSAGE Receive, PSIZE_T Length,
@@ -717,6 +781,63 @@ NTSTATUS NtRc95AlpcCloseCompletionList(HANDLE Port)
     assert((uintptr_t)Port == 0x400); ++Calls; return STATUS_SUCCESS;
 }
 
+static BOOLEAN SecurityRevoked;
+NTSTATUS NtRc95AlpcCreateSecurityContext(HANDLE Port, PULONG Output)
+{
+    assert((uintptr_t)Port == 0x400);
+    SecurityRevoked = FALSE; *Output = 0xf0000011u; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcQuerySecurityContext(HANDLE Port, ULONG Id, PVOID Output)
+{
+    RC95_ALPC_SECURITY_CONTEXT_INFO *Info = Output;
+    assert((uintptr_t)Port == 0x400 && Id == 0xf0000011u);
+    *Info = (RC95_ALPC_SECURITY_CONTEXT_INFO){Id, SecurityRevoked ? RC95_ALPC_SECURITY_REVOKED :
+        RC95_ALPC_SECURITY_ACTIVE, SecurityRevoked ? 0 : 1, 0};
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcRevokeSecurityContext(HANDLE Port, ULONG Id)
+{
+    assert((uintptr_t)Port == 0x400 && Id == 0xf0000011u);
+    SecurityRevoked = TRUE; ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcDeleteSecurityContext(HANDLE Port, ULONG Id)
+{
+    assert((uintptr_t)Port == 0x400 && Id == 0xf0000011u);
+    ++Calls; return STATUS_SUCCESS;
+}
+static BOOLEAN BadAcceptedSection;
+NTSTATUS NtRc95AlpcAcceptSectionGrant(HANDLE Port, PPORT_MESSAGE Message, ULONG Flags, PVOID Output)
+{
+    RC95_ALPC_ACCEPTED_SECTION_INFO *Info = Output;
+    assert((uintptr_t)Port == 0x400 && Message->MessageId == 7 && Flags == RC95_ALPC_SECTION_READ_ONLY);
+    *Info = (RC95_ALPC_ACCEPTED_SECTION_INFO){(ULONG)SectionId, 4096,
+        SECTION_QUERY | SECTION_MAP_READ | (BadAcceptedSection ? SECTION_MAP_WRITE : 0), Flags};
+    ++Calls; return STATUS_SUCCESS;
+}
+static unsigned ViewDeletes;
+static BOOLEAN BadView;
+NTSTATUS NtRc95AlpcMapSectionView(HANDLE Port, ALPC_HANDLE Id, ULONG Protection, ULONG Size, PVOID Output)
+{
+    RC95_ALPC_VIEW_INFORMATION *Info = Output;
+    assert((uintptr_t)Port == 0x400 && (uintptr_t)Id == 0xf0000000u);
+    assert(Protection == 4 && Size == 4096);
+    *Info = (RC95_ALPC_VIEW_INFORMATION){77, 0xf0000000u, BadView ? 0x7ffef000u : 0x60000u, 4096, 4, 0};
+    if (BadView) Info->Size = 8192;
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcQuerySectionView(HANDLE Port, ULONG Id, PVOID Output)
+{
+    RC95_ALPC_VIEW_INFORMATION *Info = Output;
+    assert((uintptr_t)Port == 0x400 && Id == 77);
+    *Info = (RC95_ALPC_VIEW_INFORMATION){77, 0xf0000000u, 0x60000u, 4096, 4, 0};
+    ++Calls; return STATUS_SUCCESS;
+}
+NTSTATUS NtRc95AlpcDeleteSectionView(HANDLE Port, ULONG Id)
+{
+    assert((uintptr_t)Port == 0x400 && Id == 77);
+    ++ViewDeletes; ++Calls; return STATUS_SUCCESS;
+}
+
 NTSTATUS NtAlpcCreatePortSection(HANDLE Port, ULONG Flags, HANDLE Section, SIZE_T Size, PALPC_HANDLE Id, PSIZE_T Actual)
 {
     assert((uintptr_t)Port == 0x400 && !Flags && !Section && Size == 4096);
@@ -934,6 +1055,13 @@ int main(void)
     Slots[1] = 0;
     Slots[8] = 0xf0000000; Slots[10] = RC95_ALPC_SEND_SECTION_GRANT;
     assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendWithGrant, Slots, 11) == STATUS_SUCCESS);
+    Slots[8] = 0xf0000011u;
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendWithSecurity, Slots, 9) == STATUS_SUCCESS);
+    Slots[8] = 0; Before = Calls;
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendWithSecurity, Slots, 9) == STATUS_INVALID_PARAMETER && Calls == Before);
+    Slots[8] = 0xf0000011u; Slots[1] = ALPC_MSGFLG_RELEASE_MESSAGE;
+    assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendWithSecurity, Slots, 9) == STATUS_INVALID_PARAMETER && Calls == Before);
+    Slots[1] = 0;
     ContextValue = UINT64_C(0x100000000);
     assert(Rc95Wow64Dispatch(Rc95Wow64AlpcSendReceive, Slots, 8) == STATUS_INTEGER_OVERFLOW);
     assert(Attributes->ValidAttributes == 0);
@@ -1238,6 +1366,65 @@ int main(void)
         assert(Rc95Wow64Dispatch(Rc95Wow64ReleaseSemaphore, Slots, 3) == STATUS_SUCCESS && *Output == 1);
         Slots[1] = 0; Slots[2] = PtrToUlong(Data); Slots[3] = 8; Slots[4] = PtrToUlong(Length);
         assert(Rc95Wow64Dispatch(Rc95Wow64QuerySemaphore, Slots, 5) == STATUS_SUCCESS && Data[0] == 2 && Data[1] == 3);
+        {
+            RC95_WOW64_MUTANT_BASIC32 *Mutant = (void*)Data;
+            RC95_WOW64_TIMER_BASIC32 *Timer = (void*)Data;
+            Slots[0] = PtrToUlong(Output); Slots[1] = 1; Slots[2] = 0; Slots[3] = 1;
+            assert(Rc95Wow64Dispatch(Rc95Wow64CreateMutant, Slots, 4) == STATUS_SUCCESS);
+            Slots[3] = 2; Before = Calls;
+            assert(Rc95Wow64Dispatch(Rc95Wow64CreateMutant, Slots, 4) == STATUS_INVALID_PARAMETER && Calls == Before);
+            Slots[2] = PtrToUlong(Object);
+            assert(Rc95Wow64Dispatch(Rc95Wow64OpenMutant, Slots, 3) == STATUS_SUCCESS);
+            Slots[0] = 0x400; Slots[1] = 0; Slots[2] = PtrToUlong(Data);
+            Slots[3] = sizeof(*Mutant); Slots[4] = PtrToUlong(Length);
+            assert(Rc95Wow64Dispatch(Rc95Wow64QueryMutant, Slots, 5) == STATUS_SUCCESS &&
+                   Mutant->OwnedByCaller && !Mutant->Reserved[0] && !Mutant->Reserved[1] && *Length == 8);
+            Slots[1] = 1; Before = Calls;
+            assert(Rc95Wow64Dispatch(Rc95Wow64QueryMutant, Slots, 5) == STATUS_INVALID_INFO_CLASS && Calls == Before);
+            Slots[1] = PtrToUlong(Output);
+            assert(Rc95Wow64Dispatch(Rc95Wow64ReleaseMutant, Slots, 2) == STATUS_SUCCESS && !*Output);
+            Slots[0] = PtrToUlong(Output); Slots[1] = 1; Slots[2] = 0; Slots[3] = SynchronizationTimer;
+            assert(Rc95Wow64Dispatch(Rc95Wow64CreateTimer, Slots, 4) == STATUS_SUCCESS);
+            Slots[2] = PtrToUlong(Object);
+            assert(Rc95Wow64Dispatch(Rc95Wow64OpenTimer, Slots, 3) == STATUS_SUCCESS);
+            *Timeout = -100000; *Output = 0xaabbccdd;
+            Slots[0] = 0x400; Slots[1] = PtrToUlong(Timeout); Slots[2] = 0; Slots[3] = 0;
+            Slots[4] = 0; Slots[5] = 5; Slots[6] = PtrToUlong(Output);
+            assert(Rc95Wow64Dispatch(Rc95Wow64SetTimer, Slots, 7) == STATUS_SUCCESS &&
+                   *Output == 0xaabbcc00);
+            Slots[2] = 0x1234; Before = Calls;
+            assert(Rc95Wow64Dispatch(Rc95Wow64SetTimer, Slots, 7) == STATUS_NOT_SUPPORTED && Calls == Before);
+            Slots[2] = 0; Slots[6] = Slots[1];
+            assert(Rc95Wow64Dispatch(Rc95Wow64SetTimer, Slots, 7) == STATUS_INVALID_PARAMETER && Calls == Before);
+            Slots[1] = 0; Slots[2] = PtrToUlong(Data); Slots[3] = sizeof(*Timer); Slots[4] = PtrToUlong(Length);
+            assert(Rc95Wow64Dispatch(Rc95Wow64QueryTimer, Slots, 5) == STATUS_SUCCESS &&
+                   Timer->TimeRemaining == 12345 && Timer->SignalState && *Length == 16 &&
+                   !memcmp(Timer->Reserved, "\0\0\0\0\0\0\0", 7));
+            Slots[1] = PtrToUlong(Output);
+            assert(Rc95Wow64Dispatch(Rc95Wow64CancelTimer, Slots, 2) == STATUS_SUCCESS &&
+                   *Output == 0xaabbcc01);
+            Slots[0] = 0x400; Slots[1] = 0x500; Slots[2] = 0; Slots[3] = PtrToUlong(Timeout);
+            assert(Rc95Wow64Dispatch(Rc95Wow64SignalAndWait, Slots, 4) == 0x102);
+            Slots[2] = 1; Before = Calls;
+            assert(Rc95Wow64Dispatch(Rc95Wow64SignalAndWait, Slots, 4) == STATUS_NOT_SUPPORTED && Calls == Before);
+            Slots[0] = PtrToUlong(Data); Slots[1] = PtrToUlong(Data + 2);
+            assert(Rc95Wow64Dispatch(Rc95Wow64QueryPerformanceCounter, Slots, 2) == STATUS_SUCCESS &&
+                   Data[0] == 0x23456789 && Data[1] == 1 && Data[2] == 10000000 && !Data[3]);
+            Slots[1] = Slots[0]; Before = Calls;
+            assert(Rc95Wow64Dispatch(Rc95Wow64QueryPerformanceCounter, Slots, 2) == STATUS_INVALID_PARAMETER && Calls == Before);
+            assert(Rc95Wow64Dispatch(Rc95Wow64QuerySystemTime, Slots, 1) == STATUS_SUCCESS &&
+                   Data[0] == 0x89abcdef && Data[1] == 0x01234567);
+            Slots[1] = PtrToUlong(Data + 1); Slots[2] = PtrToUlong(Data + 2);
+            assert(Rc95Wow64Dispatch(Rc95Wow64QueryTimerResolution, Slots, 3) == STATUS_SUCCESS &&
+                   Data[0] == 156250 && Data[1] == 5000 && Data[2] == 10000);
+            Slots[0] = 10000; Slots[1] = 0;
+            assert(Rc95Wow64Dispatch(Rc95Wow64SetTimerResolution, Slots, 3) == STATUS_TIMER_RESOLUTION_NOT_SET &&
+                   Data[2] == 10000);
+            Slots[1] = 1;
+            assert(Rc95Wow64Dispatch(Rc95Wow64SetTimerResolution, Slots, 3) == STATUS_SUCCESS);
+            assert(Rc95Wow64Dispatch(Rc95Wow64YieldExecution, NULL, 0) == 0x40000024);
+            *Timeout = 0;
+        }
         Data[0] = 0x400; Data[1] = UINT32_MAX-1;
         Slots[0] = 2; Slots[1] = PtrToUlong(Data); Slots[2] = WaitAny; Slots[3] = 0; Slots[4] = PtrToUlong(Timeout);
         assert(Rc95Wow64Dispatch(Rc95Wow64WaitMultiple, Slots, 5) == 1);
@@ -1398,6 +1585,52 @@ int main(void)
         Slots[2] = PtrToUlong(Info);
         assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQueryPortSection, Slots, 3) == STATUS_SUCCESS &&
                Info->Flags == RC95_ALPC_SECTION_READ_ONLY && Info->Size == 4096);
+        {
+            RC95_ALPC_VIEW_INFORMATION *View = (void *)(Memory + 2128);
+            unsigned Closed = Closes;
+            Slots[0] = 0x400; Slots[1] = 0xf0000000u;
+            Slots[2] = 4; Slots[3] = 4096; Slots[4] = PtrToUlong(View);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcMapSectionView, Slots, 5) == STATUS_SUCCESS &&
+                   View->Id == 77 && View->Base == 0x60000 && View->Size == 4096 && Closes == Closed + 1);
+            BadView = TRUE;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcMapSectionView, Slots, 5) == STATUS_INVALID_PARAMETER &&
+                   ViewDeletes == 1 && Closes == Closed + 2);
+            BadView = FALSE;
+            Before = Calls;
+            Slots[4] = RC95_WOW64_USER_LIMIT - 4;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcMapSectionView, Slots, 5) == STATUS_ACCESS_VIOLATION &&
+                   Calls == Before && Closes == Closed + 2);
+            Slots[1] = 77; Slots[2] = PtrToUlong(View);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQuerySectionView, Slots, 3) == STATUS_SUCCESS &&
+                   View->SectionId == 0xf0000000u && View->Protection == 4);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcDeleteSectionView, Slots, 2) == STATUS_SUCCESS && ViewDeletes == 2);
+        }
+        {
+            RC95_ALPC_SECURITY_CONTEXT_INFO *Security = (void *)(Memory + 2160);
+            RC95_ALPC_ACCEPTED_SECTION_INFO *Accepted = (void *)(Memory + 2180);
+            unsigned Deleted;
+            Slots[0] = 0x400; Slots[1] = PtrToUlong(Output);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcCreateSecurityContext, Slots, 2) == STATUS_SUCCESS && *Output == 0xf0000011u);
+            Slots[1] = *Output; Slots[2] = PtrToUlong(Security);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQuerySecurityContext, Slots, 3) == STATUS_SUCCESS &&
+                   Security->State == RC95_ALPC_SECURITY_ACTIVE && Security->OutstandingRequests == 1);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcRevokeSecurityContext, Slots, 2) == STATUS_SUCCESS);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcQuerySecurityContext, Slots, 3) == STATUS_SUCCESS &&
+                   Security->State == RC95_ALPC_SECURITY_REVOKED && !Security->OutstandingRequests);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcDeleteSecurityContext, Slots, 2) == STATUS_SUCCESS);
+            Slots[1] = RC95_WOW64_USER_LIMIT - 1; Before = Calls;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcCreateSecurityContext, Slots, 2) == STATUS_ACCESS_VIOLATION && Calls == Before);
+            Receive->Header.MessageId = 7;
+            Slots[1] = PtrToUlong(Receive); Slots[2] = RC95_ALPC_SECTION_READ_ONLY;
+            Slots[3] = PtrToUlong(Accepted);
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcAcceptSectionGrant, Slots, 4) == STATUS_SUCCESS &&
+                   Accepted->Id == SectionId && Accepted->Access == (SECTION_QUERY | SECTION_MAP_READ));
+            BadAcceptedSection = TRUE; Deleted = SectionDeletes;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcAcceptSectionGrant, Slots, 4) == STATUS_INVALID_PARAMETER &&
+                   SectionDeletes == Deleted + 1);
+            BadAcceptedSection = FALSE; Slots[3] = Slots[1]; Before = Calls;
+            assert(Rc95Wow64Dispatch(Rc95Wow64AlpcAcceptSectionGrant, Slots, 4) == STATUS_INVALID_PARAMETER && Calls == Before);
+        }
         memset(MessageContext, 0, sizeof(*MessageContext)); MessageContext->MessageId = 7;
         Slots[1] = PtrToUlong(MessageContext); Slots[2] = RC95_ALPC_REVOKE_MASK;
         assert(Rc95Wow64Dispatch(Rc95Wow64AlpcRevokeRequestCapabilities, Slots, 3) == STATUS_SUCCESS);

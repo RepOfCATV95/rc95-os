@@ -481,12 +481,110 @@ frozen old view. Host bridge tests validate the new marshalled forms.
 The transport remains RC95-specific; SMP stress and target compiler/VM
 tests must validate lifetime and protection behavior.
 
+## Phases 56–60: managed committed pagefile section views
+
+RC95 introduces three private native services:
+
+- `NtRc95AlpcMapSectionView(Port, SectionId, Protection, Size, Output)`:
+  map a prefix (zero size means the whole section) of the caller-owned
+  registration; allow PAGE_READONLY or PAGE_READWRITE according to the
+  registration's attenuated authority. Only committed ARM3 pagefile
+  sections are accepted. The mapping is noninherited, nonexecutable,
+  protection-immutable, automatically placed below the guest ceiling.
+- `NtRc95AlpcQuerySectionView(Port, ViewId, Output)`: return metadata
+  only to the creating process; reject a manually unmapped or replaced
+  view with STATUS_NOT_MAPPED_VIEW.
+- `NtRc95AlpcDeleteSectionView(Port, ViewId)`: remove the capability and
+  unmap exactly its VAD. A previously manually unmapped view is safe to
+  retire; the replacement address is not touched.
+
+Output is the same six-ULONG (24-byte) RC95_ALPC_VIEW_INFORMATION on
+both architectures: Id, SectionId, Base, Size (page rounded), Protection,
+Reserved (zero). IDs are allocated by the existing non-reusing allocator.
+The MM installs the identity before insertion in the VAD tree and checks
+it under the address-space lock shared with ordinary unmapping. Ordinary
+views are unaffected. A section handle granted/opened using earlier private
+APIs still gives the normal independent MM lifetime.
+
+Creation reserves one of 16 per-port slots and one of 256 global slots,
+with a 128-MiB global rounded view-byte budget, before leaving AlpcLock.
+Section/process references keep the backing and creator alive across
+mapping. Output failure, section deletion, disconnect and creation races
+retire the new VAD by its identity; no cached registration pointer is
+used after releasing the mutex. Section deletion or disconnect detaches
+published views and schedules preallocated work items; MM unmap runs
+outside AlpcLock. The global quota covers pending, published and retiring
+views until cleanup. An ordinary manual unmap leaves the registration
+charged until explicit deletion or port retirement. Port handle duplication
+does not convey view ownership to another process.
+
+The native regression exercises exact-address reuse of the same section
+object, immutable protection, invalid requests, explicit deletion and
+bounded polling for deferred retirement. Full target compiler builds,
+live native/WOW64 execution and SMP/process-exit stress remain necessary.
+This is not an implementation of the standard Windows ALPC_DATA_VIEW_ATTR
+or general file-backed, image, remote or executable section mapping.
+
+## Phases 61–71: explicit static security contexts and section-grant acceptance
+
+The RC95-private static security registration lifecycle is exposed via
+NtRc95AlpcCreateSecurityContext, NtRc95AlpcQuerySecurityContext,
+NtRc95AlpcRevokeSecurityContext and NtRc95AlpcDeleteSecurityContext.
+Only a connected client whose endpoints and listener all opt in to
+impersonation may create one. Capture uses the security subsystem's
+static, effective-only impersonation copy from a referenced subject.
+The captured original token and its ModifiedId are retained; the token
+is checked again at explicit send capture, including the original
+thread and impersonation level. Token query/copy work is outside
+AlpcLock. The transport does not hold a token lock across a request or
+revoke already installed impersonation; these checks are at capture,
+not a promise of continuous token-state monitoring.
+
+One of 16 per-port and 256 global registration slots is reserved before
+snapshot creation, and remains charged until deletion (including a
+revoked registration). Disconnect retires both endpoint lists. Creation
+rolls back after output failure or a disconnect race. Query returns
+Id, State, OutstandingRequests and Reserved (zero); no token address
+or handle is disclosed. Query/revoke/delete are process-owned so
+another thread of that process can retire resources after the creating
+thread exits. Only the originating thread can attach the context.
+
+NtRc95AlpcSendWithSecurity accepts a nonzero registration ID for a
+synchronous or asynchronous request, not a datagram, reply, release or
+grant-policy combination. The kernel validates and attaches an
+independently referenced snapshot while serializing request insertion
+under AlpcLock. Revocation retires the registration and all still
+unclaimed request snapshot references under that same lock, without
+cancelling the messages. Deletion also releases the registration slot;
+reply, cancellation and disconnect retain their existing waiter cleanup
+rules. A receiver that already referenced the token is not retroactively
+de-impersonated.
+
+NtRc95AlpcAcceptSectionGrant accepts a delivered section grant on the
+actual receiving communication endpoint (not the multiplexed listener).
+It requests SECTION_QUERY and SECTION_MAP_READ, with SECTION_MAP_WRITE
+only when not flagged read-only. It requires grant consent, the stamped
+request identity, offered rights, and the receiver's independently
+checked object access. A one-shot claim moves the retained object
+reference into a new receiver-owned registration using the same section
+quota/accounting as normal registration. Query/size validation and
+object authorization happen outside AlpcLock; insertion rechecks
+disconnect and quota. The 16-byte result is Id, Size, Access and Flags.
+Failure after claim does not restore the grant. Output failure rolls
+back the new registration; ordinary section/managed-view lifecycle
+then applies, including endpoint disconnect cleanup.
+
+This permits a negotiated transfer of a shared section via the private
+grant protocol without exposing a sender's address or a temporary
+section handle. It does not synthesize a Windows ALPC data-view/security
+attribute, map automatically in the other process, or implement full
+RPC/COM protocol semantics. Direct cross-process execution and SMP
+stress have not been validated by the host regression suite.
+
 ## Deliberate remaining work
 
-Automatically managed mapped section views still require memory-manager-backed mapping identity/rundown
-protection, including protection against stale view-address reuse. Standard handle
-attributes/transfers, security-context creation/deletion/
-revocation and explicit security message attributes, standard shared mapped completion lists,
+Standard ALPC mapped-view attributes and full cross-process shared-view semantics remain unsupported. Standard handle
+attributes/transfers, standard security-context and explicit security message attributes, standard shared mapped completion lists,
 full impersonation/connection-security semantics, and RPC/COM integration
 are not implemented. A private AMD64 WOW64 inline bridge now marshals RC95
 guest message headers, capacities, context attributes, port queries/configuration,

@@ -818,11 +818,24 @@ MiRemoveMappedView(IN PEPROCESS CurrentProcess,
     MiCheckControlArea(ControlArea, OldIrql);
 }
 
+static BOOLEAN
+MiMatchesRc95AlpcView(PMMVAD Vad, PVOID Base, ULONG Id)
+{
+    return Id && Vad && !Vad->u.VadFlags.PrivateMemory &&
+           !MI_IS_MEMORY_AREA_VAD(Vad) &&
+           Vad->u.VadFlags.VadType == VadNone && Vad->u.VadFlags.NoChange &&
+           Vad->u2.VadFlags2.SecNoChange &&
+           Vad->ControlArea && !Vad->ControlArea->FilePointer &&
+           (Vad->StartingVpn << PAGE_SHIFT) == (ULONG_PTR)Base &&
+           ((PMMVAD_LONG)Vad)->Rc95ManagedViewId == Id;
+}
+
 static
 NTSTATUS
 MiUnmapViewOfSection(IN PEPROCESS Process,
                      IN PVOID BaseAddress,
-                     IN ULONG Flags)
+                     IN ULONG Flags,
+                     IN ULONG ManagedViewId)
 {
     BOOLEAN Attached = FALSE;
     KAPC_STATE ApcState;
@@ -837,8 +850,19 @@ MiUnmapViewOfSection(IN PEPROCESS Process,
     /* Check if we need to lock the address space */
     if (!Flags) MmLockAddressSpace(&Process->Vm);
 
+    /* A retiring managed view may outlive process address-space teardown. */
+    if (ManagedViewId && Process->VmDeleted)
+    {
+        if (!Flags) MmUnlockAddressSpace(&Process->Vm);
+        return STATUS_PROCESS_IS_TERMINATING;
+    }
     /* Find the VAD for the address and make sure it's a section VAD */
     Vad = MiLocateVad(&Process->VadRoot, BaseAddress);
+    if (ManagedViewId && !MiMatchesRc95AlpcView(Vad, BaseAddress, ManagedViewId))
+    {
+        if (!Flags) MmUnlockAddressSpace(&Process->Vm);
+        return STATUS_NOT_MAPPED_VIEW;
+    }
     if (!(Vad) || (Vad->u.VadFlags.PrivateMemory))
     {
         /* Couldn't find it, or invalid VAD, fail */
@@ -1219,7 +1243,8 @@ MiMapViewOfDataSection(
     _In_ ULONG ProtectionMask,
     _In_ SIZE_T CommitSize,
     _In_ ULONG_PTR ZeroBits,
-    _In_ ULONG AllocationType)
+    _In_ ULONG AllocationType,
+    _In_ ULONG ManagedViewId)
 {
     PMMVAD_LONG Vad;
     ULONG_PTR StartAddress;
@@ -1343,6 +1368,7 @@ MiMapViewOfDataSection(
 
     RtlZeroMemory(Vad, sizeof(MMVAD_LONG));
     Vad->u4.Banked = (PVOID)(ULONG_PTR)0xDEADBABEDEADBABEULL;
+    Vad->Rc95ManagedViewId = ManagedViewId;
 
     /* Write all the data required in the VAD for handling a fault */
     Vad->ControlArea = ControlArea;
@@ -2664,9 +2690,8 @@ MmCreateArm3Section(OUT PVOID *SectionObject,
 /*
  * @implemented
  */
-NTSTATUS
-NTAPI
-MmMapViewOfArm3Section(
+static NTSTATUS
+MiMapViewOfArm3Section(
     _In_ PVOID SectionObject,
     _In_ PEPROCESS Process,
     _Outptr_result_bytebuffer_(*ViewSize)
@@ -2679,7 +2704,8 @@ MmMapViewOfArm3Section(
     _Inout_ PSIZE_T ViewSize,
     _In_range_(ViewShare, ViewUnmap) SECTION_INHERIT InheritDisposition,
     _In_ ULONG AllocationType,
-    _In_ ULONG Protect)
+    _In_ ULONG Protect,
+    _In_ ULONG ManagedViewId)
 {
     KAPC_STATE ApcState;
     BOOLEAN Attached = FALSE;
@@ -2797,11 +2823,70 @@ MmMapViewOfArm3Section(
                                     ProtectionMask,
                                     CommitSize,
                                     ZeroBits,
-                                    AllocationType);
+                                    AllocationType,
+                                    ManagedViewId);
 
     /* Detach if needed, then return status */
     if (Attached) KeUnstackDetachProcess(&ApcState);
     return Status;
+}
+
+NTSTATUS NTAPI
+MmMapViewOfArm3Section(PVOID SectionObject, PEPROCESS Process, PVOID *BaseAddress,
+                      ULONG_PTR ZeroBits, SIZE_T CommitSize, PLARGE_INTEGER SectionOffset,
+                      PSIZE_T ViewSize, SECTION_INHERIT InheritDisposition,
+                      ULONG AllocationType, ULONG Protect)
+{
+    return MiMapViewOfArm3Section(SectionObject, Process, BaseAddress, ZeroBits, CommitSize,
+                                  SectionOffset, ViewSize, InheritDisposition,
+                                  AllocationType, Protect, 0);
+}
+
+/* Restricted managed mappings have a low, automatically selected address,
+ * committed pagefile backing, no inherited view and immutable protection.
+ * The caller references the section and process for the whole operation. */
+NTSTATUS NTAPI
+MmMapRc95AlpcView(PVOID SectionObject, PEPROCESS Process, PVOID *Base,
+                  PSIZE_T Size, ULONG Protection, ULONG ViewId)
+{
+    PSECTION Section = SectionObject;
+    PCONTROL_AREA ControlArea;
+    LARGE_INTEGER Offset;
+    PAGED_CODE();
+    if (!ViewId || !Size || !*Size || !Base || *Base ||
+        (Protection != PAGE_READONLY && Protection != PAGE_READWRITE))
+        return STATUS_INVALID_PARAMETER;
+    if (MiIsRosSectionObject(Section) || Section->u.Flags.Image ||
+        !Section->u.Flags.Commit || Section->u.Flags.NoCache ||
+        Section->u.Flags.WriteCombined || Section->Address.StartingVpn)
+        return STATUS_NOT_SUPPORTED;
+    ControlArea = Section->Segment->ControlArea;
+    if (!ControlArea || ControlArea->FilePointer || ControlArea->u.Flags.PhysicalMemory)
+        return STATUS_NOT_SUPPORTED;
+    Offset.QuadPart = 0;
+    return MiMapViewOfArm3Section(Section, Process, Base,
+                                  sizeof(ULONG_PTR) * 8 - 31, 0, &Offset, Size,
+                                  ViewUnmap, SEC_NO_CHANGE, Protection, ViewId);
+}
+
+BOOLEAN NTAPI
+MmIsRc95AlpcViewMapped(PEPROCESS Process, PVOID Base, ULONG ViewId)
+{
+    BOOLEAN Found = FALSE;
+    PAGED_CODE();
+    MmLockAddressSpace(&Process->Vm);
+    if (!Process->VmDeleted)
+        Found = MiMatchesRc95AlpcView(MiLocateVad(&Process->VadRoot, Base), Base, ViewId);
+    MmUnlockAddressSpace(&Process->Vm);
+    return Found;
+}
+
+NTSTATUS NTAPI
+MmUnmapRc95AlpcView(PEPROCESS Process, PVOID Base, ULONG ViewId)
+{
+    PAGED_CODE();
+    if (!ViewId || !Base) return STATUS_INVALID_PARAMETER;
+    return MiUnmapViewOfSection(Process, Base, 0, ViewId);
 }
 
 /*
@@ -2927,7 +3012,7 @@ NTAPI
 MmUnmapViewOfSection(IN PEPROCESS Process,
                      IN PVOID BaseAddress)
 {
-    return MiUnmapViewOfSection(Process, BaseAddress, 0);
+    return MiUnmapViewOfSection(Process, BaseAddress, 0, 0);
 }
 
 /*
@@ -3688,7 +3773,7 @@ NtUnmapViewOfSection(IN HANDLE ProcessHandle,
     if (!NT_SUCCESS(Status)) return Status;
 
     /* Unmap the view */
-    Status = MiUnmapViewOfSection(Process, BaseAddress, 0);
+    Status = MiUnmapViewOfSection(Process, BaseAddress, 0, 0);
 
     /* Dereference the process and return status */
     ObDereferenceObject(Process);

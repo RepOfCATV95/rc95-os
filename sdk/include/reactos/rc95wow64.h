@@ -14,7 +14,7 @@
 /* This is an RC95-private ABI, not a Windows syscall-number table.
  * Guest addresses are confined to the RC95 non-large-address-aware range.
  * The CPU provider must capture argument slots before entering native code. */
-#define RC95_WOW64_ABI_VERSION 14u
+#define RC95_WOW64_ABI_VERSION 16u
 #define RC95_WOW64_HEAP_ZERO_MEMORY 8u
 #define RC95_WOW64_HEAP_IN_PLACE_ONLY 16u
 #define RC95_WOW64_PARAMS_NORMALIZED 1u
@@ -225,7 +225,31 @@ typedef enum _RC95_WOW64_OPERATION
     Rc95Wow64GetWindowRect,
     Rc95Wow64GetCursorPos,
     Rc95Wow64SetPixel,
-    Rc95Wow64LastOperation = Rc95Wow64SetPixel
+    Rc95Wow64AlpcMapSectionView,
+    Rc95Wow64AlpcQuerySectionView,
+    Rc95Wow64AlpcDeleteSectionView,
+    Rc95Wow64CreateMutant,
+    Rc95Wow64OpenMutant,
+    Rc95Wow64QueryMutant,
+    Rc95Wow64ReleaseMutant,
+    Rc95Wow64CreateTimer,
+    Rc95Wow64OpenTimer,
+    Rc95Wow64QueryTimer,
+    Rc95Wow64SetTimer,
+    Rc95Wow64CancelTimer,
+    Rc95Wow64AlpcCreateSecurityContext,
+    Rc95Wow64AlpcQuerySecurityContext,
+    Rc95Wow64AlpcRevokeSecurityContext,
+    Rc95Wow64AlpcDeleteSecurityContext,
+    Rc95Wow64AlpcSendWithSecurity,
+    Rc95Wow64AlpcAcceptSectionGrant,
+    Rc95Wow64SignalAndWait,
+    Rc95Wow64QuerySystemTime,
+    Rc95Wow64QueryPerformanceCounter,
+    Rc95Wow64QueryTimerResolution,
+    Rc95Wow64SetTimerResolution,
+    Rc95Wow64YieldExecution,
+    Rc95Wow64LastOperation = Rc95Wow64YieldExecution
 } RC95_WOW64_OPERATION;
 
 /* Private native/PE32 ALPC accounting information. All values are
@@ -294,6 +318,40 @@ typedef struct _RC95_ALPC_PORT_SECTION_INFO
 {
     uint32_t Size, Access, Flags, Reserved;
 } RC95_ALPC_PORT_SECTION_INFO;
+
+/* RC95-managed, committed pagefile view (not Windows ALPC_DATA_VIEW_ATTR). */
+#define RC95_ALPC_VIEW_PORT_LIMIT 16u
+#define RC95_ALPC_VIEW_GLOBAL_LIMIT 256u
+#define RC95_ALPC_VIEW_GLOBAL_BYTES (128u * 1024u * 1024u)
+typedef struct _RC95_ALPC_VIEW_INFORMATION
+{
+    uint32_t Id, SectionId, Base, Size, Protection, Reserved;
+} RC95_ALPC_VIEW_INFORMATION;
+
+#define RC95_ALPC_SECURITY_PORT_LIMIT 16u
+#define RC95_ALPC_SECURITY_GLOBAL_LIMIT 256u
+#define RC95_ALPC_SECURITY_ACTIVE 1u
+#define RC95_ALPC_SECURITY_REVOKED 2u
+typedef struct _RC95_ALPC_SECURITY_CONTEXT_INFO
+{
+    uint32_t Id, State, OutstandingRequests, Reserved;
+} RC95_ALPC_SECURITY_CONTEXT_INFO;
+typedef struct _RC95_ALPC_ACCEPTED_SECTION_INFO
+{
+    uint32_t Id, Size, Access, Flags;
+} RC95_ALPC_ACCEPTED_SECTION_INFO;
+
+/* Fixed x86 query layouts. Explicit padding never leaks native stack bytes. */
+typedef struct _RC95_WOW64_MUTANT_BASIC32
+{
+    int32_t CurrentCount;
+    uint8_t OwnedByCaller, AbandonedState, Reserved[2];
+} RC95_WOW64_MUTANT_BASIC32;
+typedef struct _RC95_WOW64_TIMER_BASIC32
+{
+    int64_t TimeRemaining;
+    uint8_t SignalState, Reserved[7];
+} RC95_WOW64_TIMER_BASIC32;
 #define RC95_ALPC_SECTION_COUNT 16u
 #define RC95_ALPC_SECTION_CAPACITY (16u * 1024u * 1024u)
 #define RC95_ALPC_LISTENER_SECTION_COUNT 64u
@@ -646,6 +704,7 @@ Rc95Wow64ArgumentCount(unsigned Operation)
 {
     switch (Operation)
     {
+        case Rc95Wow64YieldExecution:
         case Rc95Wow64GetDesktopWindow:
         case Rc95Wow64TestAlert:
         case Rc95Wow64GetLastError:
@@ -656,6 +715,7 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64GetProcessHeap:
         case Rc95Wow64TlsAlloc:
         case Rc95Wow64GetCommandLineW: return 0;
+        case Rc95Wow64QuerySystemTime:
         case Rc95Wow64AlpcCloseCompletionList:
         case Rc95Wow64WinSuspendThread:
         case Rc95Wow64WinResumeThread:
@@ -683,6 +743,13 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64QueryAbi:
         case Rc95Wow64QueryEnvironment:
         case Rc95Wow64DeleteKey: return 1;
+        case Rc95Wow64AlpcDeleteSectionView:
+        case Rc95Wow64ReleaseMutant:
+        case Rc95Wow64CancelTimer:
+        case Rc95Wow64AlpcCreateSecurityContext:
+        case Rc95Wow64AlpcRevokeSecurityContext:
+        case Rc95Wow64AlpcDeleteSecurityContext:
+        case Rc95Wow64QueryPerformanceCounter:
         case Rc95Wow64SuspendThread:
         case Rc95Wow64ResumeThread:
         case Rc95Wow64GetContextThread:
@@ -717,6 +784,12 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64DeleteValueKey:
         case Rc95Wow64FsRedirection:
         case Rc95Wow64DelayExecution: return 2;
+        case Rc95Wow64AlpcQuerySectionView:
+        case Rc95Wow64OpenMutant:
+        case Rc95Wow64OpenTimer:
+        case Rc95Wow64AlpcQuerySecurityContext:
+        case Rc95Wow64QueryTimerResolution:
+        case Rc95Wow64SetTimerResolution:
         case Rc95Wow64AlpcQueryPortSection:
         case Rc95Wow64AlpcRevokeRequestCapabilities:
         case Rc95Wow64FlushInstructionCache:
@@ -746,6 +819,10 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64OpenSection:
         case Rc95Wow64HeapSize:
         case Rc95Wow64OpenKey: return 3;
+        case Rc95Wow64AlpcAcceptSectionGrant:
+        case Rc95Wow64SignalAndWait:
+        case Rc95Wow64CreateMutant:
+        case Rc95Wow64CreateTimer:
         case Rc95Wow64FlushVirtualMemory:
         case Rc95Wow64LockVirtualMemory:
         case Rc95Wow64UnlockVirtualMemory:
@@ -769,6 +846,9 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64FreeMemory:
         case Rc95Wow64AlpcSetPort:
         case Rc95Wow64HeapAllocate: return 4;
+        case Rc95Wow64AlpcMapSectionView:
+        case Rc95Wow64QueryMutant:
+        case Rc95Wow64QueryTimer:
         case Rc95Wow64QuerySection:
         case Rc95Wow64QueryInformationThread:
         case Rc95Wow64QueryInformationFile:
@@ -805,12 +885,14 @@ Rc95Wow64ArgumentCount(unsigned Operation)
         case Rc95Wow64QueryVirtualMemory: return 6;
         case Rc95Wow64ReadMemory:
         case Rc95Wow64WriteMemory: return 5;
+        case Rc95Wow64SetTimer:
         case Rc95Wow64DuplicateObject:
         case Rc95Wow64WinDuplicateHandle:
         case Rc95Wow64CreateSection:
         case Rc95Wow64CreateKey: return 7;
         case Rc95Wow64WinDeviceIoControl:
         case Rc95Wow64AlpcSendReceive: return 8;
+        case Rc95Wow64AlpcSendWithSecurity:
         case Rc95Wow64AlpcAccept:
         case Rc95Wow64ReadFile:
         case Rc95Wow64WriteFile: return 9;

@@ -780,6 +780,9 @@ typedef struct _MMVAD_LONG
         PVOID Banked;
         PMMEXTEND_INFO ExtendedInfo;
     } u4;
+    /* RC95-private: set only by the managed ARM3 pagefile-view mapper,
+     * before the VAD becomes visible. Never reused across map lifetimes. */
+    ULONG Rc95ManagedViewId;
 } MMVAD_LONG, *PMMVAD_LONG;
 
 //
