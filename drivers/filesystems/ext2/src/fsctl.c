@@ -2115,6 +2115,13 @@ Ext2MountVolume (IN PEXT2_IRP_CONTEXT IrpContext)
         if (!NT_SUCCESS(Status)) {
             _SEH2_LEAVE;
         }
+        if (dwBytes < sizeof(DiskGeometry) ||
+            DiskGeometry.BytesPerSector < 512 ||
+            DiskGeometry.BytesPerSector > 4096 ||
+            (DiskGeometry.BytesPerSector & (DiskGeometry.BytesPerSector - 1))) {
+            Status = STATUS_DEVICE_DATA_ERROR;
+            _SEH2_LEAVE;
+        }
 
         Status = IoCreateDevice(
                      MainDeviceObject->DriverObject,
@@ -2449,7 +2456,16 @@ Ext2VerifyVolume (IN PEXT2_IRP_CONTEXT IrpContext)
         ASSERT(NULL != ext2_sb);
         if ((ext2_sb->s_magic == EXT2_SUPER_MAGIC) &&
                 (memcmp(ext2_sb->s_uuid, SUPER_BLOCK->s_uuid, 16) == 0) &&
-                (memcmp(ext2_sb->s_volume_name, SUPER_BLOCK->s_volume_name, 16) ==0)) {
+                (memcmp(ext2_sb->s_volume_name, SUPER_BLOCK->s_volume_name, 16) == 0) &&
+                ext2_sb->s_log_block_size == SUPER_BLOCK->s_log_block_size &&
+                ext2_sb->s_inode_size == SUPER_BLOCK->s_inode_size &&
+                ext2_sb->s_blocks_per_group == SUPER_BLOCK->s_blocks_per_group &&
+                ext2_sb->s_inodes_per_group == SUPER_BLOCK->s_inodes_per_group &&
+                ext2_sb->s_first_data_block == SUPER_BLOCK->s_first_data_block &&
+                ext3_blocks_count(ext2_sb) == ext3_blocks_count(SUPER_BLOCK) &&
+                ((ext2_sb->s_feature_incompat ^ SUPER_BLOCK->s_feature_incompat) &
+                 ~EXT4_FEATURE_INCOMPAT_RECOVER) == 0 &&
+                ext2_sb->s_feature_ro_compat == SUPER_BLOCK->s_feature_ro_compat) {
 
             ClearFlag(Vcb->TargetDeviceObject->Flags, DO_VERIFY_VOLUME);
 

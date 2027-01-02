@@ -345,6 +345,15 @@ CmpQueryKeyValueData(IN PCM_KEY_CONTROL_BLOCK Kcb,
 
     /* Get the value data */
     CellData = (PCELL_DATA)ValueKey;
+    if (!CellData || CellData->u.KeyValue.Signature != CM_KEY_VALUE_SIGNATURE ||
+        ((CellData->u.KeyValue.Flags & VALUE_COMP_NAME) ?
+         CellData->u.KeyValue.NameLength > MAXUSHORT / sizeof(WCHAR) :
+         CellData->u.KeyValue.NameLength % sizeof(WCHAR) != 0))
+    {
+        *Status = STATUS_REGISTRY_CORRUPT;
+        *ResultLength = 0;
+        return SearchSuccess;
+    }
 
     /* Check if the value is compressed */
     if (CellData->u.KeyValue.Flags & VALUE_COMP_NAME)
@@ -427,6 +436,15 @@ CmpQueryKeyValueData(IN PCM_KEY_CONTROL_BLOCK Kcb,
             /* Check if this is a small key and compute key size */
             IsSmall = CmpIsKeyValueSmall(&KeySize,
                                          CellData->u.KeyValue.DataLength);
+
+            /* Reject corrupt inline lengths and prevent size/alignment wrap. */
+            if ((IsSmall && KeySize > sizeof(ULONG)) ||
+                KeySize > MAXULONG - FIELD_OFFSET(KEY_VALUE_FULL_INFORMATION, Name) - NameSize - 7)
+            {
+                *Status = STATUS_REGISTRY_CORRUPT;
+                *ResultLength = 0;
+                break;
+            }
 
             /* Calculate the total size required */
             Size = FIELD_OFFSET(KEY_VALUE_FULL_INFORMATION, Name) +

@@ -21,6 +21,7 @@
 
 #include "include/rc95ldruefiimageboot.h"
 #include "include/rc95ldruefiwinloadplatform.h"
+#include "include/rc95ldruefiservices.h"
 #include <string.h>
 
 #if defined(_M_IX86) || defined(__i386__)
@@ -38,6 +39,34 @@ static RC95LDR_RC95_NATIVE_PROVIDER_RESULT ImageNativeResult;
 static RC95LDR_RC95_NATIVE_PROVIDER_INPUT ImageNativeInput;
 static RC95LDR_OS_PROFILE ImageNativeProfile;
 
+static int
+UefiThermalProbe(void *Context)
+{
+    (void)Context;
+    return Rc95LdrNativeCpuThermalCritical();
+}
+
+static RC95LDR_STATUS
+UefiThermalPoll(void *Context)
+{
+    const RC95LDR_UEFI_IMAGE_CONTEXT *Image=Context;
+    EFI_SIMPLE_TEXT_INPUT_PROTOCOL *Input=Image->SystemTable->ConIn;
+    EFI_INPUT_KEY Key;
+    EFI_STATUS Status;
+    if (!Input || !Input->ReadKeyStroke) return Rc95LdrUnsupported;
+    Status=Input->ReadKeyStroke(Input,&Key);
+    if (Status==EFI_NOT_READY) return Rc95LdrNotFound;
+    return EFI_ERROR(Status)?Rc95LdrIoError:Rc95LdrSuccess;
+}
+
+static RC95LDR_STATUS
+UefiThermalDelay(void *Context)
+{
+    const RC95LDR_UEFI_IMAGE_CONTEXT *Image=Context;
+    if (!Image->BootServices || !Image->BootServices->Stall) return Rc95LdrUnsupported;
+    return EFI_ERROR(Image->BootServices->Stall(100000u))?Rc95LdrIoError:Rc95LdrSuccess;
+}
+
 static RC95LDR_STATUS
 Rc95LdrUefiImagePreparePlatform(
     void *PlatformContext,
@@ -48,6 +77,31 @@ Rc95LdrUefiImagePreparePlatform(
     RC95LDR_UEFI_WINLOAD_PLATFORM_STATE *State = PlatformContext;
     RC95LDR_OS_IDENTITY Identity;
     RC95LDR_STATUS Status;
+    if (Rc95LdrNativeCpuThermalCritical()) {
+        EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out = Image->SystemTable->ConOut;
+        UINTN PreviousAttribute=Out && Out->Mode ? (UINTN)Out->Mode->Attribute : EFI_LIGHTGRAY;
+        if (Out) {
+            if(Out->SetAttribute) Out->SetAttribute(Out,EFI_TEXT_ATTR(EFI_WHITE,EFI_RED));
+            if(Out->ClearScreen) Out->ClearScreen(Out);
+            (void)Rc95LdrUefiWriteConsole((void *)Image,
+                "REPUBLIC OF CATV 95 OS LOADER\n\nTHERMAL SHUTDOWN\n"
+                "Critical processor temperature detected.\n"
+                "Press any key to continue if the critical temperature has cleared.\n");
+        }
+        if (Rc95LdrWaitThermalContinue((void *)Image,UefiThermalProbe,
+                                     UefiThermalPoll,UefiThermalDelay))
+        {
+            if (Out && Out->SetAttribute) Out->SetAttribute(Out,PreviousAttribute);
+            if (Out && Out->ClearScreen) Out->ClearScreen(Out);
+        }
+        else
+        {
+            if(Image->SystemTable->RuntimeServices && Image->SystemTable->RuntimeServices->ResetSystem)
+                Image->SystemTable->RuntimeServices->ResetSystem(EfiResetShutdown,EFI_SUCCESS,0,NULL);
+            Rc95LdrHaltThermalShutdown();
+            return Rc95LdrThermalShutdown;
+        }
+    }
     memset(&Identity, 0, sizeof(Identity));
     Identity.StructureSize = sizeof(Identity);
     Identity.Version = RC95LDR_OS_PROFILE_VERSION;

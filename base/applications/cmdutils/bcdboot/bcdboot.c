@@ -604,26 +604,20 @@ typedef struct _LOADER_SEARCH
 /* Find an existing installed OS by physical partition and system root, not
  * by the template GUID or its current position in DisplayOrder. */
 static RC95LDR_STATUS
-FindInstalledLoader(const RC95BCD_KEY_INFO *Key, void *Context)
+FindInstalledLoader(const RC95BCD_OBJECT_INFO *Object, void *Context)
 {
     LOADER_SEARCH *Search = (LOADER_SEARCH *)Context;
     RC95BCD_VALUE Value;
     RC95BCD_ELEMENT_VIEW View;
-    uint32_t Description, Index;
-    char Name[39];
+    uint32_t Index;
     WCHAR Root[MAX_PATH * 4];
     BYTE Guid[16];
 
-    if (Search->Found)
-        return Rc95LdrSuccess;
-    if (Rc95BcdFindSubKey(Search->Hive, Key->Cell, "Description", &Description) != Rc95LdrSuccess ||
-        Rc95BcdFindValue(Search->Hive, Description, "Type", &Value) != Rc95LdrSuccess ||
-        Value.Type != REG_DWORD || Value.Length != 4 ||
-        Rc95LdrReadU32(Value.Data) != 0x10200003u ||
-        Rc95BcdFindElement(Search->Hive, Key->Cell, 0x21000001u, &Value) != Rc95LdrSuccess ||
+    if (Object->Type != RC95BCD_OBJECT_OS_LOADER ||
+        Rc95BcdFindElement(Search->Hive, Object->Cell, 0x21000001u, &Value) != Rc95LdrSuccess ||
         Value.Type != REG_BINARY || Value.Length != Search->DeviceLength ||
         memcmp(Value.Data, Search->Device, Value.Length) ||
-        Rc95BcdFindElement(Search->Hive, Key->Cell, 0x22000002u, &Value) != Rc95LdrSuccess ||
+        Rc95BcdFindElement(Search->Hive, Object->Cell, 0x22000002u, &Value) != Rc95LdrSuccess ||
         Rc95BcdDecodeElement(0x22000002u, &Value, &View) != Rc95LdrSuccess ||
         View.StringCharacters >= ARRAYSIZE(Root))
         return Rc95LdrSuccess;
@@ -632,25 +626,17 @@ FindInstalledLoader(const RC95BCD_KEY_INFO *Key, void *Context)
     Root[Index] = 0;
     if (_wcsicmp(Root, Search->SystemRoot))
         return Rc95LdrSuccess;
-    if (Rc95BcdFindElement(Search->Hive, Key->Cell, 0x26000022u, &Value) == Rc95LdrSuccess &&
+    if (Rc95BcdFindElement(Search->Hive, Object->Cell, 0x26000022u, &Value) == Rc95LdrSuccess &&
         (Rc95BcdDecodeElement(0x26000022u, &Value, &View) != Rc95LdrSuccess ||
          View.BooleanValue))
         return Rc95LdrSuccess;
 
-    if (Key->NameLength != ((Key->Flags & 0x0020u) ? 38u : 76u))
+    /* Multiple entries for the same installation are ambiguous; preserve the
+       original store rather than silently editing whichever appears first. */
+    if (Search->Found ||
+        Rc95BcdParseObjectGuid(Object->Guid, Guid) != Rc95LdrSuccess)
         return Rc95LdrCorruptData;
-    for (Index = 0; Index < 38u; ++Index)
-    {
-        uint16_t Ch = (Key->Flags & 0x0020u) ? Key->Name[Index] :
-            Rc95LdrReadU16(Key->Name + Index * 2u);
-        if (Ch > 127u)
-            return Rc95LdrCorruptData;
-        Name[Index] = (char)Ch;
-    }
-    Name[38] = 0;
-    if (Rc95BcdParseObjectGuid(Name, Guid) != Rc95LdrSuccess)
-        return Rc95LdrCorruptData;
-    Search->Cell = Key->Cell;
+    Search->Cell = Object->Cell;
     memcpy(Search->Guid, Guid, sizeof(Guid));
     Search->Found = TRUE;
     return Rc95LdrSuccess;
@@ -763,7 +749,7 @@ CreateWindowsLoaderObject(PCWSTR StorePath,
         Search.Device = Device;
         Search.DeviceLength = DeviceLength;
         Search.SystemRoot = SystemRoot;
-        CHECK_BCD(L"find matching OS loader", Rc95BcdEnumerateSubKeys(&Hive, Objects,
+        CHECK_BCD(L"find matching OS loader", Rc95BcdEnumerateObjects(&Hive, UINT32_MAX, RC95BCD_OBJECT_OS_LOADER,
                   FindInstalledLoader, &Search));
         if (Search.Found)
         {

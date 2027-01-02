@@ -47,6 +47,10 @@ int main(void)
     reset();
     if(!rejected(512,99999))return 1; /* volume exceeds partition */
     Sector[13]=3;if(!rejected(512,100000))return 1; /* invalid cluster size */
+    reset();p64(Sector+48,12499);Sector[64]=(uint8_t)-16;
+    if(!rejected(512,100000))return 1; /* MFT record crosses volume end */
+    reset();p64(Sector+56,12499);Sector[64]=(uint8_t)-16;
+    if(!rejected(512,100000))return 1; /* MFT mirror record crosses volume end */
     reset();p64(Sector+48,12500);if(!rejected(512,100000))return 1; /* MFT LCN */
     reset();p16(Sector+11,4096);Sector[13]=32;
     if(!rejected(4096,100000))return 1; /* cluster > 64 KiB */

@@ -49,6 +49,16 @@ LuiSetStatusText(LPCWSTR Text)
 {
     StringCchCopyW(g_LuiContext.StatusText,
                    ARRAYSIZE(g_LuiContext.StatusText), Text);
+    {
+        SIZE_T Length = wcslen(g_LuiContext.StatusText);
+        while (Length && g_LuiContext.StatusText[Length - 1] == L' ') --Length;
+        if (Length && g_LuiContext.StatusText[Length - 1] == 0x2026) --Length;
+        else if (Length >= 3 && g_LuiContext.StatusText[Length - 3] == L'.' &&
+             g_LuiContext.StatusText[Length - 2] == L'.' && g_LuiContext.StatusText[Length - 1] == L'.')
+            Length -= 3;
+        while (Length && g_LuiContext.StatusText[Length - 1] == L' ') --Length;
+        g_LuiContext.StatusText[Length] = L'\0';
+    }
 }
 
 static BOOL

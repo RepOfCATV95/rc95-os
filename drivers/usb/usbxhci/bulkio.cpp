@@ -392,8 +392,11 @@ XhciBulkRing::Initialize(
 
     /* A TD has to fit one segment, less the Link, Event Data and pad slots */
     if (Controller->HasErrata(XhciErrata::RingKeepTdInOneSegment))
-        Ring->m_MaxStageSize = (Ring->m_SegmentSize / sizeof(XHCI_TRB) - 4) * PAGE_SIZE;
+        Ring->m_MaxStageSize = min(Ring->m_MaxStageSize,
+                                  (ULONG)((Ring->m_SegmentSize / sizeof(XHCI_TRB) - 4) * PAGE_SIZE));
 
+    if (Ring->m_MaxStageSize < XhciBulkMinStageSize)
+        return STATUS_INSUFFICIENT_RESOURCES;
     return STATUS_SUCCESS;
 }
 
@@ -409,11 +412,12 @@ XhciBulkRing::Enable(
         return;
 
     Burst = Ring->m_Endpoint->MaxPacketSize() * (Ring->m_Endpoint->MaxBurst() + 1);
-    if (Burst == 0 || (Ring->m_MaxStageSize % Burst) == 0)
+    if (Burst == 0 || Burst > Ring->m_MaxStageSize || (Ring->m_MaxStageSize % Burst) == 0)
         return;
 
     Ring->m_MaxStageSize -= Ring->m_MaxStageSize % Burst;
-    Ring->m_MapRegisterCount = (Ring->m_MaxStageSize + PAGE_SIZE - 1) / PAGE_SIZE;
+    Ring->m_MapRegisterCount = min(Ring->m_MapRegisterCount,
+                                  (ULONG)BYTES_TO_PAGES(Ring->m_MaxStageSize) + 1);
     DPRINT("Bulk DCI %lu stream %lu stage size cut to %lu\n",
            Ring->m_Endpoint->Dci(), Ring->m_StreamId, Ring->m_MaxStageSize);
 }

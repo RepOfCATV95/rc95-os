@@ -132,6 +132,7 @@ Rc95LdrUefiNativeDiscoverAndStartWindows(
     RC95LDR_FIRMWARE_MENU_OPS MenuOps;
     RC95LDR_TEXTUI_EXT TextUiExtension;
     RC95LDR_UEFI_MENU_CONTEXT MenuContext;
+    uint32_t DebugMode = RC95LDR_DEBUG_MODE_DEFAULT;
     RC95LDR_STATUS Status;
 
     if (!Context || !Image || !Partitions || !PartitionCapacity ||
@@ -161,6 +162,8 @@ Rc95LdrUefiNativeDiscoverAndStartWindows(
                 Rc95LdrSuccess)
         {
             MenuContext.MenuOps = &MenuOps;
+            TextUiExtension.DebugModeOutput = &DebugMode;
+            Discovery.DebugMode = &DebugMode;
             Discovery.SelectBootCandidate = UefiSelectBootCandidate;
             /* Keep the native disk backend context intact. */
             Discovery.SelectionContext = &MenuContext;

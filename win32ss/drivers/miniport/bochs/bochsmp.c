@@ -243,6 +243,12 @@ BochsMapVideoMemory(
 
     VideoDebugPrint((Info, "Bochs: BochsMapVideoMemory Entry\n"));
 
+    if (!DeviceExtension->AvailableModeInfo ||
+        DeviceExtension->CurrentMode >= DeviceExtension->AvailableModeCount)
+    {
+        StatusBlock->Status = ERROR_INVALID_PARAMETER;
+        return FALSE;
+    }
     VideoMemory = DeviceExtension->FrameBuffer.RangeStart;
     MapInformation->VideoRamBase = RequestedAddress->RequestedVirtualAddress;
     MapInformation->VideoRamLength = 4 *
@@ -365,10 +371,13 @@ BochsSetCurrentMode(
           BochsWriteDispIAndCheck(DeviceExtension, VBE_DISPI_INDEX_YRES, AvailableModeInfo->YResolution) &&
           BochsWriteDispIAndCheck(DeviceExtension, VBE_DISPI_INDEX_BPP, 32);
     /* Always enable screen, even if display settings change failed */
-    BochsWriteDispI(DeviceExtension, VBE_DISPI_INDEX_ENABLE, VBE_DISPI_LFB_ENABLED | VBE_DISPI_ENABLED);
+    BochsWriteDispI(DeviceExtension, VBE_DISPI_INDEX_ENABLE,
+        VBE_DISPI_LFB_ENABLED | VBE_DISPI_ENABLED |
+        ((RequestedMode->RequestedMode & VIDEO_MODE_NO_ZERO_MEMORY) ? 0x80 : 0));
     if (!Ret)
     {
         VideoDebugPrint((Error, "Bochs: failed to change mode\n"));
+        StatusBlock->Status = ERROR_DEVICE_REINITIALIZATION_NEEDED;
         return FALSE;
     }
 
@@ -397,7 +406,7 @@ BochsQueryCurrentMode(
 {
     PBOCHS_SIZE AvailableModeInfo;
 
-    if (DeviceExtension->CurrentMode > DeviceExtension->AvailableModeCount)
+    if (DeviceExtension->CurrentMode >= DeviceExtension->AvailableModeCount)
     {
         StatusBlock->Status = ERROR_INVALID_PARAMETER;
         return FALSE;
@@ -683,7 +692,29 @@ BochsSetPowerState(
     _In_ ULONG HwId,
     _In_ PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
-    return NO_ERROR;
+    PBOCHS_DEVICE_EXTENSION Device = HwDeviceExtension;
+    VIDEO_MODE Mode;
+    STATUS_BLOCK Status;
+    if (!VideoPowerControl || VideoPowerControl->Length != sizeof(*VideoPowerControl) ||
+        HwId != DISPLAY_ADAPTER_HW_ID)
+        return ERROR_INVALID_PARAMETER;
+    if (VideoPowerControl->PowerState == VideoPowerHibernate)
+        return NO_ERROR; /* No DPMS transition; retain mode metadata. */
+    if (VideoPowerControl->PowerState != VideoPowerOn)
+        return ERROR_INVALID_FUNCTION;
+    if (!Device->AvailableModeInfo || Device->CurrentMode >= Device->AvailableModeCount)
+        return ERROR_DEVICE_REINITIALIZATION_NEEDED;
+    if ((BochsReadDispI(Device, VBE_DISPI_INDEX_ENABLE) &
+         (VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED)) ==
+        (VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED) &&
+        BochsReadDispI(Device, VBE_DISPI_INDEX_XRES) ==
+            Device->AvailableModeInfo[Device->CurrentMode].XResolution &&
+        BochsReadDispI(Device, VBE_DISPI_INDEX_YRES) ==
+            Device->AvailableModeInfo[Device->CurrentMode].YResolution &&
+        BochsReadDispI(Device, VBE_DISPI_INDEX_BPP) == 32)
+        return NO_ERROR;
+    Mode.RequestedMode = Device->CurrentMode | VIDEO_MODE_NO_ZERO_MEMORY;
+    return BochsSetCurrentMode(Device, &Mode, &Status) ? NO_ERROR : Status.Status;
 }
 
 CODE_SEG("PAGE")
@@ -693,6 +724,10 @@ BochsGetPowerState(
     _In_ ULONG HwId,
     _Out_ PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    UNREFERENCED_PARAMETER(HwId);
+    UNREFERENCED_PARAMETER(VideoPowerControl);
+    /* DISPI enable is not physical monitor DPMS state. */
     return ERROR_DEVICE_REINITIALIZATION_NEEDED;
 }
 

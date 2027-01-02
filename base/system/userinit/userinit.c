@@ -46,13 +46,15 @@ ReadRegSzKey(
     DWORD cbData = 0;
     LPWSTR Value;
 
+    *pValue = NULL;
     rc = RegQueryValueExW(hKey, pszKey, NULL, &dwType, NULL, &cbData);
     if (rc != ERROR_SUCCESS)
     {
         WARN("RegQueryValueEx(%s) failed with error %lu\n", debugstr_w(pszKey), rc);
         return rc;
     }
-    if (dwType != REG_SZ)
+    if (dwType != REG_SZ || cbData % sizeof(WCHAR) ||
+        cbData > MAXDWORD - sizeof(WCHAR))
     {
         WARN("Wrong registry data type (%u vs %u)\n", dwType, REG_SZ);
         return ERROR_FILE_NOT_FOUND;
@@ -63,12 +65,17 @@ ReadRegSzKey(
         WARN("No memory\n");
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    rc = RegQueryValueExW(hKey, pszKey, NULL, NULL, (LPBYTE)Value, &cbData);
+    rc = RegQueryValueExW(hKey, pszKey, NULL, &dwType, (LPBYTE)Value, &cbData);
     if (rc != ERROR_SUCCESS)
     {
         WARN("RegQueryValueEx(%s) failed with error %lu\n", debugstr_w(pszKey), rc);
         HeapFree(GetProcessHeap(), 0, Value);
         return rc;
+    }
+    if (dwType != REG_SZ || cbData % sizeof(WCHAR))
+    {
+        HeapFree(GetProcessHeap(), 0, Value);
+        return ERROR_INVALID_DATA;
     }
     /* NULL-terminate the string */
     Value[cbData / sizeof(WCHAR)] = L'\0';
@@ -129,6 +136,24 @@ cleanup:
     return ret;
 }
 
+/* RegQueryValueExW does not guarantee a terminating NUL for strings. */
+static BOOL
+ValidateShellValue(DWORD Type, DWORD Size, PWSTR Shell, DWORD Capacity)
+{
+    if ((Type != REG_SZ && Type != REG_EXPAND_SZ) ||
+        !Size || Size % sizeof(WCHAR) || Size / sizeof(WCHAR) > Capacity)
+        return FALSE;
+
+    if (Shell[Size / sizeof(WCHAR) - 1] != UNICODE_NULL)
+    {
+        if (Size / sizeof(WCHAR) == Capacity)
+            return FALSE;
+        Shell[Size / sizeof(WCHAR)] = UNICODE_NULL;
+    }
+
+    return Shell[0] != UNICODE_NULL;
+}
+
 static BOOL
 GetShell(
     OUT WCHAR *CommandLine, /* must be at least MAX_PATH long */
@@ -163,7 +188,7 @@ GetShell(
         return FALSE;
     }
 
-    if ((Type == REG_SZ) || (Type == REG_EXPAND_SZ))
+    if (ValidateShellValue(Type, Size, Shell, ARRAYSIZE(Shell)))
     {
         TRACE("Found command line %s\n", debugstr_w(Shell));
         wcscpy(CommandLine, Shell);
@@ -183,11 +208,26 @@ StartProcess(
 {
     STARTUPINFO si;
     PROCESS_INFORMATION pi;
-    WCHAR ExpandedCmdLine[MAX_PATH], ProfilePath[MAX_PATH];
+    WCHAR ProfilePath[MAX_PATH];
+    PWSTR ExpandedCmdLine;
+    DWORD Required, Written, Error;
     HANDLE hToken;
     PWCHAR WorkingDir = NULL;
 
-    ExpandEnvironmentStringsW(CommandLine, ExpandedCmdLine, ARRAYSIZE(ExpandedCmdLine));
+    /* CreateProcessW may modify its command line. Allocate the exact
+     * expansion instead of launching an unterminated/truncated stack buffer. */
+    Required = ExpandEnvironmentStringsW(CommandLine, NULL, 0);
+    if (!Required || Required > 32767)
+        return FALSE;
+    ExpandedCmdLine = HeapAlloc(GetProcessHeap(), 0, Required * sizeof(WCHAR));
+    if (!ExpandedCmdLine)
+        return FALSE;
+    Written = ExpandEnvironmentStringsW(CommandLine, ExpandedCmdLine, Required);
+    if (!Written || Written > Required || !ExpandedCmdLine[0])
+    {
+        HeapFree(GetProcessHeap(), 0, ExpandedCmdLine);
+        return FALSE;
+    }
 
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
@@ -214,10 +254,14 @@ StartProcess(
                         &si,
                         &pi))
     {
-        WARN("CreateProcessW() failed with error %lu\n", GetLastError());
+        Error = GetLastError();
+        HeapFree(GetProcessHeap(), 0, ExpandedCmdLine);
+        WARN("CreateProcessW() failed with error %lu\n", Error);
+        SetLastError(Error);
         return FALSE;
     }
 
+    HeapFree(GetProcessHeap(), 0, ExpandedCmdLine);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return TRUE;
@@ -264,7 +308,7 @@ StartShell(
 
                         if (rc == ERROR_SUCCESS)
                         {
-                            if ((Type == REG_SZ) || (Type == REG_EXPAND_SZ))
+                            if (ValidateShellValue(Type, Size, Shell, ARRAYSIZE(Shell)))
                             {
                                 TRACE("Key located - %s\n", debugstr_w(Shell));
 
@@ -309,23 +353,22 @@ StartShell(
         return TRUE;
     }
 
-    /* Try default shell */
-    if (IsConsoleShell())
+    /* Quote the trusted default image path (including roots with spaces).
+     * Never fall back to searching for a bare executable on path failure. */
     {
-        *Shell = UNICODE_NULL;
-        if (GetSystemDirectoryW(Shell, ARRAYSIZE(Shell) - 8))
-            StringCchCatW(Shell, ARRAYSIZE(Shell), L"\\");
-        StringCchCatW(Shell, ARRAYSIZE(Shell), L"cmd.exe");
-    }
-    else
-    {
-        *Shell = UNICODE_NULL;
-        if (GetSystemWindowsDirectoryW(Shell, ARRAYSIZE(Shell) - 13))
-            StringCchCatW(Shell, ARRAYSIZE(Shell), L"\\");
-        StringCchCatW(Shell, ARRAYSIZE(Shell), L"explorer.exe");
+        WCHAR Directory[MAX_PATH];
+        BOOL ConsoleShell = IsConsoleShell();
+        UINT Length = ConsoleShell ?
+            GetSystemDirectoryW(Directory, ARRAYSIZE(Directory)) :
+            GetSystemWindowsDirectoryW(Directory, ARRAYSIZE(Directory));
+
+        if (!Length || Length >= ARRAYSIZE(Directory) ||
+            FAILED(StringCchPrintfW(Shell, ARRAYSIZE(Shell), L"\"%s\\%s\"",
+                                    Directory, ConsoleShell ? L"cmd.exe" : L"explorer.exe")))
+            Shell[0] = UNICODE_NULL;
     }
 
-    if (StartProcess(Shell, pEnvironment))
+    if (Shell[0] && StartProcess(Shell, pEnvironment))
         return TRUE;
 
     /* We failed, display an error message and quit */
@@ -531,6 +574,8 @@ EnablePrivilege(LPCWSTR lpszPrivilegeName, BOOL bEnablePrivilege)
     tp.Privileges[0].Attributes = (bEnablePrivilege ? SE_PRIVILEGE_ENABLED : 0);
 
     Success = AdjustTokenPrivileges(hToken, FALSE, &tp, 0, NULL, NULL);
+    if (Success && GetLastError() == ERROR_NOT_ALL_ASSIGNED)
+        Success = FALSE;
 
 Quit:
     CloseHandle(hToken);
@@ -597,10 +642,12 @@ Restart:
 
         case REBOOT:
         {
-            EnablePrivilege(SE_SHUTDOWN_NAME, TRUE);
-            ExitWindowsEx(EWX_REBOOT, 0);
-            EnablePrivilege(SE_SHUTDOWN_NAME, FALSE);
-            Success = TRUE;
+            Success = EnablePrivilege(SE_SHUTDOWN_NAME, TRUE);
+            if (Success)
+            {
+                Success = ExitWindowsEx(EWX_REBOOT, 0);
+                EnablePrivilege(SE_SHUTDOWN_NAME, FALSE);
+            }
             break;
         }
 
@@ -616,7 +663,7 @@ Restart:
     if (bIsLiveCD && !Success)
         goto Restart;
 
-    return 0;
+    return Success ? 0 : 1;
 }
 
 /* EOF */

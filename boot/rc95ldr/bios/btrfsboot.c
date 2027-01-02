@@ -147,6 +147,7 @@ Rc95LdrBiosStartWindowsFromBtrfs(
         Rc95LdrBiosValidateBtrfsWindowsVolume;
     if(Config->MenuStartup){
         DiscoveryOps.SelectionContext=Config;
+        DiscoveryOps.DebugMode=&Config->MenuStartup->BootDebugMode;
         DiscoveryOps.SelectBootCandidate=BiosBtrfsSelectCandidate;
     }
 

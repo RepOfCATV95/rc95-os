@@ -102,6 +102,15 @@ RC95LDR_STATUS Rc95LdrInstallI386PaeWindowMappings(
     const RC95LDR_PHYSMEM_ALLOCATION *PageTableStorage,
     uint64_t RootPhysicalAddress, size_t *PageTableStorageUsed);
 
+int Rc95LdrThermalCriticalStatus(uint64_t Status);
+int Rc95LdrNativeCpuThermalCritical(void);
+/* A key acknowledges a cleared critical event; it cannot override an active trip.
+ * Poll returns Success for any key, NotFound when no key is pending. */
+typedef int (*RC95LDR_THERMAL_PROBE)(void *);
+typedef RC95LDR_STATUS (*RC95LDR_THERMAL_POLL)(void *);
+int Rc95LdrWaitThermalContinue(void *Context, RC95LDR_THERMAL_PROBE Probe,
+                             RC95LDR_THERMAL_POLL Poll, RC95LDR_THERMAL_POLL Wait);
+void Rc95LdrHaltThermalShutdown(void);
 RC95LDR_STATUS Rc95LdrQueryX86Cpu(
     void *Context, RC95LDR_NT_TARGET_ARCH Architecture,
     RC95LDR_RC95_CPU_INFO *Information);

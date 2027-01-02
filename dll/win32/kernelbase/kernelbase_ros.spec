@@ -301,7 +301,7 @@
 #@ stdcall EnumDateFormatsExW(ptr long long)
 #@ stdcall EnumDateFormatsW(ptr long long)
 #@ stdcall EnumDeviceDrivers(ptr long ptr)
-#@ stdcall EnumDynamicTimeZoneInformation(long ptr)
+@ stdcall EnumDynamicTimeZoneInformation(long ptr)
 #@ stdcall EnumLanguageGroupLocalesW(ptr long long ptr)
 #@ stdcall EnumPageFilesA(ptr ptr)
 #@ stdcall EnumPageFilesW(ptr ptr)
@@ -515,8 +515,8 @@
 #@ stdcall GetDriveTypeA(str)
 #@ stdcall GetDriveTypeW(wstr)
 # #@ stub GetDurationFormatEx
-#@ stdcall GetDynamicTimeZoneInformation(ptr)
-#@ stdcall GetDynamicTimeZoneInformationEffectiveYears(ptr ptr ptr)
+@ stdcall GetDynamicTimeZoneInformation(ptr)
+@ stdcall GetDynamicTimeZoneInformationEffectiveYears(ptr ptr ptr)
 # #@ stub GetEffectivePackageStatusForUser
 # #@ stub GetEightBitStringToUnicodeSizeRoutine
 # #@ stub GetEightBitStringToUnicodeStringRoutine
@@ -764,7 +764,7 @@
 #@ stdcall GetTimeFormatEx(wstr long ptr wstr ptr long)
 #@ stdcall GetTimeFormatW(long long ptr wstr ptr long)
 #@ stdcall GetTimeZoneInformation(ptr)
-#@ stdcall GetTimeZoneInformationForYear(long ptr ptr)
+@ stdcall GetTimeZoneInformationForYear(long ptr ptr)
 #@ stdcall GetTokenInformation(long long ptr long ptr)
 #@ stdcall GetTraceEnableFlags(int64) ntdll.EtwGetTraceEnableFlags
 #@ stdcall GetTraceEnableLevel(int64) ntdll.EtwGetTraceEnableLevel
@@ -1462,7 +1462,7 @@
 #@ stdcall SetCurrentDirectoryA(str)
 #@ stdcall SetCurrentDirectoryW(wstr)
 #@ stdcall SetDefaultDllDirectories(long)
-# #@ stub SetDynamicTimeZoneInformation
+@ stdcall SetDynamicTimeZoneInformation(ptr)
 #@ stdcall SetEndOfFile(long)
 #@ stdcall SetEnvironmentStringsA(str)
 #@ stdcall SetEnvironmentStringsW(wstr)

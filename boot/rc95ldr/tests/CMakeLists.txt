@@ -1058,3 +1058,8 @@ target_include_directories(rc95ldr_efi_runtime_width_tests PRIVATE
 set_target_properties(rc95ldr_efi_runtime_width_tests PROPERTIES
     C_STANDARD 99 C_STANDARD_REQUIRED ON)
 add_test(NAME rc95ldr_efi_runtime_width_tests COMMAND rc95ldr_efi_runtime_width_tests)
+
+add_executable(rc95ldr_bcd_store_tests bcd_store_tests.c)
+target_link_libraries(rc95ldr_bcd_store_tests PRIVATE rc95ldr_bcd)
+set_target_properties(rc95ldr_bcd_store_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+add_test(NAME rc95ldr_bcd_store_tests COMMAND rc95ldr_bcd_store_tests)

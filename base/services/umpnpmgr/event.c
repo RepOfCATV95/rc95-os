@@ -36,6 +36,46 @@
 
 /* FUNCTIONS *****************************************************************/
 
+/* Never dispatch a variable-length payload outside the returned event. */
+static BOOLEAN
+PnpEventStringValid(PPLUGPLAY_EVENT_BLOCK Event, ULONG Offset)
+{
+    ULONG Index, Count;
+    PWSTR String;
+    if (Event->TotalSize < Offset)
+        return FALSE;
+    Count = (Event->TotalSize - Offset) / sizeof(WCHAR);
+    String = (PWSTR)((PBYTE)Event + Offset);
+    for (Index = 0; Index < Count; ++Index)
+        if (!String[Index])
+            return TRUE;
+    return FALSE;
+}
+
+static BOOLEAN
+PnpEventValid(PPLUGPLAY_EVENT_BLOCK Event, ULONG Capacity)
+{
+    if (Event->TotalSize < FIELD_OFFSET(PLUGPLAY_EVENT_BLOCK, TargetDevice) ||
+        Event->TotalSize > Capacity)
+        return FALSE;
+
+    switch (Event->EventCategory)
+    {
+        case TargetDeviceChangeEvent:
+        case DevicePropertyChangeEvent:
+            return PnpEventStringValid(Event, FIELD_OFFSET(PLUGPLAY_EVENT_BLOCK, TargetDevice.DeviceIds));
+        case DeviceClassChangeEvent:
+            return PnpEventStringValid(Event, FIELD_OFFSET(PLUGPLAY_EVENT_BLOCK, DeviceClass.SymbolicLinkName));
+        case DeviceInstallEvent:
+            return PnpEventStringValid(Event, FIELD_OFFSET(PLUGPLAY_EVENT_BLOCK, InstallDevice.DeviceId));
+        case PowerEvent:
+            return Event->TotalSize >= FIELD_OFFSET(PLUGPLAY_EVENT_BLOCK, PowerNotification) +
+                                       sizeof(Event->PowerNotification);
+        default:
+            return TRUE;
+    }
+}
+
 static
 VOID
 ProcessTargetDeviceEvent(
@@ -398,7 +438,12 @@ PnpEventThread(
         /* Resize the buffer for the PnP event if it's too small */
         if (Status == STATUS_BUFFER_TOO_SMALL)
         {
-            PnpEventSize += 0x400;
+            if (PnpEventSize >= 16 * 1024 * 1024)
+            {
+                dwRet = ERROR_INSUFFICIENT_BUFFER;
+                break;
+            }
+            PnpEventSize *= 2;
             NewPnpEvent = HeapReAlloc(GetProcessHeap(), 0, PnpEvent, PnpEventSize);
             if (NewPnpEvent == NULL)
             {
@@ -418,7 +463,12 @@ PnpEventThread(
         /* Process the PnP event */
         DPRINT("Received PnP Event\n");
         ResponseData.Status = STATUS_SUCCESS;
-        switch (PnpEvent->EventCategory)
+        if (!PnpEventValid(PnpEvent, PnpEventSize))
+        {
+            DPRINT1("Invalid PnP event size or payload\n");
+            ResponseData.Status = STATUS_INVALID_PARAMETER;
+        }
+        else switch (PnpEvent->EventCategory)
         {
 //            case HardwareProfileChangeEvent:
 

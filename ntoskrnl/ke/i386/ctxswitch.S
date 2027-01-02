@@ -125,6 +125,9 @@ PUBLIC @KiRetireDpcListInDpcStack@8
     /* Switch stacks and retire DPCs */
     mov eax, esp
     mov esp, edx
+    /* Enter the C callee with ESP + 4 aligned, including Clang builds. */
+    and esp, -16
+    sub esp, 12
     push eax
     call @KiRetireDpcList@4
 
@@ -136,12 +139,14 @@ PUBLIC @KiRetireDpcListInDpcStack@8
  * Leave the compiler's stack frame entirely behind.  This routine is an
  * assembly-only stdcall entry point and never returns to its C caller.
  * Preserve the boot thread's existing NPX and trap frame reservation.
+ * Align the synthetic C entry stack as if a CALL had pushed its return slot.
  */
 PUBLIC _KiSwitchToBootStack@4
 _KiSwitchToBootStack@4:
     mov eax, [esp + 4]
     mov esp, eax
     sub esp, (NPX_FRAME_LENGTH + KTRAP_FRAME_ALIGN + KTRAP_FRAME_LENGTH)
+    and esp, -16
     push (CR0_EM + CR0_TS + CR0_MP)
     xor ebp, ebp
     cld

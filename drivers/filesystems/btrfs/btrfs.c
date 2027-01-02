@@ -1151,14 +1151,17 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
             FILE_FS_VOLUME_INFORMATION* data = Irp->AssociatedIrp.SystemBuffer;
             FILE_FS_VOLUME_INFORMATION ffvi;
             bool overflow = false;
-            ULONG label_len, orig_label_len;
+            ULONG label_len, orig_label_len, utf8_len;
 
             TRACE("FileFsVolumeInformation\n");
             TRACE("max length = %lu\n", IrpSp->Parameters.QueryVolume.Length);
 
             ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-            Status = utf8_to_utf16(NULL, 0, &label_len, Vcb->superblock.label, (ULONG)strlen(Vcb->superblock.label));
+            for (utf8_len = 0; utf8_len < sizeof(Vcb->superblock.label) &&
+                 Vcb->superblock.label[utf8_len]; utf8_len++) { }
+
+            Status = utf8_to_utf16(NULL, 0, &label_len, Vcb->superblock.label, utf8_len);
             if (!NT_SUCCESS(Status)) {
                 ERR("utf8_to_utf16 returned %08lx\n", Status);
                 ExReleaseResourceLite(&Vcb->tree_lock);
@@ -1169,7 +1172,7 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
 
             if (IrpSp->Parameters.QueryVolume.Length < offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel) + label_len) {
                 if (IrpSp->Parameters.QueryVolume.Length > offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel))
-                    label_len = IrpSp->Parameters.QueryVolume.Length - offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel);
+                    label_len = (IrpSp->Parameters.QueryVolume.Length - offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel)) & ~(ULONG)(sizeof(WCHAR) - 1);
                 else
                     label_len = 0;
 
@@ -1180,7 +1183,7 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
 
             RtlZeroMemory(&ffvi, offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel));
 
-            ffvi.VolumeSerialNumber = Vcb->superblock.uuid.uuid[12] << 24 | Vcb->superblock.uuid.uuid[13] << 16 | Vcb->superblock.uuid.uuid[14] << 8 | Vcb->superblock.uuid.uuid[15];
+            ffvi.VolumeSerialNumber = (ULONG)Vcb->superblock.uuid.uuid[12] << 24 | (ULONG)Vcb->superblock.uuid.uuid[13] << 16 | (ULONG)Vcb->superblock.uuid.uuid[14] << 8 | Vcb->superblock.uuid.uuid[15];
             ffvi.VolumeLabelLength = orig_label_len;
 
             RtlCopyMemory(data, &ffvi, min(offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel), IrpSp->Parameters.QueryVolume.Length));
@@ -1188,7 +1191,7 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
             if (label_len > 0) {
                 ULONG bytecount;
 
-                Status = utf8_to_utf16(&data->VolumeLabel[0], label_len, &bytecount, Vcb->superblock.label, (ULONG)strlen(Vcb->superblock.label));
+                Status = utf8_to_utf16(&data->VolumeLabel[0], label_len, &bytecount, Vcb->superblock.label, utf8_len);
                 if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_TOO_SMALL) {
                     ERR("utf8_to_utf16 returned %08lx\n", Status);
                     ExReleaseResourceLite(&Vcb->tree_lock);
@@ -1200,7 +1203,8 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
 
             ExReleaseResourceLite(&Vcb->tree_lock);
 
-            BytesCopied = offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel) + label_len;
+            BytesCopied = min(IrpSp->Parameters.QueryVolume.Length,
+                              offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel) + label_len);
             Status = overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
             break;
         }
@@ -2738,6 +2742,12 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
     PIO_STACK_LOCATION IrpSp;
     NTSTATUS Status;
     read_context context;
+    PUCHAR bounce = NULL;
+
+    if (!Length)
+        return STATUS_SUCCESS;
+    if (!Buffer || StartingOffset > (uint64_t)MAXLONGLONG - Length)
+        return STATUS_INVALID_PARAMETER;
 
     num_reads++;
 
@@ -2762,14 +2772,17 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
         IrpSp->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
 
     if (DeviceObject->Flags & DO_BUFFERED_IO) {
-        Irp->AssociatedIrp.SystemBuffer = ExAllocatePoolWithTag(NonPagedPool, Length, ALLOC_TAG);
-        if (!Irp->AssociatedIrp.SystemBuffer) {
+        bounce = ExAllocatePoolWithTag(NonPagedPool, Length, ALLOC_TAG);
+        if (!bounce) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto exit;
         }
 
-        Irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
+        /* Our completion routine stops normal IRP completion; ownership
+         * of this buffer and the copy-out stays with this function. */
+        Irp->AssociatedIrp.SystemBuffer = bounce;
+        Irp->Flags |= IRP_BUFFERED_IO;
 
         Irp->UserBuffer = Buffer;
     } else if (DeviceObject->Flags & DO_DIRECT_IO) {
@@ -2812,12 +2825,22 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
         Status = context.iosb.Status;
     }
 
-    if (DeviceObject->Flags & DO_DIRECT_IO) {
+    if (NT_SUCCESS(Status)) {
+        Status = context.iosb.Status;
+        if (NT_SUCCESS(Status) && context.iosb.Information != Length)
+            Status = STATUS_DEVICE_DATA_ERROR;
+        if (NT_SUCCESS(Status) && bounce)
+            RtlCopyMemory(Buffer, bounce, Length);
+    }
+
+    if (Irp->MdlAddress) {
         MmUnlockPages(Irp->MdlAddress);
         IoFreeMdl(Irp->MdlAddress);
     }
 
 exit:
+    if (bounce)
+        ExFreePool(bounce);
     IoFreeIrp(Irp);
 
     return Status;
@@ -2880,6 +2903,18 @@ bool check_superblock_checksum(superblock* sb) {
     return false;
 }
 
+bool btrfs_superblock_geometry_valid(const superblock* sb, uint64_t physical) {
+    return sb->magic == BTRFS_MAGIC && sb->sb_phys_addr == physical &&
+           sb->sector_size >= 4096 && sb->sector_size <= 65536 &&
+           !(sb->sector_size & (sb->sector_size - 1)) &&
+           sb->node_size >= sb->sector_size && sb->node_size <= 65536 &&
+           !(sb->node_size & (sb->node_size - 1)) &&
+           sb->num_devices != 0 && sb->total_bytes != 0 &&
+           sb->bytes_used <= sb->total_bytes &&
+           sb->n >= sizeof(KEY) + sizeof(CHUNK_ITEM) + sizeof(CHUNK_ITEM_STRIPE) &&
+           sb->n <= sizeof(sb->sys_chunk_array);
+}
+
 static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT fileobj, _In_ uint64_t length) {
     NTSTATUS Status;
     superblock* sb;
@@ -2910,8 +2945,12 @@ static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT 
         Status = sync_read_phys(device, fileobj, superblock_addrs[i], to_read, (PUCHAR)sb, false);
         if (!NT_SUCCESS(Status)) {
             ERR("Failed to read superblock %lu: %08lx\n", i, Status);
-            ExFreePool(sb);
-            return Status;
+            if (i == 0) {
+                ExFreePool(sb);
+                return Status;
+            }
+            i++;
+            continue;
         }
 
         if (sb->magic != BTRFS_MAGIC) {
@@ -2923,15 +2962,14 @@ static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT 
         } else {
             TRACE("got superblock %lu!\n", i);
 
-            if (sb->sector_size == 0)
-                WARN("superblock sector size was 0\n");
-            else if (sb->sector_size & (sb->sector_size - 1))
-                WARN("superblock sector size was not power of 2\n");
-            else if (sb->node_size < sizeof(tree_header) + sizeof(internal_node) || sb->node_size > 0x10000)
-                WARN("invalid node size %x\n", sb->node_size);
-            else if ((sb->node_size % sb->sector_size) != 0)
-                WARN("node size %x was not a multiple of sector_size %x\n", sb->node_size, sb->sector_size);
-            else if (check_superblock_checksum(sb) && (valid_superblocks == 0 || sb->generation > Vcb->superblock.generation)) {
+            if (!btrfs_superblock_geometry_valid(sb, superblock_addrs[i]))
+                WARN("invalid superblock geometry\n");
+            else if (check_superblock_checksum(sb) &&
+                     (valid_superblocks == 0 ||
+                      (sb->generation > Vcb->superblock.generation &&
+                       RtlCompareMemory(&sb->uuid, &Vcb->superblock.uuid, sizeof(sb->uuid)) == sizeof(sb->uuid) &&
+                       RtlCompareMemory(&sb->dev_item.device_uuid, &Vcb->superblock.dev_item.device_uuid,
+                                        sizeof(sb->dev_item.device_uuid)) == sizeof(sb->dev_item.device_uuid)))) {
                 RtlCopyMemory(&Vcb->superblock, sb, sizeof(superblock));
                 valid_superblocks++;
             }
@@ -2947,7 +2985,7 @@ static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT 
         return STATUS_INTERNAL_ERROR;
     }
 
-    TRACE("label is %s\n", Vcb->superblock.label);
+    TRACE("label is %.*s\n", (int)sizeof(Vcb->superblock.label), Vcb->superblock.label);
 
     return STATUS_SUCCESS;
 }
@@ -3925,28 +3963,34 @@ static NTSTATUS load_sys_chunks(_In_ device_extension* Vcb) {
     KEY key;
     ULONG n = Vcb->superblock.n;
 
+    if (!n || n > sizeof(Vcb->superblock.sys_chunk_array))
+        return STATUS_DISK_CORRUPT_ERROR;
+
     while (n > 0) {
-        if (n > sizeof(KEY)) {
+        if (n >= sizeof(KEY)) {
             RtlCopyMemory(&key, &Vcb->superblock.sys_chunk_array[Vcb->superblock.n - n], sizeof(KEY));
             n -= sizeof(KEY);
         } else
-            return STATUS_SUCCESS;
+            return STATUS_DISK_CORRUPT_ERROR;
 
         TRACE("bootstrap: %I64x,%x,%I64x\n", key.obj_id, key.obj_type, key.offset);
 
         if (key.obj_type == TYPE_CHUNK_ITEM) {
             CHUNK_ITEM* ci;
-            USHORT cisize;
+            ULONG cisize;
             sys_chunk* sc;
 
             if (n < sizeof(CHUNK_ITEM))
-                return STATUS_SUCCESS;
+                return STATUS_DISK_CORRUPT_ERROR;
 
             ci = (CHUNK_ITEM*)&Vcb->superblock.sys_chunk_array[Vcb->superblock.n - n];
-            cisize = sizeof(CHUNK_ITEM) + (ci->num_stripes * sizeof(CHUNK_ITEM_STRIPE));
+            if (!ci->num_stripes || ci->num_stripes >
+                (n - sizeof(CHUNK_ITEM)) / sizeof(CHUNK_ITEM_STRIPE))
+                return STATUS_DISK_CORRUPT_ERROR;
+            cisize = (ULONG)(sizeof(CHUNK_ITEM) + ci->num_stripes * sizeof(CHUNK_ITEM_STRIPE));
 
             if (n < cisize)
-                return STATUS_SUCCESS;
+                return STATUS_DISK_CORRUPT_ERROR;
 
             sc = ExAllocatePoolWithTag(PagedPool, sizeof(sys_chunk), ALLOC_TAG);
 
@@ -3956,7 +4000,7 @@ static NTSTATUS load_sys_chunks(_In_ device_extension* Vcb) {
             }
 
             sc->key = key;
-            sc->size = cisize;
+            sc->size = (USHORT)cisize;
             sc->data = ExAllocatePoolWithTag(PagedPool, sc->size, ALLOC_TAG);
 
             if (!sc->data) {
@@ -4282,7 +4326,8 @@ static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject, _Out_ bool*
         goto end;
     }
 
-    if (!check_superblock_checksum(sb)) {
+    if (!btrfs_superblock_geometry_valid(sb, superblock_addrs[0]) ||
+        !check_superblock_checksum(sb)) {
         Status = STATUS_SUCCESS;
         goto end;
     }
@@ -4339,7 +4384,8 @@ static bool still_has_superblock(_In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT f
         ExFreePool(sb);
         return false;
     } else {
-        if (!check_superblock_checksum(sb)) {
+        if (!btrfs_superblock_geometry_valid(sb, superblock_addrs[0]) ||
+        !check_superblock_checksum(sb)) {
             ExFreePool(sb);
             return false;
         }
@@ -5193,7 +5239,8 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
         return STATUS_WRONG_VOLUME;
     }
 
-    if (!check_superblock_checksum(sb)) {
+    if (!btrfs_superblock_geometry_valid(sb, superblock_addrs[0]) ||
+        !check_superblock_checksum(sb)) {
         ExFreePool(sb);
         return STATUS_WRONG_VOLUME;
     }
@@ -5588,7 +5635,8 @@ static bool device_still_valid(device* dev, uint64_t expected_generation) {
         return false;
     }
 
-    if (!check_superblock_checksum(sb)) {
+    if (!btrfs_superblock_geometry_valid(sb, superblock_addrs[0]) ||
+        !check_superblock_checksum(sb)) {
         ExFreePool(sb);
         return false;
     }

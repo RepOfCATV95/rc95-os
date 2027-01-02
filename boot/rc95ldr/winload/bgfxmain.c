@@ -94,7 +94,15 @@ Rc95LdrWinloadPrepareFramebuffer(const RC95LDR_WINLOAD_PLATFORM *Platform,
     int CanPrepare;
     if (!Framebuffer) return Rc95LdrInvalidParameter;
     memset(Framebuffer, 0, sizeof(*Framebuffer));
-    if (!Platform || !Request) return Rc95LdrInvalidParameter;
+    if (!Platform || !Request ||
+        Request->StructureSize < offsetof(RC95LDR_WINLOAD_REQUEST, OsFamily) +
+                                 sizeof(Request->OsFamily))
+        return Rc95LdrInvalidParameter;
+    if (Request->StructureSize >=
+        offsetof(RC95LDR_WINLOAD_REQUEST, GraphicsModePolicyValid) +
+        sizeof(Request->GraphicsModePolicyValid) &&
+        (Request->GraphicsModePolicyValid > 1u || Request->GraphicsModeDisabled > 1u))
+        return Rc95LdrInvalidParameter;
     CanPrepare = Platform->StructureSize >=
         offsetof(RC95LDR_WINLOAD_PLATFORM, PrepareBootDisplay) +
         sizeof(Platform->PrepareBootDisplay) && Platform->PrepareBootDisplay;

@@ -627,7 +627,7 @@ Rc95BcdEnumerateIndex(const RC95BCD_HIVE *Hive,uint32_t ListOffset,uint32_t Expe
     s=Rc95BcdGetCell(Hive,ListOffset,&List); if(s!=Rc95LdrSuccess) return s;
     if(List.Size<4) return Rc95LdrCorruptData;
     Sig=Rc95LdrReadU16(List.Data); Count=Rc95LdrReadU16(List.Data+2);
-    if(Count>REG_MAX_ENUM_ITEMS || *Seen>Expected) return Rc95LdrCorruptData;
+    if(*Seen>Expected) return Rc95LdrCorruptData;
     if(Sig==RI_SIGNATURE){
         if(List.Size<4u+(uint32_t)Count*4u) return Rc95LdrCorruptData;
         for(i=0;i<Count;i++){
@@ -759,7 +759,7 @@ Rc95BcdAllocateCell(void *Image, size_t ImageSize, uint32_t RequestedDataSize,
     *CellOffset = 0xffffffffu;
     *CellDataCapacity = 0;
 
-    if ((size_t)RequestedDataSize > SIZE_MAX - REG_CELL_HEADER_SIZE - 7u)
+    if (RequestedDataSize > UINT32_MAX - REG_CELL_HEADER_SIZE - 7u)
         return Rc95LdrIntegerOverflow;
     Rounded = ((size_t)RequestedDataSize + REG_CELL_HEADER_SIZE + 7u) &
               ~(size_t)7u;
@@ -1898,8 +1898,7 @@ Rc95BcdReclaimIndexTree(void *Image, size_t ImageSize, void *Scratch,
         EntrySize = 8u;
     else
         return Rc95LdrCorruptData;
-    if (Count > REG_MAX_ENUM_ITEMS ||
-        (uint32_t)Count > (Index.Size - 4u) / EntrySize)
+    if ((uint32_t)Count > (Index.Size - 4u) / EntrySize)
         return Rc95LdrCorruptData;
 
     /* Release this node first so its RI edges no longer pin its children. */
@@ -2177,8 +2176,6 @@ Rc95BcdEnumerateSubKeyIndex(const RC95BCD_HIVE *Hive, uint32_t ListOffset,
 
     Signature = Rc95LdrReadU16(List.Data);
     Count = Rc95LdrReadU16(List.Data + 2u);
-    if (Count > REG_MAX_ENUM_ITEMS)
-        return Rc95LdrCorruptData;
 
     if (Signature == RI_SIGNATURE)
     {
@@ -2267,4 +2264,90 @@ Rc95BcdEnumerateSubKeys(const RC95BCD_HIVE *Hive, uint32_t ParentCell,
     if (Status != Rc95LdrSuccess)
         return Status;
     return Seen == SubKeyCount ? Rc95LdrSuccess : Rc95LdrCorruptData;
+}
+
+RC95LDR_STATUS
+Rc95BcdInitializeStore(void *Image, size_t ImageSize,
+    void *Scratch, size_t ScratchSize)
+{
+    uint8_t *H = (uint8_t *)Scratch, *Bin, *Key, *Sk, *Sd, *Acl;
+    uint32_t Cell;
+    RC95LDR_STATUS Status;
+    static const uint8_t SystemSid[12] = {1,1,0,0,0,0,0,5,18,0,0,0};
+    static const uint8_t AdminSid[16] = {1,2,0,0,0,0,0,5,32,0,0,0,32,2,0,0};
+
+    if (!Image || !Scratch || ImageSize != RC95BCD_EMPTY_STORE_SIZE ||
+        ScratchSize < 2u * ImageSize ||
+        (uintptr_t)Image > UINTPTR_MAX - ImageSize ||
+        (uintptr_t)Scratch > UINTPTR_MAX - ScratchSize ||
+        ((uintptr_t)Image < (uintptr_t)Scratch + ScratchSize &&
+         (uintptr_t)Scratch < (uintptr_t)Image + ImageSize))
+        return Rc95LdrInvalidParameter;
+
+    memset(H, 0, ImageSize);
+    Bin = H + 4096;
+    Key = Bin + 36;
+    Rc95BcdWriteU32(H, 0x66676572);
+    Rc95BcdWriteU32(H + 4, 1);
+    Rc95BcdWriteU32(H + 8, 1);
+    Rc95BcdWriteU32(H + 0x14, 1);
+    Rc95BcdWriteU32(H + 0x18, 5);
+    Rc95BcdWriteU32(H + 0x20, 1);
+    Rc95BcdWriteU32(H + 0x24, 32);
+    Rc95BcdWriteU32(H + 0x28, 4096);
+    Rc95BcdWriteU32(H + 0x2c, 1);
+    Rc95BcdWriteU32(Bin, 0x6e696268);
+    Rc95BcdWriteU32(Bin + 8, 4096);
+    Rc95BcdWriteU32(Bin + 32, (uint32_t)-88);
+    Rc95BcdWriteU16(Key, 0x6b6e);
+    Rc95BcdWriteU16(Key + 2, 0x2c);
+    Rc95BcdWriteU32(Key + 16, UINT32_MAX);
+    Rc95BcdWriteU32(Key + 28, UINT32_MAX);
+    Rc95BcdWriteU32(Key + 32, UINT32_MAX);
+    Rc95BcdWriteU32(Key + 40, UINT32_MAX);
+    Rc95BcdWriteU32(Key + 44, 120);
+    Rc95BcdWriteU32(Key + 48, UINT32_MAX);
+    Rc95BcdWriteU16(Key + 72, 4);
+    memcpy(Key + 76, "ROOT", 4);
+
+    /* Self-relative security descriptor: SYSTEM and Administrators. */
+    Sk = Bin + 124;
+    Sd = Sk + 20;
+    Acl = Sd + 44;
+    Rc95BcdWriteU32(Bin + 120, (uint32_t)-120);
+    Rc95BcdWriteU16(Sk, 0x6b73);
+    Rc95BcdWriteU32(Sk + 4, 120);
+    Rc95BcdWriteU32(Sk + 8, 120);
+    Rc95BcdWriteU32(Sk + 12, 1);
+    Rc95BcdWriteU32(Sk + 16, 96);
+    Sd[0] = 1;
+    Rc95BcdWriteU16(Sd + 2, 0x9004);
+    Rc95BcdWriteU32(Sd + 4, 20);
+    Rc95BcdWriteU32(Sd + 8, 32);
+    Rc95BcdWriteU32(Sd + 16, 44);
+    memcpy(Sd + 20, SystemSid, sizeof(SystemSid));
+    memcpy(Sd + 32, SystemSid, sizeof(SystemSid));
+    Acl[0] = 2;
+    Rc95BcdWriteU16(Acl + 2, 52);
+    Rc95BcdWriteU16(Acl + 4, 2);
+    Acl[9] = Acl[29] = 2;
+    Rc95BcdWriteU16(Acl + 10, 20);
+    Rc95BcdWriteU16(Acl + 30, 24);
+    Rc95BcdWriteU32(Acl + 12, 0x000f003f);
+    Rc95BcdWriteU32(Acl + 32, 0x000f003f);
+    memcpy(Acl + 16, SystemSid, sizeof(SystemSid));
+    memcpy(Acl + 36, AdminSid, sizeof(AdminSid));
+    Rc95BcdWriteU32(Bin + 240, 4096 - 240);
+    Rc95BcdWriteU32(H + 0x1fc, Rc95BcdChecksum(H));
+
+    Status = Rc95BcdCreateKeyCell(H, ImageSize, H + ImageSize, ImageSize,
+                                 32, "Description", &Cell);
+    if (Status == Rc95LdrSuccess)
+        Status = Rc95BcdCreateKeyCell(H, ImageSize, H + ImageSize, ImageSize,
+                                     32, "Objects", &Cell);
+    if (Status == Rc95LdrSuccess)
+        Status = Rc95BcdValidateHiveBins(H, ImageSize);
+    if (Status == Rc95LdrSuccess)
+        memcpy(Image, H, ImageSize);
+    return Status;
 }

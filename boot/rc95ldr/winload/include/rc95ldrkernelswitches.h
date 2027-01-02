@@ -18,6 +18,14 @@ extern "C" {
 #define RC95BCD_OSLOADER_KERNEL_DEBUGGER       0x260000a0u /* debug            -> DEBUG         */
 #define RC95BCD_OSLOADER_DEBUGGER_HAL_BREAK    0x260000a1u /* halbreakpoint    -> BREAK         */
 
+#define RC95BCD_LIBRARY_DEBUGGER_TYPE 0x15000011u
+#define RC95BCD_LIBRARY_SERIAL_PORT 0x15000013u
+#define RC95BCD_LIBRARY_SERIAL_BAUD 0x15000014u
+#define RC95BCD_LIBRARY_DEBUGGER_ENABLED 0x16000010u
+
+RC95LDR_STATUS Rc95LdrApplyDebugMode(RC95LDR_WINDOWS_INSTALLATION *Installation,
+                                    uint32_t Mode);
+
 /* Translates the typed BCD elements of one OS-loader object into a
  * space-separated, NUL-terminated list of kernel switches. Output order is
  * the fixed table order, independent of hive order. A mapped element of the

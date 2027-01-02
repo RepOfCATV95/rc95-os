@@ -89,6 +89,7 @@ Start:
     mov es, ax
     mov ss, ax
     mov sp, 0x7c00
+    sti
     cld
     mov si, 0x7c00
     mov di, BASE
@@ -148,12 +149,12 @@ ReadAbs:
     mov dl, BYTE PTR [V_DRIVE]
     mov ah, 0x42
     int 0x13
-    lea sp, [si + 16]
+    mov al, 'D'
+    jc Fail
+    add sp, 16
     pop bx
     pop cx
     pop si
-    mov al, 'D'
-    jc Fail
     ret
 
 Fail:                               /* AL = error code letter */

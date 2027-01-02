@@ -9,6 +9,7 @@
 /* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
+#include <reactos/rc95thermal.h>
 
 #ifdef KDBG
 #include <kdbg/kdb.h>
@@ -719,11 +720,21 @@ KiDisplayBlueScreen(IN ULONG MessageId,
         InbvResetDisplay();
 
         /* Display blue screen */
-        InbvSolidColorFill(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1, BV_COLOR_BLUE);
+        InbvSolidColorFill(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1,
+                           BugCheckCode == RC95_THERMAL_SHUTDOWN ? BV_COLOR_RED : BV_COLOR_BLUE);
         InbvSetTextColor(BV_COLOR_WHITE);
         InbvInstallDisplayStringFilter(NULL);
         InbvEnableDisplayString(TRUE);
         InbvSetScrollRegion(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1);
+    }
+
+    if (BugCheckCode == RC95_THERMAL_SHUTDOWN)
+    {
+        InbvDisplayString("\r\nTHERMAL SHUTDOWN\r\n\r\n"
+                          "A critical hardware temperature was detected.\r\n"
+                          "RC95-OS is powering off to protect the system.\r\n"
+                          "Allow the system to cool before restarting.\r\n");
+        return;
     }
 
     /* Check if this is a hard error */
@@ -1150,7 +1161,8 @@ KeBugCheckWithTf(IN ULONG BugCheckCode,
     if (!KdPitchDebugger) KdDebuggerDataBlock.SavedContext = (ULONG_PTR)&Context;
 
     /* Check if a debugger is connected */
-    if ((BugCheckCode != MANUALLY_INITIATED_CRASH) && (KdDebuggerEnabled))
+    if ((BugCheckCode != MANUALLY_INITIATED_CRASH) &&
+        BugCheckCode != RC95_THERMAL_SHUTDOWN && KdDebuggerEnabled)
     {
         /* Crash on the debugger console */
         DbgPrint("\n*** Fatal System Error: 0x%08lx\n"
@@ -1206,6 +1218,22 @@ KeBugCheckWithTf(IN ULONG BugCheckCode,
                             HardErrMessage,
                             AnsiName,
                             Diagnostic);
+
+        /* Thermal shutdown is not recoverable and must not wait for KD,
+         * run crash-dump I/O, or honor the ordinary automatic-reboot flag. */
+        if (BugCheckCode == RC95_THERMAL_SHUTDOWN)
+        {
+            HalReturnToFirmware(HalPowerDownRoutine);
+            _disable();
+            for (;;)
+            {
+#if defined(_M_IX86) || defined(_M_AMD64)
+                __halt();
+#else
+                YieldProcessor();
+#endif
+            }
+        }
 
         // TODO/FIXME: Run the registered reason-callbacks from
         // the KeBugcheckReasonCallbackListHead list with the

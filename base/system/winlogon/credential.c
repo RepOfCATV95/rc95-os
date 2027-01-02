@@ -473,14 +473,67 @@ WlStartUserProcess(PWLSESSION Session, PWSTR Command, PVOID Environment)
     return TRUE;
 }
 
+/* A backslash escapes a quote only when preceded by an even number of
+ * other backslashes, matching the Windows command-line convention. */
+static PWSTR
+WlScanUserinitCommand(PWSTR Command, BOOL Split, BOOL *Quoted)
+{
+    ULONG Backslashes = 0;
+    for (; *Command; ++Command)
+    {
+        if (*Command == L'\\')
+        {
+            ++Backslashes;
+            continue;
+        }
+        if (*Command == L'"' && !(Backslashes & 1))
+            *Quoted = !*Quoted;
+        else if (*Command == L',' && Split && !*Quoted)
+            break;
+        Backslashes = 0;
+    }
+    return Command;
+}
+
+static BOOL
+WlRunUserinitCommands(PWLSESSION Session, PWSTR Expanded, PVOID Environment)
+{
+    PWSTR Start, End, Tail;
+    BOOL Success = FALSE, Quoted = FALSE;
+
+    /* Validate the entire list before launching the first command. */
+    WlScanUserinitCommand(Expanded, FALSE, &Quoted);
+    if (Quoted) return FALSE;
+
+    Start = Expanded;
+    while (*Start)
+    {
+        Quoted = FALSE;
+        End = WlScanUserinitCommand(Start, TRUE, &Quoted);
+        Tail = End;
+        if (*End) *End++ = UNICODE_NULL;
+        else End = NULL;
+        while (*Start == L' ' || *Start == L'\t') ++Start;
+        while (Tail > Start && (Tail[-1] == L' ' || Tail[-1] == L'\t'))
+            *--Tail = UNICODE_NULL;
+        if (*Start)
+        {
+            if (!WlStartUserProcess(Session, Start, Environment))
+                return FALSE;
+            Success = TRUE;
+        }
+        if (!End) break;
+        Start = End;
+    }
+    return Success;
+}
+
 BOOL
 WlStartUserinit(PWLSESSION Session, PVOID Environment)
 {
     WCHAR Command[1024], Expanded[1024];
     HKEY Key;
     DWORD Type, Size = sizeof(Command);
-    PWSTR Start, End;
-    BOOL Success = FALSE;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, WL_KEY, 0, KEY_QUERY_VALUE, &Key) != ERROR_SUCCESS)
         return FALSE;
     ZeroMemory(Command, sizeof(Command));
@@ -495,23 +548,7 @@ WlStartUserinit(PWLSESSION Session, PVOID Environment)
     Size = ExpandEnvironmentStringsW(Command, Expanded, ARRAYSIZE(Expanded));
     if (!Size || Size > ARRAYSIZE(Expanded))
         return FALSE;
-    /* Preserve the configured comma-separated Userinit command list. */
-    Start = Expanded;
-    while (*Start)
-    {
-        End = wcschr(Start, L',');
-        if (End) *End = 0;
-        while (*Start == L' ') ++Start;
-        if (*Start)
-        {
-            if (!WlStartUserProcess(Session, Start, Environment))
-                return FALSE;
-            Success = TRUE;
-        }
-        if (!End) break;
-        Start = End + 1;
-    }
-    return Success;
+    return WlRunUserinitCommands(Session, Expanded, Environment);
 }
 
 BOOL

@@ -1,45 +1,29 @@
 /* RC95-OS boot logo and eight-frame indeterminate activity animation. */
 /* GNU windres concatenates adjacent quoted tokens even across newlines.
  * A LANGUAGE statement separates each file-backed named resource from
- * the next quoted resource name. Retain the default windres en-US language.
+ * the next quoted resource name. Use the same neutral language for both
+ * compilers and the kernel resource lookup.
  */
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSLOGO.BMP" RCDATA "resources/images/RC95OSLOGO.BMP"
 
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSANIM00.BMP" RCDATA "resources/animation/RC95OS-ANIM00.BMP"
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSANIM01.BMP" RCDATA "resources/animation/RC95OS-ANIM01.BMP"
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSANIM02.BMP" RCDATA "resources/animation/RC95OS-ANIM02.BMP"
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSANIM03.BMP" RCDATA "resources/animation/RC95OS-ANIM03.BMP"
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSANIM04.BMP" RCDATA "resources/animation/RC95OS-ANIM04.BMP"
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSANIM05.BMP" RCDATA "resources/animation/RC95OS-ANIM05.BMP"
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSANIM06.BMP" RCDATA "resources/animation/RC95OS-ANIM06.BMP"
-#ifdef __GNUC__
-LANGUAGE 0x09, 0x01
-#endif
+LANGUAGE 0x00, 0x00
 "RC95OSANIM07.BMP" RCDATA "resources/animation/RC95OS-ANIM07.BMP"
 
 /* Numeric RCDATA ID 0x95 is checked by IsBootResGenuine(). */
+LANGUAGE 0x00, 0x00
 0x95 RCDATA "resources/metadata/rc95bootres_owner.bin"

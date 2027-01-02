@@ -68,6 +68,7 @@ static RC95LDR_STATUS UefiFlowBuildRequest(void *Opaque,RC95LDR_WINLOAD_REQUEST 
         if (Flow->RequireRc95Boot) {
             if (!Flow->WimBytes || !Flow->WimSize || !Flow->WimIndex)
                 return Rc95LdrInvalidImage;
+            Request->ResumePolicy = Rc95LdrResumeDisabled;
             Request->RamdiskSdiImage = Flow->WimBytes;
             Request->RamdiskSdiImageSize = Flow->WimSize;
             Request->RamdiskSdiDiskOffset = 0;
@@ -83,6 +84,7 @@ static RC95LDR_STATUS UefiFlowBuildRequest(void *Opaque,RC95LDR_WINLOAD_REQUEST 
                (I->RamdiskSdiRamdiskKind!=Rc95LdrSdiRamdiskPartition&&
                 I->RamdiskSdiRamdiskKind!=Rc95LdrSdiRamdiskDisk))
                 return Rc95LdrInvalidImage;
+            Request->ResumePolicy=Rc95LdrResumeDisabled;
             Request->RamdiskSdiImage=I->RamdiskSdiImage;
             Request->RamdiskSdiImageSize=I->RamdiskSdiImageSize;
             Request->RamdiskSdiDiskOffset=I->RamdiskSdiDataOffset;
@@ -506,6 +508,15 @@ static RC95LDR_STATUS UefiFlowRunWinload(
         size_t PlatformBytes=Startup->Platform->StructureSize;
         if (PlatformBytes>sizeof(BoundPlatform)) PlatformBytes=sizeof(BoundPlatform);
         memcpy(&BoundPlatform,Startup->Platform,PlatformBytes);
+    }
+    /* Only the selected physical OS volume may discard its own image,
+       and only when the user chooses normal boot. Read-only/WIM volumes
+       never acquire a destructive callback. */
+    if (IsSelectedOsVolume && Volume->BlockDevice &&
+        Volume->BlockDevice->Write && Volume->BlockDevice->Flush &&
+        Volume->FileSystem && Volume->FileSystem->DeleteFile) {
+        BoundPlatform.DeleteHiberFile=Rc95LdrWinloadDeleteHiberFile;
+        BoundPlatform.DeleteHiberFileContext=(void *)Volume;
     }
     Bound.Platform=&BoundPlatform;
     Bound.Context=&Flow; Bound.BuildBootRequest=UefiFlowBuildRequest;

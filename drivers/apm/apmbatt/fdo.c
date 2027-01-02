@@ -69,9 +69,20 @@ ApmBattCreateClose(
     _In_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
+    PAPMBATT_DEVICE Device = DeviceObject->DeviceExtension;
+    NTSTATUS Status = STATUS_SUCCESS;
+
     Irp->IoStatus.Information = 0;
-    return ApmBattComplete(Irp, STATUS_SUCCESS);
+    if (IoGetCurrentIrpStackLocation(Irp)->MajorFunction == IRP_MJ_CREATE)
+    {
+        Status = IoAcquireRemoveLock(&Device->RemoveLock, Irp);
+        if (NT_SUCCESS(Status))
+        {
+            Status = ApmBattCheckAvailable(Device);
+            IoReleaseRemoveLock(&Device->RemoveLock, Irp);
+        }
+    }
+    return ApmBattComplete(Irp, Status);
 }
 
 NTSTATUS
@@ -87,10 +98,12 @@ ApmBattDeviceControl(
     if (!NT_SUCCESS(Status))
         return ApmBattComplete(Irp, Status);
 
-    if (Device->Removing || !Device->ClassData)
+    Status = ApmBattCheckAvailable(Device);
+    if (!NT_SUCCESS(Status))
     {
+        Irp->IoStatus.Information = 0;
         IoReleaseRemoveLock(&Device->RemoveLock, Irp);
-        return ApmBattComplete(Irp, STATUS_DEVICE_REMOVED);
+        return ApmBattComplete(Irp, Status);
     }
 
     /*
@@ -170,15 +183,15 @@ ApmBattPnp(
             else
             {
                 Status = Irp->IoStatus.Status;
-                /* A restart after a stop keeps the existing registration */
-                if (NT_SUCCESS(Status) && !Device->ClassData)
+                /* Restart re-arms the existing class registration. */
+                if (NT_SUCCESS(Status))
                     Status = ApmBattStart(Device);
             }
             IoReleaseRemoveLock(&Device->RemoveLock, Irp);
             return ApmBattComplete(Irp, Status);
 
         case IRP_MN_REMOVE_DEVICE:
-            Device->Removing = TRUE;
+            InterlockedExchange(&Device->Removing, 1);
             ApmBattStop(Device);
             IoReleaseRemoveLockAndWait(&Device->RemoveLock, Irp);
 
@@ -195,14 +208,18 @@ ApmBattPnp(
             return Status;
 
         case IRP_MN_SURPRISE_REMOVAL:
-            Device->Removing = TRUE;
+            InterlockedExchange(&Device->Removing, 1);
+            ApmBattStop(Device);
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            return ApmBattForwardLocked(Device, Irp, FALSE);
+
+        case IRP_MN_STOP_DEVICE:
             ApmBattStop(Device);
             Irp->IoStatus.Status = STATUS_SUCCESS;
             return ApmBattForwardLocked(Device, Irp, FALSE);
 
         case IRP_MN_QUERY_STOP_DEVICE:
         case IRP_MN_CANCEL_STOP_DEVICE:
-        case IRP_MN_STOP_DEVICE:
         case IRP_MN_QUERY_REMOVE_DEVICE:
         case IRP_MN_CANCEL_REMOVE_DEVICE:
             Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -241,7 +258,8 @@ ApmBattAddDevice(
         return STATUS_NO_SUCH_DEVICE;
     }
 
-    DeviceObject->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
+    DeviceObject->Flags |= DO_BUFFERED_IO |
+                           (Device->LowerDevice->Flags & DO_POWER_PAGABLE);
     DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 }

@@ -3313,6 +3313,11 @@ ReadFileRecord(PDEVICE_EXTENSION Vcb,
         return STATUS_PARTIAL_COPY;
     }
 
+    /* Reject an INDX signature before the fixup helper can select a
+     * different record size from the one allocated for this FILE record. */
+    if (file->Ntfs.Type != NRH_FILE_TYPE)
+        return STATUS_FILE_CORRUPT_ERROR;
+
     /* Apply update sequence array fixups. */
     DPRINT("Sequence number: %u\n", file->SequenceNumber);
     return FixupUpdateSequenceArray(Vcb, &file->Ntfs);
@@ -5606,13 +5611,19 @@ ReadLCN(PDEVICE_EXTENSION Vcb,
         ULONG count,
         PVOID buffer)
 {
-    LARGE_INTEGER DiskSector;
+    ULONG SectorsPerCluster = Vcb->NtfsInfo.SectorsPerCluster;
 
-    DiskSector.QuadPart = lcn;
+    if (!SectorsPerCluster || lcn > Vcb->NtfsInfo.ClusterCount ||
+        count > Vcb->NtfsInfo.ClusterCount - lcn ||
+        lcn > ~(ULONGLONG)0 / SectorsPerCluster ||
+        count > MAXULONG / SectorsPerCluster)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     return NtfsReadSectors(Vcb->StorageDevice,
-                           DiskSector.u.LowPart * Vcb->NtfsInfo.SectorsPerCluster,
-                           count * Vcb->NtfsInfo.SectorsPerCluster,
+                           lcn * SectorsPerCluster,
+                           count * SectorsPerCluster,
                            Vcb->NtfsInfo.BytesPerSector,
                            buffer,
                            FALSE);

@@ -80,6 +80,7 @@ ReadBootCodeFromFile(
     OBJECT_ATTRIBUTES ObjectAttributes;
     IO_STATUS_BLOCK IoStatusBlock;
     HANDLE FileHandle;
+    FILE_STANDARD_INFORMATION Standard;
 
     ASSERT(BootCodeInfo);
 
@@ -93,12 +94,30 @@ ReadBootCodeFromFile(
                         GENERIC_READ | SYNCHRONIZE,
                         &ObjectAttributes,
                         &IoStatusBlock,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, // Is FILE_SHARE_WRITE necessary?
-                        FILE_SYNCHRONOUS_IO_NONALERT);
+                        FILE_SHARE_READ,
+                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
     if (!NT_SUCCESS(Status))
         return Status;
 
-    Status = ReadBootCodeByHandle(BootCodeInfo, FileHandle, Length);
+    if (Length == 0 || Length == (ULONG)-1)
+        Length = SECTORSIZE;
+    Status = NtQueryInformationFile(FileHandle, &IoStatusBlock, &Standard,
+                                    sizeof(Standard), FileStandardInformation);
+    if (NT_SUCCESS(Status) &&
+        (IoStatusBlock.Information < sizeof(Standard) ||
+         Standard.EndOfFile.QuadPart != Length || Length < SECTORSIZE))
+        Status = STATUS_INVALID_IMAGE_FORMAT;
+    if (NT_SUCCESS(Status))
+        Status = ReadBootCodeByHandle(BootCodeInfo, FileHandle, Length);
+    if (NT_SUCCESS(Status))
+    {
+        const UCHAR *Bytes = BootCodeInfo->BootCode;
+        if (Bytes[510] != 0x55 || Bytes[511] != 0xaa)
+        {
+            FreeBootCode(BootCodeInfo);
+            Status = STATUS_INVALID_IMAGE_FORMAT;
+        }
+    }
 
     /* Close the file and return */
     NtClose(FileHandle);

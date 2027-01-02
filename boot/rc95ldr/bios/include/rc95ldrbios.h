@@ -129,6 +129,8 @@ RC95LDR_STATUS Rc95LdrBiosShowErrorScreen(RC95LDR_BIOS_TEXT *,
     const RC95LDR_TEXTUI *, const char *, const char *, RC95LDR_STATUS,
     uint32_t, const char *);
 RC95LDR_STATUS Rc95LdrBiosSetTextMode(void *, uint32_t, uint32_t);
+RC95LDR_STATUS Rc95LdrBiosInitializeKeyboard(const RC95LDR_BIOS_SERVICES *);
+RC95LDR_STATUS Rc95LdrBiosPollKey(void *);
 RC95LDR_STATUS Rc95LdrBiosReadKey(void *, uint32_t *);
 
 #ifdef __cplusplus

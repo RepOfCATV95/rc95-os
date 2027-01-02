@@ -199,7 +199,7 @@ InstallRegularMbrBootCode(
 
     RtlCopyMemory((PUCHAR)NewMbr.BootCode + 0x1B8,
                   (PUCHAR)OriginalMbr.BootCode + 0x1B8,
-                  SECTORSIZE - 0x1B8);
+                  0x1FE - 0x1B8);
     FileOffset.QuadPart = 0;
     Status = NtWriteFile(DiskHandle, NULL, NULL, NULL, &IoStatusBlock,
                          NewMbr.BootCode, NewMbr.Length,
@@ -260,8 +260,8 @@ ReadVeneerBootImage(PCWSTR Path, BOOTCODE *Image)
     return Status;
 }
 
-/* New WIM installation media keeps PCAT boot assets in boot/. Older media
- * used loader/. Resolve the path before inspecting or modifying a disk. */
+/* Prefer the deployed WIM Boot/PCAT layout, then the loose media boot/
+ * and legacy loader/ layouts. Resolve before modifying a disk. */
 static NTSTATUS
 GetMediaBootFile(
     _Out_writes_(Capacity) PWSTR Path,
@@ -269,12 +269,18 @@ GetMediaBootFile(
     _In_ PCUNICODE_STRING SourceRootPath,
     _In_ PCWSTR FileName)
 {
-    NTSTATUS Status = CombinePaths(Path, Capacity, 3,
-                                  SourceRootPath->Buffer, L"boot", FileName);
+    NTSTATUS Status = CombinePaths(Path, Capacity, 4,
+                                  SourceRootPath->Buffer, L"Boot", L"PCAT", FileName);
     if (!NT_SUCCESS(Status) || DoesFileExist_2(NULL, Path))
         return Status;
-    return CombinePaths(Path, Capacity, 3,
-                        SourceRootPath->Buffer, L"loader", FileName);
+    Status = CombinePaths(Path, Capacity, 3,
+                          SourceRootPath->Buffer, L"boot", FileName);
+    if (!NT_SUCCESS(Status) || DoesFileExist_2(NULL, Path))
+        return Status;
+    Status = CombinePaths(Path, Capacity, 3,
+                          SourceRootPath->Buffer, L"loader", FileName);
+    if (!NT_SUCCESS(Status)) return Status;
+    return DoesFileExist_2(NULL, Path) ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 static
@@ -480,10 +486,11 @@ InstallVeneerMbrBootCode(
         return Status;
     }
 
-    /* Preserve the disk signature, reserved word, partition table and marker. */
+    /* Preserve the disk signature, reserved word and partition table;
+       keep the validated signature from the new template. */
     RtlCopyMemory((PUCHAR)NewMbr.BootCode + 0x1B8,
                   (PUCHAR)OriginalMbr.BootCode + 0x1B8,
-                  SECTORSIZE - 0x1B8);
+                  0x1FE - 0x1B8);
     *(PULONG)((PUCHAR)NewMbr.BootCode + 0x1B0) = 1;
     *(PUSHORT)((PUCHAR)NewMbr.BootCode + 0x1B4) = 1;
     *(PUSHORT)((PUCHAR)NewMbr.BootCode + 0x1B6) = 0;
@@ -954,13 +961,26 @@ InstallEfiBootEntries(
     else
         DPRINT1("Preserving existing EFI fallback: %S\n", EfiBootImage);
 
-    /* Optional RC95LDR applications; missing files are not a boot failure. */
-    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\veneer.efi",
-                              EspRoot, L"EFI\\rc95ldr\\veneer.efi");
-    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND) goto Done;
-    Status = InstallSetupFile(OsPath, L"Boot\\EFI\\mkbtrfs.efi",
-                              EspRoot, L"EFI\\rc95ldr\\mkbtrfs.efi");
-    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND) goto Done;
+    /* Missing optional source files are harmless; a destination I/O
+       failure must still abort the installation transaction. */
+    Status = QueryEfiFile(OsPath, L"Boot\\EFI\\veneer.efi");
+    if (NT_SUCCESS(Status))
+    {
+        Status = InstallSetupFile(OsPath, L"Boot\\EFI\\veneer.efi",
+                                  EspRoot, L"EFI\\rc95ldr\\veneer.efi");
+        if (!NT_SUCCESS(Status)) goto Done;
+    }
+    else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND)
+        goto Done;
+    Status = QueryEfiFile(OsPath, L"Boot\\EFI\\mkbtrfs.efi");
+    if (NT_SUCCESS(Status))
+    {
+        Status = InstallSetupFile(OsPath, L"Boot\\EFI\\mkbtrfs.efi",
+                                  EspRoot, L"EFI\\rc95ldr\\mkbtrfs.efi");
+        if (!NT_SUCCESS(Status)) goto Done;
+    }
+    else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND)
+        goto Done;
     Status = STATUS_SUCCESS;
 
 Done:
@@ -1127,7 +1147,8 @@ InstallRc95Fat16BootCode(
     SectorsPerFat = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x16);
 
     if (BytesPerSector != SECTORSIZE ||
-        !SectorsPerCluster || !ReservedSectors || !FatCount ||
+        !SectorsPerCluster || (SectorsPerCluster & (SectorsPerCluster - 1)) ||
+        !ReservedSectors || !FatCount || !RootDirectoryBytes ||
         !TotalSectors || !SectorsPerFat)
     {
         Status = STATUS_NOT_SUPPORTED;
@@ -1186,6 +1207,14 @@ InstallRc95Fat32BootCode(
     BackupBootSector = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x32);
     ReservedSectors = *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x0E);
     if (BytesPerSector != SECTORSIZE || ReservedSectors == 0 ||
+        !((PUCHAR)OriginalVbr.BootCode)[0x0D] ||
+        (((PUCHAR)OriginalVbr.BootCode)[0x0D] &
+         (((PUCHAR)OriginalVbr.BootCode)[0x0D] - 1)) ||
+        !((PUCHAR)OriginalVbr.BootCode)[0x10] ||
+        *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x11) ||
+        *(PUSHORT)((PUCHAR)OriginalVbr.BootCode + 0x16) ||
+        !*(PULONG)((PUCHAR)OriginalVbr.BootCode + 0x24) ||
+        *(PULONG)((PUCHAR)OriginalVbr.BootCode + 0x2C) < 2 ||
         (BackupBootSector != 0 && BackupBootSector != 0xFFFF &&
          BackupBootSector >= ReservedSectors))
     {
@@ -2242,6 +2271,30 @@ Done:
     return Status;
 }
 
+/* Check every required source before committing files, BCD or raw sectors.
+ * WIM-deployed boot assets are authoritative for an installed OS. */
+static NTSTATUS
+ValidateBootSectorAsset(PCUNICODE_STRING Source, PCWSTR File, ULONG Size,
+                        BOOLEAN Veneer)
+{
+    WCHAR Path[MAX_PATH];
+    UNICODE_STRING Name;
+    BOOTCODE Image = {0};
+    NTSTATUS Status = GetMediaBootFile(Path, ARRAYSIZE(Path), Source, File);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Veneer)
+        Status = ReadVeneerBootImage(Path, &Image);
+    else
+    {
+        RtlInitUnicodeString(&Name, Path);
+        Status = ReadBootCodeFromFile(&Image, &Name, Size);
+    }
+    FreeBootCode(&Image);
+    if (!NT_SUCCESS(Status))
+        DPRINT1("Invalid boot-sector asset %S: 0x%08lx\n", Path, Status);
+    return Status;
+}
+
 static
 NTSTATUS
 InstallBootManagerAndBootEntriesWorker(
@@ -2266,6 +2319,10 @@ InstallBootManagerAndBootEntriesWorker(
     BOOT_TRANSACTION_STATE PreviousState;
     BOOLEAN IsBIOS = ((ArchType == ARCH_PcAT) || (ArchType == ARCH_NEC98x86));
     UCHAR InstallType = (Options & 0x03);
+    PCUNICODE_STRING BootSectorSource = OsPath ? OsPath : SourceRootPath;
+    DISK_GEOMETRY Geometry;
+    IO_STATUS_BLOCK GeometryIo;
+    BOOLEAN Btrfs = !_wcsicmp(FileSystem, L"BTRFS");
 
     // FIXME: We currently only support BIOS-based PCs
     // TODO: Support other platforms
@@ -2280,6 +2337,41 @@ InstallBootManagerAndBootEntriesWorker(
          _wcsicmp(FileSystem, L"NTFS") != 0 &&
          _wcsicmp(FileSystem, L"BTRFS") != 0))
         return STATUS_NOT_SUPPORTED;
+
+    /* The persistent BIOS recovery journal currently records 512-byte
+       sectors. Reject unsupported geometry before touching files or BCD. */
+    Status = NtDeviceIoControlFile(*SystemVolumeHandle, NULL, NULL, NULL,
+        &GeometryIo, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0,
+        &Geometry, sizeof(Geometry));
+    if (!NT_SUCCESS(Status)) return Status;
+    if (GeometryIo.Information < sizeof(Geometry) || Geometry.BytesPerSector != SECTORSIZE)
+        return STATUS_NOT_SUPPORTED;
+    if (InstallType <= 1)
+    {
+        PCWSTR Asset = Btrfs ? L"btrfs_mbr.bin" :
+            !_wcsicmp(FileSystem, L"NTFS") ? L"ntfs_mbr.bin" :
+            !_wcsicmp(FileSystem, L"FAT32") ? L"fat_mbr.bin" : L"fat16_mbr.bin";
+        ULONG Size = Btrfs ? BTRFS_BOOTSECTOR_SIZE :
+            !_wcsicmp(FileSystem, L"NTFS") ? NTFS_BOOTSECTOR_SIZE : SECTORSIZE;
+        Status = ValidateBootSectorAsset(BootSectorSource, Asset, Size, FALSE);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (Btrfs)
+        {
+            Status = ValidateBootSectorAsset(BootSectorSource, L"veneer.exe", SECTORSIZE, TRUE);
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        if (InstallType == 1 && DiskStyle == PARTITION_STYLE_MBR && !IsSuperFloppy)
+        {
+            Status = ValidateBootSectorAsset(BootSectorSource,
+                Btrfs ? L"veneer_mbr.bin" : L"regular_mbr.bin", SECTORSIZE, FALSE);
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+    }
+    else
+    {
+        Status = ValidateBootSectorAsset(SourceRootPath, L"fat.bin", SECTORSIZE, FALSE);
+        if (!NT_SUCCESS(Status)) return Status;
+    }
 
     /* Refuse to overwrite an interrupted installation's recovery data. */
     CombinePaths(JournalPath, ARRAYSIZE(JournalPath), 2,
@@ -2369,7 +2461,7 @@ InstallBootManagerAndBootEntriesWorker(
         }
         /* Step 1: Write the VBR */
         Status = InstallVBRToPartition(SystemRootPath,
-                                       SourceRootPath,
+                                       BootSectorSource,
                                        DestinationArcPath,
                                        FileSystem);
         if (!NT_SUCCESS(Status))
@@ -2395,7 +2487,7 @@ InstallBootManagerAndBootEntriesWorker(
             Status = CaptureBootRange(&Recovery, SystemDiskPath, 0, SECTORSIZE, FALSE, JournalPath);
             if (!NT_SUCCESS(Status)) goto RecoveryDone;
             Status = InstallMbrBootCodeToDisk(SystemRootPath,
-                                              SourceRootPath,
+                                              BootSectorSource,
                                               SystemDiskPath,
                                               FileSystem);
             if (!NT_SUCCESS(Status))
@@ -2417,7 +2509,8 @@ InstallBootManagerAndBootEntriesWorker(
         // directly, instead of re-doing manually the copy steps below.
 
         /* Install FAT12 bootsector */
-        CombinePaths(SrcPath, ARRAYSIZE(SrcPath), 2, SourceRootPath->Buffer, L"\\loader\\fat.bin");
+        Status = GetMediaBootFile(SrcPath, ARRAYSIZE(SrcPath), SourceRootPath, L"fat.bin");
+        if (!NT_SUCCESS(Status)) goto RecoveryDone;
 
         DPRINT1("Install FAT12 bootcode: %S ==> %S\n", SrcPath, SystemRootPath->Buffer);
         Status = CaptureBootRange(&Recovery, SystemRootPath->Buffer, 0, SECTORSIZE, FALSE, JournalPath);
@@ -2575,8 +2668,16 @@ InstallBootManagerAndBootEntriesEx(
     WCHAR FileSystem[MAX_PATH+1];
 
     /* Remove any trailing backslash if needed */
-    UNICODE_STRING RootPartition = *SystemRootPath;
+    UNICODE_STRING RootPartition;
+
+    if (!SystemRootPath || !SystemRootPath->Buffer || !SystemRootPath->Length ||
+        !SourceRootPath || !SourceRootPath->Buffer ||
+        !DestinationArcPath || !DestinationArcPath->Buffer)
+        return STATUS_INVALID_PARAMETER;
+    RootPartition = *SystemRootPath;
     TrimTrailingPathSeparators_UStr(&RootPartition);
+    if (!RootPartition.Length)
+        return STATUS_INVALID_PARAMETER;
 
     if ((OsVolume == NULL) != (OsPath == NULL))
         return STATUS_INVALID_PARAMETER;
@@ -2746,8 +2847,16 @@ InstallBootcodeToRemovable(
     BOOLEAN IsFloppy;
 
     /* Remove any trailing backslash if needed */
-    UNICODE_STRING RootDrive = *RemovableRootPath;
+    UNICODE_STRING RootDrive;
+
+    if (!RemovableRootPath || !RemovableRootPath->Buffer || !RemovableRootPath->Length ||
+        !SourceRootPath || !SourceRootPath->Buffer ||
+        !DestinationArcPath || !DestinationArcPath->Buffer)
+        return STATUS_INVALID_PARAMETER;
+    RootDrive = *RemovableRootPath;
     TrimTrailingPathSeparators_UStr(&RootDrive);
+    if (!RootDrive.Length)
+        return STATUS_INVALID_PARAMETER;
 
     /* Verify that the removable disk is accessible */
     if (!DoesDirExist(NULL, RemovableRootPath->Buffer))

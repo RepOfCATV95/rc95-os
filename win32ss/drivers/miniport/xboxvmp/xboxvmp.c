@@ -312,8 +312,11 @@ XboxVmpGetPowerState(
     ULONG HwId,
     PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
-    ERR_(IHVVIDEO, "XboxVmpGetPowerState is not supported\n");
-
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    if (!VideoPowerControl || VideoPowerControl->Length < sizeof(*VideoPowerControl) ||
+        HwId != DISPLAY_ADAPTER_HW_ID)
+        return ERROR_INVALID_PARAMETER;
+    /* Firmware-owned fixed framebuffer has no native DPMS provider. */
     return ERROR_INVALID_FUNCTION;
 }
 
@@ -330,8 +333,11 @@ XboxVmpSetPowerState(
     ULONG HwId,
     PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
-    ERR_(IHVVIDEO, "XboxVmpSetPowerState not supported\n");
-
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    if (!VideoPowerControl || VideoPowerControl->Length < sizeof(*VideoPowerControl) ||
+        HwId != DISPLAY_ADAPTER_HW_ID)
+        return ERROR_INVALID_PARAMETER;
+    /* Firmware-owned fixed framebuffer has no native DPMS provider. */
     return ERROR_INVALID_FUNCTION;
 }
 

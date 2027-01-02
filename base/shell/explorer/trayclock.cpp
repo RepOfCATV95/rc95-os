@@ -38,9 +38,9 @@ const struct
 const UINT ClockWndFormatsCount = _ARRAYSIZE(ClockWndFormats);
 
 #define CLOCKWND_FORMAT_COUNT ClockWndFormatsCount
-#define CLOCKWND_FORMAT_TIME 0
-#define CLOCKWND_FORMAT_DAY  1
-#define CLOCKWND_FORMAT_DATE 2
+#define CLOCKWND_FORMAT_TIME 0u
+#define CLOCKWND_FORMAT_DAY  1u
+#define CLOCKWND_FORMAT_DATE 2u
 
 static const WCHAR szTrayClockWndClass[] = L"TrayClockWClass";
 

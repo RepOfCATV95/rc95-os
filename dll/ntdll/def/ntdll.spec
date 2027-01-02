@@ -1190,7 +1190,7 @@
 @ stdcall RtlSetCurrentEnvironment(wstr ptr)
 @ stdcall -stub -version=0x600+ RtlSetCurrentTransaction(ptr)
 @ stdcall RtlSetDaclSecurityDescriptor(ptr long ptr long)
-@ stdcall -version=0x600+ RtlSetDynamicTimeZoneInformation(long)
+@ stdcall -version=0x600+ RtlSetDynamicTimeZoneInformation(ptr)
 @ stdcall RtlSetEnvironmentStrings(wstr long)
 @ stdcall -stub -version=0x600+ RtlSetEnvironmentVar(ptr ptr long ptr long)
 @ stdcall RtlSetEnvironmentVariable(ptr ptr ptr)

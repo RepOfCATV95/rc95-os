@@ -793,6 +793,51 @@ PopTraverseSystemPowerState(
     return IopTraverseDeviceTree(&Context);
 }
 
+typedef struct _POP_RESTORE_CONTEXT
+{
+    POWER_STATE_TRAVERSE_CONTEXT PowerContext;
+    NTSTATUS FirstFailure;
+} POP_RESTORE_CONTEXT, *PPOP_RESTORE_CONTEXT;
+
+static
+NTSTATUS
+PopRestoreDevice(
+    _In_ PDEVICE_NODE DeviceNode,
+    _In_ PVOID Context)
+{
+    PPOP_RESTORE_CONTEXT Restore = Context;
+    NTSTATUS Status;
+
+    Status = PopSetSystemPowerStateTraverse(DeviceNode, &Restore->PowerContext);
+    if (!NT_SUCCESS(Status) && NT_SUCCESS(Restore->FirstFailure))
+        Restore->FirstFailure = Status;
+
+    /* One failed resume must not strand the remaining devices in low power. */
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+PopRestoreDevices(
+    _In_ POWER_ACTION PowerAction,
+    _In_opt_ PDEVICE_OBJECT PowerDevice)
+{
+    DEVICETREE_TRAVERSE_CONTEXT Context;
+    POP_RESTORE_CONTEXT Restore;
+    NTSTATUS Status;
+
+    Restore.PowerContext.PowerAction = PowerAction;
+    Restore.PowerContext.SystemPowerState = PowerSystemWorking;
+    Restore.PowerContext.PowerDevice = PowerDevice;
+    Restore.FirstFailure = STATUS_SUCCESS;
+    IopInitDeviceTreeTraverseContext(&Context,
+                                    IopRootDeviceNode,
+                                    PopRestoreDevice,
+                                    &Restore);
+    Status = IopTraverseDeviceTree(&Context);
+    return NT_SUCCESS(Status) ? Restore.FirstFailure : Status;
+}
+
 static
 NTSTATUS
 PopRestoreWorkingPowerState(
@@ -809,46 +854,45 @@ PopRestoreWorkingPowerState(
                                             PowerAction);
     }
 
-    DeviceStatus = PopTraverseSystemPowerState(PowerSystemWorking,
-                                               PowerAction,
-                                               PowerDevice);
+    DeviceStatus = PopRestoreDevices(PowerAction, PowerDevice);
     if (NT_SUCCESS(Status))
         Status = DeviceStatus;
 
     return Status;
 }
 
-/* Preparation is a device-only round trip; sending S4 to the system
- * power FDO here would execute ACPI sleep before the image exists. */
+/* Collect discard ranges without asking firmware to enter S4. */
 static NTSTATUS
-PopPrepareHibernationDevices(VOID)
+PopPrepareHibernateDevices(VOID)
 {
-    PDEVICE_OBJECT Device=NULL,Fdo=NULL;
-    POWER_STATE_TRAVERSE_CONTEXT PowerContext;
+    PDEVICE_OBJECT DeviceObject = NULL, Fdo = NULL;
     DEVICETREE_TRAVERSE_CONTEXT Context;
-    NTSTATUS Status,RestoreStatus;
+    POWER_STATE_TRAVERSE_CONTEXT PowerContext;
+    NTSTATUS Status, RestoreStatus;
 
-    Status=IopGetSystemPowerDeviceObject(&Device);
-    if (!NT_SUCCESS(Status)) return Status;
-    Fdo=IoGetAttachedDeviceReference(Device);
-    if (Fdo==Device)
+    if (NT_SUCCESS(IopGetSystemPowerDeviceObject(&DeviceObject)))
+        Fdo = IoGetAttachedDeviceReference(DeviceObject);
+
+    PowerContext.PowerAction = PowerActionHibernate;
+    PowerContext.SystemPowerState = PowerSystemHibernate;
+    PowerContext.PowerDevice = Fdo;
+    IopInitDeviceTreeTraverseContext(&Context, IopRootDeviceNode,
+                                    PopQuerySystemPowerStateTraverse,
+                                    &PowerContext);
+    Status = IopTraverseDeviceTree(&Context);
+    if (NT_SUCCESS(Status))
     {
-        Status=STATUS_UNSUCCESSFUL;
-        goto Done;
+        Status = PopTraverseSystemPowerState(PowerSystemHibernate,
+                                             PowerActionHibernate, Fdo);
+        RestoreStatus = PopRestoreDevices(PowerActionHibernate, Fdo);
+        if (NT_SUCCESS(Status))
+            Status = RestoreStatus;
     }
-    PowerContext.PowerAction=PowerActionHibernate;
-    PowerContext.SystemPowerState=PowerSystemHibernate;
-    PowerContext.PowerDevice=Fdo;
-    IopInitDeviceTreeTraverseContext(&Context,IopRootDeviceNode,
-        PopQuerySystemPowerStateTraverse,&PowerContext);
-    Status=IopTraverseDeviceTree(&Context);
-    if (!NT_SUCCESS(Status)) goto Done;
-    Status=PopTraverseSystemPowerState(PowerSystemHibernate,PowerActionHibernate,Fdo);
-    RestoreStatus=PopTraverseSystemPowerState(PowerSystemWorking,PowerActionHibernate,Fdo);
-    if (NT_SUCCESS(Status)) Status=RestoreStatus;
-Done:
-    ObDereferenceObject(Fdo);
-    ObDereferenceObject(Device);
+
+    if (Fdo != NULL)
+        ObDereferenceObject(Fdo);
+    if (DeviceObject != NULL)
+        ObDereferenceObject(DeviceObject);
     return Status;
 }
 
@@ -872,50 +916,6 @@ PopMustRestoreWorkingPowerState(
 
 #if defined(_M_IX86)
 static volatile LONG PopLegacySleepInProgress;
-
-typedef struct _POP_LEGACY_RESTORE_CONTEXT
-{
-    POWER_STATE_TRAVERSE_CONTEXT PowerContext;
-    NTSTATUS FirstFailure;
-} POP_LEGACY_RESTORE_CONTEXT, *PPOP_LEGACY_RESTORE_CONTEXT;
-
-static
-NTSTATUS
-PopRestoreLegacyDevice(
-    _In_ PDEVICE_NODE DeviceNode,
-    _In_ PVOID Context)
-{
-    PPOP_LEGACY_RESTORE_CONTEXT Restore = Context;
-    NTSTATUS Status;
-
-    Status = PopSetSystemPowerStateTraverse(DeviceNode, &Restore->PowerContext);
-    if (!NT_SUCCESS(Status) && NT_SUCCESS(Restore->FirstFailure))
-        Restore->FirstFailure = Status;
-
-    /* One failed resume must not strand the remaining devices in low power. */
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-PopRestoreLegacyDevices(
-    _In_ POWER_ACTION PowerAction)
-{
-    DEVICETREE_TRAVERSE_CONTEXT Context;
-    POP_LEGACY_RESTORE_CONTEXT Restore;
-    NTSTATUS Status;
-
-    Restore.PowerContext.PowerAction = PowerAction;
-    Restore.PowerContext.SystemPowerState = PowerSystemWorking;
-    Restore.PowerContext.PowerDevice = NULL;
-    Restore.FirstFailure = STATUS_SUCCESS;
-    IopInitDeviceTreeTraverseContext(&Context,
-                                    IopRootDeviceNode,
-                                    PopRestoreLegacyDevice,
-                                    &Restore);
-    Status = IopTraverseDeviceTree(&Context);
-    return NT_SUCCESS(Status) ? Restore.FirstFailure : Status;
-}
 
 /*
  * APM is the platform transition only. The NT power manager must query,
@@ -974,7 +974,7 @@ PopSetLegacySleepState(
     }
 
     /* Even a failed device or firmware transition may have lowered devices. */
-    RestoreStatus = PopRestoreLegacyDevices(PowerActionSleep);
+    RestoreStatus = PopRestoreDevices(PowerActionSleep, NULL);
     if (!NT_SUCCESS(RestoreStatus))
     {
         DPRINT1("APM device resume failed: 0x%08lx\n", RestoreStatus);
@@ -1033,7 +1033,7 @@ PopLegacyHibernateDevices(
             Status = STATUS_UNSUCCESSFUL;
     }
 
-    RestoreStatus = PopRestoreLegacyDevices(PowerActionHibernate);
+    RestoreStatus = PopRestoreDevices(PowerActionHibernate, NULL);
     if (!NT_SUCCESS(RestoreStatus))
     {
         DPRINT1("APM hibernation device rollback failed: 0x%08lx\n", RestoreStatus);
@@ -1084,8 +1084,12 @@ PopSetSystemPowerState(
         {
             DPRINT("An FDO was not attached\n");
             ObDereferenceObject(Fdo);
-            ObDereferenceObject(DeviceObject);
-            return STATUS_UNSUCCESSFUL;
+            Fdo = NULL;
+            if (PowerState != PowerSystemWorking)
+            {
+                ObDereferenceObject(DeviceObject);
+                return STATUS_UNSUCCESSFUL;
+            }
         }
     }
 
@@ -1093,6 +1097,17 @@ PopSetSystemPowerState(
     PowerContext.PowerAction = PowerAction;
     PowerContext.SystemPowerState = PowerState;
     PowerContext.PowerDevice = Fdo;
+
+    /* A resume is mandatory, not a vetoable query. */
+    if (PowerState == PowerSystemWorking)
+    {
+        Status = PopRestoreWorkingPowerState(PowerAction, Fdo);
+        if (Fdo != NULL)
+            ObDereferenceObject(Fdo);
+        if (DeviceObject != NULL)
+            ObDereferenceObject(DeviceObject);
+        return Status;
+    }
 
     /* Query for system power change */
     IopInitDeviceTreeTraverseContext(&Context,
@@ -1104,7 +1119,7 @@ PopSetSystemPowerState(
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Query system power state failed: 0x%lx\n", Status);
-        if (PowerAction == PowerActionSleep)
+        if (PowerAction == PowerActionSleep || PowerAction == PowerActionHibernate)
         {
             if (Fdo != NULL)
                 ObDereferenceObject(Fdo);
@@ -1119,9 +1134,7 @@ PopSetSystemPowerState(
     if (!NT_SUCCESS(Status) && Restore)
     {
         DPRINT1("Setting device power state failed: 0x%lx\n", Status);
-        RestoreStatus = PopTraverseSystemPowerState(PowerSystemWorking,
-                                                    PowerAction,
-                                                    Fdo);
+        RestoreStatus = PopRestoreDevices(PowerAction, Fdo);
         if (!NT_SUCCESS(RestoreStatus))
             DPRINT1("Restoring device power states failed: 0x%lx\n",
                     RestoreStatus);
@@ -1137,9 +1150,7 @@ PopSetSystemPowerState(
         /* Without ACPI nobody can enter the state: the devices stay in D0 */
         if (Restore)
         {
-            RestoreStatus = PopTraverseSystemPowerState(PowerSystemWorking,
-                                                        PowerAction,
-                                                        Fdo);
+            RestoreStatus = PopRestoreDevices(PowerAction, Fdo);
             if (!NT_SUCCESS(RestoreStatus))
                 DPRINT1("Restoring device power states failed: 0x%lx\n",
                         RestoreStatus);
@@ -1148,7 +1159,8 @@ PopSetSystemPowerState(
             ObDereferenceObject(Fdo);
         if (DeviceObject != NULL)
             ObDereferenceObject(DeviceObject);
-        return STATUS_NOT_IMPLEMENTED;
+        return PowerAction == PowerActionHibernate ?
+               STATUS_DEVICE_DOES_NOT_EXIST : STATUS_NOT_IMPLEMENTED;
     }
 
     if (Fdo != NULL)
@@ -1190,7 +1202,7 @@ PopSetSystemPowerState(
             DPRINT1("Restoring working power state failed: 0x%lx\n",
                     RestoreStatus);
         if (NT_SUCCESS(Status))
-            Status = RestoreStatus;
+            Status = NT_SUCCESS(RestoreStatus) ? STATUS_DEVICE_DOES_NOT_EXIST : RestoreStatus;
     }
 
     return Status;
@@ -3335,9 +3347,8 @@ PopResyncSystemTimeAfterResume(VOID)
     PopRequestBatteryRefresh();
 }
 
-static
-NTSTATUS
-PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
+static NTSTATUS
+PopSetSystemPowerActionInternal(_In_ POWER_ACTION SystemAction,
                       _In_ SYSTEM_POWER_STATE MinSystemState,
                       _In_ ULONG Flags)
 {
@@ -3346,6 +3357,8 @@ PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
     NTSTATUS Status;
     ULONG Dummy;
     BOOLEAN LegacyHibernate = FALSE;
+    BOOLEAN HiberAppsNotified = FALSE, HiberServicesNotified = FALSE;
+    WIN32_POWERSTATE_PARAMETERS HiberParameters = {0};
 #if defined(_M_IX86)
     ULONG HiberGeneration = 0;
     BOOLEAN HiberPollingHeld = FALSE;
@@ -3430,7 +3443,7 @@ PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
         }
     }
 
-    if ((SystemAction == PowerActionSleep || LegacyHibernate) &&
+    if ((SystemAction == PowerActionSleep || SystemAction == PowerActionHibernate) &&
         PopStateCallout != NULL)
     {
         WIN32_POWERSTATE_PARAMETERS Parameters = {0};
@@ -3486,6 +3499,25 @@ PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
 
     /* Make our action global */
     PopAction = Action;
+
+    /* Hibernation uses the same app/service suspend protocol as sleep.
+     * Publish the attempt flags before callbacks so failures also unwind. */
+    if (SystemAction == PowerActionHibernate && PopStateCallout != NULL)
+    {
+        HiberParameters.SystemAction = SystemAction;
+        HiberParameters.MinSystemState = PowerSystemHibernate;
+        HiberParameters.Flags = Flags;
+        HiberAppsNotified = TRUE;
+        HiberParameters.PowerStateTask = PowerState_SuspendApps;
+        Status = PopStateCallout(&HiberParameters);
+        if (!NT_SUCCESS(Status))
+            goto Exit;
+        HiberServicesNotified = TRUE;
+        HiberParameters.PowerStateTask = PowerState_SuspendServices;
+        Status = PopStateCallout(&HiberParameters);
+        if (!NT_SUCCESS(Status))
+            goto Exit;
+    }
 
     /* Start power loop */
     Status = STATUS_CANCELLED;
@@ -3561,16 +3593,17 @@ PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
             /*
              * First run the S4 device transition as a preparation pass.
              * Drivers register PO_MEM_DISCARD ranges while handling this
-             * transition. Restore working device state, leaving the dump
-             * stack available for writing. Do not send S4 to the system
-             * power FDO until the image is complete.
+             * transition; the preparation helper restores working devices
+             * without invoking firmware, leaving the dump stack available for
+             * writing the image. Keep the second S4 transition below: that is
+             * the actual power-off attempt after the image is complete.
              */
 #if defined(_M_IX86)
             if (LegacyHibernate)
                 Status = PopLegacyHibernateDevices(TRUE, HiberGeneration);
             else
 #endif
-                Status = PopPrepareHibernationDevices();
+                Status = PopPrepareHibernateDevices();
             if (!NT_SUCCESS(Status))
             {
                 DPRINT1("Could not prepare devices for hibernation: 0x%lx\n",
@@ -3611,7 +3644,7 @@ PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
                 PopResyncSystemTimeAfterResume();
 #if defined(_M_IX86)
                 if (LegacyHibernate)
-                    Status = PopRestoreLegacyDevices(PowerActionHibernate);
+                    Status = PopRestoreDevices(PowerActionHibernate, NULL);
                 else
 #endif
                     Status = PopSetSystemPowerState(PowerSystemWorking,
@@ -3690,6 +3723,8 @@ PopSetSystemPowerAction(_In_ POWER_ACTION SystemAction,
                 (VOID)PopHiberFinished(Status);
 
             /* Reaching this point means the system did not remain in S4. */
+            if (NT_SUCCESS(Status))
+                Status = STATUS_UNSUCCESSFUL;
             {
                 NTSTATUS InvalidateStatus;
 
@@ -3777,7 +3812,49 @@ Exit:
 
     PopResumeBatterySampling();
 
+    if (SystemAction == PowerActionHibernate && PopStateCallout != NULL)
+    {
+        NTSTATUS NotifyStatus;
+        if (HiberServicesNotified)
+        {
+            HiberParameters.PowerStateTask = PowerState_ResumeServices;
+            NotifyStatus = PopStateCallout(&HiberParameters);
+            if (NT_SUCCESS(Status))
+                Status = NotifyStatus;
+        }
+        if (HiberAppsNotified)
+        {
+            HiberParameters.PowerStateTask = PowerState_ResumeApps;
+            NotifyStatus = PopStateCallout(&HiberParameters);
+            if (NT_SUCCESS(Status))
+                Status = NotifyStatus;
+        }
+    }
+
     /* We're done, return */
+    return Status;
+}
+
+/* Serialize the entire kernel-mode transition, including the image handle
+ * and global PopAction. User entry re-enters through Zw after privilege
+ * checks, so only the kernel-mode invocation owns this gate. */
+static volatile LONG PopSystemPowerActionBusy;
+
+NTSTATUS
+PopSetSystemPowerAction(
+    _In_ POWER_ACTION SystemAction,
+    _In_ SYSTEM_POWER_STATE MinSystemState,
+    _In_ ULONG Flags)
+{
+    NTSTATUS Status;
+    if (KeGetPreviousMode() != KernelMode)
+        return PopSetSystemPowerActionInternal(SystemAction, MinSystemState, Flags);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (InterlockedCompareExchange(&PopSystemPowerActionBusy, 1, 0))
+        return STATUS_DEVICE_BUSY;
+    Status = PopSetSystemPowerActionInternal(SystemAction, MinSystemState, Flags);
+    InterlockedExchange(&PopSystemPowerActionBusy, 0);
     return Status;
 }
 

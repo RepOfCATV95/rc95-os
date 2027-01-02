@@ -36,6 +36,10 @@ SmpCallCsrCreateProcess(IN PSB_API_MSG SbApiMsg,
 {
     NTSTATUS Status;
 
+    if (!SbApiMsg || !PortHandle ||
+        MessageLength != sizeof(SbApiMsg->u.CreateProcess))
+        return STATUS_INVALID_PARAMETER;
+
     /* Initialize the header and send the message to CSRSS */
     SbApiMsg->h.u2.ZeroInit = 0;
     SbApiMsg->h.u1.s1.DataLength = MessageLength + 8;
@@ -249,7 +253,7 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
         /* This failed, bail out */
         RtlFreeHeap(SmpHeap, 0, NewSubsystem);
         RtlLeaveCriticalSection(&SmpKnownSubSysLock);
-        return STATUS_NO_MEMORY;
+        return Status;
     }
 
     /* Insert the subsystem and release the lock. It can now be found */

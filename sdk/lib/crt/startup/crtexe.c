@@ -31,7 +31,8 @@ _CRTIMP extern char** __initenv;
 #endif
 
 /* This symbol is defined by ld.  */
-extern IMAGE_DOS_HEADER __ImageBase;
+/* Linker symbol denotes the complete mapped image, not just its DOS header. */
+extern unsigned char __ImageBase[];
 
 extern void __cdecl _fpreset (void);
 #define SPACECHAR _T(' ')
@@ -284,7 +285,7 @@ __tmainCRTStartup (void)
 	while (*lpszCommandLine && (*lpszCommandLine <= SPACECHAR))
 	  lpszCommandLine++;
 
-	__mingw_winmain_hInstance = (HINSTANCE) &__ImageBase;
+	__mingw_winmain_hInstance = (HINSTANCE) __ImageBase;
 	__mingw_winmain_lpCmdLine = lpszCommandLine;
 	__mingw_winmain_nShowCmd = StartupInfo.dwFlags & STARTF_USESHOWWINDOW ?
 				    StartupInfo.wShowWindow : SW_SHOWDEFAULT;
@@ -337,7 +338,7 @@ check_managed_app (void)
   mingw_initltssuo_force=1;
   mingw_initcharmax=1;
 
-  pDOSHeader = (PIMAGE_DOS_HEADER) &__ImageBase;
+  pDOSHeader = (PIMAGE_DOS_HEADER) __ImageBase;
   if (pDOSHeader->e_magic != IMAGE_DOS_SIGNATURE)
     return 0;
 

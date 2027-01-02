@@ -101,6 +101,7 @@ struct _RC95LDR_BIOS_STARTUP {
     uint32_t GraphicsModeDisabled;
     /* F8 sets this; the selected system-volume transaction consumes it. */
     uint32_t LaunchBtrfsUtility;
+    uint32_t BootDebugMode;
     RC95LDR_TEXTUI_ADVANCED_OPTION FirmwareMenuAdvancedOption;
     void *FirmwareMenuAdvancedOptionContext;
     RC95LDR_TEXTUI TextUi;

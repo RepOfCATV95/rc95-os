@@ -111,6 +111,7 @@ XhciRingExamineForwardProgress(
     /* Control and bulk URBs keep TransferFlags at the same offset */
     Urb = (PURB)IoGetCurrentIrpStackLocation(Irp)->Parameters.Others.Argument1;
     if (Urb != NULL &&
+        Urb->UrbHeader.Length >= FIELD_OFFSET(struct _URB_BULK_OR_INTERRUPT_TRANSFER, TransferFlags) + sizeof(ULONG) &&
         (Urb->UrbBulkOrInterruptTransfer.TransferFlags & USB3_URB_RESERVED_RESOURCES))
     {
         return WdfIoForwardProgressActionUseReservedRequest;
@@ -143,7 +144,10 @@ XhciTransferRing::Create(
     *Ring = NULL;
 
     TransferType = Endpoint->TransferType();
-    MaxStageSize = Controller->m_Buffers.MaxDmaSize() - PAGE_SIZE;
+    MaxStageSize = Controller->m_Buffers.MaxDmaSize();
+    if (MaxStageSize <= PAGE_SIZE)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    MaxStageSize -= PAGE_SIZE;
     NoLinkInTd = Controller->HasErrata(XhciErrata::RingKeepTdInOneSegment);
 
     if (TransferType == USB_ENDPOINT_TYPE_CONTROL)
@@ -164,7 +168,7 @@ XhciTransferRing::Create(
         SegmentSize = XhciRingSegmentBytes;
 
         if (NoLinkInTd)
-            MaxStageSize = XhciRingSingleSegmentStage;
+            MaxStageSize = min(MaxStageSize, XhciRingSingleSegmentStage);
     }
     else if (TransferType == USB_ENDPOINT_TYPE_ISOCHRONOUS)
     {
@@ -224,6 +228,7 @@ XhciTransferRing::Create(
         {
             DPRINT1("Ready notification for DCI %lu stream %lu not registered, 0x%08lx\n",
                     Endpoint->Dci(), StreamId, Status);
+            WdfObjectDelete(Queue);
             return Status;
         }
 
@@ -237,6 +242,7 @@ XhciTransferRing::Create(
         {
             DPRINT1("Segment growth work item for DCI %lu stream %lu not created, 0x%08lx\n",
                     Endpoint->Dci(), StreamId, Status);
+            WdfObjectDelete(Queue);
             return Status;
         }
     }
@@ -251,6 +257,7 @@ XhciTransferRing::Create(
     {
         DPRINT1("Completion DPC for DCI %lu stream %lu not created, 0x%08lx\n",
                 Endpoint->Dci(), StreamId, Status);
+        WdfObjectDelete(Queue);
         return Status;
     }
 
@@ -277,6 +284,7 @@ XhciTransferRing::Create(
     {
         DPRINT1("No initial segment for DCI %lu stream %lu, 0x%08lx\n",
                 Endpoint->Dci(), StreamId, Status);
+        WdfObjectDelete(Queue);
         return Status;
     }
 
@@ -291,6 +299,7 @@ XhciTransferRing::Create(
     {
         DPRINT1("Type setup for DCI %lu stream %lu failed, 0x%08lx\n",
                 Endpoint->Dci(), StreamId, Status);
+        WdfObjectDelete(Queue);
         return Status;
     }
 

@@ -610,7 +610,10 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
                                   &dwType,
                                   (LPBYTE)szValue,
                                   &Length);
-        if (lError == ERROR_SUCCESS)
+        if (lError == ERROR_SUCCESS && (dwType == REG_SZ || dwType == REG_EXPAND_SZ) &&
+            Length >= sizeof(WCHAR) && Length <= sizeof(szValue) &&
+            Length % sizeof(WCHAR) == 0 &&
+            szValue[Length / sizeof(WCHAR) - 1] == UNICODE_NULL)
         {
             SetUserEnvironmentVariable(Environment,
                                        L"ProgramFiles",
@@ -625,7 +628,10 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
                                   &dwType,
                                   (LPBYTE)szValue,
                                   &Length);
-        if (lError == ERROR_SUCCESS)
+        if (lError == ERROR_SUCCESS && (dwType == REG_SZ || dwType == REG_EXPAND_SZ) &&
+            Length >= sizeof(WCHAR) && Length <= sizeof(szValue) &&
+            Length % sizeof(WCHAR) == 0 &&
+            szValue[Length / sizeof(WCHAR) - 1] == UNICODE_NULL)
         {
             SetUserEnvironmentVariable(Environment,
                                        L"CommonProgramFiles",
@@ -651,14 +657,19 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
                                   &dwType,
                                   (LPBYTE)szValue,
                                   &Length);
-        if (lError == ERROR_SUCCESS)
+        if (lError == ERROR_SUCCESS && (dwType == REG_SZ || dwType == REG_EXPAND_SZ) &&
+            Length >= sizeof(WCHAR) && Length <= sizeof(szValue) &&
+            Length % sizeof(WCHAR) == 0 &&
+            szValue[Length / sizeof(WCHAR) - 1] == UNICODE_NULL)
         {
-            if (!ExpandEnvironmentStringsW(szValue,
-                                            PublicDirectory,
-                                            ARRAYSIZE(PublicDirectory)))
+            DWORD Expanded = ExpandEnvironmentStringsW(szValue, PublicDirectory,
+                                                       ARRAYSIZE(PublicDirectory));
+            if (!Expanded || Expanded > ARRAYSIZE(PublicDirectory))
             {
                 DPRINT1("Error: %lu\n", GetLastError());
                 RegCloseKey(hKey);
+                RtlDestroyEnvironment(*Environment);
+                *Environment = NULL;
                 return FALSE;
             }
 

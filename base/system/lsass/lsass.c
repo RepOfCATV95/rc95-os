@@ -44,11 +44,22 @@ wWinMain(IN HINSTANCE hInstance,
 {
     NTSTATUS Status = STATUS_SUCCESS;
 
+    UNREFERENCED_PARAMETER(hInstance);
+    UNREFERENCED_PARAMETER(hPrevInstance);
+    UNREFERENCED_PARAMETER(lpCmdLine);
+    UNREFERENCED_PARAMETER(nShowCmd);
+
     DPRINT("Local Security Authority Subsystem\n");
     DPRINT("  Initializing...\n");
 
-    /* Make us critical */
-    RtlSetProcessIsCritical(TRUE, NULL, TRUE);
+    /* Mark the security authority critical on retail as well as checked
+     * builds; this must not depend on the global debug-break flag. */
+    Status = RtlSetProcessIsCritical(TRUE, NULL, FALSE);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("LSASS: Unable to set critical process status (0x%08lX)\n", Status);
+        goto ByeBye;
+    }
 
     /* Initialize the LSA server DLL */
     Status = LsapInitLsa();

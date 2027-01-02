@@ -8,6 +8,7 @@ extern "C"
 /* GLOBAL VARIABLES *********************************************************/
 
 extern RTL_TIME_ZONE_INFORMATION ExpTimeZoneInfo;
+extern RTL_DYNAMIC_TIME_ZONE_INFORMATION ExpDynamicTimeZoneInfo;
 extern LARGE_INTEGER ExpTimeZoneBias;
 extern ULONG ExpTimeZoneId;
 extern ULONG ExpTickCountMultiplier;
@@ -1524,6 +1525,11 @@ BOOLEAN
 NTAPI
 ExTryToAcquireResourceExclusiveLite(
     IN PERESOURCE Resource
+);
+
+NTSTATUS
+ExpSetDynamicTimeZoneInformation(
+    IN PRTL_DYNAMIC_TIME_ZONE_INFORMATION TimeZoneInformation
 );
 
 NTSTATUS

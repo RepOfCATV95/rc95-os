@@ -50,6 +50,7 @@ Rc95PoRegisterHiberApic(const RC95_HIBER_APIC_OPS *Ops)
 static KSPIN_LOCK PopHiberLock;
 static BOOLEAN PopHiberInitialized;
 extern PLOADER_PARAMETER_BLOCK KeLoaderBlock;
+extern UNICODE_STRING IoArcBootDeviceName;
 
 /* Polled disk writer for the image, see the file for details */
 #include "hibdump.inc"
@@ -221,6 +222,13 @@ PopHiberLzCompress(
 #endif /* HIBERFILE_SUPPORTS_LZ_CHUNKS */
 
 static
+BOOLEAN
+PopHiberFatWriteFits(ULONGLONG Limit, ULONGLONG Offset, ULONG Length)
+{
+    return !Limit || (Offset <= Limit && (ULONGLONG)Length <= Limit - Offset);
+}
+
+static
 NTSTATUS
 PopHiberWriteAt(
     _In_ PPOP_HIBER_CONTEXT Context,
@@ -243,6 +251,11 @@ PopHiberWriteAt(
     {
         return STATUS_INTEGER_OVERFLOW;
     }
+
+    /* Ordinary file I/O can extend EOF; the dump writer must also respect
+     * the same FAT ceiling even when a final chunk crosses it. */
+    if (!PopHiberFatWriteFits(Context->FatFileLimit, Offset, Length))
+        return STATUS_DISK_FULL;
 
     /* At DISPATCH_LEVEL with interrupts off: no file system, no I/O manager */
     if (Context->DumpStackActive)
@@ -1377,14 +1390,21 @@ PopHiberSystemHandlerEx(
     if (NT_SUCCESS(Status))
         Status = PopHiberSerializeMemory(Context);
 
-    if (!UseDumpStack && NT_SUCCESS(Status))
+    /* Persist all payload bytes before publishing the complete header.
+     * The final flush below makes that header durable as a separate commit. */
+    if (NT_SUCCESS(Status))
     {
-        /*
-         * The image went through the file cache. It has to be on disk before
-         * anything powers the machine off, and before it is reported as
-         * complete.
-         */
-        Status = ZwFlushBuffersFile(Context->LinkFileHandle, &FlushIoStatus);
+        if (UseDumpStack)
+            Status = PopDumpStackFlush(Context->DumpStack);
+        else
+            Status = ZwFlushBuffersFile(Context->LinkFileHandle, &FlushIoStatus);
+    }
+    if (NT_SUCCESS(Status))
+    {
+        Context->ImageHeader.Flags |= HIBERFILE_FLAG_IMAGE_COMPLETE;
+        Status = PopHiberWriteImageHeader(Context);
+        if (!UseDumpStack && NT_SUCCESS(Status))
+            Status = ZwFlushBuffersFile(Context->LinkFileHandle, &FlushIoStatus);
     }
 
     if (UseDumpStack)
@@ -1544,6 +1564,9 @@ PopHiberInvalidateCommittedImage(
     IO_STATUS_BLOCK IoStatusBlock;
     NTSTATUS Status;
 
+    if (Context == NULL || Context->LinkFileHandle == NULL)
+        return STATUS_INVALID_PARAMETER;
+
     Context->ImageHeader.Flags &= ~HIBERFILE_FLAG_IMAGE_COMPLETE;
     Status = PopHiberWriteImageHeader(Context);
     if (NT_SUCCESS(Status))
@@ -1611,7 +1634,7 @@ PopHiberUpdateComplete(
     _In_ ULONG Percentage
 )
 {
-    CHAR HiberBuf[16];
+    CHAR HiberBuf[64];
 
     if (PopHiberContext == NULL ||
         !PopHiberContext->HiberStatusScreenInitialized)
@@ -1695,6 +1718,78 @@ PopHiberCalculateFileSize(
     return STATUS_SUCCESS;
 }
 
+/* FAT16 is restricted to the signed 32-bit file-size range; FAT32 has
+ * a 32-bit unsigned directory-entry size. Round down to entire clusters so
+ * the polled writer can allocate all extents without rounding over the cap.
+ * The FAT name also covers FAT12, whose volume is already much smaller. */
+static
+NTSTATUS
+PopHiberQueryFatLimit(
+    _In_ HANDLE FileHandle,
+    _Out_ PULONG64 Limit)
+{
+    union
+    {
+        ULONGLONG Alignment;
+        UCHAR Bytes[sizeof(FILE_FS_ATTRIBUTE_INFORMATION) + 32 * sizeof(WCHAR)];
+    } Storage;
+    PFILE_FS_ATTRIBUTE_INFORMATION Info = (PFILE_FS_ATTRIBUTE_INFORMATION)Storage.Bytes;
+    IO_STATUS_BLOCK Iosb;
+    UNICODE_STRING Name;
+    const UNICODE_STRING Fat = RTL_CONSTANT_STRING(L"FAT");
+    const UNICODE_STRING Fat16 = RTL_CONSTANT_STRING(L"FAT16");
+    const UNICODE_STRING Fat32 = RTL_CONSTANT_STRING(L"FAT32");
+    FILE_FS_SIZE_INFORMATION SizeInfo;
+    ULONGLONG Maximum, ClusterBytes;
+    ULONG NameOffset = FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName);
+    NTSTATUS Status;
+
+    *Limit = 0;
+    RtlZeroMemory(&Storage, sizeof(Storage));
+    Status = ZwQueryVolumeInformationFile(FileHandle, &Iosb, Info,
+                                         sizeof(Storage.Bytes),
+                                         FileFsAttributeInformation);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Iosb.Information < NameOffset || Iosb.Information > sizeof(Storage.Bytes) ||
+        !Info->FileSystemNameLength ||
+        Info->FileSystemNameLength > Iosb.Information - NameOffset ||
+        Info->FileSystemNameLength % sizeof(WCHAR))
+        return STATUS_FILE_CORRUPT_ERROR;
+
+    Name.Buffer = Info->FileSystemName;
+    Name.Length = Name.MaximumLength = (USHORT)Info->FileSystemNameLength;
+    if (RtlEqualUnicodeString(&Name, &Fat32, TRUE))
+        Maximum = 0xffffffffULL;
+    else if (RtlEqualUnicodeString(&Name, &Fat, TRUE) ||
+             RtlEqualUnicodeString(&Name, &Fat16, TRUE))
+        Maximum = 0x7fffffffULL;
+    else
+        return STATUS_SUCCESS;
+
+    Status = ZwQueryVolumeInformationFile(FileHandle, &Iosb, &SizeInfo,
+                                         sizeof(SizeInfo), FileFsSizeInformation);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Iosb.Information < sizeof(SizeInfo) || !SizeInfo.BytesPerSector ||
+        !SizeInfo.SectorsPerAllocationUnit)
+        return STATUS_FILE_CORRUPT_ERROR;
+
+    ClusterBytes = (ULONGLONG)SizeInfo.BytesPerSector * SizeInfo.SectorsPerAllocationUnit;
+    if (ClusterBytes > Maximum)
+        return STATUS_NOT_SUPPORTED;
+    *Limit = Maximum - Maximum % ClusterBytes;
+    return STATUS_SUCCESS;
+}
+
+static
+ULONGLONG
+PopHiberSelectFileSize(ULONGLONG Requested, ULONGLONG Existing, ULONGLONG Limit)
+{
+    ULONGLONG Size = Requested > Existing ? Requested : Existing;
+    return Limit && Size > Limit ? Limit : Size;
+}
+
 NTSTATUS
 NTAPI
 PopHiberOpenFile(
@@ -1703,12 +1798,14 @@ PopHiberOpenFile(
 {
     OBJECT_ATTRIBUTES ObjectAttributes;
     IO_STATUS_BLOCK IoStatusBlock;
-    UNICODE_STRING FileName = RTL_CONSTANT_STRING(L"\\hiberfil.sys");
+    WCHAR FileNameBuffer[256];
+    UNICODE_STRING FileName;
     FILE_END_OF_FILE_INFORMATION EndOfFile;
     FILE_STANDARD_INFORMATION StandardInfo;
     NTSTATUS Status;
     HANDLE FileHandle = NULL;
     BOOLEAN NewContext = FALSE;
+    ULONGLONG FatLimit, ExistingSize;
 
     if (PopHiberContext != NULL && PopHiberContext->LinkFileHandle != NULL)
     {
@@ -1724,6 +1821,20 @@ PopHiberOpenFile(
         if (!NT_SUCCESS(Status))
             return Status;
     }
+
+    if (Size > 0x7FFFFFFFFFFFFFFFULL)
+        return STATUS_INTEGER_OVERFLOW;
+
+    /* Match WINLOAD's selected boot-volume root, not the object-manager root
+     * or a drive letter that could change between boots. */
+    if (!IoArcBootDeviceName.Buffer || !IoArcBootDeviceName.Length)
+        return STATUS_DEVICE_NOT_READY;
+    RtlInitEmptyUnicodeString(&FileName, FileNameBuffer, sizeof(FileNameBuffer));
+    Status = RtlAppendUnicodeStringToString(&FileName, &IoArcBootDeviceName);
+    if (NT_SUCCESS(Status))
+        Status = RtlAppendUnicodeToString(&FileName, L"\\hiberfil.sys");
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     if (PopHiberContext == NULL)
     {
@@ -1778,9 +1889,20 @@ PopHiberOpenFile(
     if (!NT_SUCCESS(Status))
         goto Fail;
 
-    /* Only ever grow it */
-    if (StandardInfo.EndOfFile.QuadPart < 0 ||
-        (ULONGLONG)StandardInfo.EndOfFile.QuadPart < Size)
+    Status = PopHiberQueryFatLimit(FileHandle, &FatLimit);
+    if (!NT_SUCCESS(Status))
+        goto Fail;
+    if (StandardInfo.EndOfFile.QuadPart < 0)
+    {
+        Status = STATUS_FILE_CORRUPT_ERROR;
+        goto Fail;
+    }
+    ExistingSize = (ULONGLONG)StandardInfo.EndOfFile.QuadPart;
+
+    /* Preserve the grow-only policy for NTFS/Btrfs. A legacy oversized
+     * FAT hiberfile must also be shrunk to its filesystem ceiling. */
+    Size = PopHiberSelectFileSize(Size, ExistingSize, FatLimit);
+    if (ExistingSize != Size)
     {
         EndOfFile.EndOfFile.QuadPart = (LONGLONG)Size;
         Status = ZwSetInformationFile(FileHandle,
@@ -1792,6 +1914,7 @@ PopHiberOpenFile(
             goto Fail;
     }
 
+    PopHiberContext->FatFileLimit = FatLimit ? Size : 0;
     PopHiberContext->LinkFileHandle = FileHandle;
     PopCapabilities.HiberFilePresent = TRUE;
     PopCapabilities.SystemS4 = PopHiberIsSupported();
@@ -1827,6 +1950,7 @@ PopHiberCloseFile(
     {
         ZwClose(PopHiberContext->LinkFileHandle);
         PopHiberContext->LinkFileHandle = NULL;
+        PopHiberContext->FatFileLimit = 0;
     }
 
     /*

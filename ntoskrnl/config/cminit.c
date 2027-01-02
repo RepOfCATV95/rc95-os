@@ -212,6 +212,10 @@ CmpInitializeHive(
         CM_CHECK_REGISTRY_STATUS CheckStatus = CmCheckRegistry(Hive, CheckFlags);
         if (!CM_CHECK_REGISTRY_SUCCESS(CheckStatus))
         {
+            DPRINT1("CM: hive integrity check failed (status %lu, hive %p)\n",
+                    (ULONG)CheckStatus, Hive);
+            if (FileName) DPRINT1("CM: rejected hive %wZ\n", FileName);
+            HvFree(&Hive->Hive);
             /* Cleanup allocations and fail */
             ExDeleteResourceLite(Hive->FlusherLock);
             ExFreePoolWithTag(Hive->FlusherLock, TAG_CMHIVE);

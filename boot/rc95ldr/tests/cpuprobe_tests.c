@@ -1,9 +1,45 @@
 #include "rc95ldrrc95nativeprovider.h"
 #include <assert.h>
 #include <string.h>
+typedef struct {
+    unsigned Probes, Polls, Waits, KeyAfter, CriticalAt;
+    RC95LDR_STATUS DelayStatus;
+} THERMAL_FIXTURE;
+static int Probe(void *Context) {
+    THERMAL_FIXTURE *F=Context;
+    return ++F->Probes>=F->CriticalAt;
+}
+static RC95LDR_STATUS Poll(void *Context) {
+    THERMAL_FIXTURE *F=Context;
+    return ++F->Polls>=F->KeyAfter?Rc95LdrSuccess:Rc95LdrNotFound;
+}
+static RC95LDR_STATUS Delay(void *Context) {
+    THERMAL_FIXTURE *F=Context;
+    ++F->Waits;
+    return F->DelayStatus;
+}
+static void TestThermalContinuation(void) {
+    THERMAL_FIXTURE F={0,0,0,2,100,Rc95LdrSuccess};
+    assert(Rc95LdrWaitThermalContinue(&F,Probe,Poll,Delay));
+    assert(F.Polls==2 && F.Waits==1);
+    memset(&F,0,sizeof(F)); F.KeyAfter=1; F.CriticalAt=1;
+    assert(!Rc95LdrWaitThermalContinue(&F,Probe,Poll,Delay));
+    assert(F.Polls==0 && F.Waits==0);
+    memset(&F,0,sizeof(F)); F.KeyAfter=1; F.CriticalAt=2;
+    assert(!Rc95LdrWaitThermalContinue(&F,Probe,Poll,Delay));
+    memset(&F,0,sizeof(F)); F.KeyAfter=100; F.CriticalAt=200;
+    assert(!Rc95LdrWaitThermalContinue(&F,Probe,Poll,Delay) && F.Waits==50);
+    memset(&F,0,sizeof(F)); F.KeyAfter=100; F.CriticalAt=200; F.DelayStatus=Rc95LdrUnsupported;
+    assert(!Rc95LdrWaitThermalContinue(&F,Probe,Poll,Delay) && F.Waits==1);
+}
 int main(void) {
     RC95LDR_RC95_CPU_INFO Cpu;
     RC95LDR_STATUS Status;
+    TestThermalContinuation();
+    assert(!Rc95LdrThermalCriticalStatus(0));
+    assert(!Rc95LdrThermalCriticalStatus(0x20));
+    assert(Rc95LdrThermalCriticalStatus(0x10));
+    assert(Rc95LdrThermalCriticalStatus(0x30));
     memset(&Cpu,0,sizeof(Cpu));
     Status=Rc95LdrQueryX86Cpu(NULL,Rc95LdrNtArchAmd64,&Cpu);
     if(Status==Rc95LdrUnsupported) return 0;

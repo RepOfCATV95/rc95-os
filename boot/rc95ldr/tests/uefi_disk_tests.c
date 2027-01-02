@@ -136,6 +136,49 @@ static int test_mbr_enumeration(void)
 }
 
 static int
+test_multiple_primary_mbr_partitions(void)
+{
+    RC95LDR_UEFI_FIRMWARE_OPS Ops;
+    RC95LDR_PARTITION_INFO Parts[4];
+    uint8_t Scratch[512u + 128u * 128u];
+    size_t Count = 0, OldHandleCount = TestHandleCount;
+    RC95LDR_STATUS Status;
+    unsigned i;
+
+    /* Each filesystem probe overwrites the scratch sector. The second MBR
+       entry must still come from LBA zero rather than the first VBR. */
+    memset(Disk, 0, sizeof(Disk));
+    p32(Disk + 440, 0x12345678);
+    Disk[510] = 0x55;
+    Disk[511] = 0xaa;
+    for (i = 0; i < 2; ++i)
+    {
+        uint8_t *Entry = Disk + 446 + i * 16;
+        uint32_t Start = 8u + i * 32u;
+        uint8_t *Vbr = Disk + Start * 512u;
+        Entry[4] = 7;
+        p32(Entry + 8, Start);
+        p32(Entry + 12, 16);
+        memcpy(Vbr + 3, "NTFS ", 5);
+        Vbr[510] = 0x55;
+        Vbr[511] = 0xaa;
+    }
+    memset(&Ops, 0, sizeof(Ops));
+    Ops.GetHandleCount = count_handles;
+    Ops.GetHandleAt = get_handle;
+    Ops.OpenBlockIo = open_io;
+    Ops.GetDevicePath = get_path;
+    TestHandleCount = 1;
+    Status = Rc95LdrUefiEnumeratePartitions(&Ops, Parts, 4, &Count,
+                                            Scratch, sizeof(Scratch));
+    TestHandleCount = OldHandleCount;
+    return Status == Rc95LdrSuccess && Count == 2 &&
+        Parts[0].StartLba == 8 && Parts[1].StartLba == 40 &&
+        Parts[0].FileSystem == Rc95LdrFsNtfs &&
+        Parts[1].FileSystem == Rc95LdrFsNtfs;
+}
+
+static int
 test_mbr_cloned_disk_identity(void)
 {
     RC95LDR_UEFI_FIRMWARE_OPS Ops;
@@ -773,6 +816,11 @@ int main(void)
     if (!test_gpt_disk_image_fixtures())
     {
         puts("RC95LDR UEFI GPT disk-image fixtures failed");
+        return 1;
+    }
+    if (!test_multiple_primary_mbr_partitions())
+    {
+        puts("RC95LDR multiple-primary MBR enumeration failed");
         return 1;
     }
     if (!test_mbr_cloned_disk_identity())

@@ -310,6 +310,9 @@ static HRESULT WINAPI ConnectionPoint_Advise(IConnectionPoint *iface, IUnknown *
 
     TRACE("(%p)->(%p %p)\n", This, pUnkSink, pdwCookie);
 
+    if (!pdwCookie) return E_POINTER;
+    *pdwCookie = 0;
+    if (!pUnkSink) return E_POINTER;
     hres = IUnknown_QueryInterface(pUnkSink, &This->iid, (void**)&disp);
     if(FAILED(hres)) {
         hres = IUnknown_QueryInterface(pUnkSink, &IID_IDispatch, (void**)&disp);
@@ -323,10 +326,26 @@ static HRESULT WINAPI ConnectionPoint_Advise(IConnectionPoint *iface, IUnknown *
                 break;
         }
 
-        if(i == This->sinks_size)
-            This->sinks = realloc(This->sinks, (++This->sinks_size) * sizeof(*This->sinks));
+        if(i == This->sinks_size) {
+            IDispatch **sinks;
+            if (i >= MAXDWORD / sizeof(*sinks)) {
+                IDispatch_Release(disp);
+                return E_OUTOFMEMORY;
+            }
+            sinks = realloc(This->sinks, ((SIZE_T)i + 1) * sizeof(*sinks));
+            if(!sinks) {
+                IDispatch_Release(disp);
+                return E_OUTOFMEMORY;
+            }
+            This->sinks = sinks;
+            This->sinks_size++;
+        }
     }else {
         This->sinks = malloc(sizeof(*This->sinks));
+        if(!This->sinks) {
+            IDispatch_Release(disp);
+            return E_OUTOFMEMORY;
+        }
         This->sinks_size = 1;
         i = 0;
     }

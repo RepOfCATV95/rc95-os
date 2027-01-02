@@ -236,16 +236,17 @@ LuiPaintStatusText(HDC Target)
         OldBkMode = SetBkMode(Target, TRANSPARENT);
         SetTextColor(Target, RGB(255, 255, 255));
 
-        TextRect.left = g_LuiContext.Width / 3;
+        TextRect.left = g_LuiContext.Width / 16;
         TextRect.top = (g_LuiContext.Height / 2) + 34;
-        TextRect.right = (g_LuiContext.Width / 2) + 172;
-        TextRect.bottom = TextRect.top + GetDeviceCaps(Target, LOGPIXELSY);
+        TextRect.right = g_LuiContext.Width - TextRect.left;
+        TextRect.bottom = min(g_LuiContext.Height,
+                              TextRect.top + 2 * GetDeviceCaps(Target, LOGPIXELSY));
 
         DrawTextW(Target,
                   g_LuiContext.StatusText,
                   -1,
                   &TextRect,
-                  DT_NOPREFIX | DT_WORDBREAK | DT_RIGHT);
+                  DT_NOPREFIX | DT_WORDBREAK | DT_CENTER);
 
         SetBkMode(Target, OldBkMode);
         SelectObject(Target, OldFont);

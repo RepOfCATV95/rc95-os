@@ -32,6 +32,7 @@ Start:
     mov es,ax
     mov ss,ax
     mov sp,0x7000
+    sti
     cld
     mov [DRIVE],dl
     mov ax,[B+0x0b]
@@ -177,8 +178,8 @@ ReadSector:
     mov dl,[DRIVE]
     mov ah,0x42
     int 0x13
-    lea sp,[si+16]
     jc Fail
+    add sp,16
     ret
 NotFound:
 Bad:

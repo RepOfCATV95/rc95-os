@@ -8,6 +8,7 @@
 #include "rc95ldrdiscoveryuefi.h"
 #include "rc95bcdwalk.h"
 #include <string.h>
+#include "rc95ldrkernelswitches.h"
 
 static const uint8_t EspGuid[16] = {
     0x28,0x73,0x2a,0xc1,0xf8,0xf1,0xd2,0x11,
@@ -105,6 +106,8 @@ Rc95LdrDiscoverUefiWindows(
                         {
                             Status = Rc95LdrResolveBcdBootTarget(&Hive,
                                 Partitions, PartitionCount, Selected, &Trial);
+                            if (Status == Rc95LdrSuccess && Ops->DebugMode)
+                                Status = Rc95LdrApplyDebugMode(&Trial, *Ops->DebugMode);
                             if (Status == Rc95LdrSuccess)
                                 Trial.GraphicsModeDisabled =
                                     Selected->GraphicsModeDisabled;

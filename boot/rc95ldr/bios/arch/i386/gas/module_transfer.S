@@ -34,3 +34,10 @@ CNAME(Rc95LdrBiosReadPhysicalZero):
     xor eax, eax
     movzx eax, byte ptr [eax]
     ret
+
+/* Read the identity-mapped BIOS data-area timer. */
+.global CNAME(Rc95LdrBiosReadClockTick)
+CNAME(Rc95LdrBiosReadClockTick):
+    mov eax, 0x46c
+    mov eax, dword ptr [eax]
+    ret

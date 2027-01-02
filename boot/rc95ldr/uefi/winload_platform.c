@@ -1163,9 +1163,8 @@ Rc95LdrUefiBuildRc95BootRequest(void *FlowContext,
     Request->OsFamily = Rc95LdrOsRc95;
     Request->Firmware = Rc95LdrFirmwareUefi;
     Request->BootEntryKind = Rc95LdrEntryRc95Winload;
-    /* Common WINLOAD entry promotes this to inspection-only when native
-       firmware inspection callbacks are bound. No destructive resume yet. */
-    Request->ResumePolicy = Rc95LdrResumeDisabled;
+    /* Detect a committed image even without safe physical restore callbacks. */
+    Request->ResumePolicy = Rc95LdrResumeInspectOnly;
     Request->SystemRoot = I->SystemRootUtf16;
     Request->KernelPath = S->KernelPath;
     Request->HalPath = S->HalPath;

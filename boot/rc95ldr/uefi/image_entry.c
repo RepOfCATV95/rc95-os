@@ -185,14 +185,23 @@ UefiDispatchInitialize(void *Opaque, RC95LDR_BOOT_CONTEXT *BootContext)
 {
     RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT *Context =
         (RC95LDR_UEFI_IMAGE_DISPATCH_CONTEXT *)Opaque;
+    RC95LDR_STATUS Status;
     (void)BootContext;
     if (!Context || !Context->ImageHandle || !Context->SystemTable ||
         !Context->Configuration)
         return Rc95LdrInvalidParameter;
     memset(&Context->Image, 0, sizeof(Context->Image));
     memset(&Context->BootSource, 0, sizeof(Context->BootSource));
-    return Rc95LdrUefiInitializeImage(
+    Status=Rc95LdrUefiInitializeImage(
         Context->ImageHandle, Context->SystemTable, &Context->Image);
+    if (Status==Rc95LdrSuccess)
+    {
+        /* Initialize firmware console input once, before presenting any menu.
+         * Headless firmware remains bootable even without a keyboard. */
+        EFI_SIMPLE_TEXT_INPUT_PROTOCOL *Input=Context->SystemTable->ConIn;
+        if (Input && Input->Reset) (void)Input->Reset(Input,FALSE);
+    }
+    return Status;
 }
 
 static RC95LDR_STATUS

@@ -181,7 +181,7 @@ TestBuildRequest(void)
     CHECK(Request.OsFamily == Rc95LdrOsRc95);
     CHECK(Request.Firmware == Rc95LdrFirmwareBios);
     CHECK(Request.BootEntryKind == Rc95LdrEntryRc95Winload);
-    CHECK(Request.ResumePolicy == Rc95LdrResumeDisabled);
+    CHECK(Request.ResumePolicy == Rc95LdrResumeInspectOnly);
     CHECK(Request.SystemRoot == Install.SystemRootUtf16);
     CHECK(EqualsAscii(Request.KernelPath, "\\Windows\\System32\\ntoskrnl.exe"));
     CHECK(EqualsAscii(Request.HalPath, "\\Windows\\System32\\hal.dll"));

@@ -28,6 +28,7 @@
   */
 
 #include <precomp.h>
+#include <reactos/rc95thermal.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -71,6 +72,8 @@ acpi_device_register (
 	return_VALUE(result);
 }
 
+
+static void Rc95AcpiThermalNotify(ACPI_HANDLE, UINT32, void *);
 
 static int
 acpi_device_unregister (
@@ -1173,6 +1176,7 @@ acpi_bus_add (
 	memset(device, 0, sizeof(struct acpi_device));
 
 	device->handle = handle;
+	device->device_type = type;
 	device->parent = parent;
 
 	/*
@@ -1492,7 +1496,9 @@ acpi_bus_remove (
 	if (!device)
 		return_VALUE(AE_NOT_FOUND);
 
-	acpi_device_unregister(device);
+    if (device->device_type == ACPI_BUS_TYPE_THERMAL)
+        AcpiRemoveNotifyHandler(device->handle, ACPI_DEVICE_NOTIFY, Rc95AcpiThermalNotify);
+    acpi_device_unregister(device);
 
 	if (device->pnp.cid_list)
 		ExFreePoolWithTag(device->pnp.cid_list, 'DpcA');
@@ -1510,6 +1516,24 @@ acpi_bus_remove (
 /* The namespace walker tracks actual scope depth. Only a successfully
  * added device changes the logical ACPI parent; Scope() and other
  * namespace objects must not pop the parent when the walk ascends. */
+/* A thermal-zone notification alone is not evidence of a critical trip.
+ * Re-read the firmware's current and critical values in tenths of kelvin. */
+static void
+Rc95AcpiThermalNotify(ACPI_HANDLE Handle, UINT32 Type, void *Context)
+{
+    unsigned long long Current, Critical;
+    UNREFERENCED_PARAMETER(Context);
+    if (Type != ACPI_THERMAL_NOTIFY_TEMPERATURE &&
+        Type != ACPI_THERMAL_NOTIFY_THRESHOLDS &&
+        Type != ACPI_THERMAL_NOTIFY_CRITICAL) return;
+    if (ACPI_FAILURE(acpi_evaluate_integer(Handle, "_TMP", NULL, &Current)) ||
+        ACPI_FAILURE(acpi_evaluate_integer(Handle, "_CRT", NULL, &Critical)))
+        return;
+    if (Current >= 2000 && Current <= 6000 && Critical >= 2000 && Critical <= 6000 &&
+        Current >= Critical)
+        KeBugCheckEx(RC95_THERMAL_SHUTDOWN,(ULONG_PTR)Current,(ULONG_PTR)Critical,0,0);
+}
+
 static ACPI_STATUS
 acpi_bus_scan_enter (
 	ACPI_HANDLE handle,
@@ -1552,8 +1576,13 @@ acpi_bus_scan_enter (
 		return AE_CTRL_DEPTH;
 	}
 
-	*parent = child;
-	return AE_OK;
+    if (bus_type == ACPI_BUS_TYPE_THERMAL) {
+        if (ACPI_SUCCESS(AcpiInstallNotifyHandler(handle, ACPI_DEVICE_NOTIFY,
+                                                  Rc95AcpiThermalNotify, NULL)))
+            Rc95AcpiThermalNotify(handle, ACPI_THERMAL_NOTIFY_TEMPERATURE, NULL);
+    }
+    *parent = child;
+    return AE_OK;
 }
 
 static ACPI_STATUS

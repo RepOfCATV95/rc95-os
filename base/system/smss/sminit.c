@@ -61,8 +61,9 @@ SmpSaveRegistryValue(IN PLIST_ENTRY ListAddress,
                      IN BOOLEAN Flags)
 {
     PSMP_REGISTRY_VALUE RegEntry;
-    UNICODE_STRING NameString, ValueString;
+    UNICODE_STRING NameString, ValueString, NewValue;
     ANSI_STRING AnsiValueString;
+    NTSTATUS Status;
     PLIST_ENTRY NextEntry;
 
     /* Convert to unicode strings */
@@ -102,88 +103,50 @@ SmpSaveRegistryValue(IN PLIST_ENTRY ListAddress,
         }
     }
 
-    /* Are we adding on, or creating a new entry */
+    /* Prepare both representations before modifying an existing entry. */
+    RtlInitUnicodeString(&NewValue, NULL);
+    RtlInitEmptyAnsiString(&AnsiValueString, NULL, 0);
+    if (Value)
+    {
+        Status = RtlDuplicateUnicodeString(RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE |
+                                           RTL_DUPLICATE_UNICODE_STRING_ALLOCATE_NULL_STRING,
+                                           &ValueString, &NewValue);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        Status = RtlUnicodeStringToAnsiString(&AnsiValueString, &NewValue, TRUE);
+        if (!NT_SUCCESS(Status))
+        {
+            RtlFreeUnicodeString(&NewValue);
+            return Status;
+        }
+    }
+
     if (!RegEntry)
     {
-        /* A new entry -- allocate it */
-        RegEntry = RtlAllocateHeap(RtlGetProcessHeap(),
-                                   SmBaseTag,
-                                   sizeof(SMP_REGISTRY_VALUE) +
-                                   NameString.MaximumLength);
-        if (!RegEntry) return STATUS_NO_MEMORY;
-
-        /* Initialize the list and set all values to NULL */
-        InitializeListHead(&RegEntry->Entry);
+        RegEntry = RtlAllocateHeap(RtlGetProcessHeap(), SmBaseTag,
+                                   sizeof(SMP_REGISTRY_VALUE) + NameString.MaximumLength);
+        if (!RegEntry)
+        {
+            RtlFreeAnsiString(&AnsiValueString);
+            RtlFreeUnicodeString(&NewValue);
+            return STATUS_NO_MEMORY;
+        }
         RegEntry->AnsiValue = NULL;
-        RegEntry->Value.Buffer = NULL;
-
-        /* Copy and initialize the value name */
+        RtlInitUnicodeString(&RegEntry->Value, NULL);
         RegEntry->Name.Buffer = (PWCHAR)(RegEntry + 1);
         RegEntry->Name.Length = NameString.Length;
         RegEntry->Name.MaximumLength = NameString.MaximumLength;
-        RtlCopyMemory(RegEntry->Name.Buffer,
-                      NameString.Buffer,
-                      NameString.MaximumLength);
-
-        /* Add this entry into the list */
+        if (NameString.MaximumLength)
+            RtlCopyMemory(RegEntry->Name.Buffer, NameString.Buffer, NameString.MaximumLength);
         InsertTailList(ListAddress, &RegEntry->Entry);
     }
 
-    /* Did we have an old value buffer? */
-    if (RegEntry->Value.Buffer)
-    {
-        /* Free it */
-        ASSERT(RegEntry->Value.Length != 0);
-        RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry->Value.Buffer);
-    }
-
-    /* Is there no value associated? */
-    if (!Value)
-    {
-        /* We're done here */
-        RtlInitUnicodeString(&RegEntry->Value, NULL);
-        return STATUS_SUCCESS;
-    }
-
-    /* There is a value, so allocate a buffer for it */
-    RegEntry->Value.Buffer = RtlAllocateHeap(RtlGetProcessHeap(),
-                                             SmBaseTag,
-                                             ValueString.MaximumLength);
-    if (!RegEntry->Value.Buffer)
-    {
-        /* Out of memory, undo */
-        RemoveEntryList(&RegEntry->Entry);
-        RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry);
-        return STATUS_NO_MEMORY;
-    }
-
-    /* Copy the value into the entry */
-    RegEntry->Value.Length = ValueString.Length;
-    RegEntry->Value.MaximumLength = ValueString.MaximumLength;
-    RtlCopyMemory(RegEntry->Value.Buffer,
-                  ValueString.Buffer,
-                  ValueString.MaximumLength);
-
-    /* Now allocate memory for an ANSI copy of it */
-    RegEntry->AnsiValue = RtlAllocateHeap(RtlGetProcessHeap(),
-                                          SmBaseTag,
-                                          (ValueString.Length / sizeof(WCHAR)) +
-                                          sizeof(ANSI_NULL));
-    if (!RegEntry->AnsiValue)
-    {
-        /* Out of memory, undo */
-        RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry->Value.Buffer);
-        RemoveEntryList(&RegEntry->Entry);
-        RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry);
-        return STATUS_NO_MEMORY;
-    }
-
-    /* Convert the Unicode value string and return success */
-    RtlInitEmptyAnsiString(&AnsiValueString,
-                           RegEntry->AnsiValue,
-                           (ValueString.Length / sizeof(WCHAR)) +
-                           sizeof(ANSI_NULL));
-    RtlUnicodeStringToAnsiString(&AnsiValueString, &ValueString, FALSE);
+    RtlFreeUnicodeString(&RegEntry->Value);
+    if (RegEntry->AnsiValue)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry->AnsiValue);
+    RegEntry->Value = NewValue;
+    RegEntry->AnsiValue = AnsiValueString.Buffer;
     return STATUS_SUCCESS;
 }
 
@@ -228,7 +191,7 @@ SmpConfigureProtectionMode(IN PWSTR ValueName,
                            IN PVOID EntryContext)
 {
     /* Make sure the value is valid */
-    if (ValueLength == sizeof(ULONG))
+    if (ValueType == REG_DWORD && ValueData && ValueLength == sizeof(ULONG))
     {
         /* Read it */
         SmpProtectionMode = *(PULONG)ValueData;
@@ -255,7 +218,7 @@ SmpConfigureAllowProtectedRenames(IN PWSTR ValueName,
                                   IN PVOID EntryContext)
 {
     /* Make sure the value is valid */
-    if (ValueLength == sizeof(ULONG))
+    if (ValueType == REG_DWORD && ValueData && ValueLength == sizeof(ULONG))
     {
         /* Read it */
         SmpAllowProtectedRenames = *(PULONG)ValueData;
@@ -349,12 +312,26 @@ SmpConfigureExecute(IN PWSTR ValueName,
     size_t StrLength;
 
     /* If the value is invalid or empty, skip it */
+    if (!ValueData || ValueLength % sizeof(WCHAR) ||
+        (ValueType != REG_SZ && ValueType != REG_EXPAND_SZ)) return STATUS_SUCCESS;
     Status = RtlStringCbLengthW(ValueData, ValueLength, &StrLength);
     if (!NT_SUCCESS(Status) || (StrLength < sizeof(WCHAR)))
         return STATUS_SUCCESS;
 
     /* Save the value into the list */
     return SmpSaveRegistryValue(EntryContext, ValueData, NULL, TRUE);
+}
+
+/* A pending rename is a pair of NUL-terminated strings. Read the complete
+ * MULTI_SZ at once: an empty destination is a deletion, not a terminator. */
+static PWCHAR
+SmpBoundedRegistryString(PWCHAR String, PWCHAR End)
+{
+    PWCHAR Cursor = String;
+    while (Cursor < End && *Cursor) ++Cursor;
+    if (Cursor == End || (ULONG_PTR)(Cursor - String) >= MAXUSHORT / sizeof(WCHAR) - 1)
+        return NULL;
+    return Cursor + 1;
 }
 
 NTSTATUS
@@ -366,26 +343,36 @@ SmpConfigureFileRenames(IN PWSTR ValueName,
                         IN PVOID Context,
                         IN PVOID EntryContext)
 {
+    PWCHAR Start = ValueData, End, Source, Destination, Next;
     NTSTATUS Status;
-    static PWCHAR Canary = NULL;
+    UNREFERENCED_PARAMETER(ValueName);
+    UNREFERENCED_PARAMETER(Context);
 
-    /* Check if this is the second call */
-    if (Canary)
-    {
-        /* Save the data into the list */
-        DPRINT("Renamed file: '%S' - '%S'\n", Canary, ValueData);
-        Status = SmpSaveRegistryValue(EntryContext, Canary, ValueData, FALSE);
-        Canary = NULL;
-    }
-    else
-    {
-        /* This it the first call, do nothing until we get the second call */
-        Canary = ValueData;
-        Status = STATUS_SUCCESS;
-    }
+    if (ValueType != REG_MULTI_SZ || !Start ||
+        ValueLength < 2 * sizeof(WCHAR) || ValueLength % sizeof(WCHAR))
+        return STATUS_SUCCESS;
+    End = Start + ValueLength / sizeof(WCHAR);
+    if (End[-1] || End[-2]) return STATUS_SUCCESS;
 
-    /* Return the status */
-    return Status;
+    /* Validate the entire sequence before inserting any requests. */
+    for (Source = Start; Source < End && *Source; Source = Next)
+    {
+        Destination = SmpBoundedRegistryString(Source, End);
+        if (!Destination || Destination == End) return STATUS_SUCCESS;
+        Next = SmpBoundedRegistryString(Destination, End);
+        if (!Next) return STATUS_SUCCESS;
+    }
+    for (Next = Source; Next < End; ++Next)
+        if (*Next) return STATUS_SUCCESS;
+
+    for (Source = Start; Source < End && *Source; Source = Next)
+    {
+        Destination = SmpBoundedRegistryString(Source, End);
+        Next = SmpBoundedRegistryString(Destination, End);
+        Status = SmpSaveRegistryValue(EntryContext, Source, Destination, FALSE);
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -397,29 +384,23 @@ SmpConfigureExcludeKnownDlls(IN PWSTR ValueName,
                              IN PVOID Context,
                              IN PVOID EntryContext)
 {
-    PWCHAR DllName;
+    PWCHAR DllName = ValueData, End, Next;
     NTSTATUS Status;
+    UNREFERENCED_PARAMETER(ValueName);
+    UNREFERENCED_PARAMETER(Context);
 
-    /* Make sure the value type is valid */
-    if ((ValueType == REG_MULTI_SZ) || (ValueType == REG_SZ))
+    if (!DllName || ValueLength % sizeof(WCHAR) ||
+        (ValueType != REG_MULTI_SZ && ValueType != REG_SZ))
+        return STATUS_SUCCESS;
+    End = DllName + ValueLength / sizeof(WCHAR);
+    while (DllName < End && *DllName)
     {
-        /* Keep going for each DLL in the list */
-        DllName = ValueData;
-        while (*DllName)
-        {
-            /* Add this to the linked list */
-            DPRINT("Excluded DLL: %S\n", DllName);
-            Status = SmpSaveRegistryValue(EntryContext, DllName, NULL, TRUE);
-
-            /* Bail out on failure or if only one DLL name was present */
-            if (!(NT_SUCCESS(Status)) || (ValueType == REG_SZ)) return Status;
-
-            /* Otherwise, move to the next DLL name */
-            DllName += wcslen(DllName) + 1;
-        }
+        Next = SmpBoundedRegistryString(DllName, End);
+        if (!Next) return STATUS_SUCCESS;
+        Status = SmpSaveRegistryValue(EntryContext, DllName, NULL, TRUE);
+        if (!NT_SUCCESS(Status) || ValueType == REG_SZ) return Status;
+        DllName = Next;
     }
-
-    /* All done */
     return STATUS_SUCCESS;
 }
 
@@ -519,6 +500,13 @@ SmpConfigureEnvironment(IN PWSTR ValueName,
 {
     NTSTATUS Status;
     UNICODE_STRING ValueString, DataString;
+
+    /* Registry strings need not be NUL-terminated on disk. */
+    if (!ValueName || !ValueData || ValueLength < sizeof(WCHAR) ||
+        ValueLength > MAXUSHORT - sizeof(WCHAR) || ValueLength % sizeof(WCHAR) ||
+        (ValueType != REG_SZ && ValueType != REG_EXPAND_SZ) ||
+        ((PWCHAR)ValueData)[ValueLength / sizeof(WCHAR) - 1] != UNICODE_NULL)
+        return STATUS_INVALID_PARAMETER;
 
     /* Convert the strings into UNICODE_STRING and set the variable defined */
     RtlInitUnicodeString(&ValueString, ValueName);
@@ -679,7 +667,7 @@ SmpRegistryConfigurationTable[] =
 
     {
         SmpConfigureFileRenames,
-        RTL_QUERY_REGISTRY_DELETE,
+        RTL_QUERY_REGISTRY_DELETE | RTL_QUERY_REGISTRY_NOEXPAND,
         L"PendingFileRenameOperations",
         &SmpFileRenameList,
         REG_NONE,
@@ -689,7 +677,7 @@ SmpRegistryConfigurationTable[] =
 
     {
         SmpConfigureFileRenames,
-        RTL_QUERY_REGISTRY_DELETE,
+        RTL_QUERY_REGISTRY_DELETE | RTL_QUERY_REGISTRY_NOEXPAND,
         L"PendingFileRenameOperations2",
         &SmpFileRenameList,
         REG_NONE,
@@ -699,7 +687,7 @@ SmpRegistryConfigurationTable[] =
 
     {
         SmpConfigureExcludeKnownDlls,
-        0,
+        RTL_QUERY_REGISTRY_NOEXPAND,
         L"ExcludeFromKnownDlls",
         &SmpExcludeKnownDllsList,
         REG_MULTI_SZ,
@@ -2614,7 +2602,10 @@ SmpLoadDataFromRegistry(OUT PUNICODE_STRING InitialCommand)
 
         /* Execute it */
         RegEntry = CONTAINING_RECORD(NextEntry, SMP_REGISTRY_VALUE, Entry);
-        SmpExecuteCommand(&RegEntry->Name, 0, NULL, SMP_BOOT_EXECUTE_FLAG);
+        Status = SmpExecuteCommand(&RegEntry->Name, 0, NULL, SMP_BOOT_EXECUTE_FLAG);
+        if (!NT_SUCCESS(Status))
+            DPRINT1("SMSS: BootExecute command %wZ failed (status %lx)\n",
+                    &RegEntry->Name, Status);
 
         /* And free it */
         if (RegEntry->AnsiValue) RtlFreeHeap(RtlGetProcessHeap(), 0, RegEntry->AnsiValue);
@@ -2671,7 +2662,12 @@ SmpLoadDataFromRegistry(OUT PUNICODE_STRING InitialCommand)
     }
 
     /* Tell Cm it's now safe to fully enable write access to the registry */
-    NtInitializeRegistry(CM_BOOT_FLAG_SMSS);
+    Status = NtInitializeRegistry(CM_BOOT_FLAG_SMSS);
+    if (!NT_SUCCESS(Status))
+    {
+        SMSS_CHECKPOINT(NtInitializeRegistry, Status);
+        return Status;
+    }
 
     /* Create all the system-based environment variables for later inheriting */
     Status = SmpCreateDynamicEnvironmentVariables();
@@ -2701,6 +2697,8 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
     UNICODE_STRING PortName, EventName;
     HANDLE EventHandle, PortHandle;
     ULONG HardErrorMode;
+
+    *ProcessHandle = NULL;
 
     /* Create the SMSS Heap */
     SmBaseTag = RtlCreateTagHeap(RtlGetProcessHeap(),
@@ -2817,8 +2815,14 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
     if (NT_SUCCESS(Status))
     {
         /* BootExecute has completed. Set the event and save the CSRSS handle. */
-        *ProcessHandle = SmpWindowsSubSysProcess;
-        NtSetEvent(EventHandle, NULL);
+        if (!SmpWindowsSubSysProcess)
+            Status = STATUS_INVALID_HANDLE;
+        else
+        {
+            Status = NtSetEvent(EventHandle, NULL);
+            if (NT_SUCCESS(Status))
+                *ProcessHandle = SmpWindowsSubSysProcess;
+        }
     }
     NtClose(EventHandle);
 

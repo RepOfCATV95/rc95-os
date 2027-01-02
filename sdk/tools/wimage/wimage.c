@@ -2,7 +2,7 @@
  * PROJECT:    RC95-OS WIM image utility
  * LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
  * PURPOSE:    Capture, inspect, verify and extract WIM archives.
- * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,7 +32,7 @@
 #include <libwim/wim_capture.h>
 #include <libwim/sha1.h>
 
-#define WIMAGE_VERSION "0.4"
+#define WIMAGE_VERSION "0.5"
 #define WIMAGE_MAX_RESOURCE_SIZE (UINT64_C(1024) * 1024 * 1024)
 #define WIMAGE_SETUP_RESOURCE_SIZE (UINT64_C(128) * 1024 * 1024)
 #define WIMAGE_IO_SIZE (256u * 1024u)
@@ -173,64 +173,6 @@ static int InspectImage(const char *Path)
     return 0;
 }
 
-static int ExtractXml(const char *ImagePath, const char *OutputPath)
-{
-    WIM_IO *ImageData;
-    uint8_t *XmlData;
-    WIM_READER *Reader = OpenImage(ImagePath, &ImageData);
-    WIM_RESOURCE_DESCRIPTOR Descriptor;
-    size_t OutputUsed = 0;
-    WIM_READER_STATUS Status;
-    FILE *OutputFile;
-    if (!Reader)
-        return 1;
-    Status = WimReaderGetResource(Reader, WIM_RESOURCE_XML_DATA, &Descriptor);
-    if (Status != WIM_READER_OK || !Descriptor.OriginalSize ||
-        Descriptor.OriginalSize > WIMAGE_MAX_RESOURCE_SIZE) {
-        fprintf(stderr, "wimage: WIM has no usable XML resource\n");
-        WimReaderClose(Reader);
-        WimIoClose(ImageData);
-        return 1;
-    }
-    XmlData = (uint8_t *)malloc((size_t)Descriptor.OriginalSize);
-    if (!XmlData) {
-        fprintf(stderr, "wimage: out of memory\n");
-        WimReaderClose(Reader);
-        WimIoClose(ImageData);
-        return 1;
-    }
-    Status = WimReaderReadResource(Reader, &Descriptor, XmlData,
-                                   (size_t)Descriptor.OriginalSize,
-                                   &OutputUsed);
-    if (Status != WIM_READER_OK) {
-        fprintf(stderr, "wimage: XML resource decode failed (status %u)\n",
-                (unsigned)Status);
-        free(XmlData);
-        WimReaderClose(Reader);
-        WimIoClose(ImageData);
-        return 1;
-    }
-    OutputFile = fopen(OutputPath, "wb");
-    if (!OutputFile ||
-        fwrite(XmlData, 1, OutputUsed, OutputFile) != OutputUsed) {
-        fprintf(stderr, "wimage: cannot write '%s'\n", OutputPath);
-        if (OutputFile)
-            fclose(OutputFile);
-        free(XmlData);
-        WimReaderClose(Reader);
-        WimIoClose(ImageData);
-        return 1;
-    }
-    fclose(OutputFile);
-    printf("Extracted %lu bytes of WIM XML to %s\n",
-           (unsigned long)OutputUsed, OutputPath);
-    free(XmlData);
-    WimReaderClose(Reader);
-    WimIoClose(ImageData);
-    return 0;
-}
-
-
 static int ListImages(const char *Path)
 {
     WIM_IO *ImageData;
@@ -267,6 +209,7 @@ static void PrintTree(const WIM_DIRECTORY_NODE *Node,unsigned Depth)
 }
 
 static int ParseImageIndex(const char *text, size_t *zeroBased);
+static int ExtractXml(const char *ImagePath, const char *OutputPath);
 
 static int ListTree(const char *Path,const char *IndexText)
 {
@@ -394,9 +337,9 @@ static int WriteExact(int Fd, const uint8_t *Data, size_t Length)
     while (Length)
     {
 #ifdef _WIN32
-        int Done = _write(Fd, Data, (unsigned)Length);
+        int Done = _write(Fd, Data, (unsigned)(Length > WIMAGE_IO_SIZE ? WIMAGE_IO_SIZE : Length));
 #else
-        ssize_t Done = write(Fd, Data, Length);
+        ssize_t Done = write(Fd, Data, Length > WIMAGE_IO_SIZE ? WIMAGE_IO_SIZE : Length);
 #endif
         if (Done < 0 && errno == EINTR) continue;
         if (Done <= 0) return 0;
@@ -404,6 +347,75 @@ static int WriteExact(int Fd, const uint8_t *Data, size_t Length)
         Length -= (size_t)Done;
     }
     return 1;
+}
+
+static int ExtractXml(const char *ImagePath, const char *OutputPath)
+{
+    WIM_IO *ImageData;
+    uint8_t *XmlData;
+    WIM_READER *Reader = OpenImage(ImagePath, &ImageData);
+    WIM_RESOURCE_DESCRIPTOR Descriptor;
+    size_t OutputUsed = 0;
+    WIM_READER_STATUS Status;
+    const char *Destination = OutputPath;
+    int Fd, Ok;
+#ifdef _WIN32
+    char Utf8[WIMAGE_PATH_CAPACITY];
+#endif
+    if (!Reader)
+        return 1;
+    Status = WimReaderGetResource(Reader, WIM_RESOURCE_XML_DATA, &Descriptor);
+    if (Status != WIM_READER_OK || !Descriptor.OriginalSize ||
+        Descriptor.OriginalSize > WIMAGE_MAX_RESOURCE_SIZE) {
+        fprintf(stderr, "wimage: WIM has no usable XML resource\n");
+        WimReaderClose(Reader);
+        WimIoClose(ImageData);
+        return 1;
+    }
+    XmlData = (uint8_t *)malloc((size_t)Descriptor.OriginalSize);
+    if (!XmlData) {
+        fprintf(stderr, "wimage: out of memory\n");
+        WimReaderClose(Reader);
+        WimIoClose(ImageData);
+        return 1;
+    }
+    Status = WimReaderReadResource(Reader, &Descriptor, XmlData,
+                                   (size_t)Descriptor.OriginalSize,
+                                   &OutputUsed);
+    if (Status != WIM_READER_OK) {
+        fprintf(stderr, "wimage: XML resource decode failed (status %u)\n",
+                (unsigned)Status);
+        free(XmlData);
+        WimReaderClose(Reader);
+        WimIoClose(ImageData);
+        return 1;
+    }
+#ifdef _WIN32
+    Destination = ArgumentPath(OutputPath, Utf8) ? Utf8 : NULL;
+#endif
+    /* Never overwrite: the output could be the archive itself. */
+    Fd = Destination ? OpenNewFile(Destination) : -1;
+    Ok = Fd >= 0 && WriteExact(Fd, XmlData, OutputUsed);
+#ifdef _WIN32
+    if (Fd >= 0 && _close(Fd)) Ok = 0;
+#else
+    if (Fd >= 0 && close(Fd)) Ok = 0;
+#endif
+    if (!Ok) {
+        fprintf(stderr, "wimage: cannot create or write '%s' (it must not already exist)\n", OutputPath);
+        if (Fd >= 0 && !RemoveOutput(Destination))
+            fprintf(stderr, "wimage: cannot remove incomplete output '%s'\n", OutputPath);
+        free(XmlData);
+        WimReaderClose(Reader);
+        WimIoClose(ImageData);
+        return 1;
+    }
+    printf("Extracted %lu bytes of WIM XML to %s\n",
+           (unsigned long)OutputUsed, OutputPath);
+    free(XmlData);
+    WimReaderClose(Reader);
+    WimIoClose(ImageData);
+    return 0;
 }
 
 static int SeekOutput(int Fd, uint64_t Position)
@@ -922,7 +934,7 @@ static void PrintUsage(const char *Program)
     printf("  %s verify <image.wim>\n", Program);
     printf("  %s verify-install <install.wim>\n", Program);
     printf("  %s verify-boot <boot.wim>\n", Program);
-    printf("  %s extract-xml <image.wim> <output.xml>\n", Program);
+    printf("  %s extract-xml <image.wim> <new-output.xml>\n", Program);
     printf("  %s list-images <image.wim>\n", Program);
     printf("  %s list-tree <image.wim> <image-index>\n", Program);
     printf("  %s extract <image.wim> <image-index> <existing-directory>\n", Program);

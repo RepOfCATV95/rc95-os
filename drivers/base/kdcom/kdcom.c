@@ -128,7 +128,7 @@ KdDebuggerInitialize0(IN PLOADER_PARAMETER_BLOCK LoaderBlock OPTIONAL)
     ULONG Value;
 
     /* Check if we have a LoaderBlock */
-    if (LoaderBlock)
+    if (LoaderBlock && LoaderBlock->LoadOptions)
     {
         /* Get the Command Line */
         CommandLine = LoaderBlock->LoadOptions;
@@ -158,9 +158,8 @@ KdDebuggerInitialize0(IN PLOADER_PARAMETER_BLOCK LoaderBlock OPTIONAL)
             if (*PortString != ':')
             {
                 Value = (ULONG)atol(PortString);
-                if (Value > MAX_COM_PORTS)
+                if (!Value || Value > MAX_COM_PORTS)
                     return STATUS_INVALID_PARAMETER;
-                // if (Value > 0 && Value <= MAX_COM_PORTS)
                 /* Set the port to use */
                 ComPortNumber = Value;
             }
@@ -168,11 +167,10 @@ KdDebuggerInitialize0(IN PLOADER_PARAMETER_BLOCK LoaderBlock OPTIONAL)
             {
                 /* Retrieve and set its address */
                 Value = strtoul(PortString + 1, NULL, 0);
-                if (Value)
-                {
-                    ComPortNumber = 0;
-                    ComPortAddress = UlongToPtr(Value);
-                }
+                if (!Value || Value > 0xffffu)
+                    return STATUS_INVALID_PARAMETER;
+                ComPortNumber = 0;
+                ComPortAddress = UlongToPtr(Value);
             }
         }
 

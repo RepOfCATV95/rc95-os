@@ -77,23 +77,27 @@ CmpFileRead(IN PHHIVE RegistryHive,
             IN SIZE_T BufferLength)
 {
     PCMHIVE CmHive = (PCMHIVE)RegistryHive;
-    HANDLE HiveHandle = CmHive->FileHandles[FileType];
+    HANDLE HiveHandle;
     LARGE_INTEGER _FileOffset;
     IO_STATUS_BLOCK IoStatusBlock;
     NTSTATUS Status;
 
-    /* Just return success if no file is associated with this hive */
-    if (HiveHandle == NULL)
-        return TRUE;
+    if (!RegistryHive || FileType >= HFILE_TYPE_MAX)
+        return FALSE;
+    HiveHandle = CmHive->FileHandles[FileType];
 
-    if (BufferLength > MAXULONG) return FALSE;
+    /* A missing backing file cannot have supplied the requested bytes. */
+    if (HiveHandle == NULL)
+        return FALSE;
+
+    if (!FileOffset || (!Buffer && BufferLength) || BufferLength > MAXULONG) return FALSE;
 
     _FileOffset.QuadPart = *FileOffset;
     Status = ZwReadFile(HiveHandle, NULL, NULL, NULL, &IoStatusBlock,
                         Buffer, (ULONG)BufferLength, &_FileOffset, NULL);
     /* We do synchronous I/O for simplicity - see CmpOpenHiveFiles. */
     ASSERT(Status != STATUS_PENDING);
-    if (!NT_SUCCESS(Status) || IoStatusBlock.Information != BufferLength)
+    if (Status == STATUS_PENDING || !NT_SUCCESS(Status) || IoStatusBlock.Information != BufferLength)
     {
         DPRINT1("CM: hive read failed at offset %lx, length %Iu, status %lx\n",
                 *FileOffset, BufferLength, Status);
@@ -111,10 +115,14 @@ CmpFileWrite(IN PHHIVE RegistryHive,
              IN SIZE_T BufferLength)
 {
     PCMHIVE CmHive = (PCMHIVE)RegistryHive;
-    HANDLE HiveHandle = CmHive->FileHandles[FileType];
+    HANDLE HiveHandle;
     LARGE_INTEGER _FileOffset;
     IO_STATUS_BLOCK IoStatusBlock;
     NTSTATUS Status;
+
+    if (!RegistryHive || FileType >= HFILE_TYPE_MAX)
+        return FALSE;
+    HiveHandle = CmHive->FileHandles[FileType];
 
     /* Just return success if no file is associated with this hive */
     if (HiveHandle == NULL)
@@ -124,7 +132,7 @@ CmpFileWrite(IN PHHIVE RegistryHive,
     if (CmpNoWrite)
         return TRUE;
 
-    if (BufferLength > MAXULONG) return FALSE;
+    if (!FileOffset || (!Buffer && BufferLength) || BufferLength > MAXULONG) return FALSE;
 
     _FileOffset.QuadPart = *FileOffset;
     Status = ZwWriteFile(HiveHandle, NULL, NULL, NULL, &IoStatusBlock,
@@ -134,7 +142,7 @@ CmpFileWrite(IN PHHIVE RegistryHive,
      * then waiting for all writes to complete at once.
      */
     ASSERT(Status != STATUS_PENDING);
-    return NT_SUCCESS(Status) && IoStatusBlock.Information == BufferLength;
+    return Status != STATUS_PENDING && NT_SUCCESS(Status) && IoStatusBlock.Information == BufferLength;
 }
 
 BOOLEAN
@@ -146,12 +154,16 @@ CmpFileSetSize(
     _In_ ULONG OldFileSize)
 {
     PCMHIVE CmHive = (PCMHIVE)RegistryHive;
-    HANDLE HiveHandle = CmHive->FileHandles[FileType];
+    HANDLE HiveHandle;
     FILE_END_OF_FILE_INFORMATION EndOfFileInfo;
     FILE_ALLOCATION_INFORMATION FileAllocationInfo;
     IO_STATUS_BLOCK IoStatusBlock;
     BOOLEAN HardErrors;
     NTSTATUS Status;
+
+    if (!RegistryHive || FileType >= HFILE_TYPE_MAX)
+        return FALSE;
+    HiveHandle = CmHive->FileHandles[FileType];
 
     /* Just return success if no file is associated with this hive */
     if (HiveHandle == NULL)
@@ -205,9 +217,13 @@ CmpFileFlush(IN PHHIVE RegistryHive,
              IN ULONG Length)
 {
     PCMHIVE CmHive = (PCMHIVE)RegistryHive;
-    HANDLE HiveHandle = CmHive->FileHandles[FileType];
+    HANDLE HiveHandle;
     IO_STATUS_BLOCK IoStatusBlock;
     NTSTATUS Status;
+
+    if (!RegistryHive || FileType >= HFILE_TYPE_MAX)
+        return FALSE;
+    HiveHandle = CmHive->FileHandles[FileType];
 
     /* Just return success if no file is associated with this hive */
     if (HiveHandle == NULL)

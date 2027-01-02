@@ -44,7 +44,6 @@ static
 NTSTATUS
 NtfsHasFileSystem(PDEVICE_OBJECT DeviceToMount)
 {
-    PARTITION_INFORMATION PartitionInfo;
     DISK_GEOMETRY DiskGeometry;
     ULONG ClusterSize, Size, k;
     PBOOT_SECTOR BootSector;
@@ -71,35 +70,8 @@ NtfsHasFileSystem(PDEVICE_OBJECT DeviceToMount)
         return STATUS_DEVICE_DATA_ERROR;
     }
 
-    if (DiskGeometry.MediaType == FixedMedia)
-    {
-        /* We have found a hard disk */
-        Size = sizeof(PARTITION_INFORMATION);
-        Status = NtfsDeviceIoControl(DeviceToMount,
-                                     IOCTL_DISK_GET_PARTITION_INFO,
-                                     NULL,
-                                     0,
-                                     &PartitionInfo,
-                                     &Size,
-                                     TRUE);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("NtfsDeviceIoControl() failed (Status %lx)\n", Status);
-            return Status;
-        }
-
-        if (Size != sizeof(PartitionInfo))
-        {
-            return STATUS_DEVICE_DATA_ERROR;
-        }
-
-        if (PartitionInfo.PartitionType != PARTITION_IFS)
-        {
-            DPRINT1("Invalid partition type\n");
-            return STATUS_UNRECOGNIZED_VOLUME;
-        }
-    }
-
+    /* Identify NTFS by its boot sector, not the legacy MBR partition type.
+     * GPT and whole-device volumes need not expose PARTITION_IFS. */
     if (DiskGeometry.BytesPerSector < 512 || DiskGeometry.BytesPerSector > 4096 ||
         (DiskGeometry.BytesPerSector & (DiskGeometry.BytesPerSector - 1)))
         return STATUS_UNRECOGNIZED_VOLUME;
@@ -129,7 +101,8 @@ NtfsHasFileSystem(PDEVICE_OBJECT DeviceToMount)
      */
 
     /* OEMID: this field must be NTFS */
-    if (RtlCompareMemory(BootSector->OEMID, "NTFS    ", 8) != 8)
+    if (BootSector->EndSector != 0xaa55 ||
+        RtlCompareMemory(BootSector->OEMID, "NTFS    ", 8) != 8)
     {
         DPRINT1("Failed with NTFS-identifier: [%.8s]\n", BootSector->OEMID);
         Status = STATUS_UNRECOGNIZED_VOLUME;
@@ -213,6 +186,8 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
                   PDEVICE_EXTENSION DeviceExt)
 {
     DISK_GEOMETRY DiskGeometry;
+    GET_LENGTH_INFORMATION LengthInfo;
+    PARTITION_INFORMATION PartitionInfo;
     PFILE_RECORD_HEADER VolumeRecord;
     PVOLINFO_ATTRIBUTE VolumeInfo;
     PBOOT_SECTOR BootSector;
@@ -248,6 +223,27 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
     if (DiskGeometry.BytesPerSector < 512 || DiskGeometry.BytesPerSector > 4096 ||
         (DiskGeometry.BytesPerSector & (DiskGeometry.BytesPerSector - 1)))
         return STATUS_UNRECOGNIZED_VOLUME;
+    /* The length IOCTL also works on GPT. Fall back to the legacy length
+     * if the newer request is unavailable. */
+    Size = sizeof(LengthInfo);
+    Status = NtfsDeviceIoControl(DeviceObject, IOCTL_DISK_GET_LENGTH_INFO,
+                                 NULL, 0, &LengthInfo, &Size, TRUE);
+    if (!NT_SUCCESS(Status))
+    {
+        Size = sizeof(PartitionInfo);
+        Status = NtfsDeviceIoControl(DeviceObject, IOCTL_DISK_GET_PARTITION_INFO,
+                                     NULL, 0, &PartitionInfo, &Size, TRUE);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (Size < sizeof(PartitionInfo))
+            return STATUS_DEVICE_DATA_ERROR;
+        LengthInfo.Length = PartitionInfo.PartitionLength;
+    }
+    else if (Size < sizeof(LengthInfo))
+        return STATUS_DEVICE_DATA_ERROR;
+    if (LengthInfo.Length.QuadPart < DiskGeometry.BytesPerSector)
+        return STATUS_UNRECOGNIZED_VOLUME;
+
     DPRINT("BytesPerSector: %lu\n", DiskGeometry.BytesPerSector);
     BootSector = ExAllocatePoolWithTag(NonPagedPool,
                                        DiskGeometry.BytesPerSector,
@@ -269,7 +265,11 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
         return Status;
     }
 
-    if (BootSector->BPB.BytesPerSector != DiskGeometry.BytesPerSector ||
+    if (BootSector->EndSector != 0xaa55 ||
+        RtlCompareMemory(BootSector->OEMID, "NTFS    ", 8) != 8 ||
+        !BootSector->EBPB.SectorCount ||
+        BootSector->EBPB.SectorCount > (ULONGLONG)LengthInfo.Length.QuadPart / DiskGeometry.BytesPerSector ||
+        BootSector->BPB.BytesPerSector != DiskGeometry.BytesPerSector ||
         !BootSector->BPB.SectorsPerCluster ||
         (BootSector->BPB.SectorsPerCluster & (BootSector->BPB.SectorsPerCluster - 1)) ||
         BootSector->BPB.SectorsPerCluster > 65536 / DiskGeometry.BytesPerSector ||
@@ -318,7 +318,11 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
         NtfsInfo->BytesPerIndexRecord > 65536 ||
         (NtfsInfo->BytesPerIndexRecord & (NtfsInfo->BytesPerIndexRecord - 1)) ||
         (ULONGLONG)NtfsInfo->MftStart.QuadPart >= NtfsInfo->ClusterCount ||
-        (ULONGLONG)NtfsInfo->MftMirrStart.QuadPart >= NtfsInfo->ClusterCount)
+        (ULONGLONG)NtfsInfo->MftMirrStart.QuadPart >= NtfsInfo->ClusterCount ||
+        NtfsInfo->BytesPerFileRecord / NtfsInfo->BytesPerSector >
+            NtfsInfo->SectorCount - NtfsInfo->MftStart.QuadPart * NtfsInfo->SectorsPerCluster ||
+        NtfsInfo->BytesPerFileRecord / NtfsInfo->BytesPerSector >
+            NtfsInfo->SectorCount - NtfsInfo->MftMirrStart.QuadPart * NtfsInfo->SectorsPerCluster)
         return STATUS_UNRECOGNIZED_VOLUME;
 
     ExInitializeNPagedLookasideList(&DeviceExt->FileRecLookasideList,
@@ -337,6 +341,15 @@ NtfsGetVolumeData(PDEVICE_OBJECT DeviceObject,
                              NtfsInfo->BytesPerSector,
                              (PVOID)DeviceExt->MasterFileTable,
                              TRUE);
+    if (NT_SUCCESS(Status))
+    {
+        /* Record zero was read directly rather than through ReadFileRecord.
+         * Restore and verify its update sequence before parsing attributes. */
+        if (DeviceExt->MasterFileTable->Ntfs.Type != NRH_FILE_TYPE)
+            Status = STATUS_FILE_CORRUPT_ERROR;
+        else
+            Status = FixupUpdateSequenceArray(DeviceExt, &DeviceExt->MasterFileTable->Ntfs);
+    }
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Failed reading MFT.\n");

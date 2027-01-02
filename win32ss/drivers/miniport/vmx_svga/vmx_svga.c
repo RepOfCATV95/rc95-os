@@ -47,7 +47,6 @@ VmxInitModes(IN PHW_DEVICE_EXTENSION DeviceExtension)
 {
     /* Not here yet */
     UNIMPLEMENTED;
-    while (TRUE);
     return 0;
 }
 
@@ -57,8 +56,7 @@ VmxInitDevice(IN PHW_DEVICE_EXTENSION DeviceExtension)
 {
     /* Not here yet */
     UNIMPLEMENTED;
-    while (TRUE);
-    return NO_ERROR;
+    return ERROR_INVALID_FUNCTION;
 }
 
 BOOLEAN
@@ -123,7 +121,7 @@ VmxFindAdapter(IN PVOID HwDeviceExtension,
     {
         /* Let's not go so far */
         UNIMPLEMENTED;
-        while (TRUE);
+        return ERROR_INVALID_FUNCTION;
     }
 
     /* Zero the frame buffer */
@@ -173,8 +171,7 @@ NTAPI
 VmxInitialize(IN PVOID HwDeviceExtension)
 {
     UNIMPLEMENTED;
-    while (TRUE);
-    return TRUE;
+    return FALSE;
 }
 
 BOOLEAN
@@ -183,8 +180,7 @@ VmxStartIO(IN PVOID HwDeviceExtension,
            IN PVIDEO_REQUEST_PACKET RequestPacket)
 {
     UNIMPLEMENTED;
-    while (TRUE);
-    return TRUE;
+    return FALSE;
 }
 
 BOOLEAN
@@ -194,7 +190,6 @@ VmxResetHw(IN PVOID DeviceExtension,
            IN ULONG Rows)
 {
     UNIMPLEMENTED;
-    while (TRUE);
     return FALSE;
 }
 
@@ -205,8 +200,7 @@ VmxGetPowerState(IN PVOID HwDeviceExtension,
                  IN PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
     UNIMPLEMENTED;
-    while (TRUE);
-    return NO_ERROR;
+    return ERROR_INVALID_FUNCTION;
 }
 
 VP_STATUS
@@ -216,8 +210,7 @@ VmxSetPowerState(IN PVOID HwDeviceExtension,
                  IN PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
     UNIMPLEMENTED;
-    while (TRUE);
-    return NO_ERROR;
+    return ERROR_INVALID_FUNCTION;
 }
 
 BOOLEAN
@@ -225,8 +218,7 @@ NTAPI
 VmxInterrupt(IN PVOID HwDeviceExtension)
 {
     UNIMPLEMENTED;
-    while (TRUE);
-    return TRUE;
+    return FALSE;
 }
 
 VP_STATUS
@@ -239,8 +231,7 @@ VmxGetVideoChildDescriptor(IN PVOID HwDeviceExtension,
                            OUT PULONG pUnused)
 {
     UNIMPLEMENTED;
-    while (TRUE);
-    return NO_ERROR;
+    return VIDEO_ENUM_NO_MORE_DEVICES;
 }
 
 ULONG

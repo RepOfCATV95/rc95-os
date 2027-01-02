@@ -2,7 +2,7 @@
  * PROJECT:    RC95-OS Time and Date Control Panel
  * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:    eu-ES dialogs and strings
- * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 LANGUAGE LANG_BASQUE, SUBLANG_NEUTRAL
 
@@ -30,8 +30,9 @@ FONT 8, "MS Shell Dlg"
 BEGIN
     LTEXT "Data:", IDC_STATIC, 8, 8, 132, 10
     CONTROL "", IDC_CALENDAR, "SysMonthCal32", WS_TABSTOP | WS_BORDER, 8, 22, 146, 105
+    CONTROL "", IDC_CLOCK, "Static", SS_OWNERDRAW, 177, 20, 84, 78
     LTEXT "Ordua:", IDC_STATIC, 166, 8, 100, 10
-    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 22, 106, 14
+    CONTROL "", IDC_TIME_PICKER, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 166, 104, 106, 14
     DEFPUSHBUTTON "Ados", IDOK, 164, 134, 50, 14
     PUSHBUTTON "Utzi", IDCANCEL, 222, 134, 50, 14
 END

@@ -57,14 +57,45 @@ Relocated:
     /* Find the active partition before calling VENEER; EAX is its start LBA. */
     mov si, OFFSET FLAT:PartitionTable
     mov cx, 4
+    xor bx, bx
 .Lscan:
     mov al, BYTE PTR [si]
+    test al, al
+    jz .Lnext
     cmp al, 0x80
-    je .Lfound
-    test al, 0x7f
+    jne .Linvalid
+    test bx, bx
     jnz .Linvalid
+    /* Reject an empty/extended/protective entry instead of booting its metadata. */
+    mov al, BYTE PTR [si + 4]
+    test al, al
+    jz .Linvalid
+    cmp al, 0x05
+    je .Linvalid
+    cmp al, 0x0f
+    je .Linvalid
+    cmp al, 0x85
+    je .Linvalid
+    cmp al, 0xee
+    je .Linvalid
+    mov eax, DWORD PTR [si + 8]
+    test eax, eax
+    jz .Linvalid
+    mov edx, DWORD PTR [si + 12]
+    test edx, edx
+    jz .Linvalid
+    dec edx
+    add eax, edx
+    jc .Linvalid
+    mov bx, si
+.Lnext:
     add si, 16
     loop .Lscan
+    test bx, bx
+    jz .Lnoactive
+    mov si, bx
+    jmp .Lfound
+.Lnoactive:
     mov al, 'A'
     jmp Fail
 .Linvalid:
@@ -76,9 +107,16 @@ Relocated:
     mov DWORD PTR [PartitionLba], eax
 
     /* EDD is required to read the VENEER image. */
+    mov dl, BYTE PTR [BootDrive]
     mov ah, 0x41
     mov bx, 0x55aa
+    push bp
+    push ds
+    push es
     int 0x13
+    pop es
+    pop ds
+    pop bp
     jc .Lnoedd
     cmp bx, 0xaa55
     jne .Lnoedd
@@ -101,7 +139,13 @@ Relocated:
     mov si, sp
     mov ah, 0x42
     mov dl, BYTE PTR [BootDrive]
+    push bp
+    push ds
+    push es
     int 0x13
+    pop es
+    pop ds
+    pop bp
     jc .Lioerr
     add sp, 16
 
@@ -134,17 +178,8 @@ Relocated:
     mov sp, LOAD_ADDR
     sti
 
-    mov bp, WORD PTR [ActiveEntry]   /* keep entry pointer for the VBR */
-    mov ah, 0x41
-    mov bx, 0x55aa
-    mov dl, BYTE PTR [BootDrive]
-    int 0x13
-    jc .Lchs
-    cmp bx, 0xaa55
-    jne .Lchs
-    test cl, 1
-    jz .Lchs
-
+    /* EDD was verified before VENEER; the VBR read has no CHS fallback. */
+    mov bp, WORD PTR [ActiveEntry]
     /* EDD read of one sector. DAP is built on the stack. */
     push 0
     push 0
@@ -156,19 +191,15 @@ Relocated:
     mov si, sp
     mov ah, 0x42
     mov dl, BYTE PTR [BootDrive]
+    push bp
+    push ds
+    push es
     int 0x13
+    pop es
+    pop ds
+    pop bp
     jc .Lioerr
     add sp, 16
-    jmp .Lcheck
-
-.Lchs:
-    mov dh, BYTE PTR [bp + 1]
-    mov cx, WORD PTR [bp + 2]
-    mov dl, BYTE PTR [BootDrive]
-    mov bx, LOAD_ADDR
-    mov ax, 0x0201
-    int 0x13
-    jc .Lioerr
 
 .Lcheck:
     cmp WORD PTR [LOAD_ADDR + 510], 0xaa55

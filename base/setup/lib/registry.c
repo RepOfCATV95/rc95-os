@@ -1071,6 +1071,21 @@ IsUpgradeCredentialProviderValue(PCWSTR Key, PCWSTR Value)
                        !_wcsicmp(Key, Class));
 }
 
+/* The WOW64 media INF contains only these key-creation directives.
+ * Do not import values or arbitrary descendants from the guest view. */
+static BOOLEAN
+IsUpgradeWow64Key(PCWSTR Key, PCWSTR Value, ULONG Flags)
+{
+    if (*Value || Flags != FLG_ADDREG_KEYONLY)
+        return FALSE;
+
+    return !_wcsicmp(Key, L"SOFTWARE\\Wow6432Node") ||
+           !_wcsicmp(Key, L"SOFTWARE\\Classes\\Wow6432Node") ||
+           !_wcsicmp(Key, L"SOFTWARE\\Classes\\Wow6432Node\\CLSID") ||
+           !_wcsicmp(Key, L"SOFTWARE\\Classes\\Wow6432Node\\Interface") ||
+           !_wcsicmp(Key, L"SOFTWARE\\Classes\\Wow6432Node\\TypeLib");
+}
+
 static BOOLEAN
 UpgradeRegistrySection(HINF Inf, PCWSTR Section, HANDLE System, HANDLE Software,
                        ULONG ControlSet)
@@ -1105,6 +1120,19 @@ UpgradeRegistrySection(HINF Inf, PCWSTR Section, HANDLE System, HANDLE Software,
             continue;
         Flags = 0;
         SpInfGetIntField(&Line, 4, (PINT)&Flags);
+        if (IsUpgradeWow64Key(Key, Value, Flags))
+        {
+            /* The merged registry.inf includes this section only on media
+             * with controlled WOW64 startup. Retain all existing values. */
+            RtlInitUnicodeString(&Name, Key + 9); /* Strip SOFTWARE\\ */
+            InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE,
+                                       Software, NULL);
+            Status = CreateNestedKey(&Handle, KEY_ALL_ACCESS, &Attributes,
+                                     REG_OPTION_NON_VOLATILE);
+            if (!NT_SUCCESS(Status)) return FALSE;
+            NtClose(Handle);
+            continue;
+        }
         if (Flags & (FLG_ADDREG_DELVAL | FLG_ADDREG_APPEND | FLG_ADDREG_KEYONLY))
             continue;
         if (!_wcsnicmp(Key, ServicePrefix, ARRAYSIZE(ServicePrefix)-1))
@@ -1265,12 +1293,17 @@ MigrateUpgradeRegistry(PUNICODE_STRING Root, PCWSTR Source, LCID Locale)
     NTSTATUS Status, Unload;
     UNICODE_STRING Name;
     OBJECT_ATTRIBUTES Attributes;
-    ULONG Needed, ControlSet, Index;
+    ULONG Needed, ControlSet, Index, Previous;
     UINT ErrorLine;
     union { KEY_VALUE_PARTIAL_INFORMATION Info; UCHAR Bytes[64]; } Data;
     static const PCWSTR SelectValues[] = { L"Default", L"Current", L"LastKnownGood" };
+    /* ARRAYSIZE uses a GNU statement expression in C and is not an ICE. */
+    ULONG ControlSets[RTL_NUMBER_OF_V1(SelectValues)] = {0};
     WCHAR Path[MAX_PATH];
     HINF Inf = INVALID_HANDLE_VALUE;
+
+    if (!Root || !Root->Buffer || !Root->Length || !Source || !*Source)
+        return STATUS_INVALID_PARAMETER;
 
     Status = RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &Restore);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1303,12 +1336,26 @@ MigrateUpgradeRegistry(PUNICODE_STRING Root, PCWSTR Source, LCID Locale)
         Status = NtQueryValueKey(Select, &Name, KeyValuePartialInformation,
                                  &Data, sizeof(Data), &Needed);
         if (!NT_SUCCESS(Status)) goto Done;
-        if (Data.Info.Type != REG_DWORD || Data.Info.DataLength != sizeof(ULONG))
+        if (Needed < FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG) ||
+            Needed > sizeof(Data) ||
+            Data.Info.Type != REG_DWORD || Data.Info.DataLength != sizeof(ULONG))
         { Status = STATUS_DATA_ERROR; goto Done; }
         RtlCopyMemory(&ControlSet, Data.Info.Data, sizeof(ControlSet));
         if (!ControlSet && Index != 0) continue;
         if (!ControlSet || ControlSet > 999)
         { Status = STATUS_DATA_ERROR; goto Done; }
+        ControlSets[Index] = ControlSet;
+    }
+
+    /* Validate all selectors before modifying either hive. Import each
+     * control set once even when Current and Default refer to the same set. */
+    for (Index = 0; Index < ARRAYSIZE(SelectValues); ++Index)
+    {
+        ControlSet = ControlSets[Index];
+        if (!ControlSet) continue;
+        for (Previous = 0; Previous < Index; ++Previous)
+            if (ControlSets[Previous] == ControlSet) break;
+        if (Previous != Index) continue;
         if (!UpgradeRegistrySection(Inf, L"AddReg", System, Software, ControlSet) ||
             !UpgradeRegistrySection(Inf, L"AddReg.NT" INF_ARCH, System, Software, ControlSet))
         { Status = STATUS_UNSUCCESSFUL; goto Done; }

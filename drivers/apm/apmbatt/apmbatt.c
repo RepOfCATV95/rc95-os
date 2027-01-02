@@ -16,12 +16,12 @@ ApmBattQueryTag(
 {
     PAPMBATT_DEVICE Device = Context;
     NTAPM_POWER_STATUS Status;
+    NTSTATUS Result;
 
-    if (Device->Removing)
-    {
-        *BatteryTag = BATTERY_TAG_INVALID;
-        return STATUS_DEVICE_REMOVED;
-    }
+    *BatteryTag = BATTERY_TAG_INVALID;
+    Result = ApmBattCheckAvailable(Device);
+    if (!NT_SUCCESS(Result))
+        return Result;
 
     Device->Apm.GetStatus(Device->Apm.Header.Context, &Status);
     if (!Status.Valid)
@@ -48,15 +48,17 @@ ApmBattGetStatus(
     _In_ ULONG BatteryTag,
     _Out_ PNTAPM_POWER_STATUS Status)
 {
-    if (Device->Removing)
-        return STATUS_DEVICE_REMOVED;
+    NTSTATUS Result = ApmBattCheckAvailable(Device);
+
+    if (!NT_SUCCESS(Result))
+        return Result;
 
     Device->Apm.GetStatus(Device->Apm.Header.Context, Status);
-    if (BatteryTag == BATTERY_TAG_INVALID || Status->BatteryTag != BatteryTag)
-        return STATUS_NO_SUCH_DEVICE;
-
     if (!Status->Valid)
         return STATUS_DEVICE_NOT_CONNECTED;
+
+    if (BatteryTag == BATTERY_TAG_INVALID || Status->BatteryTag != BatteryTag)
+        return STATUS_NO_SUCH_DEVICE;
 
     return Status->BatteryPresent ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
 }
@@ -154,9 +156,6 @@ ApmBattQueryStatus(
     NTSTATUS Result;
 
     RtlZeroMemory(BatteryStatus, sizeof(*BatteryStatus));
-    if (Device->Removing)
-        return STATUS_DEVICE_REMOVED;
-
     Result = ApmBattGetStatus(Device, BatteryTag, &Status);
     if (!NT_SUCCESS(Result))
         return Result;

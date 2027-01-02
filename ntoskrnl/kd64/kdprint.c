@@ -14,6 +14,7 @@
 #include <debug.h>
 
 #define KD_PRINT_MAX_BYTES 512
+extern BOOLEAN KdScreenOnly;
 
 /* FUNCTIONS *****************************************************************/
 
@@ -112,6 +113,34 @@ KdpPrintString(
     STRING Data, Header;
     DBGKD_DEBUG_IO DebugIo;
     USHORT Length;
+
+    if (KdScreenOnly)
+    {
+        static BOOLEAN ScreenInitialized;
+        CHAR Buffer[256];
+        USHORT Offset = 0;
+        if (!InbvIsBootDriverInstalled()) return FALSE;
+        if (!ScreenInitialized)
+        {
+            InbvAcquireDisplayOwnership();
+            InbvResetDisplay();
+            InbvSolidColorFill(0,0,SCREEN_WIDTH-1,SCREEN_HEIGHT-1,BV_COLOR_BLACK);
+            InbvSetTextColor(BV_COLOR_WHITE);
+            InbvSetScrollRegion(0,0,SCREEN_WIDTH-1,SCREEN_HEIGHT-1);
+            InbvInstallDisplayStringFilter(NULL);
+            InbvEnableDisplayString(TRUE);
+            ScreenInitialized = TRUE;
+        }
+        while (Offset < Output->Length)
+        {
+            USHORT Count = min((USHORT)(sizeof(Buffer)-1), (USHORT)(Output->Length-Offset));
+            RtlCopyMemory(Buffer, Output->Buffer+Offset, Count);
+            Buffer[Count]=0;
+            InbvDisplayString(Buffer);
+            Offset+=Count;
+        }
+        return FALSE;
+    }
 
     /* Copy the string */
     KdpMoveMemory(KdpMessageBuffer,
@@ -494,6 +523,16 @@ KdpPrint(
     /* Log the print */
     KdLogDbgPrint(&OutputString);
 
+    /* Screen output has no remote debugger and must not freeze other CPUs
+     * while taking the boot-video lock. */
+    if (KdScreenOnly)
+    {
+        if (KeGetCurrentIrql() <= DISPATCH_LEVEL)
+            KdpPrintString(&OutputString);
+        *Handled = TRUE;
+        return STATUS_SUCCESS;
+    }
+
     /* Check for a debugger */
     if (KdDebuggerNotPresent)
     {
@@ -530,21 +569,23 @@ KdpDprintf(
     ...)
 {
     STRING String;
-    USHORT Length;
+    int Length;
     va_list ap;
     CHAR Buffer[512];
 
     /* Format the string */
     va_start(ap, Format);
-    Length = (USHORT)_vsnprintf(Buffer,
+    Length = _vsnprintf(Buffer,
                                 sizeof(Buffer),
                                 Format,
                                 ap);
     va_end(ap);
 
     /* Set it up */
+    if (Length < 0 || Length >= (int)sizeof(Buffer))
+        Length = sizeof(Buffer) - 1;
     String.Buffer = Buffer;
-    String.Length = String.MaximumLength = Length;
+    String.Length = String.MaximumLength = (USHORT)Length;
 
     /* Send it to the debugger directly */
     KdpPrintString(&String);

@@ -31,7 +31,8 @@ ExExtendZone(PZONE_HEADER Zone,
      * BlockSize and Segment must be 8-byte aligned.
      * Blocksize cannot exceed Segment Size.
      */
-    if (!Segment || ((ULONG_PTR)Segment & 7) ||
+    if (!Zone || !Segment || ((ULONG_PTR)Segment & 7) ||
+        (ULONG_PTR)Segment > (ULONG_PTR)-1 - SegmentSize ||
         (SegmentSize & 7) || !Zone->BlockSize || (Zone->BlockSize & 7) ||
         SegmentSize < sizeof(ZONE_SEGMENT_HEADER) ||
         Zone->BlockSize > SegmentSize - sizeof(ZONE_SEGMENT_HEADER) ||
@@ -44,6 +45,7 @@ ExExtendZone(PZONE_HEADER Zone,
     /* Link the Zone and Segment */
     PushEntryList(&Zone->SegmentList,
                   &((PZONE_SEGMENT_HEADER)Segment)->SegmentList);
+    ((PZONE_SEGMENT_HEADER)Segment)->Reserved = NULL;
 
     /* Get to the first entry */
     Entry = (ULONG_PTR)Segment + sizeof(ZONE_SEGMENT_HEADER);
@@ -116,7 +118,8 @@ ExInitializeZone(PZONE_HEADER Zone,
      * BlockSize and Segment must be 8-byte aligned.
      * Blocksize cannot exceed Segment Size.
      */
-    if (!InitialSegment || ((ULONG_PTR)InitialSegment & 7) ||
+    if (!Zone || !InitialSegment || ((ULONG_PTR)InitialSegment & 7) ||
+        (ULONG_PTR)InitialSegment > (ULONG_PTR)-1 - InitialSegmentSize ||
         (InitialSegmentSize & 7) || !BlockSize || (BlockSize & 7) ||
         InitialSegmentSize < sizeof(ZONE_SEGMENT_HEADER) ||
         BlockSize > InitialSegmentSize - sizeof(ZONE_SEGMENT_HEADER))

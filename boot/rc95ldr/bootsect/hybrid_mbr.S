@@ -46,6 +46,20 @@ Rc95LdrIsoHybridMbr:
 
 Relocated:
     mov BYTE PTR [BootDrive], dl
+    /* Hybrid boot uses hard-disk EDD, not the El Torito CD protocol. */
+    mov ah, 0x41
+    mov bx, 0x55aa
+    int 0x13
+    pushf
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    popf
+    jc ReadError
+    cmp bx, 0xaa55
+    jne ReadError
+    test cl, 1
+    jz ReadError
     mov eax, DWORD PTR [BOOT_LBA_PATCH]
     test eax, 3
     jnz InvalidSignature
@@ -53,6 +67,7 @@ Relocated:
     jz InvalidSignature
     mov DWORD PTR [ReadPacket + 8], eax
     mov si, OFFSET FLAT:ReadPacket
+    mov dl, BYTE PTR [BootDrive]
     mov ah, 0x42
     int 0x13
     pushf

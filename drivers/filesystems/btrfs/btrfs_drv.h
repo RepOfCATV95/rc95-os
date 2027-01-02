@@ -1171,6 +1171,7 @@ root* find_default_subvol(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_ex
 
 void do_shutdown(PIRP Irp);
 bool check_superblock_checksum(superblock* sb);
+bool btrfs_superblock_geometry_valid(const superblock* sb, uint64_t physical);
 
 #ifdef _MSC_VER
 #define funcname __FUNCTION__

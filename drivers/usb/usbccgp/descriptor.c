@@ -14,6 +14,44 @@
 #define NDEBUG
 #include <debug.h>
 
+/* USB wire descriptors have a length/type prefix. Never trust wTotalLength
+ * or walk a subordinate descriptor past the actual transfer length. */
+static BOOLEAN
+USBCCGP_ValidateDescriptor(PUCHAR Data, ULONG Actual, ULONG Requested, UCHAR Type)
+{
+    ULONG Offset, Length;
+    PUSB_CONFIGURATION_DESCRIPTOR Config;
+
+    if (!Data || Actual > Requested || Actual < sizeof(USB_COMMON_DESCRIPTOR) ||
+        Data[0] < sizeof(USB_COMMON_DESCRIPTOR) || Data[0] > Actual || Data[1] != Type)
+        return FALSE;
+    if (Type == USB_STRING_DESCRIPTOR_TYPE)
+        return !(Data[0] & 1);
+    if (Type == USB_DEVICE_DESCRIPTOR_TYPE)
+        return Data[0] >= sizeof(USB_DEVICE_DESCRIPTOR);
+    if (Type != USB_CONFIGURATION_DESCRIPTOR_TYPE)
+        return TRUE;
+    if (Data[0] < sizeof(USB_CONFIGURATION_DESCRIPTOR)) return FALSE;
+    Config = (PUSB_CONFIGURATION_DESCRIPTOR)Data;
+    if (Config->wTotalLength < Config->bLength) return FALSE;
+    /* The first request intentionally fetches just the configuration header. */
+    if (Requested == sizeof(USB_CONFIGURATION_DESCRIPTOR))
+        return TRUE;
+    if (Config->wTotalLength > Actual) return FALSE;
+    for (Offset = Config->bLength; Offset < Config->wTotalLength; Offset += Length)
+    {
+        if (Config->wTotalLength - Offset < sizeof(USB_COMMON_DESCRIPTOR)) return FALSE;
+        Length = Data[Offset];
+        if (Length < sizeof(USB_COMMON_DESCRIPTOR) || Length > Config->wTotalLength - Offset)
+            return FALSE;
+        if (Data[Offset + 1] == USB_INTERFACE_DESCRIPTOR_TYPE &&
+            Length < sizeof(USB_INTERFACE_DESCRIPTOR)) return FALSE;
+        if (Data[Offset + 1] == USB_ENDPOINT_DESCRIPTOR_TYPE &&
+            Length < sizeof(USB_ENDPOINT_DESCRIPTOR)) return FALSE;
+    }
+    return TRUE;
+}
+
 NTSTATUS
 NTAPI
 USBCCGP_GetDescriptor(
@@ -31,9 +69,9 @@ USBCCGP_GetDescriptor(
     //
     // sanity checks
     //
-    ASSERT(DeviceObject);
-    ASSERT(OutDescriptor);
-    ASSERT(DescriptorLength);
+    if (!DeviceObject || !OutDescriptor || DescriptorLength < sizeof(USB_COMMON_DESCRIPTOR))
+        return STATUS_INVALID_PARAMETER;
+    *OutDescriptor = NULL;
 
     //
     // first allocate descriptor buffer
@@ -77,6 +115,11 @@ USBCCGP_GetDescriptor(
     // submit urb
     //
     Status = USBCCGP_SyncUrbRequest(DeviceObject, Urb);
+    if (NT_SUCCESS(Status) &&
+        (!USBD_SUCCESS(Urb->UrbHeader.Status) ||
+         !USBCCGP_ValidateDescriptor(Descriptor, Urb->UrbControlDescriptorRequest.TransferBufferLength,
+                                   DescriptorLength, DescriptorType)))
+        Status = STATUS_DEVICE_DATA_ERROR;
 
     //
     // free urb
@@ -90,6 +133,8 @@ USBCCGP_GetDescriptor(
         //
         *OutDescriptor = Descriptor;
     }
+    else
+        FreeItem(Descriptor);
 
     //
     // done
@@ -122,10 +167,8 @@ USBCCGP_GetStringDescriptor(
     // get descriptor structure
     StringDescriptor = (PUSB_STRING_DESCRIPTOR)*OutDescriptor;
 
-    // sanity check
-    ASSERT(StringDescriptor->bLength < DescriptorLength - 2);
-
-    if (StringDescriptor->bLength == 2)
+    *OutDescriptor = NULL;
+    if (StringDescriptor->bLength <= FIELD_OFFSET(USB_STRING_DESCRIPTOR, bString))
     {
         // invalid descriptor
         FreeItem(StringDescriptor);
@@ -133,7 +176,7 @@ USBCCGP_GetStringDescriptor(
     }
 
     // calculate size
-    Size = StringDescriptor->bLength + sizeof(WCHAR);
+    Size = StringDescriptor->bLength - FIELD_OFFSET(USB_STRING_DESCRIPTOR, bString) + sizeof(WCHAR);
 
     // allocate buffer
     Buffer = AllocateItem(NonPagedPool, Size);
@@ -145,7 +188,7 @@ USBCCGP_GetStringDescriptor(
     }
 
     // copy result
-    RtlCopyMemory(Buffer, StringDescriptor->bString, Size - FIELD_OFFSET(USB_STRING_DESCRIPTOR, bString));
+    RtlCopyMemory(Buffer, StringDescriptor->bString, Size - sizeof(WCHAR));
 
     // free buffer
     FreeItem(StringDescriptor);

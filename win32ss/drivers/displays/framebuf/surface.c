@@ -221,7 +221,8 @@ DrvAssertMode(
       }
       if (ppdev->BitsPerPixel == 8)
       {
-	     IntSetPalette(dhpdev, ppdev->PaletteEntries, 0, 256);
+         if (!IntSetPalette(dhpdev, ppdev->PaletteEntries, 0, 256))
+             return FALSE;
       }
 
       return TRUE;

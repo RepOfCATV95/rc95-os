@@ -297,25 +297,26 @@ Pc98VidGetPowerState(
     _In_ ULONG HwId,
     _In_ PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
+    UCHAR Dpms;
     PAGED_CODE();
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
 
-    VideoDebugPrint((Trace, "%s() Id %lX, State %x\n",
-                     __FUNCTION__, HwId, VideoPowerControl->PowerState));
+    if (!VideoPowerControl || VideoPowerControl->Length < sizeof(*VideoPowerControl) ||
+        (HwId != MONITOR_HW_ID && HwId != DISPLAY_ADAPTER_HW_ID))
+        return ERROR_INVALID_PARAMETER;
 
-    if (HwId == MONITOR_HW_ID || HwId == DISPLAY_ADAPTER_HW_ID)
-    {
-        switch (VideoPowerControl->PowerState)
-        {
-            case VideoPowerOn:
-            case VideoPowerStandBy:
-            case VideoPowerSuspend:
-            case VideoPowerOff:
-            case VideoPowerShutdown:
-                return NO_ERROR;
-        }
-    }
-
-    return ERROR_DEVICE_REINITIALIZATION_NEEDED;
+    Dpms = VideoPortReadPortUchar((PUCHAR)GRAPH_IO_i_DPMS) &
+           (GRAPH_DPMS_HSYNC_MASK | GRAPH_DPMS_VSYNC_MASK);
+    VideoPowerControl->DPMSVersion = 0;
+    if (Dpms == 0)
+        VideoPowerControl->PowerState = VideoPowerOn;
+    else if (Dpms == GRAPH_DPMS_HSYNC_MASK)
+        VideoPowerControl->PowerState = VideoPowerStandBy;
+    else if (Dpms == GRAPH_DPMS_VSYNC_MASK)
+        VideoPowerControl->PowerState = VideoPowerSuspend;
+    else
+        VideoPowerControl->PowerState = VideoPowerOff;
+    return NO_ERROR;
 }
 
 CODE_SEG("PAGE")
@@ -329,11 +330,15 @@ Pc98VidSetPowerState(
     UCHAR Dpms;
 
     PAGED_CODE();
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    if (!VideoPowerControl || VideoPowerControl->Length < sizeof(*VideoPowerControl) ||
+        (HwId != MONITOR_HW_ID && HwId != DISPLAY_ADAPTER_HW_ID))
+        return ERROR_INVALID_PARAMETER;
 
     VideoDebugPrint((Trace, "%s() Id %lX, State %x\n",
                      __FUNCTION__, HwId, VideoPowerControl->PowerState));
 
-    if (HwId == MONITOR_HW_ID)
+    if (HwId == MONITOR_HW_ID || HwId == DISPLAY_ADAPTER_HW_ID)
     {
         Dpms = VideoPortReadPortUchar((PUCHAR)GRAPH_IO_i_DPMS);
 
@@ -371,6 +376,10 @@ Pc98VidSetPowerState(
                 VideoPortWritePortUchar((PUCHAR)GDC1_IO_o_MODE_FLIPFLOP1,
                                         GRAPH_MODE_DISPLAY_DISABLE);
                 break;
+            case VideoPowerHibernate:
+                break; /* Preserve the mode; the platform enters S4. */
+            default:
+                return ERROR_INVALID_PARAMETER;
         }
     }
 

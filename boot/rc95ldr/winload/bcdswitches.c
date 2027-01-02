@@ -1,5 +1,6 @@
 #include "rc95ldrkernelswitches.h"
 #include "rc95bcdwalk.h"
+#include "rc95ldrtextui.h"
 #include <string.h>
 
 typedef enum _SWITCH_KIND { SwFlag, SwInteger, SwSafeBoot } SWITCH_KIND;
@@ -68,6 +69,23 @@ Rc95LdrMapBcdKernelSwitches(const RC95LDR_BCD_CANDIDATE_ELEMENT *Elements,
         return Rc95LdrInvalidParameter;
     Out[0] = 0; O.P = Out; O.Cap = Capacity; O.Len = 0;
 
+    {
+        const RC95LDR_BCD_CANDIDATE_ELEMENT *Type = Find(Elements, ElementCount, RC95BCD_LIBRARY_DEBUGGER_TYPE);
+        const RC95LDR_BCD_CANDIDATE_ELEMENT *Port = Find(Elements, ElementCount, RC95BCD_LIBRARY_SERIAL_PORT);
+        const RC95LDR_BCD_CANDIDATE_ELEMENT *Baud = Find(Elements, ElementCount, RC95BCD_LIBRARY_SERIAL_BAUD);
+        if (Type && Type->Kind != Rc95BcdElementInteger) return Rc95LdrCorruptData;
+        if ((!Type || Type->IntegerValue == 0) && (Type || Port || Baud))
+        {
+            uint64_t P = Port ? Port->IntegerValue : 1;
+            uint64_t B = Baud ? Baud->IntegerValue : 115200;
+            if ((Port && Port->Kind != Rc95BcdElementInteger) ||
+                (Baud && Baud->Kind != Rc95BcdElementInteger) || P < 1 || P > 4 ||
+                (B != 9600 && B != 19200 && B != 38400 && B != 57600 && B != 115200))
+                return Rc95LdrCorruptData;
+            if ((S = PutStr(&O, "DEBUGPORT=COM")) || (S = PutU64(&O, P)) ||
+                (S = PutStr(&O, " BAUDRATE=")) || (S = PutU64(&O, B))) return S;
+        }
+    }
     for (m = 0; m < sizeof(Map) / sizeof(Map[0]); ++m)
     {
         const SWITCH_MAP *M = &Map[m];
@@ -222,5 +240,73 @@ Rc95LdrBuildKernelLoadOptions(const RC95LDR_WINDOWS_INSTALLATION *Inst,
         if (n >= O.Cap - O.Len) return Rc95LdrBufferTooSmall;
         memcpy(O.P + O.Len, T, n); O.Len += n; O.P[O.Len] = 0;
     }
+    return Rc95LdrSuccess;
+}
+
+/* Explicit F8 choice overrides conflicting typed or free-form debug switches.
+ * Preserve every unrelated option and do not change the on-disk BCD. */
+static int DebugKey(const char *Text, size_t Length)
+{
+    static const char *const Keys[] = {"DEBUG","NODEBUG","CRASHDEBUG","DEBUGPORT","BAUDRATE","DEBUGTYPE"};
+    size_t I, J, K;
+    if (Length && (*Text == '/' || *Text == '-')) { ++Text; --Length; }
+    K = KeyLen(Text, Length);
+    for (I=0; I<RC95LDR_ARRAY_COUNT(Keys); ++I) {
+        if (strlen(Keys[I]) != K) continue;
+        for (J=0; J<K && Up(Text[J])==Keys[I][J]; ++J) {}
+        if (J==K) return 1;
+    }
+    return 0;
+}
+
+static void RemoveDebugTokens(char *Text)
+{
+    char *Read=Text, *WritePos=Text;
+    while (*Read) {
+        char *Start;
+        size_t N;
+        while (*Read==' ' || *Read=='\t') ++Read;
+        Start=Read;
+        while (*Read && *Read!=' ' && *Read!='\t') ++Read;
+        N=(size_t)(Read-Start);
+        if (!N || DebugKey(Start,N)) continue;
+        if (WritePos!=Text) *WritePos++=' ';
+        memmove(WritePos,Start,N);
+        WritePos+=N;
+    }
+    *WritePos=0;
+}
+
+RC95LDR_STATUS Rc95LdrApplyDebugMode(RC95LDR_WINDOWS_INSTALLATION *Installation,
+                                    uint32_t Mode)
+{
+    char Options[RC95LDR_MAX_BCD_STRING_CHARS], Switches[RC95LDR_MAX_KERNEL_SWITCH_CHARS];
+    const char *Debug;
+    size_t I, N;
+    if (!Installation) return Rc95LdrInvalidParameter;
+    if (Mode==RC95LDR_DEBUG_MODE_DEFAULT) return Rc95LdrSuccess;
+    if (Mode!=RC95LDR_DEBUG_MODE_SERIAL && Mode!=RC95LDR_DEBUG_MODE_SCREEN)
+        return Rc95LdrInvalidParameter;
+    if (Installation->BootOptionsCharacters>=sizeof(Options) ||
+        Installation->KernelSwitches[sizeof(Switches)-1]) return Rc95LdrCorruptData;
+    for (I=0; I<Installation->BootOptionsCharacters; ++I) {
+        uint16_t C=Installation->BootOptionsUtf16[I];
+        if (!C || C>127) return Rc95LdrCorruptData;
+        Options[I]=(char)C;
+    }
+    Options[I]=0;
+    memcpy(Switches,Installation->KernelSwitches,sizeof(Switches));
+    RemoveDebugTokens(Options);
+    RemoveDebugTokens(Switches);
+    Debug=Mode==RC95LDR_DEBUG_MODE_SCREEN?"DEBUG DEBUGPORT=SCREEN":"DEBUG DEBUGPORT=COM1 BAUDRATE=115200";
+    N=strlen(Switches);
+    if (N + (N!=0) + strlen(Debug)>=sizeof(Switches)) return Rc95LdrBufferTooSmall;
+    if (N) Switches[N++]=' ';
+    memcpy(Switches+N,Debug,strlen(Debug)+1);
+    memset(Installation->BootOptionsUtf16,0,sizeof(Installation->BootOptionsUtf16));
+    for (I=0; Options[I]; ++I) Installation->BootOptionsUtf16[I]=(uint16_t)(unsigned char)Options[I];
+    Installation->BootOptionsCharacters=(uint32_t)I;
+    memset(Installation->KernelSwitches,0,sizeof(Installation->KernelSwitches));
+    memcpy(Installation->KernelSwitches,Switches,strlen(Switches)+1);
     return Rc95LdrSuccess;
 }

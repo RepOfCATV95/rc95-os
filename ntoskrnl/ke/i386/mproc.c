@@ -174,7 +174,9 @@ KeStartAllProcessors(VOID)
 
         ProcessorState->SpecialRegisters.Tr = KGDT_TSS;
 
-        ProcessorState->ContextFrame.Esp = (ULONG_PTR)KernelStack;
+        /* HAL returns into a C entry point without a CALL. Reserve padding
+         * so the synthetic return slot has the same alignment as a CALL. */
+        ProcessorState->ContextFrame.Esp = ((ULONG_PTR)KernelStack & ~(ULONG_PTR)15) - 4;
         ProcessorState->ContextFrame.Eip = (ULONG_PTR)KiSystemStartup;
         /* AP entry is not a continuation of the BSP's thread. Start with
          * reserved bit 1 set, IF/DF/TF/NT and virtual-8086 state cleared. */

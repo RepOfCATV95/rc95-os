@@ -930,7 +930,9 @@ CsrApiPortInitialize(VOID)
     PCSR_THREAD ServerThread;
 
     /* Calculate how much space we'll need for the Port Name */
-    Size = CsrDirectoryName.Length + sizeof(CSR_PORT_NAME) + sizeof(WCHAR);
+    Size = CsrDirectoryName.Length + (ULONG)sizeof(CSR_PORT_NAME) + sizeof(WCHAR);
+    if (Size > MAXUSHORT)
+        return STATUS_NAME_TOO_LONG;
 
     /* Create the buffer for it */
     CsrApiPortName.Buffer = RtlAllocateHeap(CsrHeap, 0, Size);
@@ -939,9 +941,17 @@ CsrApiPortInitialize(VOID)
     /* Setup the Port Name string */
     CsrApiPortName.Length = 0;
     CsrApiPortName.MaximumLength = (USHORT)Size;
-    RtlAppendUnicodeStringToString(&CsrApiPortName, &CsrDirectoryName);
-    RtlAppendUnicodeToString(&CsrApiPortName, L"\\");
-    RtlAppendUnicodeToString(&CsrApiPortName, CSR_PORT_NAME);
+    Status = RtlAppendUnicodeStringToString(&CsrApiPortName, &CsrDirectoryName);
+    if (NT_SUCCESS(Status))
+        Status = RtlAppendUnicodeToString(&CsrApiPortName, L"\\");
+    if (NT_SUCCESS(Status))
+        Status = RtlAppendUnicodeToString(&CsrApiPortName, CSR_PORT_NAME);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(CsrHeap, 0, CsrApiPortName.Buffer);
+        RtlInitEmptyUnicodeString(&CsrApiPortName, NULL, 0);
+        return Status;
+    }
     if (CsrDebug & 1)
     {
         DPRINT1("CSRSS: Creating %wZ port and associated threads\n", &CsrApiPortName);

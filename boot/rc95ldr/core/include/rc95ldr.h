@@ -7,7 +7,7 @@ extern "C" {
 #endif
 #define RC95LDR_MAX_RAW_WIM_IMAGE (UINT64_C(1024) * 1024u * 1024u)
 #define RC95LDR_ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
-typedef enum _RC95LDR_STATUS { Rc95LdrSuccess=0, Rc95LdrInvalidParameter, Rc95LdrInvalidImage, Rc95LdrUnsupported, Rc95LdrNotFound, Rc95LdrBufferTooSmall, Rc95LdrIntegerOverflow, Rc95LdrCorruptData, Rc95LdrOutOfBounds, Rc95LdrIoError, Rc95LdrOutOfMemory, Rc95LdrAlreadyExists } RC95LDR_STATUS;
+typedef enum _RC95LDR_STATUS { Rc95LdrSuccess=0, Rc95LdrInvalidParameter, Rc95LdrInvalidImage, Rc95LdrUnsupported, Rc95LdrNotFound, Rc95LdrBufferTooSmall, Rc95LdrIntegerOverflow, Rc95LdrCorruptData, Rc95LdrOutOfBounds, Rc95LdrIoError, Rc95LdrOutOfMemory, Rc95LdrAlreadyExists, Rc95LdrThermalShutdown } RC95LDR_STATUS;
 typedef enum _RC95LDR_STAGE { Rc95LdrStageNone=0, Rc95LdrStageStartup, Rc95LdrStagePlatform, Rc95LdrStageBlockIo, Rc95LdrStagePartition, Rc95LdrStageBcd, Rc95LdrStageFilesystem, Rc95LdrStageNtfs, Rc95LdrStageImageLoad, Rc95LdrStageOsPrepare, Rc95LdrStageHandoff } RC95LDR_STAGE;
 /* Stable detail codes shared by BIOS, UEFI, VENEER and WINLOAD diagnostics. */
 #define RC95LDR_DETAIL_BTRFS_PROVIDER_UNAVAILABLE 0x42544653u /* BTFS */

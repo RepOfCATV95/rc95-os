@@ -2318,6 +2318,7 @@ QSI_DEF(SystemLegacyDriverInformation)
 /* Class 44 - Current Time Zone Information */
 QSI_DEF(SystemCurrentTimeZoneInformation)
 {
+    RTL_TIME_ZONE_INFORMATION Local;
     *ReqSize = sizeof(RTL_TIME_ZONE_INFORMATION);
 
     if (sizeof(RTL_TIME_ZONE_INFORMATION) != Size)
@@ -2326,27 +2327,35 @@ QSI_DEF(SystemCurrentTimeZoneInformation)
     }
 
     /* Copy the time zone information struct */
-    memcpy(Buffer,
-           &ExpTimeZoneInfo,
-           sizeof(RTL_TIME_ZONE_INFORMATION));
+    ExAcquireTimeRefreshLock(TRUE);
+    Local = ExpTimeZoneInfo;
+    ExReleaseTimeRefreshLock();
+    RtlCopyMemory(Buffer, &Local, sizeof(Local));
 
     return STATUS_SUCCESS;
 }
 
 SSI_DEF(SystemCurrentTimeZoneInformation)
 {
+    RTL_TIME_ZONE_INFORMATION Local;
     /* Check user buffer's size */
     if (Size < sizeof(RTL_TIME_ZONE_INFORMATION))
     {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
 
-    return ExpSetTimeZoneInformation((PRTL_TIME_ZONE_INFORMATION)Buffer);
+    if (!SeSinglePrivilegeCheck(SeTimeZonePrivilege, ExGetPreviousMode()) &&
+        !SeSinglePrivilegeCheck(SeSystemtimePrivilege, ExGetPreviousMode()))
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    RtlCopyMemory(&Local, Buffer, sizeof(Local));
+    return ExpSetTimeZoneInformation(&Local);
 }
 
 /* Class 102 - Dynamic Time Zone Information */
 QSI_DEF(SystemDynamicTimeZoneInformation)
 {
+    RTL_DYNAMIC_TIME_ZONE_INFORMATION Local;
     *ReqSize = sizeof(RTL_DYNAMIC_TIME_ZONE_INFORMATION);
 
     if (sizeof(RTL_DYNAMIC_TIME_ZONE_INFORMATION) != Size)
@@ -2354,24 +2363,28 @@ QSI_DEF(SystemDynamicTimeZoneInformation)
         return STATUS_INFO_LENGTH_MISMATCH;
     }
 
-    /* Copy the time zone information struct, excluding dynamic timezone info */
-    memcpy(Buffer,
-           &ExpTimeZoneInfo,
-           sizeof(RTL_TIME_ZONE_INFORMATION));
+    ExAcquireTimeRefreshLock(TRUE);
+    Local = ExpDynamicTimeZoneInfo;
+    ExReleaseTimeRefreshLock();
+    RtlCopyMemory(Buffer, &Local, sizeof(Local));
 
     return STATUS_SUCCESS;
 }
 
 SSI_DEF(SystemDynamicTimeZoneInformation)
 {
+    RTL_DYNAMIC_TIME_ZONE_INFORMATION Local;
     /* Check user buffer's size */
     if (Size < sizeof(RTL_DYNAMIC_TIME_ZONE_INFORMATION))
     {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
 
-    /* TODO: Use the dynamic time zone information registry key */
-    return ExpSetTimeZoneInformation((PRTL_TIME_ZONE_INFORMATION)Buffer);
+    if (!SeSinglePrivilegeCheck(SeTimeZonePrivilege, ExGetPreviousMode()))
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    RtlCopyMemory(&Local, Buffer, sizeof(Local));
+    return ExpSetDynamicTimeZoneInformation(&Local);
 }
 
 static

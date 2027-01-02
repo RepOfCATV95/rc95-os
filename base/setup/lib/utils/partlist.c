@@ -1323,7 +1323,7 @@ AddGptPartitionsToDisk(
     ULONG AddedCount = 0;
 
     if (!Layout || Layout->PartitionStyle != PARTITION_STYLE_GPT ||
-        DiskEntry->BytesPerSector == 0)
+        DiskEntry->BytesPerSector == 0 || DiskEntry->SectorCount.QuadPart <= 0)
         return 0;
 
     for (i = 0; i < Layout->PartitionCount; ++i)
@@ -1348,23 +1348,36 @@ AddGptPartitionsToDisk(
             continue;
         }
 
-        /* Do not expose either side of a duplicate unique partition GUID. */
+        /* Do not expose either side of a duplicate identity or overlap. */
         for (j = 0; j < Layout->PartitionCount; ++j)
         {
             if (j == i)
                 continue;
 
             OtherInfo = &Layout->PartitionEntry[j];
-            if (OtherInfo->PartitionStyle == PARTITION_STYLE_GPT &&
-                (OtherInfo->PartitionNumber == PartitionInfo->PartitionNumber ||
-                 RtlCompareMemory(&PartitionInfo->Gpt.PartitionId,
-                                  &OtherInfo->Gpt.PartitionId,
-                                  sizeof(GUID)) == sizeof(GUID)))
+            if (OtherInfo->PartitionStyle != PARTITION_STYLE_GPT)
+                continue;
+
+            if (OtherInfo->PartitionNumber == PartitionInfo->PartitionNumber ||
+                RtlCompareMemory(&PartitionInfo->Gpt.PartitionId,
+                                 &OtherInfo->Gpt.PartitionId,
+                                 sizeof(GUID)) == sizeof(GUID))
+                break;
+
+            if (OtherInfo->StartingOffset.QuadPart < 0 ||
+                OtherInfo->PartitionLength.QuadPart <= 0)
+                continue;
+
+            if (OtherInfo->StartingOffset.QuadPart <= PartitionInfo->StartingOffset.QuadPart ?
+                PartitionInfo->StartingOffset.QuadPart - OtherInfo->StartingOffset.QuadPart <
+                    OtherInfo->PartitionLength.QuadPart :
+                OtherInfo->StartingOffset.QuadPart - PartitionInfo->StartingOffset.QuadPart <
+                    PartitionInfo->PartitionLength.QuadPart)
                 break;
         }
         if (j != Layout->PartitionCount)
         {
-            DPRINT1("Skipping duplicate GPT partition GUID at entry %lu on disk %lu\n",
+            DPRINT1("Skipping duplicate or overlapping GPT partition at entry %lu on disk %lu\n",
                     i, DiskEntry->DiskNumber);
             continue;
         }
@@ -1374,8 +1387,8 @@ AddGptPartitionsToDisk(
         SectorCount = (ULONGLONG)PartitionInfo->PartitionLength.QuadPart /
                       DiskEntry->BytesPerSector;
         if (SectorCount == 0 ||
-            StartSector > DiskEntry->SectorCount.QuadPart ||
-            SectorCount > DiskEntry->SectorCount.QuadPart - StartSector)
+            StartSector > (ULONGLONG)DiskEntry->SectorCount.QuadPart ||
+            SectorCount > (ULONGLONG)DiskEntry->SectorCount.QuadPart - StartSector)
         {
             DPRINT1("Skipping out-of-range GPT partition entry %lu on disk %lu\n",
                     i, DiskEntry->DiskNumber);

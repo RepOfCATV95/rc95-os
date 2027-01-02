@@ -259,22 +259,17 @@ typedef INT64   INTN;
 //
 #ifdef EFIAPI
 ///
-/// If EFIAPI is already defined, then we use that definition.
+/// An explicitly supplied EFI calling convention takes precedence.
 ///
-#elif defined(_MSC_EXTENSIONS)
-///
-/// Microsoft* compiler specific method for EFIAPI calling convention.
-/// 
-#define EFIAPI __cdecl  
-#elif defined(__GNUC__)
-///
-/// GCC specific method for EFIAPI calling convention.
-/// 
-#define EFIAPI __attribute__((cdecl))  
+#elif defined(_MSC_EXTENSIONS) && defined(_M_IX86)
+#define EFIAPI __cdecl
+#elif defined(__GNUC__) && defined(__i386__)
+#define EFIAPI __attribute__((cdecl))
 #else
 ///
-/// The default for a non Microsoft* or GCC compiler is to assume the EFI ABI
-/// is the standard. 
+/// cdecl is IA-32-specific. The native PE-target x64 compiler already
+/// supplies the EFI ABI, while host tests use the host calling convention.
+/// Do not emit an ignored calling-convention attribute on other targets.
 ///
 #define EFIAPI
 #endif

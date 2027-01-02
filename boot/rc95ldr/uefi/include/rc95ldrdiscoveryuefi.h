@@ -31,6 +31,7 @@ typedef struct _RC95LDR_UEFI_DISCOVERY_OPS {
         const RC95LDR_BCD_BOOT_CANDIDATE*, size_t,
         const RC95LDR_BCD_BOOT_CANDIDATE**);
     void *SelectionContext; /* Optional context for SelectBootCandidate only. */
+    const uint32_t *DebugMode;
 } RC95LDR_UEFI_DISCOVERY_OPS;
 
 /* Enumerates all FAT32 GPT ESPs. Caller owns scratch buffers. On success

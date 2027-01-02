@@ -370,7 +370,7 @@ int main(void)
         CHECK(Rc95LdrUefiBuildRc95BootRequest(&Flow, &Req) == Rc95LdrSuccess);
         CHECK(Req.StructureSize == sizeof(Req) && Req.Version == RC95LDR_WINLOAD_ABI_VERSION);
         CHECK(Req.OsFamily == Rc95LdrOsRc95 && Req.Firmware == Rc95LdrFirmwareUefi);
-        CHECK(Req.BootEntryKind == Rc95LdrEntryRc95Winload && Req.ResumePolicy == Rc95LdrResumeDisabled);
+        CHECK(Req.BootEntryKind == Rc95LdrEntryRc95Winload && Req.ResumePolicy == Rc95LdrResumeInspectOnly);
         CHECK(Req.OsMajorVersion == 0 && Req.OsMinorVersion == 0 && Req.OsBuildNumber == 0);
         CHECK(Req.SystemRoot == Inst.SystemRootUtf16);
         { static const char *Want[4] = { "\\Windows\\System32\\ntoskrnl.exe", "\\Windows\\System32\\hal.dll",

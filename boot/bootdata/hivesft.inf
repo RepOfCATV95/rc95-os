@@ -1757,6 +1757,15 @@ HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\Tonga Standard Tim
 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,\
 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
 
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\Line Islands Standard Time","Display",0x00000000,%GMT_PLUS_14_A_DESC%
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\Line Islands Standard Time","Dlt",0x00000000,%GMT_PLUS_14_A_DAYLIGHT%
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\Line Islands Standard Time","Std",0x00000000,%GMT_PLUS_14_A_STANDARD%
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\Line Islands Standard Time","Index",0x00010001,301
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\Line Islands Standard Time","TZI",0x00000001,\
+0xb8,0xfc,0xff,0xff,0x00,0x00,0x00,0x00,0xc4,0xff,0xff,0xff,\
+0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,\
+0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+
 ; Available file systems
 HKLM,"SOFTWARE\ReactOS\ReactOS\CurrentVersion\IFS","FAT",0x00000000,"ufat.dll"
 HKLM,"SOFTWARE\ReactOS\ReactOS\CurrentVersion\IFS","FAT32",0x00000000,"ufat.dll"
@@ -2679,6 +2688,9 @@ GMT_PLUS_12_C_STANDARD="New Zealand Standard Time"
 GMT_PLUS_13_A_DESC    ="(GMT+13:00) Nuku'alofa"
 GMT_PLUS_13_A_DAYLIGHT="Tonga Daylight Time"
 GMT_PLUS_13_A_STANDARD="Tonga Standard Time"
+GMT_PLUS_14_A_DESC      ="(GMT+14:00) Kiritimati Island"
+GMT_PLUS_14_A_DAYLIGHT  ="Line Islands Daylight Time"
+GMT_PLUS_14_A_STANDARD  ="Line Islands Standard Time"
 
 ; LANG_GERMAN SUBLANG_NEUTRAL
 [Strings.0007]
@@ -3674,6 +3686,9 @@ GMT_PLUS_12_C_STANDARD="Nowa Zelandia (czas standardowy)"
 GMT_PLUS_13_A_DESC    ="(GMT+13:00) Nuku'alofa"
 GMT_PLUS_13_A_DAYLIGHT="Tonga (czas letni)"
 GMT_PLUS_13_A_STANDARD="Tonga (czas standardowy)"
+GMT_PLUS_14_A_DESC      ="(GMT+14:00) Wyspa Kiritimati"
+GMT_PLUS_14_A_DAYLIGHT  ="Line Islands (czas letni)"
+GMT_PLUS_14_A_STANDARD  ="Line Islands (czas standardowy)"
 
 ; LANG_ROMANIAN SUBLANG_NEUTRAL
 [Strings.0018]
@@ -4261,6 +4276,9 @@ GMT_PLUS_12_C_STANDARD="Ora Noii Zeelande standard"
 GMT_PLUS_13_A_DESC    ="(UTC+13:00) Nuku'alofa"
 GMT_PLUS_13_A_DAYLIGHT="Oră de Tonga diurnă"
 GMT_PLUS_13_A_STANDARD="Oră de Tonga standard"
+GMT_PLUS_14_A_DESC      ="(UTC+14:00) Insula Kiritimati"
+GMT_PLUS_14_A_DAYLIGHT  ="Oră de vară Insulele Line"
+GMT_PLUS_14_A_STANDARD  ="Oră standard Insulele Line"
 
 ; LANG_RUSSIAN SUBLANG_NEUTRAL
 [Strings.0019]
@@ -4597,6 +4615,7 @@ GMT_PLUS_12_A_DESC      ="(GMT+12:00) Камчатка, Маршалловы о-
 GMT_PLUS_12_B_DESC      ="(GMT+12:00) Анадырь, Петропавловск-Камчатский"
 GMT_PLUS_12_C_DESC      ="(GMT+12:00) Окленд, Веллингтон"
 GMT_PLUS_13_A_DESC      ="(GMT+13:00) Нуку-алофа"
+GMT_PLUS_14_A_DESC      ="(GMT+14:00) о. Киритимати"
 
 ; LANG_UKRAINIAN SUBLANG_NEUTRAL
 [Strings.0022]
@@ -5686,6 +5705,9 @@ GMT_PLUS_12_C_STANDARD="ニュージーランド標準時"
 GMT_PLUS_13_A_DESC    ="(GMT+13:00) ヌクアロファ"
 GMT_PLUS_13_A_DAYLIGHT="トンガ夏時間"
 GMT_PLUS_13_A_STANDARD="トンガ標準時"
+GMT_PLUS_14_A_DESC      ="(GMT+14:00) キリスィマスィ島"
+GMT_PLUS_14_A_DAYLIGHT  ="ライン諸島夏時間"
+GMT_PLUS_14_A_STANDARD  ="ライン諸島標準時"
 
 ; LANG_CHINESE SUBLANG_CHINESE_SIMPLIFIED
 [Strings.0804]
@@ -6273,6 +6295,9 @@ GMT_PLUS_12_C_STANDARD="新西兰标准时间"
 GMT_PLUS_13_A_DESC    ="(GMT+13:00) 努库阿洛法"
 GMT_PLUS_13_A_DAYLIGHT="汤加夏令时"
 GMT_PLUS_13_A_STANDARD="汤加标准时间"
+GMT_PLUS_14_A_DESC      ="(GMT+14:00) 基里蒂马蒂岛"
+GMT_PLUS_14_A_DAYLIGHT  ="莱恩群岛夏令时"
+GMT_PLUS_14_A_STANDARD  ="莱恩群岛标准时间"
 
 ; LANG_PORTUGUESE SUBLANG_NEUTRAL
 [Strings.0816]
@@ -6860,6 +6885,9 @@ GMT_PLUS_12_C_STANDARD="Horário padrão de Nova Zelandia"
 GMT_PLUS_13_A_DESC    ="(GMT+13:00) Nuku'alofa"
 GMT_PLUS_13_A_DAYLIGHT="Horário de verão de Tonga"
 GMT_PLUS_13_A_STANDARD="Horário padrão de Tonga"
+GMT_PLUS_14_A_DESC      ="(GMT+14:00) Ilha Kiritimati"
+GMT_PLUS_14_A_DAYLIGHT  ="Hora de verão das Ilhas Line"
+GMT_PLUS_14_A_STANDARD  ="Hora padrão das Ilhas Line"
 
 ; LANG_TURKISH SUBLANG_NEUTRAL
 [Strings.041F]
@@ -7447,6 +7475,9 @@ GMT_PLUS_12_C_STANDARD="Yeni Zelanda Standart Saati"
 GMT_PLUS_13_A_DESC    ="(GMT+13:00) Nuku'alofa"
 GMT_PLUS_13_A_DAYLIGHT="Tonga Yaz Saati"
 GMT_PLUS_13_A_STANDARD="Tonga Standart Saati"
+GMT_PLUS_14_A_DESC      ="(GMT+14:00) Kiritimati Adası"
+GMT_PLUS_14_A_DAYLIGHT  ="Line Adaları Yaz Saati"
+GMT_PLUS_14_A_STANDARD  ="Line Adaları Standart Saati"
 
 ; LANG_CHINESE SUBLANG_CHINESE_HONGKONG
 [Strings.0C04]

@@ -50,12 +50,42 @@ Relocated:
     xor bx, bx
 .Lscan:
     mov al, BYTE PTR [si]
+    test al, al
+    jz .Lnext
     cmp al, 0x80
-    je .Lfound
-    test al, 0x7f
+    jne .Linvalid
+    test bx, bx
     jnz .Linvalid
+    /* Reject an empty/extended/protective entry instead of booting its metadata. */
+    mov al, BYTE PTR [si + 4]
+    test al, al
+    jz .Linvalid
+    cmp al, 0x05
+    je .Linvalid
+    cmp al, 0x0f
+    je .Linvalid
+    cmp al, 0x85
+    je .Linvalid
+    cmp al, 0xee
+    je .Linvalid
+    mov eax, DWORD PTR [si + 8]
+    test eax, eax
+    jz .Linvalid
+    mov edx, DWORD PTR [si + 12]
+    test edx, edx
+    jz .Linvalid
+    dec edx
+    add eax, edx
+    jc .Linvalid
+    mov bx, si
+.Lnext:
     add si, 16
     loop .Lscan
+    test bx, bx
+    jz .Lnoactive
+    mov si, bx
+    jmp .Lfound
+.Lnoactive:
     mov al, 'A'
     jmp Fail
 .Linvalid:
@@ -67,7 +97,13 @@ Relocated:
     mov ah, 0x41
     mov bx, 0x55aa
     mov dl, BYTE PTR [BootDrive]
+    push bp
+    push ds
+    push es
     int 0x13
+    pop es
+    pop ds
+    pop bp
     jc .Lchs
     cmp bx, 0xaa55
     jne .Lchs
@@ -85,7 +121,13 @@ Relocated:
     mov si, sp
     mov ah, 0x42
     mov dl, BYTE PTR [BootDrive]
+    push bp
+    push ds
+    push es
     int 0x13
+    pop es
+    pop ds
+    pop bp
     jc .Lioerr
     add sp, 16
     jmp .Lcheck
@@ -96,7 +138,13 @@ Relocated:
     mov dl, BYTE PTR [BootDrive]
     mov bx, LOAD_ADDR
     mov ax, 0x0201
+    push bp
+    push ds
+    push es
     int 0x13
+    pop es
+    pop ds
+    pop bp
     jc .Lioerr
 
 .Lcheck:

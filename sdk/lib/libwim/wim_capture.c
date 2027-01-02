@@ -2,12 +2,13 @@
  * PROJECT: RC95-OS libwim
  * LICENSE: GPL-3.0-or-later
  * PURPOSE: Capture a directory tree into an XPRESS-compressed, single-part WIM.
- * COPYRIGHT: Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT: Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <limits.h>
+#include <errno.h>
 #include <libwim/wim_capture.h>
 #include <libwim/wim_write.h>
 #include <libwim/wim_format.h>
@@ -16,6 +17,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <aclapi.h>
 #include <winioctl.h>
 #else
@@ -129,7 +132,7 @@ static int add_node(CAP_CONTEXT *c,size_t parent,const char *name,const char *pa
     i=c->count++;n=&c->nodes[i];memset(n,0,sizeof(*n));n->name=dupstr(name);n->path=dupstr(path);
     if(!n->name||!n->path){c->failure=WIM_CAPTURE_OUT_OF_MEMORY;return 0;}n->directory=directory;n->attrs=attrs;n->security_id=UINT32_MAX;n->ctime=ct;n->atime=at;n->mtime=mt;
     if(directory)++c->directories;else ++c->files;
-    if(parent!=(size_t)-1){CAP_NODE *p=&c->nodes[parent];if(p->child_count==p->child_cap){newcap=p->child_cap?p->child_cap*2:8;if(newcap<p->child_cap||newcap>SIZE_MAX/sizeof(size_t))return 0;v=NULL;p->children=(size_t*)realloc(p->children,newcap*sizeof(size_t));if(!p->children)return 0;p->child_cap=newcap;}p->children[p->child_count++]=i;}
+    if(parent!=(size_t)-1){CAP_NODE *p=&c->nodes[parent];if(p->child_count==p->child_cap){newcap=p->child_cap?p->child_cap*2:8;if(newcap<p->child_cap||newcap>SIZE_MAX/sizeof(size_t))return 0;{size_t *children=(size_t*)realloc(p->children,newcap*sizeof(size_t));if(!children)return 0;p->children=children;}p->child_cap=newcap;}p->children[p->child_count++]=i;}
     *index=i;return 1;
 }
 static int add_resource(CAP_CONTEXT *c,CAP_NODE *n,uint8_t *data,size_t size)
@@ -430,7 +433,9 @@ static int enumerate_dir(CAP_CONTEXT *c,size_t parent,const char *path,unsigned 
 {
     DIR *d;struct dirent *de;char child[4096];struct stat st;
     if(depth>CAPTURE_MAX_DEPTH)return 0;d=opendir(path);if(!d)return 0;
-    while((de=readdir(d))!=NULL){size_t idx;int dir;uint32_t attrs;uint64_t ct,at,mt;
+    for(;;){size_t idx;int dir;uint32_t attrs;uint64_t ct,at,mt;
+        errno=0;de=readdir(d);
+        if(!de){int error=errno;closedir(d);if(error)c->failure=WIM_CAPTURE_IO_ERROR;return !error;}
         if(!strcmp(de->d_name,".")||!strcmp(de->d_name,".."))continue;
         if(!join_path(child,sizeof(child),path,de->d_name)||lstat(child,&st)!=0) {closedir(d);return 0;}
         if(S_ISLNK(st.st_mode)||(!S_ISDIR(st.st_mode)&&!S_ISREG(st.st_mode))) {
@@ -454,7 +459,7 @@ static int enumerate_dir(CAP_CONTEXT *c,size_t parent,const char *path,unsigned 
         if(!add_node(c,parent,de->d_name,child,dir,attrs,ct,at,mt,&idx)){closedir(d);return 0;}
         if(dir){if(!enumerate_dir(c,idx,child,depth+1)){closedir(d);return 0;}}
         else if(!read_file(c,&c->nodes[idx])){closedir(d);return 0;}
-    }closedir(d);return 1;
+    }
 }
 #endif
 
@@ -597,11 +602,56 @@ static int build_xml(CAP_BUFFER *xml,const char *name,const char *description,
 #undef APP
     return 1;
 }
+/* Reserve a new sibling of the output, so that it can be renamed over it. */
+static char *create_partial(const char *output)
+{
+    size_t size=strlen(output)+48;
+    char *path=(char*)malloc(size);
+    unsigned attempt;
+    int fd;
+    if(!path)return NULL;
+#ifdef _WIN32
+    {
+        DWORD attributes=GetFileAttributesA(output);
+        if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY))goto failed;
+    }
+#else
+    {
+        /* Never rename over a device, pipe or directory. */
+        struct stat st;
+        if(stat(output,&st)==0&&!S_ISREG(st.st_mode))goto failed;
+    }
+#endif
+    for(attempt=0;attempt<100;attempt++) {
+#ifdef _WIN32
+        snprintf(path,size,"%s.partial-%lu-%u",output,(unsigned long)GetCurrentProcessId(),attempt);
+        fd=_open(path,_O_WRONLY|_O_CREAT|_O_EXCL|_O_BINARY,_S_IREAD|_S_IWRITE);
+        if(fd>=0){_close(fd);return path;}
+#else
+        snprintf(path,size,"%s.partial-%lu-%u",output,(unsigned long)getpid(),attempt);
+        fd=open(path,O_WRONLY|O_CREAT|O_EXCL,0666);
+        if(fd>=0){close(fd);return path;}
+#endif
+    }
+failed:
+    free(path);
+    return NULL;
+}
+
+static int publish_partial(const char *partial,const char *output)
+{
+#ifdef _WIN32
+    return MoveFileExA(partial,output,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+#else
+    return rename(partial,output)==0;
+#endif
+}
+
 WIM_CAPTURE_STATUS WimCaptureDirectory(const char *source,const char *output,
                                        const WIM_CAPTURE_OPTIONS *options)
 {
     CAP_CONTEXT c;CAP_BUFFER metadata={0},xml={0};WIM_WRITE_BLOB *blobs=NULL;
-    WIM_WRITER_OPTIONS writer;WIM_IO *io=NULL;WIM_WRITER_STATUS ws;
+    WIM_WRITER_OPTIONS writer;WIM_IO *io=NULL;WIM_WRITER_STATUS ws;char *partial=NULL;
     const char *imageName="Captured Image",*description="";
     uint64_t limit=CAPTURE_DEFAULT_LIMIT;size_t i,blobCount;int result=WIM_CAPTURE_FAILED;
     uint32_t flags=0;
@@ -654,13 +704,20 @@ WIM_CAPTURE_STATUS WimCaptureDirectory(const char *source,const char *output,
     writer.BootIndex=options?options->BootIndex:0;
     writer.Flags=WIM_HEADER_FLAG_COMPRESS_XPRESS;writer.ChunkSize=32768;
     writer.Blobs=blobs;writer.BlobCount=blobCount;writer.XmlData=xml.p;writer.XmlSize=xml.n;
-    if(WimIoOpenFile(&io,output,WIM_IO_FILE_CREATE)!=WIM_IO_OK)goto done;
+    /* Created after enumeration, so it is never part of the captured tree.
+     * An existing output stays untouched unless the new archive is complete. */
+    partial=create_partial(output);if(!partial)goto done;
+    if(WimIoOpenFile(&io,partial,WIM_IO_FILE_CREATE)!=WIM_IO_OK)goto done;
     ws=WimWriterWrite(io,&writer);
     if(ws!=WIM_WRITER_OK)goto done;
+    WimIoClose(io);io=NULL;
+    if(!publish_partial(partial,output))goto done;
     result=WIM_CAPTURE_OK;
 done:
     if(result!=WIM_CAPTURE_OK&&c.failure!=WIM_CAPTURE_FAILED)result=(int)c.failure;
     if(io)WimIoClose(io);
+    if(partial&&result!=WIM_CAPTURE_OK)remove(partial);
+    free(partial);
     free(blobs);free(metadata.p);free(xml.p);free_context(&c);
     return (WIM_CAPTURE_STATUS)result;
 }

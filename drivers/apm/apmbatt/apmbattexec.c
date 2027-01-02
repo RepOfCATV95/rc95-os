@@ -44,6 +44,7 @@ ApmBattQueryInterface(
     NTSTATUS Status;
     PIRP Irp;
 
+    RtlZeroMemory(&Device->Apm, sizeof(Device->Apm));
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
     /* Allocate a PnP IRP explicitly; the FSD helper is not for PnP. */
     Irp = IoAllocateIrp(Device->LowerDevice->StackSize, FALSE);
@@ -69,6 +70,21 @@ ApmBattQueryInterface(
 
     Status = Irp->IoStatus.Status;
     IoFreeIrp(Irp);
+
+    if (NT_SUCCESS(Status) &&
+        (Device->Apm.Header.Size < sizeof(Device->Apm) ||
+         Device->Apm.Header.Version != NTAPM_INTERFACE_VERSION ||
+         !Device->Apm.Header.Context ||
+         !Device->Apm.Header.InterfaceReference ||
+         !Device->Apm.Header.InterfaceDereference ||
+         !Device->Apm.GetStatus || !Device->Apm.SetCallback))
+    {
+        /* A successful query transfers a reference even on a bad contract. */
+        if (Device->Apm.Header.InterfaceDereference)
+            Device->Apm.Header.InterfaceDereference(Device->Apm.Header.Context);
+        RtlZeroMemory(&Device->Apm, sizeof(Device->Apm));
+        Status = STATUS_INVALID_DEVICE_STATE;
+    }
     return Status;
 }
 
@@ -77,40 +93,57 @@ ApmBattStart(
     _In_ PAPMBATT_DEVICE Device)
 {
     NTSTATUS Status;
+    BOOLEAN NewClass = (Device->ClassData == NULL);
 
-    Status = ApmBattQueryInterface(Device);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    if (InterlockedCompareExchange(&Device->Removing, 0, 0))
+        return STATUS_DEVICE_REMOVED;
+    if (InterlockedCompareExchange(&Device->Started, 0, 0))
+        return STATUS_SUCCESS;
 
-    Status = ApmBattRegisterClass(Device);
-    if (!NT_SUCCESS(Status))
-        goto Fail;
+    if (NewClass)
+    {
+        Status = ApmBattQueryInterface(Device);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        Status = ApmBattRegisterClass(Device);
+        if (!NT_SUCCESS(Status))
+            goto Fail;
+    }
 
     Status = Device->Apm.SetCallback(Device->Apm.Header.Context, ApmBattStatusChanged, Device);
     if (!NT_SUCCESS(Status))
-    {
-        BatteryClassUnload(Device->ClassData);
-        Device->ClassData = NULL;
         goto Fail;
-    }
 
+    InterlockedExchange(&Device->Started, 1);
+    BatteryClassStatusNotify(Device->ClassData);
     return STATUS_SUCCESS;
 
 Fail:
-    Device->Apm.Header.InterfaceDereference(Device->Apm.Header.Context);
+    /* On restart, outstanding class requests still own this registration. */
+    if (NewClass)
+    {
+        if (Device->ClassData)
+        {
+            BatteryClassUnload(Device->ClassData);
+            Device->ClassData = NULL;
+        }
+        Device->Apm.Header.InterfaceDereference(Device->Apm.Header.Context);
+        RtlZeroMemory(&Device->Apm, sizeof(Device->Apm));
+    }
     return Status;
 }
 
-/* The caller has set Removing and, on return, may wait for outstanding requests */
+/* Retain the class and provider reference across a reversible PnP stop. */
 VOID
 ApmBattStop(
     _In_ PAPMBATT_DEVICE Device)
 {
-    if (!Device->ClassData)
+    if (!InterlockedExchange(&Device->Started, 0))
         return;
 
     Device->Apm.SetCallback(Device->Apm.Header.Context, NULL, NULL);
 
-    /* Wake a waiter inside the class driver */
+    /* Wake waiters so their next miniport query observes the stopped state. */
     BatteryClassStatusNotify(Device->ClassData);
 }

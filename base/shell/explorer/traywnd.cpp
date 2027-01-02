@@ -2547,6 +2547,15 @@ ChangePos:
         return 0;
     }
 
+    LRESULT OnPowerBroadcast(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
+    {
+        if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND ||
+            wParam == PBT_APMRESUMECRITICAL)
+            SendMessage(m_TrayNotify, WM_TIMECHANGE, 0, 0);
+        bHandled = FALSE;
+        return TRUE;
+    }
+
     LRESULT OnSettingChanged(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
     {
         SendMessage(m_TrayNotify, uMsg, wParam, lParam);
@@ -3502,6 +3511,7 @@ HandleTrayContextMenu:
         MESSAGE_HANDLER(WM_THEMECHANGED, OnThemeChanged)
         MESSAGE_HANDLER(WM_SETTINGCHANGE, OnSettingChanged)
         MESSAGE_HANDLER(WM_TIMECHANGE, OnTimeChanged)
+        MESSAGE_HANDLER(WM_POWERBROADCAST, OnPowerBroadcast)
         NOTIFY_CODE_HANDLER(RBN_AUTOSIZE, OnRebarAutoSize) // Doesn't quite work ;P
         MESSAGE_HANDLER(WM_ERASEBKGND, OnEraseBackground)
         MESSAGE_HANDLER(WM_SIZE, OnSize)

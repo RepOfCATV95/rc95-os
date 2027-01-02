@@ -2,7 +2,7 @@
 # PROJECT:    RC95-OS WIMAGE tests
 # LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
 # PURPOSE:    Exercise host capture, bounded extraction and image verification.
-# COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+# COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
 """Run with the path to a built native-wimage executable."""
 import hashlib
 import os
@@ -81,6 +81,34 @@ with tempfile.TemporaryDirectory() as tmp:
     run("verify", image)
     run("verify-boot", image, ok=False)
     run("list-images", image)
+
+    # extract-xml never overwrites, least of all the archive it is reading.
+    original = image.read_bytes()
+    run("extract-xml", image, image, ok=False)
+    assert image.read_bytes() == original
+    xml = tmp / "catalogue.xml"
+    run("extract-xml", image, xml)
+    assert xml.stat().st_size
+    if Path("/dev/full").exists():
+        run("extract-xml", image, "/dev/full", ok=False)
+
+    # A capture that fails while writing keeps the previous archive.
+    if os.name != "nt":
+        import resource
+        import signal
+        def limit_file_size():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+        previous = tmp / "previous.wim"
+        previous.write_bytes(original)
+        failed = subprocess.run([EXE, "capture", str(src), str(previous)],
+                                capture_output=True, preexec_fn=limit_file_size)
+        assert failed.returncode == 1, failed
+        assert previous.read_bytes() == original
+        assert not list(tmp.glob("previous.wim.partial-*"))
+        run("capture", src, previous)
+        run("verify", previous)
+        assert not list(tmp.glob("previous.wim.partial-*"))
     run("list-tree", image, "-1", ok=False)
     out = tmp / "out"
     out.mkdir()

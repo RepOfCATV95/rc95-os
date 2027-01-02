@@ -31,10 +31,6 @@ CmCreateRootNode(
                                    HCELL_NIL);
     if (RootCellIndex == HCELL_NIL) return FALSE;
 
-    /* Seutp the base block */
-    Hive->BaseBlock->RootCell = RootCellIndex;
-    Hive->BaseBlock->CheckSum = HvpHiveHeaderChecksum(Hive->BaseBlock);
-
     /* Get the key cell */
     KeyCell = (PCM_KEY_NODE)HvGetCell(Hive, RootCellIndex);
     if (!KeyCell)
@@ -67,5 +63,9 @@ CmCreateRootNode(
 
     /* Return success */
     HvReleaseCell(Hive, RootCellIndex);
+
+    /* Publish the root only after its cell has been initialized. */
+    Hive->BaseBlock->RootCell = RootCellIndex;
+    Hive->BaseBlock->CheckSum = HvpHiveHeaderChecksum(Hive->BaseBlock);
     return TRUE;
 }

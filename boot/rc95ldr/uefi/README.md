@@ -160,3 +160,11 @@ including i386/AMD64 builds and the full RC95LDR-to-WINLOAD-to-kernel chain.
 
 The UEFI image entry does not call `ExitBootServices`. WINLOAD's final
 platform handoff owns the final memory-map/key transaction.
+
+
+The native firmware Block I/O adapter exposes ordinary caller-buffer alignment
+to the filesystem layer and supplies a bounded aligned bounce allocation for
+firmware that requires DMA alignment. This also covers GPT entry-array reads,
+whose address can be offset from the aligned discovery buffer by a logical
+sector. The temporary allocation is released before returning, and the
+adapter rejects I/O after module-service quiesce.

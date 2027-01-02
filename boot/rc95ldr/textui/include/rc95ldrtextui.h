@@ -29,6 +29,14 @@ typedef RC95LDR_STATUS (*RC95LDR_TEXTUI_SET_MODE)(void *Context,uint32_t Columns
 typedef RC95LDR_STATUS (*RC95LDR_TEXTUI_READ_KEY)(void *Context,uint32_t *Key);
 typedef RC95LDR_STATUS (*RC95LDR_TEXTUI_ADVANCED_OPTION)(void *Context,size_t OptionIndex);
 #define RC95LDR_TEXTUI_EXT_VERSION 1u
+#define RC95LDR_DEBUG_MODE_DEFAULT 0u
+#define RC95LDR_DEBUG_MODE_SERIAL 1u
+#define RC95LDR_DEBUG_MODE_SCREEN 2u
+#define RC95LDR_ADVANCED_SERIAL 4u
+#define RC95LDR_ADVANCED_SCREEN 5u
+#define RC95LDR_ADVANCED_BTRFS 6u
+#define RC95LDR_ADVANCED_COUNT 8u
+extern const char *const Rc95LdrAdvancedStartupOptions[RC95LDR_ADVANCED_COUNT];
 typedef struct _RC95LDR_TEXTUI_EXT {
     uint32_t StructureSize;
     uint32_t Version;
@@ -36,6 +44,7 @@ typedef struct _RC95LDR_TEXTUI_EXT {
     RC95LDR_TEXTUI_SET_MODE SetMode;
     RC95LDR_TEXTUI_READ_KEY ReadKey;
     RC95LDR_TEXTUI_ADVANCED_OPTION SelectAdvancedOption;
+    uint32_t *DebugModeOutput; /* one-boot selection, never persisted in BCD */
 } RC95LDR_TEXTUI_EXT;
 typedef struct _RC95LDR_TEXTUI {
     uint32_t StructureSize;

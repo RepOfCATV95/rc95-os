@@ -2,7 +2,7 @@
 # PROJECT:    RC95-OS API tests
 # LICENSE:    GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
 # PURPOSE:    Source contracts for native x86/x64 boot and trap safety
-# COPYRIGHT:  Copyright 1997-2028 RC95-OS contributors
+# COPYRIGHT:  Copyright 1997-2029 RC95-OS contributors
 
 import os
 import pathlib
@@ -70,6 +70,100 @@ class KernelBootRegressionTests(unittest.TestCase):
                 self.assertLessEqual(symbols["_HalpAPEntry16End"] -
                                      symbols["_HalpAPEntry16"], 4096)
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc"))
+                         and shutil.which("objcopy"), "requires x86 compiler and objcopy")
+    def test_amd64_rtl_far_return_encoding(self):
+        cc = os.environ.get("CC", "cc")
+        if not re.search(r"(x86_64|i[3-6]86)", subprocess.check_output([cc, "-dumpmachine"], text=True)):
+            self.skipTest("requires an x86 compiler")
+        restore = source("sdk/lib/rtl/amd64/except_asm.S").split("ReturnFar:\n", 1)[1].split(".ENDP", 1)[0]
+        self.assertIn("DB 48h, 0CBh", restore)
+        self.assertIn("mov [rdx - 1 * 8], rax", restore)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            asm = path / "far.S"
+            obj = path / "far.o"
+            binary = path / "far.bin"
+            asm.write_text(".intel_syntax noprefix\n.text\n.code64\n"
+                           "#define HEX(x) 0x##x\n#define CxSegCs 0\n#define CxSegSs 2\n"
+                           "#define CxRax 8\n#define CxRcx 16\n" + restore)
+            result = subprocess.run([cc, "-m64", "-c", str(asm), "-o", str(obj)],
+                                    check=True, capture_output=True, text=True)
+            self.assertNotIn("warning", result.stderr.lower())
+            subprocess.run(["objcopy", "-O", "binary", "-j", ".text", str(obj), str(binary)], check=True)
+            self.assertTrue(binary.read_bytes().endswith(bytes((0x48, 0xcb))))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc")),
+                         "requires a native GCC/Clang-style C compiler")
+    def test_linker_pseudo_reloc_record_bounds(self):
+        code = source("sdk/lib/crt/startup/pseudo-reloc.c")
+        types = code[code.index("/* v1 relocation is basically:"):code.index("static void ATTRIBUTE_NORETURN")]
+        parser = code[code.index("#define RP_VERSION_V1"):code.index("\nvoid\n_pei386_runtime_relocator")]
+        fixture = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <setjmp.h>
+typedef uint32_t DWORD;
+#define _WIN64
+static jmp_buf recovery;
+static unsigned writes;
+static _Noreturn void __report_error(const char *message, ...) { (void)message; longjmp(recovery, 1); }
+static void __write_memory(void *dst, void *src, size_t len) { ++writes; memcpy(dst, src, len); }
+"""
+        tests = r"""
+static struct { uintptr_t imported; uint32_t target; } image;
+static unsigned char table[64];
+static void malformed(size_t len)
+{
+    unsigned before = writes;
+    if (!setjmp(recovery)) { do_pseudo_reloc(table + 1, table + 1 + len, &image); assert(0); }
+    assert(writes == before);
+}
+int main(void)
+{
+    runtime_pseudo_reloc_item_v1 v1 = {5, offsetof(typeof(image), target)};
+    runtime_pseudo_reloc_v2 hdr = {0, 0, 0};
+    runtime_pseudo_reloc_item_v2 v2 = {offsetof(typeof(image), imported), offsetof(typeof(image), target), 32};
+
+    do_pseudo_reloc(table + 1, table, &image);
+    do_pseudo_reloc(table, table + 1, &image);
+    assert(writes == 0);
+
+    memcpy(table + 1, &v1, sizeof(v1)); image.target = 7;
+    do_pseudo_reloc(table + 1, table + 1 + sizeof(v1), &image);
+    assert(image.target == 12 && writes == 1);
+    malformed(sizeof(v1) + 1);
+
+    memcpy(table + 1, &hdr, sizeof(hdr));
+    malformed(sizeof(hdr) - 1);
+    memcpy(table + 1 + sizeof(hdr), &v1, sizeof(v1));
+    do_pseudo_reloc(table + 1, table + 1 + sizeof(hdr) + sizeof(v1), &image);
+    assert(image.target == 17 && writes == 2);
+
+    hdr.version = 1;
+    memcpy(table + 1, &hdr, sizeof(hdr));
+    memcpy(table + 1 + sizeof(hdr), &v2, sizeof(v2));
+    image.imported = (uintptr_t)&image.imported + 3;
+    malformed(sizeof(hdr) + sizeof(v2) - 1);
+    do_pseudo_reloc(table + 1, table + 1 + sizeof(hdr) + sizeof(v2), &image);
+    assert(image.target == 20 && writes == 3);
+    hdr.version = 9; memcpy(table + 1, &hdr, sizeof(hdr));
+    malformed(sizeof(hdr));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            src = path / "reloc.c"
+            out = path / "reloc"
+            src.write_text(fixture + types + parser + tests)
+            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O2", "-Wall",
+                            "-Wextra", "-Werror", "-fsanitize=undefined",
+                            "-fno-sanitize-recover=all", str(src), "-o", str(out)], check=True)
+            subprocess.run([str(out)], check=True)
+
     def test_pae_pool_initializes_before_publishing(self):
         pool = source("ntoskrnl/mm/ARM3/pool.c")
         block = pool.split("The master PDE is visible", 1)[1].split(
@@ -102,8 +196,17 @@ class KernelBootRegressionTests(unittest.TestCase):
         self.assertIn("rc95_register_kernel_image(ntkrnlmp ntkrpamp)",
                       source("ntoskrnl/ntkrnlmp/CMakeLists.txt"))
         workflow = source(".github/workflows/build.yml")
-        self.assertEqual(workflow.count("pae: 'ON'"), 8)
-        self.assertEqual(workflow.count("--target ntkrnlpa ntkrpamp"), 3)
+        linux = workflow.split("\n  build-linux:", 1)[1].split("\n  build-msvc:", 1)[0]
+        msvc = workflow.split("\n  build-msvc:", 1)[1].split("\n  build-msvc-arm64:", 1)[0]
+        # Check the required PAE configurations, not an obsolete total
+        # across Windows Clang jobs that have been removed from CI.
+        for compiler in ("gcc", "clang"):
+            for config in ("Debug", "Release"):
+                self.assertRegex(linux, rf"- compiler: {compiler}\s+arch: i386\s+config: {config}\s+dllver: '0x600'\s+pae: 'ON'")
+        for config in ("Debug", "Release"):
+            self.assertRegex(msvc, rf"arch: i386\s+config: {config}\s+dllver: '0x600'\s+pae: 'ON'")
+        for job in (linux, msvc):
+            self.assertIn("--target ntkrnlpa ntkrpamp", job)
 
     def test_la57_ap_bootstrap_and_kernel_targets(self):
         asm = source("hal/halx86/smp/amd64/apentry.S")
@@ -180,7 +283,7 @@ class KernelBootRegressionTests(unittest.TestCase):
 
     def test_amd64_ap_stack_paging_and_publication(self):
         asm = source("hal/halx86/smp/amd64/apentry.S")
-        entry = asm.split("HalpAPEntry32:", 1)[1]
+        entry = asm.split("HalpAPEntry32:", 1)[1].split("HalpAPEntry16End:", 1)[0]
         self.assertLess(entry.index("mov rsp, qword ptr"), entry.index("lgdt"))
         self.assertLess(entry.index("mov rsp, qword ptr"), entry.index("push rax"))
         self.assertIn("lea rbx, [HalpAPEntryData]", entry)
@@ -560,8 +663,6 @@ int main(void) {
         self.assertIn("RemainingSet = TargetSet;", ipi)
         cmake = source("hal/halx86/CMakeLists.txt")
         self.assertIn("add_hal(halapic SOURCES apic/halapic.rc COMPONENTS generic legacy pcibus_mps", cmake)
-        self.assertIn("sparse-checkout set llvm clang cmake third-party libc",
-                      source(".github/workflows/build.yml"))
 
     def test_apic_tsc_calibration_is_bounded_on_both_architectures(self):
         tsc = source("hal/halx86/apic/tsc.c")
@@ -627,7 +728,12 @@ int main(void) {
         switch = asm.split("_KiSwitchToBootStack@4:", 1)[1].split("/*", 1)[0]
         self.assertRegex(switch, r"mov eax, \[esp \+ 4\]\s+mov esp, eax")
         self.assertIn("NPX_FRAME_LENGTH + KTRAP_FRAME_ALIGN + KTRAP_FRAME_LENGTH", switch)
+        self.assertRegex(switch, r"and esp, -16\s+push \(CR0_EM \+ CR0_TS \+ CR0_MP\)")
         self.assertIn("jmp _KiSystemStartupBootStack@0", switch)
+        dpc = asm.split("@KiRetireDpcListInDpcStack@8:", 1)[1].split("/* Return on original stack */", 1)[0]
+        self.assertRegex(dpc, r"and esp, -16\s+sub esp, 12\s+push eax\s+call @KiRetireDpcList@4")
+        ap = source("ntoskrnl/ke/i386/mproc.c")
+        self.assertIn("((ULONG_PTR)KernelStack & ~(ULONG_PTR)15) - 4", ap)
         self.assertIn("fxsave [eax]", asm)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc")),
@@ -698,7 +804,13 @@ int main(void) {
         self.assertIn("if(NOT CMAKE_SIZEOF_VOID_P)", check)
         self.assertIn("check_c_source_compiles", check)
         self.assertIn("check_cxx_source_compiles", check)
-        self.assertIn("-DCLANG_ENABLE_CIR=OFF", source(".github/workflows/build.yml"))
+        # Linux Clang CI now installs a versioned LLVM package instead
+        # of compiling LLVM from a sparse checkout on Windows.
+        workflow = source(".github/workflows/build.yml")
+        self.assertIn('sudo ./llvm.sh "$major"', workflow)
+        self.assertIn('test "$(clang-"$major" -dumpversion)" = "$LLVM_VERSION"', workflow)
+        self.assertIn('test "$(clang++-"$major" -dumpversion)" = "$LLVM_VERSION"', workflow)
+        self.assertIn('D_CLANG_VERSION=-DCLANG_VERSION=$major', workflow)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc")),
                          "requires a native GCC/Clang-style C compiler")

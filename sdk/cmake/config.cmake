@@ -114,6 +114,9 @@ endif()
 set(USE_DUMMY_PSEH FALSE CACHE BOOL
 "Whether to disable PSEH support.")
 
+set(RC95_PRODUCT_TYPE "Client" CACHE STRING
+"Choose the appropriate product type (Client, Server)")
+
 # DLL_EXPORT_VERSION was the public build selector before REACTOS_TARGET_NT.
 # Accept it on a fresh configuration, but use one selector thereafter.
 if(NOT DEFINED REACTOS_TARGET_NT AND DEFINED DLL_EXPORT_VERSION)

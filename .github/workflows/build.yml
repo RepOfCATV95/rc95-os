@@ -59,6 +59,9 @@ jobs:
         python3 base/system/smss/tests/startup_host.py
         python3 sdk/tools/tests/user_boot_host.py
         python3 ntoskrnl/po/tests/power_setting_host.py
+        python3 ntoskrnl/po/tests/apm_lifecycle_host.py
+        python3 ntoskrnl/po/tests/hiber_transition_host.py
+        python3 ntoskrnl/po/tests/hiber_fat_limit_host.py
         python3 ntoskrnl/po/tests/cache_security_host.py
         python3 drivers/bus/tests/power_bus_host.py
 
@@ -394,7 +397,7 @@ jobs:
       if: failure()
       run: |
         if test -f build/build.log; then
-          grep -E '(^FAILED:|error:|undefined reference|unknown pseudo-op|fatal error|unrecognized option)' build/build.log > build/build-errors.txt || true
+          grep -Ei '(^FAILED:|error:|undefined reference|multiple definition|cannot find -l|relocation truncated|unknown pseudo-op|unrecognized option|assembler messages:|ninja: build stopped)' build/build.log > build/build-errors.txt || true
         fi
     - name: Upload target build errors
       if: failure()
@@ -527,21 +530,60 @@ jobs:
       with:
         name: rc95-wow64-msvc${{matrix.toolset}}-${{matrix.config}}-${{matrix.dllver}}-${{github.sha}}
         path: build-wow64/wow64-guest
+    # RC95LDR real-mode sectors use GNU as/ld independently of cl.exe.
+    - name: Install GNU BIOS boot-sector tools
+      id: bootsect-tools
+      uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+        update: false
+    - name: Locate GNU BIOS boot-sector tools
+      shell: pwsh
+      run: |
+        $bin = "${{ steps.bootsect-tools.outputs.msys2-location }}\ucrt64\bin"
+        foreach ($tool in @("gcc", "ld", "objcopy")) {
+          if (!(Test-Path "$bin\$tool.exe")) { throw "Missing $tool in $bin" }
+        }
+        "RC95_BOOTSECT_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
     - name: Configure problem matchers
       run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
     - name: Configure
       shell: pwsh
       run: |
         $Guest = @()
+        $Bootsect = @(
+          "-DRC95LDR_MSVC_BOOTSECT_GCC:FILEPATH=$env:RC95_BOOTSECT_BIN\gcc.exe",
+          "-DRC95LDR_MSVC_BOOTSECT_LD:FILEPATH=$env:RC95_BOOTSECT_BIN\ld.exe",
+          "-DRC95LDR_MSVC_BOOTSECT_OBJCOPY:FILEPATH=$env:RC95_BOOTSECT_BIN\objcopy.exe"
+        )
         if ("${{matrix.arch}}" -eq "amd64") {
           $Guest = @("-DRC95_WOW64_GUEST_NTDLL:FILEPATH=$((Resolve-Path build-wow64/wow64-guest/ntdll.dll).Path)", "-DRC95_WOW64_GUEST_WIN32_DIR:PATH=$((Resolve-Path build-wow64/wow64-guest).Path)")
         }
-        cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=1 @Guest
+        cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DREACTOS_TARGET_NT=${{matrix.dllver}} -DENABLE_ROSTESTS=1 @Guest @Bootsect
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         if ("${{matrix.arch}}" -eq "amd64" -and -not (Select-String -LiteralPath build/CMakeCache.txt -Pattern '^RC95_WOW64_GUEST_BUILD:BOOL=OFF$')) { throw "AMD64 OS build incorrectly selected guest toolchain" }
         if ("${{matrix.arch}}" -eq "amd64" -and -not (Select-String -LiteralPath build/CMakeCache.txt -Pattern '^RC95_WOW64_APPLICATION_STARTUP:BOOL=ON$')) { throw "Cross-built AMD64 OS did not enable controlled WOW64 startup" }
     - name: Build
-      run: cmake --build build -- -k0
+      shell: pwsh
+      run: |
+        cmake --build build -- -k0 2>&1 | Tee-Object -FilePath build/build.log
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Extract target build errors
+      if: failure()
+      shell: pwsh
+      run: |
+        if (Test-Path build/build.log) {
+          Select-String -Path build/build.log -Pattern 'FAILED:|error [A-Z]+[0-9]+|fatal error|unresolved external|undefined reference|multiple definition|assembler messages:|ninja: build stopped' |
+            ForEach-Object { $_.Line } | Set-Content build/build-errors.txt
+        }
+    - name: Upload target build errors
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: build-errors-msvc${{matrix.toolset}}-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{matrix.dllver}}
+        path: build/build-errors.txt
+        if-no-files-found: ignore
     - name: Verify PAE kernel build targets
       if: ${{ matrix.pae == 'ON' }}
       run: cmake --build build --target ntkrnlpa ntkrpamp
@@ -630,151 +672,6 @@ jobs:
       uses: actions/upload-artifact@v7
       with:
         name: reactos-syms-msvc${{matrix.toolset}}-${{matrix.arch}}-${{matrix.config}}-${{github.sha}}
-        path: build/msvc_pdb
-
-  # LLVM 24.0.0 is still an upstream development version. Build clang-cl
-  # once from the pinned 24.0.0git revision, instead of requesting a
-  # nonexistent Chocolatey release or silently using an older compiler.
-  prepare-llvm-windows:
-    runs-on: windows-latest
-    env:
-      LLVM_REVISION: '5fcf0e1e3fd1538274530fa573aafaf62bdebff3'
-      LLVM_VERSION: '24.0.0'
-    steps:
-    - name: Restore LLVM compiler
-      id: llvm-cache
-      uses: actions/cache@v5
-      with:
-        path: llvm-windows
-        key: llvm-windows-x64-${{ env.LLVM_VERSION }}-${{ env.LLVM_REVISION }}-msvc14.44-v2
-    - name: Activate x64 MSVC compiler
-      if: ${{ steps.llvm-cache.outputs.cache-hit != 'true' }}
-      uses: ilammy/msvc-dev-cmd@v1
-      with:
-        arch: amd64
-        toolset: '14.44'
-    - name: Fetch pinned LLVM sources
-      if: ${{ steps.llvm-cache.outputs.cache-hit != 'true' }}
-      shell: pwsh
-      run: |
-        git init llvm-source
-        git -C llvm-source remote add origin https://github.com/llvm/llvm-project.git
-        git -C llvm-source sparse-checkout set llvm clang cmake third-party libc
-        git -C llvm-source fetch --depth=1 origin $env:LLVM_REVISION
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        git -C llvm-source checkout --detach FETCH_HEAD
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        if ((git -C llvm-source rev-parse HEAD) -ne $env:LLVM_REVISION) { throw "Unexpected LLVM revision" }
-    - name: Install Ninja for LLVM
-      if: ${{ steps.llvm-cache.outputs.cache-hit != 'true' }}
-      run: choco install -y ninja
-    - name: Build clang and builtin headers
-      if: ${{ steps.llvm-cache.outputs.cache-hit != 'true' }}
-      shell: pwsh
-      run: |
-        cmake -S llvm-source/llvm -B llvm-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=OFF -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_DIA_SDK=OFF -DLLVM_PARALLEL_LINK_JOBS=1
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cmake --build llvm-build --target clang --parallel 4
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        New-Item -ItemType Directory -Force llvm-windows/bin, llvm-windows/lib | Out-Null
-        Copy-Item llvm-build/bin/clang.exe llvm-windows/bin/clang-cl.exe
-        Copy-Item llvm-build/lib/clang llvm-windows/lib/ -Recurse
-    - name: Validate clang-cl
-      shell: pwsh
-      run: |
-        $version = & ./llvm-windows/bin/clang-cl.exe --version
-        if ($LASTEXITCODE -ne 0 -or ($version -join "`n") -notmatch 'clang version 24\.0\.0(?:git)?\b') { throw "Unexpected clang-cl version: $version" }
-        $resource = & ./llvm-windows/bin/clang-cl.exe /clang:-print-resource-dir
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $resource 'include/stddef.h'))) { throw "Missing Clang resource headers" }
-        $version
-    - name: Publish validated LLVM compiler
-      uses: actions/upload-artifact@v7
-      with:
-        name: llvm-windows-24
-        path: llvm-windows
-        if-no-files-found: error
-
-  # FIXME: Clang-cl build boot status is untested
-  build-clang-cl:
-    needs: prepare-llvm-windows
-    strategy:
-      matrix:
-        arch: [i386, amd64]
-        pae: ['OFF']
-        config: [Debug, Release]
-        include:
-          - arch: i386
-            config: Debug
-            pae: 'ON'
-          - arch: i386
-            config: Release
-            pae: 'ON'
-      fail-fast: false
-    runs-on: windows-latest
-    env:
-      LLVM_VERSION: '24.0.0'
-    steps:
-    - name: Install ninja
-      run: choco install -y ninja
-    - name: Download pinned LLVM compiler
-      uses: actions/download-artifact@v7
-      with:
-        name: llvm-windows-24
-        path: llvm-windows
-    - name: Select LLVM compiler
-      run: |
-        echo "LLVM_PATH=${{ github.workspace }}\llvm-windows\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-    - name: Install Flex & Bison
-      run: |
-        curl -O https://svn.reactos.org/storage/vperevertkin/flexbison.7z || curl -OL https://web.archive.org/web/2025if_/https://svn.reactos.org/storage/vperevertkin/flexbison.7z
-        7z x flexbison.7z -O${{github.workspace}}\bin
-        echo "${{github.workspace}}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-        echo "BISON_PKGDATADIR=${{github.workspace}}\bin\share\bison" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-        echo "M4=${{github.workspace}}\bin\m4.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-    - name: Activate VS cmd (x86)
-      if: ${{ matrix.arch == 'i386' }}
-      uses: ilammy/msvc-dev-cmd@v1
-      with:
-        arch: amd64_x86
-        toolset: '14.44'
-    - name: Activate VS cmd (amd64)
-      if: ${{ matrix.arch == 'amd64' }}
-      uses: ilammy/msvc-dev-cmd@v1
-      with:
-        arch: amd64
-        toolset: '14.44'
-    - name: Add LLVM to PATH
-      run: |
-        & "$env:LLVM_PATH\clang-cl.exe" --version
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        echo "${env:LLVM_PATH}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-    - name: Source checkout
-      uses: actions/checkout@v6
-      with:
-        path: src
-        fetch-depth: 0
-    - name: Configure problem matchers
-      run: echo ::add-matcher::src/.github/workflows/problem-matcher.json
-    - name: Configure
-      run: cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE:FILEPATH=toolchain-msvc.cmake -DARCH:STRING=${{matrix.arch}} -DRC95_I386_PAE:BOOL=${{matrix.pae}} -DCMAKE_BUILD_TYPE=${{matrix.config}} -DENABLE_ROSTESTS=1 -DUSE_CLANG_CL:BOOL=TRUE
-    - name: Build
-      run: cmake --build build -- -k0
-    - name: Verify PAE kernel build targets
-      if: ${{ matrix.pae == 'ON' }}
-      run: cmake --build build --target ntkrnlpa ntkrpamp
-    - name: Generate ISOs
-      run: cmake --build build --target bootcd
-    - name: Upload ISOs
-      uses: actions/upload-artifact@v7
-      with:
-        name: reactos-clang-cl-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{github.sha}}
-        path: |
-          build/bootcd.iso
-    - name: Upload debug symbols
-      if: ${{ matrix.config == 'Debug' }}
-      uses: actions/upload-artifact@v7
-      with:
-        name: reactos-syms-clang-cl-${{matrix.arch}}-pae${{matrix.pae}}-${{matrix.config}}-${{github.sha}}
         path: build/msvc_pdb
 
   build-msbuild-i386:

@@ -50,7 +50,7 @@ explicit unsupported status; the caller may then retain its current mode.
 The v1 `RC95LDR_TEXTUI` structure is unchanged.
 
 `Rc95LdrTextUiRunBootMenu` implements wraparound UP/DOWN navigation, ENTER
-selection, ESC cancellation, and F8 Advanced Boot Options. The advanced page
+selection, ESC cancellation, and F8 Advanced Startup Options. The advanced page
 offers Safe Mode, Safe Mode with Networking, Disable automatic restart,
 Enable boot logging, Enable debugging, and (on BIOS) Launch Btrfs Disk
 Utility. The utility action is deferred until the selected BCD system volume

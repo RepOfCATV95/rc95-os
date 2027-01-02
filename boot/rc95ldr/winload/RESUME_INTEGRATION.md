@@ -81,7 +81,13 @@ not fall back to either Windows resume executable.
 The architecture backend and `hibernate_resume.S` trampolines must be built
 into the BIOS and UEFI WINLOAD targets for I386 and AMD64. Both WINLOAD
 platform backends must provide equivalent safe physical mapping services
-before enabling `Rc95LdrResumeInsideWinload`. The architecture restore routine
+before enabling `Rc95LdrResumeInsideWinload`. Until then both native
+backends use `Rc95LdrResumeInspectOnly`: the selected scoped volume is
+probed for a committed header, and a complete image blocks cold boot unless
+explicitly discarded through a supported deletion provider. An incomplete
+preallocated file does not request resume. The declared payload must fit in
+the file but need not consume its reserved trailing capacity.
+The architecture restore routine
 is linked into the WINLOAD policy library and is not a platform callback.
 
 ## RC95LDR architecture trampoline ABI

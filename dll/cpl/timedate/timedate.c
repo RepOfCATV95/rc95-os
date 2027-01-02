@@ -2,7 +2,7 @@
  * PROJECT:    RC95-OS Time and Date Control Panel
  * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:    CPL entry point and property sheet
- * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 #include "timedate.h"
 
@@ -46,11 +46,21 @@ BOOL TdReadString(HKEY key, LPCWSTR name, LPWSTR buffer, DWORD chars)
     size = chars * sizeof(WCHAR);
     rc = RegQueryValueExW(key, name, NULL, &type, (BYTE *)buffer, &size);
     if (rc != ERROR_SUCCESS || type != REG_SZ || size < sizeof(WCHAR) ||
-        size % sizeof(WCHAR) || size > chars * sizeof(WCHAR) ||
-        buffer[size / sizeof(WCHAR) - 1] != 0)
+        size % sizeof(WCHAR) || size > chars * sizeof(WCHAR))
     {
         buffer[0] = 0;
         return FALSE;
+    }
+    /* Registry strings need not include a terminator. Accept a missing one
+     * only when there is room to append it. */
+    if (buffer[size / sizeof(WCHAR) - 1] != 0)
+    {
+        if (size / sizeof(WCHAR) == chars)
+        {
+            buffer[0] = 0;
+            return FALSE;
+        }
+        buffer[size / sizeof(WCHAR)] = 0;
     }
     return TRUE;
 }

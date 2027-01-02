@@ -1181,8 +1181,7 @@ VideoPortInitialize(
     if (LegacyDetection)
     {
         /* Power management */
-        if (HwInitializationData->HwInitDataSize > SIZE_OF_NT4_VIDEO_HW_INITIALIZATION_DATA)
-            DriverObject->MajorFunction[IRP_MJ_POWER] = IntVideoPortDispatchPower;
+        DriverObject->MajorFunction[IRP_MJ_POWER] = IntVideoPortDispatchPower;
 
         Status = IntVideoPortFindAdapter(DriverObject, DriverExtension, NULL, TRUE);
         if (!NT_SUCCESS(Status))

@@ -780,10 +780,11 @@ VBEGetPowerState(
    PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
    INT10_BIOS_ARGUMENTS BiosRegisters;
+   VP_STATUS Status;
    PVBE_DEVICE_EXTENSION VBEDeviceExtension =
      (PVBE_DEVICE_EXTENSION)HwDeviceExtension;
 
-   if (!VBEDeviceExtension->Int10Interface.Int10CallBios ||
+   if (!VideoPowerControl || !VBEDeviceExtension->Int10Interface.Int10CallBios ||
        HwId != DISPLAY_ADAPTER_HW_ID ||
        VideoPowerControl->Length < sizeof(VIDEO_POWER_MANAGEMENT))
       return ERROR_INVALID_FUNCTION;
@@ -797,9 +798,10 @@ VBEGetPowerState(
    BiosRegisters.Ebx = 0;
    BiosRegisters.Edi = 0;
    BiosRegisters.SegEs = 0;
-   VBEDeviceExtension->Int10Interface.Int10CallBios(
+   Status = VBEDeviceExtension->Int10Interface.Int10CallBios(
       VBEDeviceExtension->Int10Interface.Context,
       &BiosRegisters);
+   if (Status != NO_ERROR) return Status;
 
    if ( VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_NOT_SUPPORTED)
       return ERROR_DEV_NOT_EXIST;
@@ -815,9 +817,10 @@ VBEGetPowerState(
    BiosRegisters.Ebx = 0x2;
    BiosRegisters.Edi = 0;
    BiosRegisters.SegEs = 0;
-   VBEDeviceExtension->Int10Interface.Int10CallBios(
+   Status = VBEDeviceExtension->Int10Interface.Int10CallBios(
       VBEDeviceExtension->Int10Interface.Context,
       &BiosRegisters);
+   if (Status != NO_ERROR) return Status;
 
    if (VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS)
    {
@@ -851,10 +854,11 @@ VBESetPowerState(
    _In_ PVIDEO_POWER_MANAGEMENT VideoPowerControl)
 {
    INT10_BIOS_ARGUMENTS BiosRegisters;
+   VP_STATUS Status;
    PVBE_DEVICE_EXTENSION VBEDeviceExtension =
      (PVBE_DEVICE_EXTENSION)HwDeviceExtension;
 
-   if (!VBEDeviceExtension->Int10Interface.Int10CallBios ||
+   if (!VideoPowerControl || !VBEDeviceExtension->Int10Interface.Int10CallBios ||
        HwId != DISPLAY_ADAPTER_HW_ID ||
        VideoPowerControl->Length < sizeof(VIDEO_POWER_MANAGEMENT) ||
        VideoPowerControl->PowerState < VideoPowerOn ||
@@ -863,6 +867,27 @@ VBESetPowerState(
 
    if (VideoPowerControl->PowerState == VideoPowerHibernate)
       return NO_ERROR;
+
+   /* Firmware can reset the VBE mode across S4. Compare it against the
+    * driver-owned mode before enabling output; preserve video memory. */
+   if (VideoPowerControl->PowerState == VideoPowerOn &&
+       VBEDeviceExtension->CurrentMode < VBEDeviceExtension->ModeCount)
+   {
+      VIDEO_MODE Mode;
+      STATUS_BLOCK ModeStatus;
+      VideoPortZeroMemory(&BiosRegisters, sizeof(BiosRegisters));
+      BiosRegisters.Eax = VBE_GET_CURRENT_VBE_MODE;
+      Status = VBEDeviceExtension->Int10Interface.Int10CallBios(
+          VBEDeviceExtension->Int10Interface.Context, &BiosRegisters);
+      if (Status == NO_ERROR && VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS &&
+          (BiosRegisters.Ebx & 0x7FFF) !=
+          VBEDeviceExtension->ModeNumbers[VBEDeviceExtension->CurrentMode])
+      {
+         Mode.RequestedMode = VBEDeviceExtension->CurrentMode | VIDEO_MODE_NO_ZERO_MEMORY;
+         if (!VBESetCurrentMode(VBEDeviceExtension, &Mode, &ModeStatus))
+            return ModeStatus.Status;
+      }
+   }
 
    /*
     * Set current power state.
@@ -880,9 +905,10 @@ VBESetPowerState(
       case VideoPowerOff: BiosRegisters.Ebx |= 0x400; break;
    }
 
-   VBEDeviceExtension->Int10Interface.Int10CallBios(
+   Status = VBEDeviceExtension->Int10Interface.Int10CallBios(
       VBEDeviceExtension->Int10Interface.Context,
       &BiosRegisters);
+   if (Status != NO_ERROR) return Status;
 
    if (VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_NOT_SUPPORTED)
       return ERROR_DEV_NOT_EXIST;
@@ -906,8 +932,9 @@ VBESetCurrentMode(
 {
    INT10_BIOS_ARGUMENTS BiosRegisters;
    VP_STATUS Status;
+   ULONG ModeIndex = RequestedMode->RequestedMode & 0x3FFFFFFF;
 
-   if (RequestedMode->RequestedMode >= DeviceExtension->ModeCount)
+   if (ModeIndex >= DeviceExtension->ModeCount)
    {
       StatusBlock->Status = ERROR_INVALID_PARAMETER;
       return FALSE;
@@ -915,14 +942,15 @@ VBESetCurrentMode(
 
    VideoPortZeroMemory(&BiosRegisters, sizeof(BiosRegisters));
    BiosRegisters.Eax = VBE_SET_VBE_MODE;
-   BiosRegisters.Ebx = DeviceExtension->ModeNumbers[RequestedMode->RequestedMode];
+   BiosRegisters.Ebx = DeviceExtension->ModeNumbers[ModeIndex] |
+      ((RequestedMode->RequestedMode & VIDEO_MODE_NO_ZERO_MEMORY) ? 0x8000 : 0);
    Status = DeviceExtension->Int10Interface.Int10CallBios(
       DeviceExtension->Int10Interface.Context,
       &BiosRegisters);
 
    if (Status == NO_ERROR && VBE_GETRETURNCODE(BiosRegisters.Eax) == VBE_SUCCESS)
    {
-      DeviceExtension->CurrentMode = RequestedMode->RequestedMode;
+      DeviceExtension->CurrentMode = (USHORT)ModeIndex;
    }
    else
    {

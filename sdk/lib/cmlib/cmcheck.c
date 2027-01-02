@@ -325,7 +325,7 @@ CmpValidateValueListByCount(
 
             /* Decrease the list count and go to the next value */
             ListCount--;
-            *ValuesRemoved++;
+            ++(*ValuesRemoved);
             DPRINT1("Damaged value removed, continuing with the next value...\n");
             continue;
         }
@@ -345,7 +345,7 @@ CmpValidateValueListByCount(
 
             /* Decrease the list count and go to the next value */
             ListCount--;
-            *ValuesRemoved++;
+            ++(*ValuesRemoved);
             DPRINT1("Damaged value removed, continuing with the next value...\n");
             continue;
         }
@@ -361,7 +361,9 @@ CmpValidateValueListByCount(
 
         /* Check that the value size is sane */
         ValueDataSize = HvGetCellSize(Hive, ValueData);
-        ValueNameLength = ValueData->u.KeyValue.NameLength;
+        ValueNameLength = 0;
+        if (ValueDataSize >= FIELD_OFFSET(CM_KEY_VALUE, Name))
+            ValueNameLength = ValueData->u.KeyValue.NameLength;
         TotalValueNameLength = ValueNameLength + FIELD_OFFSET(CM_KEY_VALUE, Name);
         if (TotalValueNameLength > ValueDataSize)
         {
@@ -378,7 +380,7 @@ CmpValidateValueListByCount(
 
             /* Decrease the list count and go to the next value */
             ListCount--;
-            *ValuesRemoved++;
+            ++(*ValuesRemoved);
             DPRINT1("Damaged value removed, continuing with the next value...\n");
             continue;
         }
@@ -415,7 +417,7 @@ CmpValidateValueListByCount(
 
                     /* Decrease the list count and go to the next value */
                     ListCount--;
-                    *ValuesRemoved++;
+                    ++(*ValuesRemoved);
                     DPRINT1("Damaged value removed, continuing with the next value...\n");
                     continue;
                 }
@@ -436,7 +438,7 @@ CmpValidateValueListByCount(
 
                     /* Decrease the list count and go to the next value */
                     ListCount--;
-                    *ValuesRemoved++;
+                    ++(*ValuesRemoved);
                     DPRINT1("Damaged value removed, continuing with the next value...\n");
                     continue;
                 }
@@ -461,7 +463,7 @@ CmpValidateValueListByCount(
 
             /* Decrease the list count and go to the next value */
             ListCount--;
-            *ValuesRemoved++;
+            ++(*ValuesRemoved);
             DPRINT1("Damaged value removed, continuing with the next value...\n");
             continue;
         }
@@ -512,7 +514,7 @@ CmpValidateValueList(
     _In_ BOOLEAN FixHive)
 {
     CM_CHECK_REGISTRY_STATUS CmStatusCode;
-    ULONG TotalValueLength, ValueSize;
+    ULONG ValueSize;
     ULONG ValueListCount;
     ULONG ValuesRemoved;
     HCELL_INDEX ValueListCell;
@@ -548,11 +550,10 @@ CmpValidateValueList(
          * to begin with.
          */
         ValueSize = HvGetCellSize(Hive, ValueListData);
-        TotalValueLength = ValueListCount * sizeof(HCELL_INDEX);
-        if (TotalValueLength > ValueSize)
+        if (ValueListCount > ValueSize / sizeof(HCELL_INDEX))
         {
-            DPRINT1("The value list is bigger than the cell (value list size %u, cell size %u)\n",
-                    TotalValueLength, ValueSize);
+            DPRINT1("The value list is bigger than the cell (value count %u, cell size %u)\n",
+                    ValueListCount, ValueSize);
             return CM_CHECK_REGISTRY_VALUE_LIST_SIZE_NOT_SANE;
         }
 
@@ -979,7 +980,8 @@ CmpValidateKey(
 
     /* Get the size of this cell and validate its size */
     CellSize = HvGetCellSize(Hive, CellData);
-    if (CellSize > CMP_KEY_SIZE_THRESHOLD)
+    if (CellSize < FIELD_OFFSET(CM_KEY_NODE, Name) ||
+        CellSize > CMP_KEY_SIZE_THRESHOLD)
     {
         DPRINT1("The cell size is above the threshold size (size %u)\n", CellSize);
         return CM_CHECK_REGISTRY_CELL_SIZE_NOT_SANE;

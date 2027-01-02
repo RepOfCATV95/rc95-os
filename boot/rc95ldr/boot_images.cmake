@@ -113,6 +113,9 @@ if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
         add_dependencies(bootcd rc95ldr_bios_hybrid_image)
         add_dependencies(bootcdregtest rc95ldr_bios_hybrid_image)
     endif()
+    if(NOT TARGET rc95ldr_bootsect OR NOT TARGET rc95ldr_veneer_bios_image)
+        message(FATAL_ERROR "RC95LDR: installable MBR/VBR and VNR1 images are required for x86 media")
+    endif()
     if(TARGET rc95ldr_bootsect)
         set(_rc95ldr_bootsect_dir ${CMAKE_CURRENT_BINARY_DIR}/rc95ldr/bootsect)
         foreach(_bootsect_file IN ITEMS
@@ -123,7 +126,7 @@ if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
                 ntfs_mbr.bin
                 btrfs_mbr.bin)
             add_wim_boot_file(rc95ldr_bootsect "${_rc95ldr_bootsect_dir}/${_bootsect_file}" PCAT "${_bootsect_file}")
-            add_cd_file(FILE ${_rc95ldr_bootsect_dir}/${_bootsect_file}
+            add_cd_file(FILE ${_rc95ldr_bootsect_dir}/${_bootsect_file} TARGET rc95ldr_bootsect
                 DESTINATION boot NO_CAB FOR bootcd regtest)
         endforeach()
         add_dependencies(bootcd rc95ldr_bootsect)

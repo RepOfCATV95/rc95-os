@@ -129,30 +129,43 @@ CmpGetValueData(IN PHHIVE Hive,
                 OUT PBOOLEAN BufferAllocated,
                 OUT PHCELL_INDEX CellToRelease)
 {
-    PAGED_CODE();
+    LONG CellSize;
 
-    /* Sanity check */
-    ASSERT(Value->Signature == CM_KEY_VALUE_SIGNATURE);
+    PAGED_CODE();
 
     /* Set failure defaults */
     *BufferAllocated = FALSE;
     *Buffer = NULL;
     *CellToRelease = HCELL_NIL;
+    *Length = 0;
+    if (!Value || Value->Signature != CM_KEY_VALUE_SIGNATURE)
+        return FALSE;
 
     /* Check if this is a small key */
-    if (CmpIsKeyValueSmall(Length, Value->DataLength))
+    if (CmpIsKeyValueSmall(Length, Value->DataLength) || !*Length)
     {
-        /* Return the data immediately */
+        /* An inline value cannot exceed its DWORD-sized data field. */
+        if (*Length > sizeof(Value->Data)) return FALSE;
         *Buffer = &Value->Data;
         return TRUE;
     }
 
-    /* Unsupported at the moment */
-    ASSERT_VALUE_BIG(Hive, *Length);
+    /* Big-value segments are not supported by this implementation. */
+    if (CmpIsKeyValueBig(Hive, *Length) ||
+        Value->Data == HCELL_NIL ||
+        !HvIsCellAllocated(Hive, Value->Data))
+        return FALSE;
 
-    /* Get the data from the cell */
+    /* Do not return a buffer shorter than the declared data length. */
     *Buffer = HvGetCell(Hive, Value->Data);
-    if (!(*Buffer)) return FALSE;
+    if (!*Buffer) return FALSE;
+    CellSize = HvGetCellSize(Hive, *Buffer);
+    if (CellSize < 0 || *Length > (ULONG)CellSize)
+    {
+        HvReleaseCell(Hive, Value->Data);
+        *Buffer = NULL;
+        return FALSE;
+    }
 
     /* Return success and the cell to be released */
     *CellToRelease = Value->Data;

@@ -610,7 +610,8 @@ VideoPortReadDisplayPower(PVIDEO_PORT_DEVICE_EXTENSION Device,
     Power->Length = sizeof(*Power);
     if (GetPower)
         Result = GetPower(&Device->MiniPortDeviceExtension, DISPLAY_ADAPTER_HW_ID, Power);
-    if (Result == NO_ERROR && Power->Length >= sizeof(*Power))
+    if (Result == NO_ERROR && Power->Length == sizeof(*Power) &&
+        Power->PowerState > VideoPowerUnspecified && Power->PowerState < VideoPowerMaximum)
         VideoPortPublishDisplay(Device, Power->PowerState);
     else
     {
@@ -641,7 +642,7 @@ VideoPortPowerControl(PDEVICE_OBJECT DeviceObject, PIRP Irp, BOOLEAN Set)
     if (Set)
     {
         Power = *Buffer;
-        if (Power.Length < sizeof(Power) ||
+        if (Power.Length != sizeof(Power) ||
             Power.PowerState <= VideoPowerUnspecified || Power.PowerState >= VideoPowerMaximum)
             return STATUS_INVALID_PARAMETER;
     }
@@ -1378,38 +1379,165 @@ IntVideoPortDispatchCleanup(
     return STATUS_SUCCESS;
 }
 
+/* The miniport power callback can perform BIOS I/O and must run at
+ * PASSIVE_LEVEL. Resume the lower bus before asking the adapter to wake. */
+static NTSTATUS NTAPI
+VideoPortPowerCompletion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static NTSTATUS
+VideoPortHiberPower(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PVIDEO_PORT_DEVICE_EXTENSION Device = DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    BOOLEAN Resume = Stack->Parameters.Power.State.SystemState == PowerSystemWorking;
+    VIDEO_POWER_MANAGEMENT Power;
+    KEVENT Event;
+    NTSTATUS Status = STATUS_SUCCESS;
+    VP_STATUS Result;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    if (!Resume)
+    {
+        RtlZeroMemory(&Power, sizeof(Power));
+        Power.Length = sizeof(Power);
+        Power.PowerState = VideoPowerHibernate;
+        KeWaitForSingleObject(&Device->DeviceLock, Executive, KernelMode, FALSE, NULL);
+        Result = Device->DriverExtension->InitializationData.HwSetPowerState(
+            &Device->MiniPortDeviceExtension, DISPLAY_ADAPTER_HW_ID, &Power);
+        KeReleaseMutex(&Device->DeviceLock, FALSE);
+        if (Result != NO_ERROR && Result != ERROR_INVALID_FUNCTION &&
+            Result != ERROR_DEV_NOT_EXIST &&
+            Result != ERROR_DEVICE_REINITIALIZATION_NEEDED)
+            Status = STATUS_UNSUCCESSFUL;
+    }
+
+    PoStartNextPowerIrp(Irp);
+    if (NT_SUCCESS(Status) && Device->NextDeviceObject)
+    {
+        KeInitializeEvent(&Event, NotificationEvent, FALSE);
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, VideoPortPowerCompletion, &Event, TRUE, TRUE, TRUE);
+        Status = PoCallDriver(Device->NextDeviceObject, Irp);
+        if (Status == STATUS_PENDING)
+            KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+        Status = Irp->IoStatus.Status;
+    }
+
+    if (Resume && NT_SUCCESS(Status))
+    {
+        RtlZeroMemory(&Power, sizeof(Power));
+        Power.Length = sizeof(Power);
+        Power.PowerState = VideoPowerOn;
+        KeWaitForSingleObject(&Device->DeviceLock, Executive, KernelMode, FALSE, NULL);
+        Result = Device->DriverExtension->InitializationData.HwSetPowerState(
+            &Device->MiniPortDeviceExtension, DISPLAY_ADAPTER_HW_ID, &Power);
+        if (Result == NO_ERROR)
+            (VOID)VideoPortReadDisplayPower(Device, &Power);
+        else
+            VideoPortPublishDisplay(Device, VideoPowerUnspecified);
+        KeReleaseMutex(&Device->DeviceLock, FALSE);
+        if (Result != NO_ERROR && Result != ERROR_INVALID_FUNCTION &&
+            Result != ERROR_DEV_NOT_EXIST &&
+            Result != ERROR_DEVICE_REINITIALIZATION_NEEDED)
+            Status = STATUS_UNSUCCESSFUL;
+    }
+
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
+typedef struct _VIDEO_PORT_POWER_WORK
+{
+    PIO_WORKITEM WorkItem;
+    PIRP Irp;
+} VIDEO_PORT_POWER_WORK, *PVIDEO_PORT_POWER_WORK;
+
+static VOID NTAPI
+VideoPortHiberPowerWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    PVIDEO_PORT_POWER_WORK Work = Context;
+    PIRP Irp = Work->Irp;
+    PIO_WORKITEM Item = Work->WorkItem;
+
+    ExFreePoolWithTag(Work, TAG_VIDEO_PORT);
+    (VOID)VideoPortHiberPower(DeviceObject, Irp);
+    IoFreeWorkItem(Item);
+}
+
 NTSTATUS
 NTAPI
 IntVideoPortDispatchPower(
     IN PDEVICE_OBJECT DeviceObject,
     IN PIRP Irp)
 {
-    PIO_STACK_LOCATION IrpSp;
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status = Irp->IoStatus.Status;
-    PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension = DeviceObject->DeviceExtension;
+    PVIDEO_PORT_DEVICE_EXTENSION Device = DeviceObject->DeviceExtension;
 
-    IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    if (Device->Common.Fdo && Device->DeviceOpened &&
+        Device->DriverExtension->InitializationData.HwSetPowerState &&
+        IrpSp->MinorFunction == IRP_MN_SET_POWER &&
+        IrpSp->Parameters.Power.Type == SystemPowerState &&
+        IrpSp->Parameters.Power.ShutdownType == PowerActionHibernate &&
+        (IrpSp->Parameters.Power.State.SystemState == PowerSystemHibernate ||
+         IrpSp->Parameters.Power.State.SystemState == PowerSystemWorking))
+    {
+        PVIDEO_PORT_POWER_WORK Work;
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL)
+            return VideoPortHiberPower(DeviceObject, Irp);
 
-    if (DeviceExtension->Common.Fdo)
+        Work = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Work), TAG_VIDEO_PORT);
+        if (Work)
+        {
+            Work->WorkItem = IoAllocateWorkItem(DeviceObject);
+            if (Work->WorkItem)
+            {
+                Work->Irp = Irp;
+                IoMarkIrpPending(Irp);
+                IoQueueWorkItem(Work->WorkItem, VideoPortHiberPowerWorker,
+                                DelayedWorkQueue, Work);
+                return STATUS_PENDING;
+            }
+            ExFreePoolWithTag(Work, TAG_VIDEO_PORT);
+        }
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Complete;
+    }
+
+    /* Legacy FDOs and secondary displays can have no lower device. */
+    if (Device->Common.Fdo && Device->NextDeviceObject)
     {
         PoStartNextPowerIrp(Irp);
         IoSkipCurrentIrpStackLocation(Irp);
-        return PoCallDriver(DeviceExtension->NextDeviceObject, Irp);
+        return PoCallDriver(Device->NextDeviceObject, Irp);
     }
-    else
+
+    switch (IrpSp->MinorFunction)
     {
-        switch (IrpSp->MinorFunction)
-        {
-            case IRP_MN_QUERY_POWER:
-            case IRP_MN_SET_POWER:
-                Status = STATUS_SUCCESS;
-                break;
-        }
-        PoStartNextPowerIrp(Irp);
-        Irp->IoStatus.Status = Status;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return Status;
+        case IRP_MN_QUERY_POWER:
+        case IRP_MN_SET_POWER:
+            Status = STATUS_SUCCESS;
+            if (IrpSp->MinorFunction == IRP_MN_SET_POWER &&
+                IrpSp->Parameters.Power.Type == DevicePowerState)
+                PoSetPowerState(DeviceObject, DevicePowerState,
+                                IrpSp->Parameters.Power.State);
+            break;
     }
+
+Complete:
+    PoStartNextPowerIrp(Irp);
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
 }
 
 NTSTATUS
@@ -1421,7 +1549,7 @@ IntVideoPortDispatchSystemControl(
     NTSTATUS Status;
     PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension = DeviceObject->DeviceExtension;
 
-    if (DeviceExtension->Common.Fdo)
+    if (DeviceExtension->Common.Fdo && DeviceExtension->NextDeviceObject)
     {
         IoSkipCurrentIrpStackLocation(Irp);
         return IoCallDriver(DeviceExtension->NextDeviceObject, Irp);

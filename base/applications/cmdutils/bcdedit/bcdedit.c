@@ -7,6 +7,7 @@
  */
 
 #include <windows.h>
+#include <objbase.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -22,7 +23,11 @@ VOID
 Usage(VOID)
 {
     wprintf(L"BCDEDIT - Boot Configuration Data store editor\n\n"
-            L"Usage: bcdedit [/system | /store <BCD-file>] /enum [all|{current}|{object-guid}]\n"
+            L"Usage: bcdedit [/system | /store <BCD-file>] /enum [active|all|bootmgr|osloader|inherit|device|{object-guid}]\n"
+            L"       bcdedit /createstore <new-file>\n"
+            L"       bcdedit /store <file> /create [{guid}] /d <text> /application osloader\n"
+            L"       bcdedit /store <file> /create {bootmgr} /d <text>\n"
+            L"       bcdedit /store <file> /create [{guid}] /d <text> /device\n"
             L"       bcdedit [/system | /store <BCD-file>] /validate\n"
             L"       bcdedit [/system | /store <BCD-file>] /set {guid|default|current} quietboot|sos|winpe yes|no\n"
             L"       bcdedit [/system | /store <BCD-file>] /set {guid|default|current} loadoptions|description <text>\n"
@@ -222,8 +227,19 @@ PrintElementValue(uint32_t Id, const RC95BCD_VALUE *Value)
             Value->Type == REG_QWORD ? L"QWORD" : L"UNKNOWN",
             (unsigned long)Value->Length);
 
-    if (Id == RC95BCD_BOOTMGR_DISPLAY_ORDER_ELEMENT)
-        wprintf(L" (displayorder)");
+    switch (Id)
+    {
+        case 0x11000001u: wprintf(L" (device)"); break;
+        case 0x12000002u: wprintf(L" (path)"); break;
+        case 0x12000004u: wprintf(L" (description)"); break;
+        case 0x12000030u: wprintf(L" (loadoptions)"); break;
+        case 0x21000001u: wprintf(L" (osdevice)"); break;
+        case 0x22000002u: wprintf(L" (systemroot)"); break;
+        case 0x23000003u: wprintf(L" (default)"); break;
+        case 0x24000001u: wprintf(L" (displayorder)"); break;
+        case 0x25000004u: wprintf(L" (timeout)"); break;
+        default: break;
+    }
 
     Status = Rc95BcdDecodeElement(Id, Value, &View);
     if (Status != Rc95LdrSuccess)
@@ -330,7 +346,7 @@ EnumerateObject(const RC95BCD_HIVE *Hive,
                 const char *ObjectName,
                 PCWSTR DisplayName)
 {
-    uint32_t ObjectCell;
+    uint32_t ObjectCell, Type;
     RC95LDR_STATUS Status;
     Status = Rc95BcdFindObject(Hive, ObjectName, &ObjectCell);
     if (Status != Rc95LdrSuccess)
@@ -340,7 +356,14 @@ EnumerateObject(const RC95BCD_HIVE *Hive,
         return FALSE;
     }
 
-    wprintf(L"\nObject: %s\n", DisplayName);
+    if (Rc95BcdGetObjectType(Hive, ObjectCell, &Type) != Rc95LdrSuccess)
+        return FALSE;
+    wprintf(L"\nObject: %s (%s, type 0x%08lx)\n", DisplayName,
+        Type == RC95BCD_OBJECT_BOOT_MANAGER ? L"Boot Manager" :
+        Type == RC95BCD_OBJECT_OS_LOADER ? L"OS Loader" :
+        (Type & RC95BCD_OBJECT_CLASS_MASK) == RC95BCD_OBJECT_INHERITED_CLASS ? L"Inherited settings" :
+        Type == RC95BCD_OBJECT_DEVICE_OPTIONS ? L"Device options" : L"Other",
+        (unsigned long)Type);
     Status = Rc95BcdEnumerateElements(Hive, ObjectCell, PrintElement, NULL);
     if (Status == Rc95LdrNotFound)
         return TRUE;
@@ -353,83 +376,79 @@ EnumerateObject(const RC95BCD_HIVE *Hive,
     return TRUE;
 }
 
-RC95LDR_STATUS
-EnumerateObjectKey(const RC95BCD_KEY_INFO *Key, void *Opaque)
+static RC95LDR_STATUS
+PrintObject(const RC95BCD_OBJECT_INFO *Info, void *Opaque)
 {
-    ALL_OBJECTS_CONTEXT *Context = (ALL_OBJECTS_CONTEXT *)Opaque;
-    char Name[39];
-    WCHAR DisplayName[39];
-    uint32_t i;
-
-    if (Key == NULL || Context == NULL || Key->Name == NULL)
-        return Rc95LdrInvalidParameter;
-
-    if ((Key->Flags & BCD_NK_COMP_NAME) != 0)
-    {
-        if (Key->NameLength != 38u)
-            return Rc95LdrCorruptData;
-        for (i = 0; i < 38u; ++i)
-        {
-            Name[i] = (char)Key->Name[i];
-            DisplayName[i] = (WCHAR)Key->Name[i];
-        }
-    }
-    else
-    {
-        if (Key->NameLength != 76u)
-            return Rc95LdrCorruptData;
-        for (i = 0; i < 38u; ++i)
-        {
-            uint16_t Ch = Rc95LdrReadU16(Key->Name + i * 2u);
-            if (Ch > 0x7fu)
-                return Rc95LdrCorruptData;
-            Name[i] = (char)Ch;
-            DisplayName[i] = (WCHAR)Ch;
-        }
-    }
-    Name[38] = '\0';
-    DisplayName[38] = UNICODE_NULL;
-
-    if (!NormalizeObjectName(DisplayName, Name))
-        return Rc95LdrCorruptData;
-
-    if (!EnumerateObject(Context->Hive, Name, DisplayName))
-    {
-        Context->Success = FALSE;
-        return Rc95LdrCorruptData;
-    }
-    return Rc95LdrSuccess;
+    const RC95BCD_HIVE *Hive = (const RC95BCD_HIVE *)Opaque;
+    WCHAR Name[39];
+    unsigned i;
+    for (i = 0; i < 39u; ++i)
+        Name[i] = (WCHAR)Info->Guid[i];
+    return EnumerateObject(Hive, Info->Guid, Name) ? Rc95LdrSuccess : Rc95LdrCorruptData;
 }
 
-BOOL
-EnumerateAllObjects(const RC95BCD_HIVE *Hive)
+static BOOL
+EnumerateObjectsByMode(const RC95BCD_HIVE *Hive, PCWSTR Mode)
 {
-    uint32_t ObjectsCell;
-    RC95BCD_KEY_INFO Root;
+    uint32_t Mask = UINT32_MAX, Type = 0;
     RC95LDR_STATUS Status;
-    ALL_OBJECTS_CONTEXT Context;
-
-    Status = Rc95BcdGetRootKey(Hive, &Root);
-    if (Status == Rc95LdrSuccess)
-        Status = Rc95BcdFindSubKey(Hive, Root.Cell, "Objects", &ObjectsCell);
+    if (!Mode || !_wcsicmp(Mode, L"active"))
+        Status = Rc95BcdEnumerateActiveObjects(Hive, PrintObject, (void *)Hive);
+    else
+    {
+        if (!_wcsicmp(Mode, L"all")) Mask = 0;
+        else if (!_wcsicmp(Mode, L"bootmgr")) Type = RC95BCD_OBJECT_BOOT_MANAGER;
+        else if (!_wcsicmp(Mode, L"osloader")) Type = RC95BCD_OBJECT_OS_LOADER;
+        else if (!_wcsicmp(Mode, L"device")) Type = RC95BCD_OBJECT_DEVICE_OPTIONS;
+        else if (!_wcsicmp(Mode, L"inherit"))
+        {
+            Mask = RC95BCD_OBJECT_CLASS_MASK;
+            Type = RC95BCD_OBJECT_INHERITED_CLASS;
+        }
+        else return FALSE;
+        Status = Rc95BcdEnumerateObjects(Hive, Mask, Type, PrintObject, (void *)Hive);
+    }
     if (Status != Rc95LdrSuccess)
-    {
-        fwprintf(stderr, L"BCDEDIT: cannot locate BCD Objects key (status %u).\n",
-                 (unsigned)Status);
-        return FALSE;
-    }
+        fwprintf(stderr, L"BCDEDIT: object enumeration failed (status %u).\n", (unsigned)Status);
+    return Status == Rc95LdrSuccess;
+}
 
-    Context.Hive = Hive;
-    Context.Success = TRUE;
-    Status = Rc95BcdEnumerateSubKeys(Hive, ObjectsCell,
-                                     EnumerateObjectKey, &Context);
-    if (Status != Rc95LdrSuccess || !Context.Success)
-    {
-        fwprintf(stderr, L"BCDEDIT: object enumeration failed (status %u).\n",
-                 (unsigned)Status);
+static BOOL
+CreateDetachedStore(PCWSTR Path)
+{
+    WCHAR Full[MAX_PATH], Temp[MAX_PATH], *Part;
+    DWORD Count, Written;
+    BYTE *Image = NULL, *Scratch = NULL;
+    HANDLE File = INVALID_HANDLE_VALUE;
+    BOOL Created = FALSE, Success = FALSE;
+    Count = GetFullPathNameW(Path, ARRAYSIZE(Full), Full, &Part);
+    if (!Count || Count >= ARRAYSIZE(Full) || !Part || !_wcsicmp(Part, L"BCD-Template"))
         return FALSE;
-    }
-    return TRUE;
+    Image = (BYTE *)malloc(RC95BCD_EMPTY_STORE_SIZE);
+    Scratch = (BYTE *)malloc(2u * RC95BCD_EMPTY_STORE_SIZE);
+    if (!Image || !Scratch ||
+        Rc95BcdInitializeStore(Image, RC95BCD_EMPTY_STORE_SIZE, Scratch,
+                              2u * RC95BCD_EMPTY_STORE_SIZE) != Rc95LdrSuccess)
+        goto Done;
+    *Part = UNICODE_NULL;
+    if (!GetTempFileNameW(Full, L"BCD", 0, Temp))
+        goto Done;
+    Created = TRUE;
+    File = CreateFileW(Temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (File == INVALID_HANDLE_VALUE ||
+        !WriteFile(File, Image, RC95BCD_EMPTY_STORE_SIZE, &Written, NULL) ||
+        Written != RC95BCD_EMPTY_STORE_SIZE || !FlushFileBuffers(File))
+        goto Done;
+    CloseHandle(File);
+    File = INVALID_HANDLE_VALUE;
+    /* No replacement flag: never overwrite an existing store. */
+    Success = MoveFileExW(Temp, Path, MOVEFILE_WRITE_THROUGH);
+Done:
+    if (File != INVALID_HANDLE_VALUE) CloseHandle(File);
+    if (Created && !Success) DeleteFileW(Temp);
+    free(Scratch);
+    free(Image);
+    return Success;
 }
 
 /* Parse the same bounded settings for live and detached stores. */
@@ -481,7 +500,8 @@ ParseSetting(PCWSTR Setting, PCWSTR Argument, uint32_t *Id,
  * verify the loader's hive contract, then replace the original file. */
 static BOOL
 SetOfflineElement(PCWSTR Path, const BYTE *Original, SIZE_T Size,
-                  const char *ObjectName, uint32_t Id, const BYTE *Data, uint32_t Length)
+                  const char *ObjectName, uint32_t Id, const BYTE *Data, uint32_t Length,
+                  uint32_t CreateType)
 {
     WCHAR Full[MAX_PATH], Temp[MAX_PATH], *FilePart;
     BYTE *Image = NULL, *Scratch = NULL, *Current = NULL;
@@ -491,7 +511,7 @@ SetOfflineElement(PCWSTR Path, const BYTE *Original, SIZE_T Size,
     RC95BCD_HIVE Hive;
     RC95BCD_VALUE Value;
     RC95BCD_ELEMENT_VIEW View;
-    uint32_t Object;
+    uint32_t Object, Type;
     DWORD Count, Written;
     HANDLE File = INVALID_HANDLE_VALUE;
     BOOL Success = FALSE, TempCreated = FALSE;
@@ -511,27 +531,43 @@ SetOfflineElement(PCWSTR Path, const BYTE *Original, SIZE_T Size,
         goto Done;
     memcpy(Image, Original, Size);
     if (Rc95BcdGrowHiveBins(Image, Capacity, Scratch, ScratchSize, 0x10000u, &NewSize) != Rc95LdrSuccess ||
-        Rc95BcdOpenHive(Image, NewSize, &Hive) != Rc95LdrSuccess ||
-        Rc95BcdFindObject(&Hive, ObjectName, &Object) != Rc95LdrSuccess)
+        Rc95BcdOpenHive(Image, NewSize, &Hive) != Rc95LdrSuccess)
         goto Done;
 
-    /* Restrict OS-loader options to objects with a system root. */
-    if (Id == RC95BCD_BOOTMGR_DISPLAY_ORDER_ELEMENT)
+    if (CreateType)
     {
-        if (strcmp(ObjectName, RC95BCD_BOOTMGR_GUID))
+        if (Rc95BcdCreateObject(Image, NewSize, Scratch, ScratchSize, ObjectName,
+                               CreateType, Data, Length, &Object) != Rc95LdrSuccess ||
+            Rc95BcdOpenHive(Image, NewSize, &Hive) != Rc95LdrSuccess ||
+            Rc95BcdGetObjectType(&Hive, Object, &Type) != Rc95LdrSuccess ||
+            Type != CreateType)
             goto Done;
     }
-    else if (Id != 0x12000004u &&
-        Rc95BcdFindElement(&Hive, Object, RC95BCD_OSLOADER_SYSTEM_ROOT, &Value) != Rc95LdrSuccess)
-        goto Done;
-    if (Rc95BcdUpsertElement(Image, NewSize, Scratch, ScratchSize, Object, Id, Data, Length) != Rc95LdrSuccess ||
-        Rc95BcdValidateHiveBins(Image, NewSize) != Rc95LdrSuccess ||
-        Rc95BcdOpenHive(Image, NewSize, &Hive) != Rc95LdrSuccess ||
-        Rc95BcdFindObject(&Hive, ObjectName, &Object) != Rc95LdrSuccess ||
-        Rc95BcdFindElement(&Hive, Object, Id, &Value) != Rc95LdrSuccess ||
-        Rc95BcdDecodeElement(Id, &Value, &View) != Rc95LdrSuccess ||
-        Value.Length != Length || memcmp(Value.Data, Data, Length) ||
-        (Id == RC95BCD_BOOTMGR_DISPLAY_ORDER_ELEMENT && !ValidateWindowsBoot(&Hive)))
+    else
+    {
+        if (Rc95BcdFindObject(&Hive, ObjectName, &Object) != Rc95LdrSuccess ||
+            Rc95BcdGetObjectType(&Hive, Object, &Type) != Rc95LdrSuccess)
+            goto Done;
+        /* Restrict OS-loader options to typed loader objects. */
+        if (Id == RC95BCD_BOOTMGR_DISPLAY_ORDER_ELEMENT)
+        {
+            if (strcmp(ObjectName, RC95BCD_BOOTMGR_GUID))
+                goto Done;
+        }
+        else if (Id != 0x12000004u &&
+            Type != RC95BCD_OBJECT_OS_LOADER)
+            goto Done;
+        if (Rc95BcdUpsertElement(Image, NewSize, Scratch, ScratchSize, Object, Id, Data, Length) != Rc95LdrSuccess ||
+            Rc95BcdValidateHiveBins(Image, NewSize) != Rc95LdrSuccess ||
+            Rc95BcdOpenHive(Image, NewSize, &Hive) != Rc95LdrSuccess ||
+            Rc95BcdFindObject(&Hive, ObjectName, &Object) != Rc95LdrSuccess ||
+            Rc95BcdFindElement(&Hive, Object, Id, &Value) != Rc95LdrSuccess ||
+            Rc95BcdDecodeElement(Id, &Value, &View) != Rc95LdrSuccess ||
+            Value.Length != Length || memcmp(Value.Data, Data, Length) ||
+            (Id == RC95BCD_BOOTMGR_DISPLAY_ORDER_ELEMENT && !ValidateWindowsBoot(&Hive)))
+            goto Done;
+    }
+    if (Rc95BcdValidateHiveBins(Image, NewSize) != Rc95LdrSuccess)
         goto Done;
 
     *FilePart = UNICODE_NULL;
@@ -613,6 +649,9 @@ int
 wmain(int argc, WCHAR **argv)
 {
     PCWSTR StorePath = NULL, ObjectArg = NULL, Setting = NULL, Argument = NULL;
+    PCWSTR EnumMode = NULL, NewStore = NULL, Description = NULL;
+    WCHAR GeneratedName[39];
+    uint32_t CreateType = 0;
     WCHAR MountedPath[MAX_PATH * 2];
     char ObjectName[39];
     BYTE *Image = NULL;
@@ -648,11 +687,33 @@ wmain(int argc, WCHAR **argv)
             Operation = 1;
             if (i + 1 < argc && argv[i + 1][0] != L'/')
             {
-                if (_wcsicmp(argv[i + 1], L"all"))
-                    ObjectArg = argv[i + 1];
-                ++i;
+                if (argv[i + 1][0] == L'{')
+                    ObjectArg = argv[++i];
+                else
+                    EnumMode = argv[++i];
             }
         }
+        else if (!_wcsicmp(argv[i], L"/createstore") && !Operation && i + 1 < argc)
+        {
+            Operation = 6;
+            NewStore = argv[++i];
+        }
+        else if (!_wcsicmp(argv[i], L"/create") && !Operation)
+        {
+            Operation = 5;
+            if (i + 1 < argc && argv[i + 1][0] != L'/')
+                ObjectArg = argv[++i];
+        }
+        else if (Operation == 5 && !_wcsicmp(argv[i], L"/d") && !Description && i + 1 < argc)
+            Description = argv[++i];
+        else if (Operation == 5 && !_wcsicmp(argv[i], L"/application") &&
+                 !CreateType && i + 1 < argc && !_wcsicmp(argv[i + 1], L"osloader"))
+        {
+            ++i;
+            CreateType = RC95BCD_OBJECT_OS_LOADER;
+        }
+        else if (Operation == 5 && !_wcsicmp(argv[i], L"/device") && !CreateType)
+            CreateType = RC95BCD_OBJECT_DEVICE_OPTIONS;
         else if (!_wcsicmp(argv[i], L"/validate") && !Operation)
             Operation = 2;
         else if (!_wcsicmp(argv[i], L"/displayorder") && !Operation)
@@ -695,6 +756,37 @@ wmain(int argc, WCHAR **argv)
     }
     if (!Operation)
         Operation = 1;
+    if (Operation == 6)
+    {
+        if (StorePath || SystemSpecified || !CreateDetachedStore(NewStore))
+        {
+            fwprintf(stderr, L"BCDEDIT: could not create a new detached store.\n");
+            return 1;
+        }
+        wprintf(L"Created BCD store: %s\n", NewStore);
+        return 0;
+    }
+    if (Operation == 5)
+    {
+        GUID Guid;
+        if (!StorePath || !Description || wcslen(Description) > 1023u)
+        {
+            Usage();
+            return 1;
+        }
+        if (!ObjectArg && CreateType && SUCCEEDED(CoCreateGuid(&Guid)) &&
+            StringFromGUID2(&Guid, GeneratedName, ARRAYSIZE(GeneratedName)))
+            ObjectArg = GeneratedName;
+        if (!ObjectArg || !NormalizeObjectName(ObjectArg, ObjectName))
+            return 1;
+        if (!strcmp(ObjectName, RC95BCD_BOOTMGR_GUID) && !CreateType)
+            CreateType = RC95BCD_OBJECT_BOOT_MANAGER;
+        if (!CreateType || (!strcmp(ObjectName, RC95BCD_BOOTMGR_GUID) &&
+                            CreateType != RC95BCD_OBJECT_BOOT_MANAGER))
+            return 1;
+        Data = (const BYTE *)Description;
+        Length = (uint32_t)((wcslen(Description) + 1u) * sizeof(WCHAR));
+    }
     if (Operation == 3 && !ParseSetting(Setting, Argument, &Id, &Boolean, &Data, &Length))
     {
         fwprintf(stderr, L"BCDEDIT: unsupported setting or value.\n");
@@ -738,7 +830,7 @@ wmain(int argc, WCHAR **argv)
     }
     else
     {
-        if (Operation == 3 || (Operation == 4 && OrderCount))
+        if (Operation == 3 || Operation == 5 || (Operation == 4 && OrderCount))
         {
             LONG Error = VerifyDetachedStore(StorePath);
             if (Error != ERROR_SUCCESS)
@@ -761,10 +853,10 @@ wmain(int argc, WCHAR **argv)
         Status = Rc95BcdValidateHiveBins(Image, ImageSize);
     if (Status != Rc95LdrSuccess)
         fwprintf(stderr, L"BCDEDIT: invalid or unsupported BCD hive (status %u).\n", (unsigned)Status);
-    else if (ObjectArg && !ResolveObjectName(&Hive, ObjectArg, ObjectName, LiveRoot != NULL))
+    else if (Operation != 5 && ObjectArg && !ResolveObjectName(&Hive, ObjectArg, ObjectName, LiveRoot != NULL))
         fwprintf(stderr, L"BCDEDIT: invalid or unresolved object: %s\n", ObjectArg);
     else if (Operation == 1)
-        Success = ObjectArg ? EnumerateObject(&Hive, ObjectName, ObjectArg) : EnumerateAllObjects(&Hive);
+        Success = ObjectArg ? EnumerateObject(&Hive, ObjectName, ObjectArg) : EnumerateObjectsByMode(&Hive, EnumMode);
     else if (Operation == 2)
         Success = ValidateWindowsBoot(&Hive);
     else if (Operation == 4 && !OrderCount)
@@ -800,10 +892,13 @@ wmain(int argc, WCHAR **argv)
                 Success = SetLiveElement(LiveRoot, &Hive, ObjectName, Id, Data, Length);
         }
         else
-            Success = SetOfflineElement(StorePath, Image, ImageSize, ObjectName, Id, Data, Length);
+            Success = SetOfflineElement(StorePath, Image, ImageSize, ObjectName, Id, Data, Length, CreateType);
         if (Success)
         {
-            wprintf(L"BCD element updated successfully.\n");
+            if (Operation == 5)
+                wprintf(L"Created object %s.\n", ObjectArg);
+            else
+                wprintf(L"BCD element updated successfully.\n");
             if (LiveRoot)
                 wprintf(L"The change applies to subsequent boots.\n");
         }

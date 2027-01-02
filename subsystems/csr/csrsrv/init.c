@@ -937,7 +937,9 @@ CsrSbApiPortInitialize(VOID)
     CLIENT_ID ClientId;
 
     /* Calculate how much space we'll need for the Port Name */
-    Size = CsrDirectoryName.Length + sizeof(SB_PORT_NAME) + sizeof(WCHAR);
+    Size = CsrDirectoryName.Length + (ULONG)sizeof(SB_PORT_NAME) + sizeof(WCHAR);
+    if (Size > MAXUSHORT)
+        return STATUS_NAME_TOO_LONG;
 
     /* Create the buffer for it */
     CsrSbApiPortName.Buffer = RtlAllocateHeap(CsrHeap, 0, Size);
@@ -946,9 +948,17 @@ CsrSbApiPortInitialize(VOID)
     /* Setup the Port Name string */
     CsrSbApiPortName.Length = 0;
     CsrSbApiPortName.MaximumLength = (USHORT)Size;
-    RtlAppendUnicodeStringToString(&CsrSbApiPortName, &CsrDirectoryName);
-    RtlAppendUnicodeToString(&CsrSbApiPortName, L"\\");
-    RtlAppendUnicodeToString(&CsrSbApiPortName, SB_PORT_NAME);
+    Status = RtlAppendUnicodeStringToString(&CsrSbApiPortName, &CsrDirectoryName);
+    if (NT_SUCCESS(Status))
+        Status = RtlAppendUnicodeToString(&CsrSbApiPortName, L"\\");
+    if (NT_SUCCESS(Status))
+        Status = RtlAppendUnicodeToString(&CsrSbApiPortName, SB_PORT_NAME);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(CsrHeap, 0, CsrSbApiPortName.Buffer);
+        RtlInitEmptyUnicodeString(&CsrSbApiPortName, NULL, 0);
+        return Status;
+    }
     if (CsrDebug & 2)
         DPRINT1("CSRSS: Creating %wZ port and associated thread\n", &CsrSbApiPortName);
 
@@ -1008,6 +1018,17 @@ CsrSbApiPortInitialize(VOID)
     return Status;
 }
 
+
+static NTSTATUS
+CsrRegisterDefaultHardErrorPort(VOID)
+{
+    /* The kernel permits only one global registration. Other sessions must
+     * keep their own CSR port without replacing the boot session's port. */
+    if (SessionId != 0)
+        return STATUS_SUCCESS;
+
+    return NtSetDefaultHardErrorPort(CsrApiPort);
+}
 
 /* PUBLIC FUNCTIONS ***********************************************************/
 
@@ -1105,6 +1126,16 @@ CsrServerInitialization(IN ULONG ArgumentCount,
         return Status;
     }
 
+    /* The kernel-wide default hard-error port is registered only once by
+     * session zero. Register it before announcing readiness to SMSS. */
+    Status = CsrRegisterDefaultHardErrorPort();
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("CSRSRV:%s: NtSetDefaultHardErrorPort failed (Status=0x%08lx)\n",
+                __FUNCTION__, Status);
+        return Status;
+    }
+
 #ifdef __REACTOS__
     if (CsrSubSystemType != IMAGE_SUBSYSTEM_UNKNOWN)
     {
@@ -1136,15 +1167,6 @@ CsrServerInitialization(IN ULONG ArgumentCount,
 #ifdef __REACTOS__
     }
 #endif
-
-    /* Have us handle Hard Errors */
-    Status = NtSetDefaultHardErrorPort(CsrApiPort);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("CSRSRV:%s: NtSetDefaultHardErrorPort failed (Status=0x%08lx)\n",
-                __FUNCTION__, Status);
-        return Status;
-    }
 
     /* Return status */
     return Status;

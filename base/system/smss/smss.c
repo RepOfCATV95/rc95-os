@@ -177,10 +177,12 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
 
             NtClose(ProcessInfo->ThreadHandle);
             NtClose(ProcessInfo->ProcessHandle);
+            ProcessInfo->ThreadHandle = ProcessInfo->ProcessHandle = NULL;
             return ResumeStatus;
         }
 
         NtClose(ProcessInfo->ThreadHandle);
+        ProcessInfo->ThreadHandle = NULL;
 
         if (BootProcess)
         {
@@ -203,6 +205,8 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
             }
             NtClose(ProcessInfo->ProcessHandle);
         }
+        /* Ownership was transferred to the wait list or released. */
+        ProcessInfo->ProcessHandle = NULL;
     }
     else
     {
@@ -212,6 +216,7 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
         NtWaitForSingleObject(ProcessInfo->ThreadHandle, FALSE, NULL);
         NtClose(ProcessInfo->ThreadHandle);
         NtClose(ProcessInfo->ProcessHandle);
+        ProcessInfo->ThreadHandle = ProcessInfo->ProcessHandle = NULL;
         DPRINT1("SMSS: Not an NT image - %wZ\n", FileName);
     }
 
@@ -231,6 +236,7 @@ SmpInvokeAutoChk(IN PUNICODE_STRING FileName,
     UNICODE_STRING Destination;
     WCHAR Buffer[1024];
     BOOLEAN BootState, BootOkay, ShutdownOkay;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     /* Make sure autochk was actually found */
     if (Flags & SMP_INVALID_PATH)
@@ -257,24 +263,26 @@ SmpInvokeAutoChk(IN PUNICODE_STRING FileName,
 
         /* Build the path to autochk and place its arguments */
         RtlInitEmptyUnicodeString(&Destination, Buffer, sizeof(Buffer));
-        RtlAppendUnicodeStringToString(&Destination, FileName);
-        RtlAppendUnicodeToString(&Destination, L" ");
-        RtlAppendUnicodeStringToString(&Destination, Arguments);
+        Status = RtlAppendUnicodeStringToString(&Destination, FileName);
+        if (NT_SUCCESS(Status))
+            Status = RtlAppendUnicodeToString(&Destination, L" ");
+        if (NT_SUCCESS(Status))
+            Status = RtlAppendUnicodeStringToString(&Destination, Arguments);
 
-        /* Execute it */
-        SmpExecuteImage(FileName,
-                        Directory,
-                        &Destination,
-                        0,
-                        Flags & ~(SMP_AUTOCHK_FLAG | SMP_ASYNC_FLAG),
-                        NULL);
+        /* Never execute a truncated command line. */
+        if (NT_SUCCESS(Status))
+            Status = SmpExecuteImage(FileName,
+                                     Directory,
+                                     &Destination,
+                                     0,
+                                     Flags & ~(SMP_AUTOCHK_FLAG | SMP_ASYNC_FLAG),
+                                     NULL);
 
         /* Restore the BSD state */
         if (BootState) SmpRestoreBootStatusData(BootOkay, ShutdownOkay);
     }
 
-    /* We're all done! */
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 NTSTATUS
@@ -371,11 +379,13 @@ SmpExecuteInitialCommand(IN ULONG MuSessionId,
                                  &FileName,
                                  &Directory,
                                  &Arguments);
-    if (Flags & SMP_INVALID_PATH)
+    if (NT_SUCCESS(Status) && (Flags & SMP_INVALID_PATH))
     {
         /* Fail if it doesn't exist */
         DPRINT1("SMSS: Initial command image (%wZ) not found\n", &FileName);
-        if (FileName.Buffer) RtlFreeHeap(RtlGetProcessHeap(), 0, FileName.Buffer);
+        if (FileName.Buffer) RtlFreeUnicodeString(&FileName);
+        if (Directory.Buffer) RtlFreeUnicodeString(&Directory);
+        if (Arguments.Buffer) RtlFreeUnicodeString(&Arguments);
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
@@ -536,7 +546,7 @@ _main(IN INT argc,
     ULONG_PTR Parameters[4];
     HANDLE Handles[2];
     PVOID State;
-    ULONG Flags;
+    ULONG Flags = 0;
     PROCESS_BASIC_INFORMATION ProcessInfo;
     UNICODE_STRING DbgString, InitialCommand;
 
@@ -577,7 +587,11 @@ _main(IN INT argc,
                                           &Flags,
                                           sizeof(Flags),
                                           NULL);
-        ASSERT(NT_SUCCESS(Status));
+        if (!NT_SUCCESS(Status))
+        {
+            DPRINT1("SMSS: SystemFlagsInformation failed - %lx\n", Status);
+            Flags = 0;
+        }
 
         /* Before executing the initial command check if the debug flag is on */
         if (Flags & (FLG_DEBUG_INITIAL_COMMAND | FLG_DEBUG_INITIAL_COMMAND_EX))
@@ -682,8 +696,8 @@ _main(IN INT argc,
         }
         else
         {
-            /* We really don't know what happened, so set a generic error */
-            Parameters[1] = STATUS_UNSUCCESSFUL;
+            /* Preserve the failure returned by NtQueryInformationProcess. */
+            Parameters[1] = Status;
         }
     }
     _SEH2_EXCEPT(SmpUnhandledExceptionFilter(_SEH2_GetExceptionInformation()))

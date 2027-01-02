@@ -3,7 +3,7 @@
  * LICENSE:     GPL-2.0-or-later
  * FILE:        win32ss/drivers/miniport/repfb/repfb.c
  * PURPOSE:     VideoPort miniport consuming the firmware framebuffer handoff
- * COPYRIGHT:   Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:   Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  *
  * The miniport deliberately does not invoke firmware services. RC95LDR
  * has already discovered the VBE or GOP framebuffer and published its physical
@@ -90,7 +90,8 @@ REPFbGetVideoChildDescriptor(PVOID HwDeviceExtension,
 {
     PREPFb_DEVICE_EXTENSION Extension = HwDeviceExtension;
     UNREFERENCED_PARAMETER(Unused);
-    if (!Info || Info->Size < sizeof(*Info) || Info->ChildIndex != 1 ||
+    if (!Extension || !Extension->AdapterFound || !Info ||
+        Info->Size < sizeof(*Info) || Info->ChildIndex != 1 ||
         !Rc95EdidValid(Extension->Edid))
         return VIDEO_ENUM_NO_MORE_DEVICES;
     if (!Descriptor || !ChildType || !UId || Info->ChildDescriptorSize < RC95_EDID_BYTES)
@@ -218,6 +219,21 @@ REPFbGetControllerData(
     return NO_ERROR;
 }
 
+/* A fixed GOP/VBE aperture cannot be reprogrammed after firmware exit.
+ * Check the saved geometry before accepting a mode reassertion or mapping. */
+static BOOLEAN
+REPFbModeUsable(PREPFb_DEVICE_EXTENSION Device)
+{
+    return Device && Device->AdapterFound && Device->VideoRamLength &&
+           Device->FrameBufferLength && Device->ScreenStride &&
+           Device->Width && Device->Height && Device->BytesPerPixel &&
+           Device->PixelsPerScanLine >= Device->Width &&
+           Device->PixelsPerScanLine <= Device->ScreenStride / Device->BytesPerPixel &&
+           Device->Height <= Device->FrameBufferLength / Device->ScreenStride &&
+           Device->FrameBufferOffset <= Device->VideoRamLength &&
+           Device->FrameBufferLength <= Device->VideoRamLength - Device->FrameBufferOffset;
+}
+
 BOOLEAN
 NTAPI
 REPFbInitialize(PVOID HwDeviceExtension)
@@ -225,15 +241,17 @@ REPFbInitialize(PVOID HwDeviceExtension)
     PREPFb_DEVICE_EXTENSION DeviceExtension =
         (PREPFb_DEVICE_EXTENSION)HwDeviceExtension;
 
-    if (!DeviceExtension->AdapterFound ||
-        DeviceExtension->VideoRamLength == 0 ||
-        DeviceExtension->FrameBufferLength == 0)
+    if (!REPFbModeUsable(DeviceExtension))
     {
         return FALSE;
     }
 
-    KeInitializeMutex(&DeviceExtension->MappingLock, 0);
-    DeviceExtension->Initialized = TRUE;
+    /* Reopening the adapter must not reset a live mapping lock. */
+    if (!DeviceExtension->Initialized)
+    {
+        KeInitializeMutex(&DeviceExtension->MappingLock, 0);
+        DeviceExtension->Initialized = TRUE;
+    }
     return TRUE;
 }
 
@@ -305,7 +323,8 @@ REPFbStartIO(
     RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
     RequestPacket->StatusBlock->Information = 0;
 
-    if (!DeviceExtension || !DeviceExtension->Initialized)
+    if (!DeviceExtension || !DeviceExtension->Initialized ||
+        !REPFbModeUsable(DeviceExtension))
     {
         RequestPacket->StatusBlock->Status = ERROR_DEV_NOT_EXIST;
         return TRUE;

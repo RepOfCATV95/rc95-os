@@ -542,6 +542,9 @@ Ext2ReadSync(
 
             Status = IoStatus.Status;
         }
+        if (NT_SUCCESS(Status) && IoStatus.Information != Length) {
+            Status = STATUS_DEVICE_DATA_ERROR;
+        }
 
     } _SEH2_FINALLY {
 
@@ -564,13 +567,27 @@ Ext2ReadDisk(
     IN BOOLEAN     bVerify )
 {
     NTSTATUS    Status;
-    PUCHAR      Buf;
+    PUCHAR      Buf = NULL;
     ULONG       Length;
     ULONGLONG   Lba;
 
+    if (!SECTOR_SIZE || (SECTOR_SIZE & (SECTOR_SIZE - 1)) ||
+        Offset > MAXLONGLONG || (!Buffer && Size)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!Size) {
+        return STATUS_SUCCESS;
+    }
+
     Lba = Offset & (~((ULONGLONG)SECTOR_SIZE - 1));
-    Length = (ULONG)(Size + Offset + SECTOR_SIZE - 1 - Lba) &
+    if ((ULONGLONG)Size + (Offset - Lba) + SECTOR_SIZE - 1 > MAXULONG) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Length = (ULONG)((ULONGLONG)Size + (Offset - Lba) + SECTOR_SIZE - 1) &
              (~((ULONG)SECTOR_SIZE - 1));
+    if (Lba > (ULONGLONG)MAXLONGLONG - Length) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     Buf = Ext2AllocatePool(PagedPool, Length, EXT2_DATA_MAGIC);
     if (!Buf) {
@@ -585,7 +602,7 @@ Ext2ReadDisk(
                             Lba,
                             Length,
                             Buf,
-                            FALSE );
+                            bVerify );
 
     if (!NT_SUCCESS(Status)) {
         DEBUG(DL_ERR, ("Ext2ReadDisk: disk i/o error: %xh.\n", Status));

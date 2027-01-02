@@ -437,6 +437,110 @@ UefiBlockFlush(void *Protocol)
     return MapEfiStatus(Block->FlushBlocks(Block));
 }
 
+/* Firmware may require DMA alignment even for a single read. The native
+ * adapter accepts arbitrary caller buffers, including GPT entry arrays and
+ * filesystem scratch, and uses a bounded aligned bounce allocation only
+ * when necessary. No firmware I/O or allocation survives quiesce. */
+static RC95LDR_STATUS
+UefiAlignedTransfer(RC95LDR_UEFI_BLOCK_DEVICE_SLOT *Slot, UINT32 MediaId,
+                    uint64_t Lba, size_t ByteCount, void *Buffer, int Write)
+{
+    EFI_BLOCK_IO_PROTOCOL *Block;
+    size_t Alignment, Chunk, Done = 0;
+    UINT32 BlockSize;
+    void *Raw = NULL, *Aligned;
+    RC95LDR_STATUS Status = Rc95LdrSuccess;
+    EFI_STATUS EfiStatus;
+    uint64_t Blocks;
+
+    if (!Slot || !Slot->InUse || !Slot->BootServices || !Slot->Shutdown ||
+        *Slot->Shutdown || !Buffer || !ByteCount)
+        return Rc95LdrInvalidParameter;
+    Block = Slot->Protocol;
+    if (!Block || !Block->Media || !Block->Media->MediaPresent ||
+        Block->Media->MediaId != MediaId || !Block->Media->BlockSize ||
+        ByteCount % Block->Media->BlockSize)
+        return Rc95LdrInvalidParameter;
+    if (Write && (Block->Media->ReadOnly || !Block->WriteBlocks))
+        return Rc95LdrUnsupported;
+    BlockSize = Block->Media->BlockSize;
+    Blocks = ByteCount / BlockSize;
+    if (Lba > Block->Media->LastBlock ||
+        Blocks - 1u > Block->Media->LastBlock - Lba)
+        return Rc95LdrOutOfBounds;
+    Alignment = Block->Media->IoAlign;
+    if (Alignment && (!IsPowerOfTwo(Alignment) ||
+                      Alignment > RC95LDR_EFI_MAX_IO_ALIGN))
+        return Rc95LdrInvalidParameter;
+    if (Alignment <= 1 || !((uintptr_t)Buffer & (Alignment - 1u)))
+        return Write ? UefiBlockWrite(Block, MediaId, Lba, ByteCount, Buffer) :
+                       UefiBlockRead(Block, MediaId, Lba, ByteCount, Buffer);
+    if (!Slot->BootServices->AllocatePool || !Slot->BootServices->FreePool ||
+        BlockSize > RC95LDR_EFI_MAX_IO_ALIGN)
+        return Rc95LdrUnsupported;
+
+    Chunk = RC95LDR_EFI_MAX_IO_ALIGN / BlockSize * BlockSize;
+    if (Chunk > ByteCount) Chunk = ByteCount;
+    EfiStatus = Slot->BootServices->AllocatePool(
+        (EFI_MEMORY_TYPE)RC95LDR_EFI_LOADER_DATA, Chunk + Alignment - 1u, &Raw);
+    if (EFI_ERROR(EfiStatus)) return MapEfiStatus(EfiStatus);
+    if (!Raw) return Rc95LdrOutOfMemory;
+    if ((uintptr_t)Raw > UINTPTR_MAX - (Alignment - 1u))
+    {
+        Slot->BootServices->FreePool(Raw);
+        return Rc95LdrOutOfBounds;
+    }
+    Aligned = (void *)(((uintptr_t)Raw + Alignment - 1u) & ~(uintptr_t)(Alignment - 1u));
+    while (Done < ByteCount)
+    {
+        size_t Bytes = ByteCount - Done;
+        if (Bytes > Chunk) Bytes = Chunk;
+        if (Write)
+        {
+            memcpy(Aligned, (const uint8_t *)Buffer + Done, Bytes);
+            Status = UefiBlockWrite(Block, MediaId, Lba, Bytes, Aligned);
+        }
+        else
+        {
+            Status = UefiBlockRead(Block, MediaId, Lba, Bytes, Aligned);
+            if (Status == Rc95LdrSuccess)
+                memcpy((uint8_t *)Buffer + Done, Aligned, Bytes);
+        }
+        if (Status != Rc95LdrSuccess) break;
+        Done += Bytes;
+        if (Done < ByteCount) Lba += Bytes / BlockSize;
+    }
+    EfiStatus = Slot->BootServices->FreePool(Raw);
+    if (Status == Rc95LdrSuccess && EFI_ERROR(EfiStatus))
+        Status = MapEfiStatus(EfiStatus);
+    return Status;
+}
+
+static RC95LDR_STATUS
+UefiSlotRead(void *Opaque, UINT32 MediaId, uint64_t Lba,
+             size_t ByteCount, void *Buffer)
+{
+    return UefiAlignedTransfer((RC95LDR_UEFI_BLOCK_DEVICE_SLOT *)Opaque,
+        MediaId, Lba, ByteCount, Buffer, 0);
+}
+
+static RC95LDR_STATUS
+UefiSlotWrite(void *Opaque, UINT32 MediaId, uint64_t Lba,
+              size_t ByteCount, const void *Buffer)
+{
+    return UefiAlignedTransfer((RC95LDR_UEFI_BLOCK_DEVICE_SLOT *)Opaque,
+        MediaId, Lba, ByteCount, (void *)Buffer, 1);
+}
+
+static RC95LDR_STATUS
+UefiSlotFlush(void *Opaque)
+{
+    RC95LDR_UEFI_BLOCK_DEVICE_SLOT *Slot = Opaque;
+    if (!Slot || !Slot->InUse || !Slot->Shutdown || *Slot->Shutdown)
+        return Rc95LdrInvalidParameter;
+    return UefiBlockFlush(Slot->Protocol);
+}
+
 static RC95LDR_STATUS
 UefiBlockGetHandleCount(void *Context, size_t *Count)
 {
@@ -553,23 +657,26 @@ UefiBlockOpenBlockIo(void *Context, void *Handle,
         return PathStatus;
     (void)PathBytes;
     memset(Io, 0, sizeof(*Io));
-    Io->Protocol = Block;
+    Io->Protocol = &Provider->BlockDevices[Index];
     Io->Media.MediaId = Block->Media->MediaId;
     Io->Media.BlockSize = Block->Media->BlockSize;
-    Io->Media.IoAlign = Block->Media->IoAlign;
+    /* The adapter supplies alignment, not the filesystem caller. */
+    Io->Media.IoAlign = 1;
     Io->Media.LastBlock = Block->Media->LastBlock;
     Io->Media.MediaPresent = Block->Media->MediaPresent ? 1u : 0u;
     Io->Media.RemovableMedia = Block->Media->RemovableMedia ? 1u : 0u;
     Io->Media.LogicalPartition = Block->Media->LogicalPartition ? 1u : 0u;
     Io->Media.ReadOnly = Block->Media->ReadOnly ? 1u : 0u;
-    Io->ReadBlocks = UefiBlockRead;
+    Io->ReadBlocks = UefiSlotRead;
     if(!Block->Media->ReadOnly&&Block->WriteBlocks)
-        Io->WriteBlocks=UefiBlockWrite;
+        Io->WriteBlocks=UefiSlotWrite;
     if(Block->FlushBlocks)
-        Io->FlushBlocks=UefiBlockFlush;
+        Io->FlushBlocks=UefiSlotFlush;
 
     Provider->BlockDevices[Index].Handle = (EFI_HANDLE)Handle;
     Provider->BlockDevices[Index].Protocol = Block;
+    Provider->BlockDevices[Index].BootServices = Provider->BootServices;
+    Provider->BlockDevices[Index].Shutdown = &Provider->Shutdown;
     Provider->BlockDevices[Index].DevicePath = PathBytes;
     Provider->BlockDevices[Index].DevicePathBytes = (UINTN)PathLength;
     Provider->BlockDevices[Index].InUse = 1;
@@ -664,6 +771,8 @@ UefiInitializeBlockDiscovery(RC95LDR_UEFI_SERVICE_CONTEXT *Provider)
         }
         Provider->BlockDevices[Index].Handle = Handles[Index];
         Provider->BlockDevices[Index].Protocol = Block;
+        Provider->BlockDevices[Index].BootServices = Provider->BootServices;
+        Provider->BlockDevices[Index].Shutdown = &Provider->Shutdown;
         Provider->BlockDevices[Index].InUse = 1;
     }
     memset(&Ops, 0, sizeof(Ops));
@@ -932,8 +1041,8 @@ UefiV2ReadBlocks(void *Context, UINT32 DeviceIndex, uint64_t Lba,
     if (RequiredBytes != BufferLength ||
         RequiredBytes > (UINT64)(~(UINTN)0))
         return Rc95LdrBufferTooSmall;
-    return UefiBlockRead(Block, Block->Media->MediaId, Lba,
-                         BufferLength, Buffer);
+    return UefiSlotRead(&Provider->BlockDevices[DeviceIndex], Block->Media->MediaId,
+                        Lba, BufferLength, Buffer);
 }
 
 RC95LDR_STATUS
@@ -1328,7 +1437,7 @@ static RC95LDR_STATUS RC95LDR_MODULE_ABI AppWrite(void *Opaque,uint32_t Index,
     if(!Count||!Buffer||Lba>=I.BlockCount||Count>I.BlockCount-Lba||
         (uint64_t)Count*I.BlockSize!=Length)return Rc95LdrOutOfBounds;
     Block=C->Provider->BlockDevices[Index].Protocol;
-    return UefiBlockWrite(Block,Block->Media->MediaId,Lba,Length,Buffer);
+    return UefiSlotWrite(&C->Provider->BlockDevices[Index],Block->Media->MediaId,Lba,Length,Buffer);
 }
 static RC95LDR_STATUS RC95LDR_MODULE_ABI AppFlush(void *Opaque,uint32_t Index)
 {

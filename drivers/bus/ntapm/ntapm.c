@@ -996,17 +996,17 @@ ApmPublishStatus(
     KIRQL Irql;
     BOOLEAN Changed;
 
-    KeAcquireSpinLock(&Pdo->StatusLock, &Irql);
-    Changed = !RtlEqualMemory(&Pdo->Status, Status, sizeof(*Status));
-    Pdo->Status = *Status;
-    KeReleaseSpinLock(&Pdo->StatusLock, Irql);
-
-    if (!Changed)
-        return;
-
     KeWaitForSingleObject(&Pdo->CallbackMutex, Executive, KernelMode, FALSE, NULL);
-    if (Pdo->Callback)
-        Pdo->Callback(Pdo->CallbackContext);
+    if (!Pdo->Removed)
+    {
+        KeAcquireSpinLock(&Pdo->StatusLock, &Irql);
+        Changed = !RtlEqualMemory(&Pdo->Status, Status, sizeof(*Status));
+        Pdo->Status = *Status;
+        KeReleaseSpinLock(&Pdo->StatusLock, Irql);
+
+        if (Changed && Pdo->Callback)
+            Pdo->Callback(Pdo->CallbackContext);
+    }
     KeReleaseMutex(&Pdo->CallbackMutex, FALSE);
 }
 
@@ -2013,6 +2013,8 @@ ApmThread(
                             Version = NewVersion;
                             Monitor.ConnectionLost = FALSE;
                             Monitor.Failures = 0;
+                            Monitor.ManagementPolls = 0;
+                            Monitor.ReconnectPolls = 0;
                             Fdo->ManagementReady = Ready;
                             if (!Ready)
                                 Status = STATUS_DEVICE_NOT_READY;
@@ -2128,12 +2130,13 @@ ApmThread(
             if (Alarm.Owned && Version >= 0x0102)
                 ApmDisarmAlarm(&Low, &Alarm);
 
-            if (RefreshPolicies)
+            /* Keep a deferred resume refresh until the connection is usable. */
+            if (RefreshPolicies && Fdo->EventPollingHealthy &&
+                Fdo->ManagementReady && !Low.ConnectionLost &&
+                Low.ManagementError == APM_ERROR_NONE)
             {
-                if (Fdo->EventPollingHealthy)
-                    ApmApplyFirmwarePolicies(&Low, Version, Fdo->ManagementReady,
-                                             &TimerPolicy, &RingPolicy);
-                RefreshPolicies = FALSE;
+                ApmApplyFirmwarePolicies(&Low, Version, TRUE, &TimerPolicy, &RingPolicy);
+                RefreshPolicies = Low.ConnectionLost || Low.ManagementError != APM_ERROR_NONE;
             }
 
             if (++CapabilitySeconds >= REFRESH_INTERVAL)
@@ -2328,7 +2331,10 @@ ApmStart(
     Status = PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Attributes, NULL, NULL,
                                   ApmThread, Fdo);
     if (!NT_SUCCESS(Status))
+    {
+        ApmPublishWakeMask(Fdo, 0, TRUE);
         return Status;
+    }
 
     Status = ObReferenceObjectByHandle(Thread, SYNCHRONIZE, *PsThreadType, KernelMode,
                                        (PVOID *)&Fdo->Thread, NULL);
@@ -2337,6 +2343,7 @@ ApmStart(
         KeSetEvent(&Fdo->StopEvent, IO_NO_INCREMENT, FALSE);
         ZwWaitForSingleObject(Thread, FALSE, NULL);
         ZwClose(Thread);
+        ApmPublishWakeMask(Fdo, 0, TRUE);
         return Status;
     }
     ZwClose(Thread);

@@ -12,6 +12,7 @@
 
 #define H_SIG 0x72626968u
 #define H_VER 4u
+#define H_KNOWN_FLAGS 0x3fu
 #define H_CPU_VER 1u
 #define H_CPU_MAX 2048u
 #define H_PAGE 4096u
@@ -127,6 +128,32 @@ static RC95LDR_STATUS HValidateSmpPrefix(const RC95LDR_WINLOAD_PLATFORM *p,
         return p->InspectHiberTopology(p->HiberInspectionContext,ids,
             table.ProcessorCount,((uint64_t)table.ApicBaseHigh<<32)|table.ApicBaseLow);
     return Rc95LdrUnsupported;
+}
+
+/* A retained, preallocated hiberfile is not itself a resume request. */
+RC95LDR_STATUS Rc95LdrProbeHibernationImage(
+    const RC95LDR_WINLOAD_PLATFORM *p, const uint16_t *path, int *complete)
+{
+    static const uint16_t defaultPath[]={'\\','h','i','b','e','r','f','i','l','.','s','y','s',0};
+    RC95LDR_WINLOAD_FILE file;
+    RC95LDR_STATUS status;
+    if(!p || !complete) return Rc95LdrInvalidParameter;
+    *complete=0;
+    memset(&file,0,sizeof(file));
+    status=Rc95LdrWinloadFileOpen(p,path?path:defaultPath,&file);
+    if(status==Rc95LdrNotFound) return Rc95LdrSuccess;
+    if(status!=Rc95LdrSuccess) return status;
+    /* Read only the fixed prefix here: a truncated committed image must
+       still block cold boot rather than be mistaken for an absent image. */
+    if(file.FileSize>=offsetof(H_HEADER,Flags)+sizeof(g_Header.Flags)) {
+        if(!HRead(p,&file,0,&g_Header,offsetof(H_HEADER,Flags)+sizeof(g_Header.Flags)))
+            status=Rc95LdrIoError;
+        else if(g_Header.Signature==H_SIG &&
+                (g_Header.Flags&RC95LDR_HIBER_FLAG_IMAGE_COMPLETE))
+            *complete=1; /* Even an incompatible/corrupt complete image blocks cold boot. */
+    }
+    Rc95LdrWinloadFileClose(p,&file);
+    return status;
 }
 
 /* Exact inverse of PopHiberLzCompress in ntoskrnl/po/hiber.c. */
@@ -408,9 +435,16 @@ static RC95LDR_STATUS HValidatePayload(const RC95LDR_WINLOAD_PLATFORM *p,
             }
         }
         previousEnd=ch.PhysicalAddress+plain;
-        if(root>= ch.PhysicalAddress && root<previousEnd) rootSeen=1;
-        if(flag>=ch.PhysicalAddress && flag<previousEnd) flagSeen=1;
-        if (pages > UINT64_MAX - plain / H_PAGE) return Rc95LdrIntegerOverflow;
+        if(root>=ch.PhysicalAddress && root<previousEnd) rootSeen=1;
+        if(flag>=ch.PhysicalAddress && flag<previousEnd) {
+            uint32_t savedFlag;
+            memcpy(&savedFlag,g_Decoded+(size_t)(g_Header.ResumeFlagPhysicalAddress-
+                ch.PhysicalAddress),sizeof(savedFlag));
+            if(savedFlag!=0) return Rc95LdrCorruptData;
+            flagSeen=1;
+        }
+        if (pages > expectedPages || plain / H_PAGE > expectedPages-pages)
+            return Rc95LdrCorruptData;
         pages += plain / H_PAGE;
         used=off-HDataStart();
         if(ui)(void)Rc95LdrTextUiUpdateProgress(ui,
@@ -667,9 +701,10 @@ static RC95LDR_STATUS HValidateSmpExecution(const RC95LDR_WINLOAD_PLATFORM *p,
 }
 
 static RC95LDR_STATUS HRestorePayload(const RC95LDR_WINLOAD_PLATFORM *p,
-    const RC95LDR_WINLOAD_FILE *f,uint64_t payload,const RC95LDR_TEXTUI *ui)
+    const RC95LDR_WINLOAD_FILE *f,uint64_t payload,uint64_t expectedPages,
+    const RC95LDR_TEXTUI *ui)
 {
-    uint64_t off=HDataStart(),used=0;
+    uint64_t off=HDataStart(),used=0,pages=0;
     uint64_t previousEnd=0;
     if(g_InspectOnly||g_Header.Version!=H_VER)return Rc95LdrUnsupported;
     while(used<payload) {
@@ -678,6 +713,9 @@ static RC95LDR_STATUS HRestorePayload(const RC95LDR_WINLOAD_PLATFORM *p,
         if(ch.PhysicalAddress<previousEnd || !HRange(p,ch.PhysicalAddress,plain))
             return Rc95LdrOutOfBounds;
         previousEnd=ch.PhysicalAddress+plain;
+        if(pages>expectedPages || plain/H_PAGE>expectedPages-pages)
+            return Rc95LdrCorruptData;
+        pages+=plain/H_PAGE;
         s=p->MapPhysicalRange(p->Context,ch.PhysicalAddress,plain,&mapping);
         if(s!=Rc95LdrSuccess||!mapping) {
             if(mapping)p->UnmapPhysicalRange(p->Context,mapping,plain);
@@ -694,7 +732,7 @@ static RC95LDR_STATUS HRestorePayload(const RC95LDR_WINLOAD_PLATFORM *p,
             "Restoring RC95-OS memory pages",
             HProgress(used,payload,50u,49u));
     }
-    return used==payload?Rc95LdrSuccess:Rc95LdrCorruptData;
+    return used==payload&&pages==expectedPages?Rc95LdrSuccess:Rc95LdrCorruptData;
 }
 static RC95LDR_STATUS HProcessImage(
     const RC95LDR_WINLOAD_PLATFORM *p,const RC95LDR_WINLOAD_REQUEST *request,int inspect,
@@ -763,16 +801,17 @@ static RC95LDR_STATUS HProcessImage(
        g_Header.Version!=RC95_HIBER_SMP_VERSION)||
        g_Header.HeaderSize!=sizeof(g_Header)||g_Header.MachineType!=machine||
        g_Header.PageSize!=H_PAGE||!(g_Header.Flags&RC95LDR_HIBER_FLAG_IMAGE_COMPLETE)||
+       (g_Header.Flags&~(H_KNOWN_FLAGS | RC95_HIBER_SMP_FLAG))||
+       (g_Header.Version==H_VER && g_Header.Reserved)||
        HHeaderChecksum(&g_Header)!=g_Header.CheckSum){
         s=Rc95LdrCorruptData;goto Done;
     }
     payload=((uint64_t)g_Header.PayloadSizeHigh<<32)|g_Header.PayloadSizeLow;
     pages=((uint64_t)g_Header.PageCountHigh<<32)|g_Header.PageCountLow;
-    /* The polled v5 writer uses a preallocated physical file. Its declared
-       payload is the logical end; unused preallocation is not image data.
-       Preserve the existing strict v4 length contract. */
-    if(!payload||!pages||payload>file.FileSize-sizeof(g_Header)||
-       (!inspect && g_Header.Version==H_VER && payload!=file.FileSize-sizeof(g_Header))){
+    /* Both kernel image versions can use a preallocated physical file.
+       PayloadSize is the logical end; the chunk validator checks that the
+       entire declared payload is consumed without reading the stale tail. */
+    if(!payload||!pages||payload>file.FileSize-sizeof(g_Header)){
         s=Rc95LdrCorruptData;goto Done;
     }
     if(g_Header.Version==RC95_HIBER_SMP_VERSION){
@@ -833,7 +872,7 @@ static RC95LDR_STATUS HProcessImage(
     /* Stage the native context separately: alignment of the enclosing
        on-disk header does not imply alignment of its CpuState member. */
     memcpy(g_ResumeState,g_Header.CpuState,sizeof(g_ResumeState));
-    s=HRestorePayload(p,&file,payload,ui);if(s!=Rc95LdrSuccess)goto Done;
+    s=HRestorePayload(p,&file,payload,pages,ui);if(s!=Rc95LdrSuccess)goto Done;
     flagPage=g_Header.ResumeFlagPhysicalAddress&~((uint64_t)H_PAGE-1u);
     flagOffset=(uint32_t)(g_Header.ResumeFlagPhysicalAddress&(H_PAGE-1u));
     s=p->MapPhysicalRange(p->Context,flagPage,H_PAGE,&flagMap);

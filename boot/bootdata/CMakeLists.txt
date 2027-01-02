@@ -6,11 +6,21 @@ utf16le_convert(${CMAKE_CURRENT_SOURCE_DIR}/caroots.inf ${CMAKE_CURRENT_BINARY_D
 add_cd_file(TARGET converted_caroots_inf FILE ${CMAKE_CURRENT_BINARY_DIR}/caroots.inf DESTINATION sources NO_CAB FOR bootcd regtest)
 
 # Common hives
+if(RC95_PRODUCT_TYPE STREQUAL "Client")
 add_registry_inf(
     hivecls.inf
     hivedef.inf
+    hivent_client.inf
     hivesft.inf
     hivesys.inf)
+else()
+add_registry_inf(
+    hivecls.inf
+    hivedef.inf
+    hivent_server.inf
+    hivesft.inf
+    hivesys.inf)
+endif()
 if(RC95_WOW64_APPLICATION_STARTUP)
     add_registry_inf(hivewow64.inf)
 endif()

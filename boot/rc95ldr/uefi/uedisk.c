@@ -152,7 +152,7 @@ Rc95LdrParseUefiDevicePathEx(
 
         if (Type == 4 && SubType == 1)
         {
-            if (Length < 42 || Found)
+            if (Length != 42 || Found)
                 return Rc95LdrCorruptData;
             *PartitionNumber = Rc95LdrReadU32(Path + Offset + 4);
             *StartLba = Rc95LdrReadU64(Path + Offset + 8);
@@ -163,6 +163,9 @@ Rc95LdrParseUefiDevicePathEx(
             if ((*PartitionFormat == 1 && *SignatureType != 1) ||
                 (*PartitionFormat == 2 && *SignatureType != 2) ||
                 (*PartitionFormat != 1 && *PartitionFormat != 2))
+                return Rc95LdrCorruptData;
+            if (!*PartitionNumber || !*BlockCount ||
+                *StartLba > UINT64_MAX - (*BlockCount - 1u))
                 return Rc95LdrCorruptData;
             Found = 1;
         }
@@ -470,6 +473,7 @@ ParseDiskMbr(const RC95LDR_UEFI_BLOCK_IO *Io, size_t DiskIndex,
     uint8_t *Scratch, size_t ScratchLength)
 {
     uint32_t DiskSignature;
+    uint8_t PartitionTable[64];
     unsigned Index, Other;
     uint64_t ExtendedBase = 0, ExtendedBlocks = 0;
     size_t OriginalCount;
@@ -488,9 +492,12 @@ ParseDiskMbr(const RC95LDR_UEFI_BLOCK_IO *Io, size_t DiskIndex,
     if (Scratch[510] != 0x55u || Scratch[511] != 0xaau)
         return Rc95LdrInvalidImage;
 
+    /* Filesystem probes reuse Scratch; retain all four partition entries. */
+    memcpy(PartitionTable, Scratch + 446, sizeof(PartitionTable));
+
     /* A protective MBR belongs to GPT and must never fall back to MBR. */
     for (Index = 0; Index < 4; ++Index)
-        if (Scratch[446 + Index * 16 + 4] == 0xeeu)
+        if (PartitionTable[Index * 16 + 4] == 0xeeu)
             return Rc95LdrCorruptData;
 
     DiskSignature = Rc95LdrReadU32(Scratch + 440);
@@ -501,7 +508,7 @@ ParseDiskMbr(const RC95LDR_UEFI_BLOCK_IO *Io, size_t DiskIndex,
      * container for a separate, bounded EBR walk. */
     for (Index = 0; Index < 4; ++Index)
     {
-        const uint8_t *Entry = Scratch + 446 + Index * 16;
+        const uint8_t *Entry = PartitionTable + Index * 16;
         uint8_t Type = Entry[4];
         uint32_t Start = Rc95LdrReadU32(Entry + 8);
         uint32_t Blocks = Rc95LdrReadU32(Entry + 12);
@@ -521,7 +528,7 @@ ParseDiskMbr(const RC95LDR_UEFI_BLOCK_IO *Io, size_t DiskIndex,
             }
             continue;
         }
-        if (!Start || !Blocks || (uint64_t)Start > UINT64_MAX - Blocks)
+        if (!Start || !Blocks)
         {
             Status = Rc95LdrCorruptData;
             goto Fail;

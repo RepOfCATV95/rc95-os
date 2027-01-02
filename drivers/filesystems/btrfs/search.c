@@ -337,6 +337,7 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
         if (iosb.Information < sizeof(DISK_GEOMETRY)) {
             ERR("%.*S: IOCTL_DISK_GET_DRIVE_GEOMETRY returned %Iu bytes, expected %Iu\n",
                 (int)(devpath->Length / sizeof(WCHAR)), devpath->Buffer, iosb.Information, sizeof(DISK_GEOMETRY));
+            goto deref;
         }
 
         sector_size = geometry.BytesPerSector;
@@ -347,7 +348,12 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
         }
     }
 
+    if (sector_size < 512 || sector_size > 65536 ||
+        (sector_size & (sector_size - 1)))
+        goto deref;
     toread = (ULONG)sector_align(sizeof(superblock), sector_size);
+    if (length < superblock_addrs[0] + toread)
+        goto deref;
     data = ExAllocatePoolWithTag(NonPagedPool, toread, ALLOC_TAG);
     if (!data) {
         ERR("out of memory\n");
@@ -359,7 +365,8 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
     if (NT_SUCCESS(Status) && ((superblock*)data)->magic == BTRFS_MAGIC) {
         superblock* sb = (superblock*)data;
 
-        if (check_superblock_checksum(sb)) {
+        if (btrfs_superblock_geometry_valid(sb, superblock_addrs[0]) &&
+            check_superblock_checksum(sb)) {
             TRACE("volume found\n");
 
             if (length >= superblock_addrs[1] + toread) {
@@ -375,7 +382,11 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
                     Status = sync_read_phys(DeviceObject, FileObject, superblock_addrs[i], toread, (PUCHAR)sb2, true);
 
                     if (NT_SUCCESS(Status) && sb2->magic == BTRFS_MAGIC) {
-                        if (check_superblock_checksum(sb2) && sb2->generation > sb->generation)
+                        if (btrfs_superblock_geometry_valid(sb2, superblock_addrs[i]) &&
+                            check_superblock_checksum(sb2) && sb2->generation > sb->generation &&
+                            RtlCompareMemory(&sb2->uuid, &sb->uuid, sizeof(sb->uuid)) == sizeof(sb->uuid) &&
+                            RtlCompareMemory(&sb2->dev_item.device_uuid, &sb->dev_item.device_uuid,
+                                             sizeof(sb->dev_item.device_uuid)) == sizeof(sb->dev_item.device_uuid))
                             RtlCopyMemory(sb, sb2, toread);
                     }
 

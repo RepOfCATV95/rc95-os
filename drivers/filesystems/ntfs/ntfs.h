@@ -917,7 +917,7 @@ NtfsFlushDevice(IN PDEVICE_OBJECT DeviceObject);
 
 NTSTATUS
 NtfsReadSectors(IN PDEVICE_OBJECT DeviceObject,
-                IN ULONG DiskSector,
+                IN ULONGLONG DiskSector,
                 IN ULONG SectorCount,
                 IN ULONG SectorSize,
                 IN OUT PUCHAR Buffer,

@@ -234,8 +234,8 @@ ReturnFar:
     int HEX(2c)
 
     /* Put cs on the stack for the far return */
-    mov ax, [rcx + CxSegCs]
-    mov [rdx - 1 * 8], ax
+    movzx eax, word ptr [rcx + CxSegCs]
+    mov [rdx - 1 * 8], rax
 
     /* Load ss */
     mov ss, [rcx + CxSegSs]
@@ -253,8 +253,14 @@ ReturnFar:
     /* Pop Eflags from the stack */
     popfq
 
-    /* Return far */
-    retf
+    /* The target frame contains a 64-bit RIP and an eight-byte CS slot.
+     * Encode RETFQ explicitly: unqualified RETF defaults to 32 bits in
+     * long mode, and MASM and GNU as use different mnemonic spellings. */
+#ifdef _USE_ML
+    DB 48h, 0CBh
+#else
+    .byte 0x48, 0xcb
+#endif
 
 .ENDP
 

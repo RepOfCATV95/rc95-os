@@ -8,9 +8,9 @@ if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
     if(MSVC)
         # Do not send GNU .code16 sources to cl/ml. The three cache entries
         # may also be explicitly set to a matching installed cross-toolchain.
-        find_program(RC95LDR_MSVC_BOOTSECT_GCC NAMES i686-w64-mingw32-gcc i686-elf-gcc gcc)
-        find_program(RC95LDR_MSVC_BOOTSECT_LD NAMES i686-w64-mingw32-ld i686-elf-ld ld)
-        find_program(RC95LDR_MSVC_BOOTSECT_OBJCOPY NAMES i686-w64-mingw32-objcopy i686-elf-objcopy objcopy)
+        find_program(RC95LDR_MSVC_BOOTSECT_GCC NAMES i686-w64-mingw32-gcc x86_64-w64-mingw32-gcc i686-elf-gcc gcc)
+        find_program(RC95LDR_MSVC_BOOTSECT_LD NAMES i686-w64-mingw32-ld x86_64-w64-mingw32-ld i686-elf-ld ld)
+        find_program(RC95LDR_MSVC_BOOTSECT_OBJCOPY NAMES i686-w64-mingw32-objcopy x86_64-w64-mingw32-objcopy i686-elf-objcopy objcopy)
         if(RC95LDR_MSVC_BOOTSECT_GCC AND RC95LDR_MSVC_BOOTSECT_LD AND RC95LDR_MSVC_BOOTSECT_OBJCOPY)
             execute_process(COMMAND ${RC95LDR_MSVC_BOOTSECT_GCC} -dumpmachine
                 RESULT_VARIABLE _bootsect_probe OUTPUT_VARIABLE _bootsect_machine
@@ -26,7 +26,7 @@ if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
             endif()
         endif()
         if(NOT _bootsect_enabled)
-            message(WARNING "RC95LDR: GNU cross-tools not found; MSVC media cannot install native BIOS MBR/VBR or VNR1. Set RC95LDR_MSVC_BOOTSECT_{GCC,LD,OBJCOPY}.")
+            message(FATAL_ERROR "RC95LDR: x86 MSVC media requires GNU boot-sector tools. Install MSYS2 UCRT64 GCC and binutils, or set RC95LDR_MSVC_BOOTSECT_{GCC,LD,OBJCOPY} to matching x86 GNU tools. Refusing to generate media without installable BIOS boot sectors.")
         endif()
     else()
         set(_bootsect_cc ${CMAKE_ASM_COMPILER})

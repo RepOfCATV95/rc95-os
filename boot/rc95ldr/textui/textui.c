@@ -96,6 +96,12 @@ Rc95LdrTextUiSetVideoMode(const RC95LDR_TEXTUI_EXT *Extension,uint32_t Columns,u
         Columns == 0 || Rows == 0) return Rc95LdrInvalidParameter;
     return Extension->SetMode(Extension->Context,Columns,Rows);
 }
+const char *const Rc95LdrAdvancedStartupOptions[RC95LDR_ADVANCED_COUNT]={
+    "Safe Mode", "Safe Mode with Networking", "Disable automatic restart",
+    "Enable boot logging", "Enable serial debugging (KD COM1)",
+    "Enable screen debugging", "Launch Btrfs Disk Utility", "Return to boot menu"
+};
+
 RC95LDR_STATUS
 Rc95LdrTextUiShowAdvancedOptions(const RC95LDR_TEXTUI *Ui,const char *const *Items,size_t ItemCount,size_t SelectedIndex)
 {
@@ -104,7 +110,7 @@ Rc95LdrTextUiShowAdvancedOptions(const RC95LDR_TEXTUI *Ui,const char *const *Ite
         return Rc95LdrInvalidParameter;
     s=BeginScreen(Ui); if(s!=Rc95LdrSuccess)return s;
     s=WriteFrame(Ui);
-    if(s==Rc95LdrSuccess)s=Write(Ui,"\r\n  Advanced Boot Options\r\n  Choose a diagnostic or recovery startup mode.\r\n\r\n");
+    if(s==Rc95LdrSuccess)s=Write(Ui,"\r\n  Advanced Startup Options\r\n  Choose a diagnostic or recovery startup mode.\r\n\r\n");
     for(i=0;s==Rc95LdrSuccess && i<ItemCount;i++){
         s=Write(Ui,i==SelectedIndex?"  > ":"    ");
         if(s==Rc95LdrSuccess)s=Write(Ui,Items[i]?Items[i]:"(unnamed option)");
@@ -180,8 +186,9 @@ Rc95LdrTextUiRunBootMenu(const RC95LDR_TEXTUI *Ui,const RC95LDR_TEXTUI_EXT *Ext,
        Count>RC95LDR_TEXTUI_MAX_MENU_ITEMS || Initial>=Count ||
        Ext->StructureSize<sizeof(*Ext) || Ext->Version!=RC95LDR_TEXTUI_EXT_VERSION)
         return Rc95LdrInvalidParameter;
+    if(Ext->DebugModeOutput)*Ext->DebugModeOutput=RC95LDR_DEBUG_MODE_DEFAULT;
     for(;;){
-        s=Rc95LdrTextUiShowBootMenu(Ui,Title,Items,Count,selected,"UP/DOWN Select    ENTER Boot    F8 Advanced Options");
+        s=Rc95LdrTextUiShowBootMenu(Ui,Title,Items,Count,selected,"UP/DOWN Select    ENTER Boot    F8 Advanced Startup Options");
         if(s!=Rc95LdrSuccess)return s;
         s=Ext->ReadKey(Ext->Context,&key); if(s!=Rc95LdrSuccess)return s;
         if(key==RC95LDR_TEXTUI_KEY_UP)selected=selected?selected-1:Count-1;
@@ -189,16 +196,23 @@ Rc95LdrTextUiRunBootMenu(const RC95LDR_TEXTUI *Ui,const RC95LDR_TEXTUI_EXT *Ext,
         else if(key==RC95LDR_TEXTUI_KEY_ENTER){*SelectedIndex=selected;return Rc95LdrSuccess;}
         else if(key==RC95LDR_TEXTUI_KEY_ESCAPE)return Rc95LdrNotFound;
         else if(key==RC95LDR_TEXTUI_KEY_F8){
-            static const char *advanced[]={"Safe Mode","Safe Mode with Networking","Disable automatic restart","Enable boot logging","Enable debugging","Launch Btrfs Disk Utility","Return to boot menu"};
+            const char *const *advanced=Rc95LdrAdvancedStartupOptions;
             size_t a=0;
             for(;;){
-                s=Rc95LdrTextUiShowAdvancedOptions(Ui,advanced,RC95LDR_ARRAY_COUNT(advanced),a);
+                s=Rc95LdrTextUiShowAdvancedOptions(Ui,advanced,RC95LDR_ADVANCED_COUNT,a);
                 if(s!=Rc95LdrSuccess)return s;
                 s=Ext->ReadKey(Ext->Context,&key);if(s!=Rc95LdrSuccess)return s;
-                if(key==RC95LDR_TEXTUI_KEY_ESCAPE || (key==RC95LDR_TEXTUI_KEY_ENTER && a==RC95LDR_ARRAY_COUNT(advanced)-1))break;
-                if(key==RC95LDR_TEXTUI_KEY_UP)a=a?a-1:RC95LDR_ARRAY_COUNT(advanced)-1;
-                else if(key==RC95LDR_TEXTUI_KEY_DOWN)a=(a+1)%RC95LDR_ARRAY_COUNT(advanced);
+                if(key==RC95LDR_TEXTUI_KEY_ESCAPE || (key==RC95LDR_TEXTUI_KEY_ENTER && a==RC95LDR_ADVANCED_COUNT-1))break;
+                if(key==RC95LDR_TEXTUI_KEY_UP)a=a?a-1:RC95LDR_ADVANCED_COUNT-1;
+                else if(key==RC95LDR_TEXTUI_KEY_DOWN)a=(a+1)%RC95LDR_ADVANCED_COUNT;
                 else if(key==RC95LDR_TEXTUI_KEY_ENTER){
+                    if(Ext->DebugModeOutput &&
+                       (a==RC95LDR_ADVANCED_SERIAL || a==RC95LDR_ADVANCED_SCREEN)){
+                        *Ext->DebugModeOutput=a==RC95LDR_ADVANCED_SCREEN?
+                            RC95LDR_DEBUG_MODE_SCREEN:RC95LDR_DEBUG_MODE_SERIAL;
+                        *SelectedIndex=selected;
+                        return Rc95LdrSuccess;
+                    }
                     if(!Ext->SelectAdvancedOption)return Rc95LdrUnsupported;
                     s=Ext->SelectAdvancedOption(Ext->Context,a);if(s!=Rc95LdrSuccess)return s;
                     break;
@@ -326,6 +340,7 @@ StatusName(RC95LDR_STATUS Status)
         case Rc95LdrCorruptData: return "Corrupt or inconsistent on-disk data";
         case Rc95LdrOutOfBounds: return "Address or data range is outside permitted bounds";
         case Rc95LdrIoError: return "Firmware or storage I/O operation failed";
+        case Rc95LdrThermalShutdown: return "Critical processor temperature";
         case Rc95LdrOutOfMemory: return "Insufficient memory for the requested operation";
         default: return "Unknown loader error";
     }

@@ -21,6 +21,7 @@
 #include <malloc.h>
 #include <stdarg.h>
 #include <memory.h>
+#include <stdint.h>
 #include <internal.h>
 
 #if defined(__CYGWIN__)
@@ -46,9 +47,11 @@
 #define __MINGW_LSYMBOL(sym) sym
 #endif
 
-extern char __RUNTIME_PSEUDO_RELOC_LIST__;
-extern char __RUNTIME_PSEUDO_RELOC_LIST_END__;
-extern char __MINGW_LSYMBOL(_image_base__);
+/* Linker-defined boundaries of a variable-length record sequence, not
+ * single-byte C objects. */
+extern const unsigned char __RUNTIME_PSEUDO_RELOC_LIST__[];
+extern const unsigned char __RUNTIME_PSEUDO_RELOC_LIST_END__[];
+extern unsigned char __MINGW_LSYMBOL(_image_base__)[];
 
 void _pei386_runtime_relocator (void);
 
@@ -296,91 +299,70 @@ __write_memory (void *addr, const void *src, size_t len)
 #define RP_VERSION_V2 1
 
 static void
-do_pseudo_reloc (void * start, void * end, void * base)
+do_pseudo_reloc (const unsigned char * start, const unsigned char * end, void * base)
 {
-  ptrdiff_t addr_imp, reldata;
-  ptrdiff_t reloc_target = (ptrdiff_t) ((char *)end - (char*)start);
-  runtime_pseudo_reloc_v2 *v2_hdr = (runtime_pseudo_reloc_v2 *) start;
-  runtime_pseudo_reloc_item_v2 *r;
+  ptrdiff_t addr_imp, reldata, reloc_target;
+  size_t remaining;
+  runtime_pseudo_reloc_item_v1 first;
+  runtime_pseudo_reloc_v2 header;
+  DWORD version = RP_VERSION_V1;
 
-  /* A valid relocation list will contain at least one entry, and
-   * one v1 data structure (the smallest one) requires two DWORDs.
-   * So, if the relocation list is smaller than 8 bytes, bail.
-   */
-  if (reloc_target < 8)
+  /* These are linker symbols, not pointers into a single C array. The
+   * fallback empty markers may even be in the opposite address order. */
+  if ((uintptr_t)end <= (uintptr_t)start)
+    return;
+  remaining = (size_t)((uintptr_t)end - (uintptr_t)start);
+  if (remaining < sizeof(first))
     return;
 
-  /* Check if this is the old pseudo relocation version.  */
-  /* There are two kinds of v1 relocation lists:
-   *   1) With a (v2-style) version header. In this case, the
-   *      first entry in the list is a 3-DWORD structure, with
-   *      value:
-   *         { 0, 0, RP_VERSION_V1 }
-   *      In this case, we skip to the next entry in the list,
-   *      knowing that all elements after the head item can
-   *      be cast to runtime_pseudo_reloc_item_v1.
-   *   2) Without a (v2-style) version header. In this case, the
-   *      first element in the list IS an actual v1 relocation
-   *      record, which is two DWORDs.  Because there will never
-   *      be a case where a v1 relocation record has both
-   *      addend == 0 and target == 0, this case will not be
-   *      confused with the prior one.
-   * All current binutils, when generating a v1 relocation list,
-   * use the second (e.g. original) form -- that is, without the
-   * v2-style version header.
-   */
-  if (reloc_target >= 12
-      && v2_hdr->magic1 == 0 && v2_hdr->magic2 == 0
-      && v2_hdr->version == RP_VERSION_V1)
+  /* A v1 record has two DWORDs. Two zero DWORDs instead mark the optional
+   * three-DWORD version header; read its third field only if present. */
+  memcpy (&first, start, sizeof(first));
+  if (first.addend == 0 && first.target == 0)
     {
-      /* We have a list header item indicating that the rest
-       * of the list contains v1 entries.  Move the pointer to
-       * the first true v1 relocation record.  By definition,
-       * that v1 element will not have both addend == 0 and
-       * target == 0 (and thus, when interpreted as a
-       * runtime_pseudo_reloc_v2, it will not have both
-       * magic1 == 0 and magic2 == 0).
-       */
-      v2_hdr++;
+      if (remaining < sizeof(header))
+        __report_error ("  Truncated pseudo relocation header.\n");
+      memcpy (&header, start, sizeof(header));
+      version = header.version;
+      start += sizeof(header);
+      remaining -= sizeof(header);
     }
 
-  if (v2_hdr->magic1 != 0 || v2_hdr->magic2 != 0)
+  if (version == RP_VERSION_V1)
     {
-      /*************************
-       * Handle v1 relocations *
-       *************************/
-      runtime_pseudo_reloc_item_v1 * o;
-      for (o = (runtime_pseudo_reloc_item_v1 *) v2_hdr;
-	   o < (runtime_pseudo_reloc_item_v1 *)end;
-           o++)
-	{
-	  DWORD newval;
-	  reloc_target = (ptrdiff_t) base + o->target;
-	  newval = (*((DWORD*) reloc_target)) + o->addend;
-	  __write_memory ((void *) reloc_target, &newval, sizeof(DWORD));
-	}
+      runtime_pseudo_reloc_item_v1 item;
+      if (remaining % sizeof(item))
+        __report_error ("  Truncated v1 pseudo relocation record.\n");
+      while (remaining)
+        {
+          DWORD newval;
+          memcpy (&item, start, sizeof(item));
+          reloc_target = (ptrdiff_t)base + item.target;
+          newval = (*((DWORD*)reloc_target)) + item.addend;
+          __write_memory ((void *)reloc_target, &newval, sizeof(DWORD));
+          start += sizeof(item);
+          remaining -= sizeof(item);
+        }
       return;
     }
 
-  /* If we got this far, then we have relocations of version 2 or newer */
+  if (version != RP_VERSION_V2)
+    __report_error ("  Unknown pseudo relocation protocol version %d.\n",
+                    (int)version);
 
-  /* Check if this is a known version.  */
-  if (v2_hdr->version != RP_VERSION_V2)
+  /* Validate the complete table before writing any relocation. Use a local
+   * aligned record rather than dereferencing a possibly unaligned marker. */
+  if (remaining % sizeof(runtime_pseudo_reloc_item_v2))
+    __report_error ("  Truncated v2 pseudo relocation record.\n");
+
+  while (remaining)
     {
-      __report_error ("  Unknown pseudo relocation protocol version %d.\n",
-		      (int) v2_hdr->version);
-      return;
-    }
+      runtime_pseudo_reloc_item_v2 item;
+      const runtime_pseudo_reloc_item_v2 *r = &item;
+      memcpy (&item, start, sizeof(item));
+      start += sizeof(item);
+      remaining -= sizeof(item);
 
-  /*************************
-   * Handle v2 relocations *
-   *************************/
-
-  /* Walk over header. */
-  r = (runtime_pseudo_reloc_item_v2 *) &v2_hdr[1];
-
-  for (; r < (runtime_pseudo_reloc_item_v2 *) end; r++)
-    {
       /* location where new address will be written */
       reloc_target = (ptrdiff_t) base + r->target;
 
@@ -474,10 +456,10 @@ _pei386_runtime_relocator (void)
   maxSections = 0;
 #endif /* __MINGW64_VERSION_MAJOR */
 
-  do_pseudo_reloc (&__RUNTIME_PSEUDO_RELOC_LIST__,
-		   &__RUNTIME_PSEUDO_RELOC_LIST_END__,
+  do_pseudo_reloc (__RUNTIME_PSEUDO_RELOC_LIST__,
+		   __RUNTIME_PSEUDO_RELOC_LIST_END__,
 #ifdef __GNUC__
-		   &__MINGW_LSYMBOL(_image_base__)
+		   __MINGW_LSYMBOL(_image_base__)
 #else
 		   &__ImageBase
 #endif

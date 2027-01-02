@@ -111,32 +111,20 @@ WINAPI
 DispatcherThread(
     _In_ PVOID pParameter)
 {
-    HANDLE hEvent;
+    HANDLE hEvent = (HANDLE)pParameter;
     DWORD dwError;
 
     TRACE("DispatcherThread(%p)\n", pParameter);
 
-    /* Create or open the SECURITY_SERVICES_STARTED event */
-    hEvent = CreateEventW(NULL,
-                          TRUE,
-                          FALSE,
-                          L"SECURITY_SERVICES_STARTED");
-    if (hEvent == NULL)
-    {
-        dwError = GetLastError();
-        if (dwError != ERROR_ALREADY_EXISTS)
-            return dwError;
-
-        hEvent = OpenEventW(SYNCHRONIZE,
-                            FALSE,
-                            L"SECURITY_SERVICES_STARTED");
-        if (hEvent == NULL)
-            return GetLastError();
-    }
-
     /* Wait for the SECURITY_SERVICES_STARTED event to be signaled */
     TRACE("Waiting for the SECURITY_SERVICES_STARTED event!\n");
     dwError = WaitForSingleObject(hEvent, INFINITE);
+    if (dwError == WAIT_FAILED)
+    {
+        dwError = GetLastError();
+        CloseHandle(hEvent);
+        return dwError;
+    }
     TRACE("WaitForSingleObject returned %lu\n", dwError);
 
     /* Close the event handle */
@@ -146,7 +134,7 @@ DispatcherThread(
     if (dwError != WAIT_OBJECT_0)
     {
         ERR("Wait failed!\n");
-        return dwError;
+        return ERROR_GEN_FAILURE;
     }
 
     /* This is the security process */
@@ -167,7 +155,7 @@ NTSTATUS
 WINAPI
 ServiceInit(VOID)
 {
-    HANDLE hThread, ReadyEvent;
+    HANDLE hThread, ReadyEvent, SecurityStartedEvent;
     DWORD dwError;
 
     TRACE("ServiceInit()\n");
@@ -178,10 +166,21 @@ ServiceInit(VOID)
     if (!ReadyEvent)
         return NTSTATUS_FROM_WIN32(GetLastError());
 
-    hThread = CreateThread(NULL, 0, DispatcherThread, NULL, 0, NULL);
+    /* Acquire the dispatcher's SCM event before publishing LSA readiness.
+     * SCM signals it only after observing LSA readiness, so do not wait here. */
+    SecurityStartedEvent = CreateEventW(NULL, TRUE, FALSE, L"SECURITY_SERVICES_STARTED");
+    if (!SecurityStartedEvent)
+    {
+        dwError = GetLastError();
+        CloseHandle(ReadyEvent);
+        return NTSTATUS_FROM_WIN32(dwError);
+    }
+
+    hThread = CreateThread(NULL, 0, DispatcherThread, SecurityStartedEvent, 0, NULL);
     if (!hThread)
     {
         dwError = GetLastError();
+        CloseHandle(SecurityStartedEvent);
         CloseHandle(ReadyEvent);
         return NTSTATUS_FROM_WIN32(dwError);
     }

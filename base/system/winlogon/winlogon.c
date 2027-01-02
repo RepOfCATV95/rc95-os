@@ -118,139 +118,56 @@ WaitForLsass(VOID)
     return Result == WAIT_OBJECT_0;
 }
 
-static
-VOID
+/* Registry lengths are byte counts and each query may return a different
+ * length. Validate both reads and never pass an unterminated string to Win32. */
+static VOID
+WlCopyTcpIpString(HKEY Key, PCWSTR Source, PCWSTR Destination)
+{
+    DWORD Type, Size = 0, Capacity;
+    LONG Error;
+    PWSTR Buffer;
+
+    Error = RegQueryValueExW(Key, Source, NULL, &Type, NULL, &Size);
+    if (Error != ERROR_SUCCESS || Type != REG_SZ ||
+        Size > MAXUSHORT || Size % sizeof(WCHAR) != 0)
+        return;
+
+    Capacity = Size;
+    Buffer = HeapAlloc(GetProcessHeap(), 0, Capacity + sizeof(WCHAR));
+    if (!Buffer) return;
+
+    Error = RegQueryValueExW(Key, Source, NULL, &Type, (LPBYTE)Buffer, &Size);
+    if (Error == ERROR_SUCCESS && Type == REG_SZ &&
+        Size <= Capacity && Size % sizeof(WCHAR) == 0)
+    {
+        if (!Size || Buffer[Size / sizeof(WCHAR) - 1] != UNICODE_NULL)
+        {
+            Buffer[Size / sizeof(WCHAR)] = UNICODE_NULL;
+            Size += sizeof(WCHAR);
+        }
+        Error = RegSetValueExW(Key, Destination, 0, REG_SZ, (LPBYTE)Buffer, Size);
+        if (Error != ERROR_SUCCESS)
+            ERR("WL: Cannot update %S (error %ld)\n", Destination, Error);
+    }
+    HeapFree(GetProcessHeap(), 0, Buffer);
+}
+
+static VOID
 UpdateTcpIpInformation(VOID)
 {
-    LONG lError;
-    HKEY hKey = NULL;
-    DWORD dwType, dwSize;
-    PWSTR pszBuffer;
-    WCHAR szBuffer[128] = L"";
-
-    lError = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                           L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-                           0,
-                           KEY_QUERY_VALUE | KEY_SET_VALUE,
-                           &hKey);
-    if (lError != ERROR_SUCCESS)
+    HKEY Key;
+    LONG Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                               L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
+                               0, KEY_QUERY_VALUE | KEY_SET_VALUE, &Key);
+    if (Error != ERROR_SUCCESS)
     {
-        ERR("WL: RegOpenKeyExW(\"HKLM\\System\\CurrentControlSet\\Services\\Tcpip\\Parameters\") failed (error %lu)\n", lError);
+        ERR("WL: Cannot open TCP/IP parameters (error %ld)\n", Error);
         return;
     }
 
-    /*
-     * Read the "NV Hostname" value and copy it into the "Hostname" value.
-     */
-
-    pszBuffer = szBuffer;
-    dwSize = ARRAYSIZE(szBuffer);
-
-    lError = RegQueryValueExW(hKey,
-                              L"NV Hostname",
-                              NULL,
-                              &dwType,
-                              (LPBYTE)pszBuffer,
-                              &dwSize);
-    if (((lError == ERROR_INSUFFICIENT_BUFFER) || (lError == ERROR_MORE_DATA)) && (dwType == REG_SZ))
-    {
-        pszBuffer = HeapAlloc(GetProcessHeap(), 0, dwSize);
-        if (pszBuffer)
-        {
-            lError = RegQueryValueExW(hKey,
-                                      L"NV Hostname",
-                                      NULL,
-                                      &dwType,
-                                      (LPBYTE)pszBuffer,
-                                      &dwSize);
-        }
-        else
-        {
-            ERR("WL: Could not reallocate memory for pszBuffer\n");
-            goto Quit;
-        }
-    }
-    if ((lError == ERROR_SUCCESS) && (dwType == REG_SZ))
-    {
-        TRACE("NV Hostname is '%S'.\n", pszBuffer);
-
-        lError = RegSetValueExW(hKey,
-                                L"Hostname",
-                                0,
-                                REG_SZ,
-                                (LPBYTE)pszBuffer,
-                                dwSize);
-        if (lError != ERROR_SUCCESS)
-            ERR("WL: RegSetValueExW(\"Hostname\") failed (error %lu)\n", lError);
-    }
-
-    /*
-     * Read the "NV Domain" value and copy it into the "Domain" value.
-     */
-
-    // pszBuffer = szBuffer;
-    // dwSize = ARRAYSIZE(szBuffer);
-
-    lError = RegQueryValueExW(hKey,
-                              L"NV Domain",
-                              NULL,
-                              &dwType,
-                              (LPBYTE)pszBuffer,
-                              &dwSize);
-    if (((lError == ERROR_INSUFFICIENT_BUFFER) || (lError == ERROR_MORE_DATA)) && (dwType == REG_SZ))
-    {
-        if (pszBuffer != szBuffer)
-        {
-            PWSTR pszNewBuffer;
-            pszNewBuffer = HeapReAlloc(GetProcessHeap(), 0, pszBuffer, dwSize);
-            if (pszNewBuffer)
-            {
-                pszBuffer = pszNewBuffer;
-            }
-            else
-            {
-                HeapFree(GetProcessHeap(), 0, pszBuffer);
-                pszBuffer = NULL;
-            }
-        }
-        else
-        {
-            pszBuffer = HeapAlloc(GetProcessHeap(), 0, dwSize);
-        }
-        if (pszBuffer)
-        {
-            lError = RegQueryValueExW(hKey,
-                                      L"NV Domain",
-                                      NULL,
-                                      &dwType,
-                                      (LPBYTE)pszBuffer,
-                                      &dwSize);
-        }
-        else
-        {
-            ERR("WL: Could not reallocate memory for pszBuffer\n");
-            goto Quit;
-        }
-    }
-    if ((lError == ERROR_SUCCESS) && (dwType == REG_SZ))
-    {
-        TRACE("NV Domain is '%S'.\n", pszBuffer);
-
-        lError = RegSetValueExW(hKey,
-                                L"Domain",
-                                0,
-                                REG_SZ,
-                                (LPBYTE)pszBuffer,
-                                dwSize);
-        if (lError != ERROR_SUCCESS)
-            ERR("WL: RegSetValueExW(\"Domain\") failed (error %lu)\n", lError);
-    }
-
-    if (pszBuffer != szBuffer)
-        HeapFree(GetProcessHeap(), 0, pszBuffer);
-
-Quit:
-    RegCloseKey(hKey);
+    WlCopyTcpIpString(Key, L"NV Hostname", L"Hostname");
+    WlCopyTcpIpString(Key, L"NV Domain", L"Domain");
+    RegCloseKey(Key);
 }
 
 
@@ -271,6 +188,7 @@ InitKeyboardLayouts(VOID)
         {
             /* Read values with integer names only */
             _swprintf(wszKeyName, L"%d", i++);
+            dwSize = sizeof(wszKLID);
             if (RegQueryValueExW(hKey, wszKeyName, NULL, &dwType, (LPBYTE)wszKLID, &dwSize) != ERROR_SUCCESS)
             {
                 /* There is no more entries */
@@ -278,9 +196,10 @@ InitKeyboardLayouts(VOID)
             }
 
             /* Only REG_SZ values are valid */
-            if (dwType != REG_SZ)
+            if (dwType != REG_SZ || dwSize != 9 * sizeof(WCHAR) ||
+                wszKLID[8] != UNICODE_NULL)
             {
-                ERR("Wrong type: %ws!\n", wszKLID);
+                ERR("Invalid preloaded keyboard layout value\n");
                 continue;
             }
 
@@ -326,12 +245,21 @@ DisplayStatusMessage(
      IN UINT ResourceId)
 {
     WCHAR StatusMsg[MAX_PATH];
+    INT Length;
 
     if (Session->SuppressStatus)
         return TRUE;
 
-    if (LoadStringW(hAppInstance, ResourceId, StatusMsg, MAX_PATH) == 0)
+    Length = LoadStringW(hAppInstance, ResourceId, StatusMsg, MAX_PATH);
+    if (!Length)
         return FALSE;
+    while (Length && StatusMsg[Length - 1] == L' ') --Length;
+    if (Length && StatusMsg[Length - 1] == 0x2026) --Length;
+    else if (Length >= 3 && StatusMsg[Length - 3] == L'.' &&
+             StatusMsg[Length - 2] == L'.' && StatusMsg[Length - 1] == L'.')
+        Length -= 3;
+    while (Length && StatusMsg[Length - 1] == L' ') --Length;
+    StatusMsg[Length] = L'\0';
 
     UNREFERENCED_PARAMETER(hDesktop);
     return WlShowStatus(Session, StatusMsg);
@@ -343,6 +271,34 @@ RemoveStatusMessage(
     IN PWLSESSION Session)
 {
     return WlHideStatus(Session);
+}
+
+
+/* Only the console session accepts the active control set. Keep this
+ * native status independent of the disabled LSA registration path. */
+static VOID
+WlAcceptBoot(VOID)
+{
+    HKEY SelectKey;
+    DWORD Current = 0, Type = 0, Size = sizeof(Current);
+    LONG Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Select",
+                                0, KEY_QUERY_VALUE, &SelectKey);
+    if (Error == ERROR_SUCCESS)
+    {
+        Error = RegQueryValueExW(SelectKey, L"Current", NULL, &Type,
+                                 (LPBYTE)&Current, &Size);
+        RegCloseKey(SelectKey);
+    }
+    if (Error == ERROR_SUCCESS && Type == REG_DWORD &&
+        Size == sizeof(Current) && Current != 0 &&
+        Current <= CM_BOOT_FLAG_MAX - CM_BOOT_FLAG_ACCEPTED)
+    {
+        NTSTATUS BootStatus = NtInitializeRegistry(CM_BOOT_FLAG_ACCEPTED + Current);
+        if (!NT_SUCCESS(BootStatus))
+            ERR("WL: Boot acceptance failed (status 0x%08lx)\n", BootStatus);
+    }
+    else
+        ERR("WL: Invalid or unavailable SYSTEM Select Current (error %ld)\n", Error);
 }
 
 
@@ -390,7 +346,7 @@ WinMain(
         /* Create readiness before either service starts, retaining both
          * process handles until startup has succeeded or failed. */
         ReadyEvent = CreateEventW(NULL, TRUE, FALSE, L"Global\\LSA_RPC_SERVER_ACTIVE");
-        if (ReadyEvent && StartRpcServer() &&
+        if (ReadyEvent && ResetEvent(ReadyEvent) && StartRpcServer() &&
             StartSystemProcess(L"services.exe", &ServiceHandles[0]) &&
             StartSystemProcess(L"lsass.exe", &ServiceHandles[1]))
         {
@@ -511,26 +467,37 @@ WinMain(
     WLSession->LogonState = STATE_INIT;
     RemoveStatusMessage(WLSession);
 
-    if (WlIsConsoleAttached())
-        NtInitializeRegistry(CM_BOOT_FLAG_ACCEPTED | 1);
-
     /* Check for pending setup */
     if (WlIsConsoleAttached() && GetSetupType() != 0)
     {
         /* Run setup and reboot when done */
         TRACE("WL: Setup mode detected\n");
         if (!RunSetup())
+        {
             ERR("WL: Could not start the setup worker (error %lu)\n", GetLastError());
+            MessageResult = -1;
+            goto Cleanup;
+        }
     }
     else if (WlIsConsoleAttached())
     {
-        PostMessageW(WLSession->SASWindow, WLX_WM_SAS, WLX_SAS_TYPE_CTRL_ALT_DEL, 0);
+        if (!PostMessageW(WLSession->SASWindow, WLX_WM_SAS, WLX_SAS_TYPE_CTRL_ALT_DEL, 0))
+        {
+            ERR("WL: Could not queue initial SAS (error %lu)\n", GetLastError());
+            MessageResult = -1;
+            goto Cleanup;
+        }
     }
     else
     {
         WLSession->ConsoleDetached = TRUE;
         WLSession->LogonState = STATE_LOGGED_OFF;
     }
+
+    /* Accept the control set only after successfully scheduling the initial
+     * setup or logon action for the attached console. */
+    if (WlIsConsoleAttached())
+        WlAcceptBoot();
 
     /* GetMessage returns -1 on failure; never dispatch an invalid MSG.
      * A secondary Winlogon must be allowed to leave when its SAS loop ends. */
@@ -543,6 +510,7 @@ WinMain(
     if (MessageResult == -1)
         ERR("WL: SAS message loop failed (error %lu)\n", GetLastError());
 
+Cleanup:
     WlCancelLogonUI(WLSession);
     WlHideStatus(WLSession);
     WlClearPasswordChange(WLSession);

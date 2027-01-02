@@ -42,7 +42,9 @@ Author:
   #define GDI_HANDLE_BUFFER_SIZE 34
 #endif
 
-#if defined(_NTDDK_INCLUDED_) || defined(_NTIFS_)
+#if (defined(_NTDDK_INCLUDED_) || defined(_NTIFS_)) && \
+    !defined(EXPLICIT_32BIT) && !defined(EXPLICIT_64BIT)
+/* Only the native DDK pointer name collides; keep explicit-width aliases. */
 #define PPEB PPEB_RENAMED
 #endif
 

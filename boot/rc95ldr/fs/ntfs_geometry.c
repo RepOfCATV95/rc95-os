@@ -104,7 +104,11 @@ Rc95LdrNtfsParseGeometry(
 
     /* A cluster count rounded down must still leave both bootstrap metadata
        locations inside the addressable data-cluster range. */
-    if (G.ClusterCount < 2u)
+    if (G.ClusterCount < 2u ||
+        G.FileRecordBytes / BytesPerSector >
+            G.TotalSectors - G.MftLcn * SectorsPerCluster ||
+        G.FileRecordBytes / BytesPerSector >
+            G.TotalSectors - G.MftMirrorLcn * SectorsPerCluster)
         return Rc95LdrCorruptData;
     *Geometry = G;
     return Rc95LdrSuccess;

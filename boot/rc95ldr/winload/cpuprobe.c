@@ -115,3 +115,92 @@ RC95LDR_STATUS Rc95LdrQueryX86Cpu(void *Context,
     return Rc95LdrSuccess;
 #endif
 }
+
+/* Intel SDM: leaf 6 EAX[0] advertises the digital thermal sensor,
+ * EAX[6] package thermal management. IA32_THERM_STATUS and
+ * IA32_PACKAGE_THERM_STATUS bit 4 is CURRENT critical temperature status.
+ * Bit 5 is historical and must never shut down an otherwise cool machine.
+ * Do not execute thermal MSRs on other vendors or virtual processors. */
+int Rc95LdrThermalCriticalStatus(uint64_t Status)
+{
+    return (Status & (1u<<4)) != 0;
+}
+
+int Rc95LdrNativeCpuThermalCritical(void)
+{
+#if RC95LDR_BUILD_X86
+    uint32_t A,B,C,D,Features;
+    uint64_t Status;
+#if defined(__GNUC__) || (defined(__clang__) && !defined(_MSC_VER))
+    unsigned short Cs;
+    __asm__ volatile("mov %%cs,%0" : "=r"(Cs));
+    if (Cs & 3u) return 0;
+#elif defined(_MSC_VER) && defined(_M_IX86)
+    unsigned short Cs;
+    __asm {
+        mov ax, cs
+        mov Cs, ax
+    }
+    if (Cs & 3u) return 0;
+#endif
+    if(!Rc95LdrCpuidAvailable()) return 0;
+    Rc95LdrCpuid(0,0,&A,&B,&C,&D);
+    if(A<6u || B!=0x756e6547u || D!=0x49656e69u || C!=0x6c65746eu) return 0;
+    Rc95LdrCpuid(1,0,&A,&B,&C,&D);
+    if((C&(1u<<31)) || !(D&(1u<<5))) return 0;
+    Rc95LdrCpuid(6,0,&Features,&B,&C,&D);
+    if(Features & 1u) {
+#if defined(_MSC_VER)
+        Status=__readmsr(0x19cu);
+#else
+        __asm__ volatile("rdmsr":"=a"(A),"=d"(D):"c"(0x19cu));
+        Status=((uint64_t)D<<32)|A;
+#endif
+        if(Rc95LdrThermalCriticalStatus(Status)) return 1;
+    }
+    if(Features & (1u<<6)) {
+#if defined(_MSC_VER)
+        Status=__readmsr(0x1b1u);
+#else
+        __asm__ volatile("rdmsr":"=a"(A),"=d"(D):"c"(0x1b1u));
+        Status=((uint64_t)D<<32)|A;
+#endif
+        if(Rc95LdrThermalCriticalStatus(Status)) return 1;
+    }
+#endif
+    return 0;
+}
+
+/* At most five seconds (50 x 100 ms). If the sensor still indicates a
+ * critical trip, do not delay power-off waiting for input. Recheck on every
+ * iteration and again after reading the key to close the acknowledgement race. */
+int Rc95LdrWaitThermalContinue(void *Context, RC95LDR_THERMAL_PROBE Probe,
+                             RC95LDR_THERMAL_POLL Poll, RC95LDR_THERMAL_POLL Wait)
+{
+    unsigned Index;
+    if (!Probe || !Poll || !Wait) return 0;
+    for (Index=0; Index<50; ++Index)
+    {
+        RC95LDR_STATUS Status;
+        if (Probe(Context)) return 0;
+        Status=Poll(Context);
+        if (Status==Rc95LdrSuccess) return !Probe(Context);
+        if (Status!=Rc95LdrNotFound || Wait(Context)!=Rc95LdrSuccess) return 0;
+    }
+    return 0;
+}
+
+void Rc95LdrHaltThermalShutdown(void)
+{
+#if RC95LDR_BUILD_X86
+#if defined(_MSC_VER)
+    _disable();
+    for (;;) __halt();
+#else
+    __asm__ volatile("cli" ::: "memory");
+    for (;;) __asm__ volatile("hlt");
+#endif
+#else
+    for (;;) {}
+#endif
+}

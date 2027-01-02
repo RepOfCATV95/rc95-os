@@ -563,14 +563,18 @@ HDA_AllocateDmaBufferWithNotification(
     UINT32 allocSize, allocOffset, halfSize;
     if (!_context || !Handle || !BufferMdl || !AllocatedBufferSize ||
         !OffsetFromFirstPage || !StreamId || !FifoSize)
+    {
         return STATUS_INVALID_PARAMETER;
+    }
     *BufferMdl = NULL;
     *AllocatedBufferSize = *OffsetFromFirstPage = 0;
     *StreamId = 0;
     *FifoSize = 0;
     if (!HdaComputeBufferLayout(RequestedBufferSize, NotificationCount,
                                 &allocSize, &allocOffset, &halfSize))
+    {
         return STATUS_INVALID_PARAMETER;
+    }
 
 	if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
 		return STATUS_UNSUCCESSFUL;
@@ -707,7 +711,9 @@ HDA_FreeDmaBufferWithNotification(
 	_In_ SIZE_T BufferSize
 ) {
     if (!_context || !Handle || !BufferMdl)
+    {
         return STATUS_INVALID_PARAMETER;
+    }
 
 	if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
 		return STATUS_UNSUCCESSFUL;

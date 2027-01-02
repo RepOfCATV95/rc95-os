@@ -89,6 +89,45 @@ RC95LDR_STATUS Rc95BcdUpsertElement(void *Image, size_t ImageSize,
     void *Scratch, size_t ScratchSize, uint32_t ObjectCell,
     uint32_t ElementId, const void *Payload, uint32_t PayloadLength);
 
+/* Registry object types already used by RC95's BCD template. */
+#define RC95BCD_OBJECT_BOOT_MANAGER 0x10100002u
+#define RC95BCD_OBJECT_OS_LOADER 0x10200003u
+#define RC95BCD_OBJECT_DEVICE_OPTIONS 0x30000000u
+#define RC95BCD_OBJECT_INHERITED_CLASS 0x20000000u
+#define RC95BCD_OBJECT_CLASS_MASK 0xf0000000u
+#define RC95BCD_EMPTY_STORE_SIZE 8192u
+
+/* Construct an empty, detached REGF BCD store (Description and Objects).
+ * ImageSize must equal RC95BCD_EMPTY_STORE_SIZE; ScratchSize must be at
+ * least twice ImageSize. Image is unchanged unless the operation succeeds. */
+RC95LDR_STATUS Rc95BcdInitializeStore(void *Image, size_t ImageSize,
+    void *Scratch, size_t ScratchSize);
+
+/* Create a typed, initially unconfigured object. Description is optional
+ * UTF-16LE text. No display order/default is changed implicitly. */
+RC95LDR_STATUS Rc95BcdCreateObject(void *Image, size_t ImageSize,
+    void *Scratch, size_t ScratchSize, const char *ObjectGuid,
+    uint32_t ObjectType, const void *Description, uint32_t DescriptionLength,
+    uint32_t *ObjectCell);
+
+typedef struct _RC95BCD_OBJECT_INFO
+{
+    char Guid[39];
+    uint32_t Cell;
+    uint32_t Type;
+} RC95BCD_OBJECT_INFO;
+typedef RC95LDR_STATUS (*RC95BCD_OBJECT_ENUM_CALLBACK)(
+    const RC95BCD_OBJECT_INFO *, void *);
+RC95LDR_STATUS Rc95BcdGetObjectType(const RC95BCD_HIVE *Hive,
+    uint32_t ObjectCell, uint32_t *ObjectType);
+/* Mask=0 enumerates every object; otherwise match (Type & Mask). */
+RC95LDR_STATUS Rc95BcdEnumerateObjects(const RC95BCD_HIVE *Hive,
+    uint32_t Mask, uint32_t Type, RC95BCD_OBJECT_ENUM_CALLBACK Callback,
+    void *Context);
+/* Enumerate the manager, its display order, then a distinct default. */
+RC95LDR_STATUS Rc95BcdEnumerateActiveObjects(const RC95BCD_HIVE *Hive,
+    RC95BCD_OBJECT_ENUM_CALLBACK Callback, void *Context);
+
 /* Create a Windows Boot Loader BCD object beneath Objects. Device
  * descriptors and UTF-16LE strings are validated before mutation. The object
  * gets Description\\Type=0x10200003 and the standard ApplicationDevice,

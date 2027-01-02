@@ -22,7 +22,8 @@
 #define __ImageBase __MINGW_LSYMBOL(_image_base__)
 #endif
 /* This symbol is defined by the linker.  */
-extern IMAGE_DOS_HEADER __ImageBase;
+/* Linker symbol denotes the complete mapped image, not just its DOS header. */
+extern unsigned char __ImageBase[];
 #endif
 
 #pragma pack(push,1)

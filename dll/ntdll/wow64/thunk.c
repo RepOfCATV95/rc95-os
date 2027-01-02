@@ -693,7 +693,7 @@ Wow64CopyReceive(ULONG Address, ULONG LengthAddress, ULONG GuestCapacity,
 {
     RC95_WOW64_MESSAGE64 Header;
     RC95_WOW64_MESSAGE32 Guest;
-    ULONG Required;
+    uint32_t Required;
     NTSTATUS CopyStatus;
 
     if (!Rc95Wow64GuestRequired(NativeLength, &Required))

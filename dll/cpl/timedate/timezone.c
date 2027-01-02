@@ -98,6 +98,27 @@ BOOL TdCurrentZone(TD_ZONE *zone)
     return TRUE;
 }
 
+/* Order by UTC offset (UTC = local time + Bias), then by display name. */
+static LRESULT TdZoneInsertIndex(HWND combo, const TD_ZONE *zone)
+{
+    LRESULT count = SendMessageW(combo, CB_GETCOUNT, 0, 0), i;
+    for (i = 0; i < count; ++i)
+    {
+        LRESULT data = SendMessageW(combo, CB_GETITEMDATA, i, 0);
+        const TD_ZONE *other = (const TD_ZONE *)data;
+        if (!data || data == CB_ERR)
+            continue;
+        /* A larger Bias is further west, so it comes first. */
+        if (zone->Info.Bias > other->Info.Bias ||
+            (zone->Info.Bias == other->Info.Bias &&
+             lstrcmpiW(zone->Display, other->Display) < 0))
+        {
+            break;
+        }
+    }
+    return i;
+}
+
 VOID TdFreeZones(HWND combo)
 {
     LRESULT count = SendMessageW(combo, CB_GETCOUNT, 0, 0), i;
@@ -132,7 +153,9 @@ BOOL TdFillZones(HWND combo, LPCWSTR selected)
             HeapFree(GetProcessHeap(), 0, entry);
             continue;
         }
-        i = SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)entry->Display);
+        /* Unlike CB_ADDSTRING, CB_INSERTSTRING is not re-sorted by CBS_SORT. */
+        i = SendMessageW(combo, CB_INSERTSTRING, TdZoneInsertIndex(combo, entry),
+                         (LPARAM)entry->Display);
         if (i < 0 || SendMessageW(combo, CB_SETITEMDATA, i, (LPARAM)entry) == CB_ERR)
         {
             if (i >= 0) SendMessageW(combo, CB_DELETESTRING, i, 0);
@@ -250,6 +273,17 @@ static VOID TdZoneRuleForYear(const TD_ZONE *zone, WORD year, TIME_ZONE_INFORMAT
     DWORD firstSize = sizeof(first), lastSize = sizeof(last);
     DWORD size, type = 0;
     REG_TZI_FORMAT rule;
+    typedef BOOL (WINAPI *GET_ZONE_YEAR)(USHORT, PDYNAMIC_TIME_ZONE_INFORMATION, LPTIME_ZONE_INFORMATION);
+    GET_ZONE_YEAR getYear = (GET_ZONE_YEAR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
+                                                         "GetTimeZoneInformationForYear");
+    DYNAMIC_TIME_ZONE_INFORMATION dynamic = zone->Info;
+    TIME_ZONE_INFORMATION annual;
+    dynamic.DynamicDaylightTimeDisabled = FALSE;
+    if (getYear && dynamic.TimeZoneKeyName[0] && getYear(year, &dynamic, &annual))
+    {
+        *info = annual;
+        return;
+    }
 
     if (!zone->Info.TimeZoneKeyName[0] ||
         wcschr(zone->Info.TimeZoneKeyName, L'\\') || wcschr(zone->Info.TimeZoneKeyName, L'/') ||

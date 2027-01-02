@@ -179,6 +179,13 @@ static RC95LDR_STATUS Invoke(void *Context, uint8_t Interrupt, RC95LDR_BIOS_REGI
         return Rc95LdrSuccess;
     }
     if (Interrupt == 0x16) {
+        if ((R->Eax & 0xff00u)==0x0100u) {
+            if (KeyboardIndex < KeyboardCount) {
+                R->Eflags &= ~0x40u;
+                R->Eax=KeyboardSequence[KeyboardIndex];
+            } else R->Eflags |= 0x40u;
+            return Rc95LdrSuccess;
+        }
         if (KeyboardIndex < KeyboardCount)
             R->Eax = KeyboardSequence[KeyboardIndex++];
         else
@@ -495,6 +502,14 @@ int main(void)
         UiExtension.ReadKey(UiExtension.Context, &Key) != Rc95LdrSuccess) {
         puts("BIOS text console integration failed"); return 1;
     }
+    KeyboardSequence[0]=0x4200u;
+    KeyboardCount=1; KeyboardIndex=0;
+    if (Rc95LdrBiosInitializeKeyboard(&Services)!=Rc95LdrSuccess ||
+        KeyboardIndex!=0 || Rc95LdrBiosPollKey(&Text)!=Rc95LdrSuccess ||
+        KeyboardIndex!=1 || Rc95LdrBiosPollKey(&Text)!=Rc95LdrNotFound) {
+        puts("BIOS keyboard probe or polling consumed the wrong key"); return 1;
+    }
+    KeyboardCount=KeyboardIndex=0;
     /* The wrapper binds before menu entry and preserves the exact selected
        candidate's BCD policy in Startup for native video initialization. */
     {

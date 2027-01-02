@@ -464,6 +464,37 @@ Rc95LdrBiosWriteText(void *Context, const char *Text)
     return Rc95LdrSuccess;
 }
 
+/* BIOS POST owns keyboard/controller initialization (including USB legacy
+ * input). Probe its input queue without clearing pending F8 or other keys. */
+RC95LDR_STATUS
+Rc95LdrBiosInitializeKeyboard(const RC95LDR_BIOS_SERVICES *Services)
+{
+    RC95LDR_BIOS_REGISTERS R;
+    RC95LDR_STATUS Status=Rc95LdrBiosValidateServices(Services);
+    if (Status!=Rc95LdrSuccess) return Status;
+    memset(&R,0,sizeof(R));
+    R.Eax=0x0100u;
+    return Services->InvokeInterrupt(Services->Context,0x16,&R);
+}
+
+RC95LDR_STATUS
+Rc95LdrBiosPollKey(void *Context)
+{
+    RC95LDR_BIOS_TEXT *T=(RC95LDR_BIOS_TEXT *)Context;
+    RC95LDR_BIOS_REGISTERS R;
+    RC95LDR_STATUS Status;
+    uint32_t Key;
+    if (!T || Rc95LdrBiosValidateServices(T->Services)!=Rc95LdrSuccess)
+        return Rc95LdrInvalidParameter;
+    memset(&R,0,sizeof(R));
+    R.Eax=0x0100u;
+    R.Eflags=0x40u; /* Fail closed if the firmware does not update ZF. */
+    Status=T->Services->InvokeInterrupt(T->Services->Context,0x16,&R);
+    if (Status!=Rc95LdrSuccess) return Status;
+    if (R.Eflags&0x40u) return Rc95LdrNotFound;
+    return Rc95LdrBiosReadKey(T,&Key);
+}
+
 RC95LDR_STATUS
 Rc95LdrBiosReadKey(void *Context, uint32_t *Key)
 {
@@ -574,6 +605,9 @@ Rc95LdrBiosInitializeTextUi(const RC95LDR_BIOS_SERVICES *Services,
     Extension->Version = RC95LDR_TEXTUI_EXT_VERSION;
     Extension->Context = Context;
     Extension->SetMode = Rc95LdrBiosSetTextMode;
+    /* Some older firmware implements the blocking call but not status
+     * polling; keep the ordinary menu input path available on it. */
+    (void)Rc95LdrBiosInitializeKeyboard(Services);
     Extension->ReadKey = Rc95LdrBiosReadKey;
     return Rc95LdrSuccess;
 }

@@ -434,4 +434,11 @@ Rc95LdrBiosReadPhysicalZero:
     xor eax, eax
     movzx eax, byte ptr [rax]
     ret
+
+/* Read the identity-mapped BIOS data-area timer. */
+PUBLIC Rc95LdrBiosReadClockTick
+Rc95LdrBiosReadClockTick:
+    mov eax, 046Ch
+    mov eax, dword ptr [rax]
+    ret
 END

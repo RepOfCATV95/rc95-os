@@ -1,5 +1,6 @@
 #include "rc95ldrkernelswitches.h"
 #include "rc95bcdwalk.h"
+#include "rc95ldrtextui.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -126,6 +127,22 @@ int main(void)
     CHECK(Rc95LdrBuildKernelLoadOptions(&Inst,out,8)==Rc95LdrBufferTooSmall);
     SetOpts("x"); Inst.BootOptionsUtf16[0]=0x263a;
     CHECK(Rc95LdrBuildKernelLoadOptions(&Inst,out,sizeof out)==Rc95LdrCorruptData);
+    e[0]=I(RC95BCD_LIBRARY_DEBUGGER_TYPE,0);
+    e[1]=I(RC95BCD_LIBRARY_SERIAL_PORT,2);
+    e[2]=I(RC95BCD_LIBRARY_SERIAL_BAUD,57600);
+    e[3]=B(RC95BCD_OSLOADER_KERNEL_DEBUGGER,1);
+    CHECK(Rc95LdrMapBcdKernelSwitches(e,4,out,sizeof out)==Rc95LdrSuccess);
+    CHECK(!strcmp(out,"DEBUGPORT=COM2 BAUDRATE=57600 DEBUG"));
+    e[1]=I(RC95BCD_LIBRARY_SERIAL_PORT,0);
+    CHECK(Rc95LdrMapBcdKernelSwitches(e,4,out,sizeof out)==Rc95LdrCorruptData);
+    SetOpts("/FASTDETECT /NODEBUG /DEBUGPORT=COM2 /BAUDRATE=9600");
+    strcpy(Inst.KernelSwitches,"BOOTLOG DEBUG DEBUGPORT=COM3");
+    CHECK(Rc95LdrApplyDebugMode(&Inst,RC95LDR_DEBUG_MODE_SCREEN)==Rc95LdrSuccess);
+    CHECK(Rc95LdrBuildKernelLoadOptions(&Inst,out,sizeof out)==Rc95LdrSuccess);
+    CHECK(!strcmp(out,"/FASTDETECT BOOTLOG DEBUG DEBUGPORT=SCREEN"));
+    CHECK(Rc95LdrApplyDebugMode(&Inst,RC95LDR_DEBUG_MODE_SERIAL)==Rc95LdrSuccess);
+    CHECK(Rc95LdrBuildKernelLoadOptions(&Inst,out,sizeof out)==Rc95LdrSuccess);
+    CHECK(!strcmp(out,"/FASTDETECT BOOTLOG DEBUG DEBUGPORT=COM1 BAUDRATE=115200"));
     puts("kernel switch tests passed");
     return 0;
 }

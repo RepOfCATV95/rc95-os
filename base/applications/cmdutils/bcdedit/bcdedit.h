@@ -13,14 +13,6 @@
 
 #define BCD_MAX_STORE_SIZE (64u * 1024u * 1024u)
 
-#define BCD_NK_COMP_NAME 0x0020u
-
-typedef struct _ALL_OBJECTS_CONTEXT
-{
-    const RC95BCD_HIVE *Hive;
-    BOOL Success;
-} ALL_OBJECTS_CONTEXT;
-
 VOID
 Usage(VOID);
 
@@ -43,12 +35,6 @@ BOOL
 EnumerateObject(const RC95BCD_HIVE *Hive,
                 const char *ObjectName,
                 PCWSTR DisplayName);
-
-RC95LDR_STATUS
-EnumerateObjectKey(const RC95BCD_KEY_INFO *Key, void *Opaque);
-
-BOOL
-EnumerateAllObjects(const RC95BCD_HIVE *Hive);
 
 BOOL
 ValidateWindowsBoot(const RC95BCD_HIVE *Hive);

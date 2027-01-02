@@ -58,6 +58,8 @@ struct tagASSEMBLY
     HANDLE hfile;
     HANDLE hmap;
     BYTE *data;
+    DWORD file_size;
+    DWORD strings_size, blobs_size;
 
     IMAGE_NT_HEADERS *nthdr;
     IMAGE_COR20_HEADER *corhdr;
@@ -77,68 +79,62 @@ struct tagASSEMBLY
     BYTE *blobs;
 };
 
-static DWORD rva_to_offset(IMAGE_NT_HEADERS *nthdrs, DWORD rva)
+/* PE and CLR offsets are untrusted file data, not virtual addresses. */
+static BOOL fusion_range(DWORD size, DWORD offset, DWORD length)
 {
-    DWORD offset = rva, limit;
-    IMAGE_SECTION_HEADER *img;
-    WORD i;
-
-    img = IMAGE_FIRST_SECTION(nthdrs);
-
-    if (rva < img->PointerToRawData)
-        return rva;
-
-    for (i = 0; i < nthdrs->FileHeader.NumberOfSections; i++)
-    {
-        if (img[i].SizeOfRawData)
-            limit = img[i].SizeOfRawData;
-        else
-            limit = img[i].Misc.VirtualSize;
-
-        if (rva >= img[i].VirtualAddress &&
-            rva < (img[i].VirtualAddress + limit))
-        {
-            if (img[i].PointerToRawData != 0)
-            {
-                offset -= img[i].VirtualAddress;
-                offset += img[i].PointerToRawData;
-            }
-
-            return offset;
-        }
-    }
-
-    return 0;
+    return offset <= size && length <= size - offset;
 }
 
-static BYTE *GetData(BYTE *pData, ULONG *pLength)
+static BOOL rva_to_offset(const ASSEMBLY *assembly, DWORD rva, DWORD size, DWORD *offset)
 {
-    if ((*pData & 0x80) == 0x00)
-    {
-        *pLength = (*pData & 0x7f);
-        return pData + 1;
-    }
+    const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(assembly->nthdr);
+    WORD i;
 
-    if ((*pData & 0xC0) == 0x80)
+    for (i = 0; i < assembly->nthdr->FileHeader.NumberOfSections; ++i)
     {
-        *pLength = ((*pData & 0x3f) << 8 | *(pData + 1));
-        return pData + 2;
+        DWORD delta;
+        if (rva < section[i].VirtualAddress) continue;
+        delta = rva - section[i].VirtualAddress;
+        if (!fusion_range(section[i].SizeOfRawData, delta, size) ||
+            !fusion_range(assembly->file_size, section[i].PointerToRawData, delta))
+            continue;
+        *offset = section[i].PointerToRawData + delta;
+        return fusion_range(assembly->file_size, *offset, size);
     }
+    return FALSE;
+}
 
-    if ((*pData & 0xE0) == 0xC0)
+static BYTE *GetData(BYTE *data, DWORD available, ULONG *length)
+{
+    DWORD header, value;
+    *length = 0;
+    if (!available) return NULL;
+    if (!(data[0] & 0x80))
     {
-        *pLength = ((*pData & 0x1f) << 24 | *(pData + 1) << 16 |
-                    *(pData + 2) << 8 | *(pData + 3));
-        return pData + 4;
+        header = 1;
+        value = data[0];
     }
-
-    *pLength = (ULONG)-1;
-    return 0;
+    else if ((data[0] & 0xc0) == 0x80 && available >= 2)
+    {
+        header = 2;
+        value = ((DWORD)(data[0] & 0x3f) << 8) | data[1];
+    }
+    else if ((data[0] & 0xe0) == 0xc0 && available >= 4)
+    {
+        header = 4;
+        value = ((DWORD)(data[0] & 0x1f) << 24) | ((DWORD)data[1] << 16) |
+                ((DWORD)data[2] << 8) | data[3];
+    }
+    else return NULL;
+    if (!fusion_range(available, header, value)) return NULL;
+    *length = value;
+    return data + header;
 }
 
 static VOID *assembly_data_offset(ASSEMBLY *assembly, ULONG offset)
 {
-    return &assembly->data[offset];
+    if (offset >= assembly->file_size) return NULL;
+    return assembly->data + offset;
 }
 
 #define MAX_TABLES_WORD 0xFFFF
@@ -157,7 +153,7 @@ static inline ULONG get_table_size(const ASSEMBLY *assembly, DWORD index)
         case mdtModule:
         {
             size = sizeof(MODULETABLE) + (assembly->stringsz - sizeof(WORD)) +
-                   2 * (assembly->guidsz - sizeof(WORD));
+                   3 * (assembly->guidsz - sizeof(WORD));
             break;
         }
         case mdtTypeRef:
@@ -266,6 +262,10 @@ static inline ULONG get_table_size(const ASSEMBLY *assembly, DWORD index)
             tables = max(tables, assembly->tables[TableFromToken(mdtFile)].rows);
             tables = max(tables, assembly->tables[TableFromToken(mdtExportedType)].rows);
             tables = max(tables, assembly->tables[TableFromToken(mdtManifestResource)].rows);
+            tables = max(tables, assembly->tables[TableFromToken(mdtAssemblyRef)].rows);
+            tables = max(tables, assembly->tables[TableFromToken(mdtGenericParam)].rows);
+            tables = max(tables, assembly->tables[TableFromToken(mdtGenericParamConstraint)].rows);
+            tables = max(tables, assembly->tables[TableFromToken(mdtMethodSpec)].rows);
             size += (tables > MAX_TABLES_5BIT_ENCODE) ? sizeof(WORD) : 0;
 
             /* Type:CustomAttributeType */
@@ -411,7 +411,7 @@ static inline ULONG get_table_size(const ASSEMBLY *assembly, DWORD index)
                    (assembly->blobsz - sizeof(WORD));
             break;
         }
-        case 0x20000001: /* FIXME */
+        case 0x21000000: /* AssemblyProcessor */
         {
             size = sizeof(ASSEMBLYPROCESSORTABLE);
             break;
@@ -453,7 +453,8 @@ static inline ULONG get_table_size(const ASSEMBLY *assembly, DWORD index)
 
             /* Implementation:Implementation */
             tables = max(assembly->tables[TableFromToken(mdtFile)].rows,
-                         assembly->tables[TableFromToken(mdtMethodDef)].rows);
+                         assembly->tables[TableFromToken(mdtAssemblyRef)].rows);
+            tables = max(tables, assembly->tables[TableFromToken(mdtExportedType)].rows);
             size += (tables > MAX_TABLES_2BIT_ENCODE) ? sizeof(WORD) : 0;
             break;
         }
@@ -474,6 +475,35 @@ static inline ULONG get_table_size(const ASSEMBLY *assembly, DWORD index)
                      MAX_TABLES_WORD) ? 2 * sizeof(WORD) : 0;
             break;
         }
+        case 0x03000000: /* FieldPtr */
+            return assembly->tables[TableFromToken(mdtFieldDef)].rows > MAX_TABLES_WORD ? 4 : 2;
+        case 0x05000000: /* MethodPtr */
+            return assembly->tables[TableFromToken(mdtMethodDef)].rows > MAX_TABLES_WORD ? 4 : 2;
+        case 0x07000000: /* ParamPtr */
+            return assembly->tables[TableFromToken(mdtParamDef)].rows > MAX_TABLES_WORD ? 4 : 2;
+        case 0x13000000: /* EventPtr */
+            return assembly->tables[TableFromToken(mdtEvent)].rows > MAX_TABLES_WORD ? 4 : 2;
+        case 0x16000000: /* PropertyPtr */
+            return assembly->tables[TableFromToken(mdtProperty)].rows > MAX_TABLES_WORD ? 4 : 2;
+        case 0x1e000000: /* ENCLog */
+            return 8;
+        case 0x1f000000: /* ENCMap */
+            return 4;
+        case mdtGenericParam:
+            tables = max(assembly->tables[TableFromToken(mdtTypeDef)].rows,
+                         assembly->tables[TableFromToken(mdtMethodDef)].rows);
+            return sizeof(GENERICPARAMTABLE) + assembly->stringsz +
+                   (tables > MAX_TABLES_1BIT_ENCODE ? 4 : 2);
+        case mdtMethodSpec:
+            tables = max(assembly->tables[TableFromToken(mdtMethodDef)].rows,
+                         assembly->tables[TableFromToken(mdtMemberRef)].rows);
+            return assembly->blobsz + (tables > MAX_TABLES_1BIT_ENCODE ? 4 : 2);
+        case mdtGenericParamConstraint:
+            tables = max(assembly->tables[TableFromToken(mdtTypeDef)].rows,
+                         assembly->tables[TableFromToken(mdtTypeRef)].rows);
+            tables = max(tables, assembly->tables[TableFromToken(mdtTypeSpec)].rows);
+            return (assembly->tables[TableFromToken(mdtGenericParam)].rows > MAX_TABLES_WORD ? 4 : 2) +
+                   (tables > MAX_TABLES_2BIT_ENCODE ? 4 : 2);
         default:
             return 0;
     }
@@ -481,12 +511,13 @@ static inline ULONG get_table_size(const ASSEMBLY *assembly, DWORD index)
     return size;
 }
 
-static HRESULT parse_clr_tables(ASSEMBLY *assembly, ULONG offset)
+static HRESULT parse_clr_tables(ASSEMBLY *assembly, ULONG offset, DWORD length)
 {
     DWORD i, count;
     ULONG currofs;
     ULONGLONG mask;
 
+    if (length < sizeof(METADATATABLESHDR)) return E_FAIL;
     currofs = offset;
     assembly->tableshdr = assembly_data_offset(assembly, currofs);
     if (!assembly->tableshdr)
@@ -509,7 +540,17 @@ static HRESULT parse_clr_tables(ASSEMBLY *assembly, ULONG offset)
     for (i = count = 0, mask = 1; i < MAX_CLR_TABLES; i++, mask <<= 1)
     {
         if (assembly->tableshdr->MaskValid.QuadPart & mask)
-            assembly->tables[i].rows = assembly->numrows[count++];
+        {
+            DWORD rows;
+            if (!fusion_range(length, sizeof(METADATATABLESHDR), (count + 1) * sizeof(DWORD)))
+                return E_FAIL;
+            memcpy(&rows, (BYTE *)assembly->numrows + count * sizeof(DWORD), sizeof(rows));
+            if (rows > MAXLONG) return E_FAIL;
+            assembly->tables[i].rows = (INT)rows;
+            ++count;
+        }
+        else
+            assembly->tables[i].rows = 0;
     }
     assembly->numtables = count;
     currofs += assembly->numtables * sizeof(DWORD);
@@ -518,123 +559,132 @@ static HRESULT parse_clr_tables(ASSEMBLY *assembly, ULONG offset)
     {
         if (assembly->tableshdr->MaskValid.QuadPart & mask)
         {
-            assembly->tables[i].offset = currofs;
-            currofs += get_table_size(assembly, i) * assembly->tables[i].rows;
+            ULONG row_size = get_table_size(assembly, i);
+            DWORD rows = assembly->tables[i].rows;
+            if (!row_size || rows > (offset + length - currofs) / row_size)
+                return E_FAIL;
+            assembly->tables[i].offset = rows ? currofs : (DWORD)-1;
+            currofs += row_size * rows;
         }
     }
-
-    return S_OK;
-}
-
-static HRESULT parse_metadata_header(ASSEMBLY *assembly, DWORD *hdrsz)
-{
-    METADATAHDR *metadatahdr;
-    BYTE *ptr, *dest;
-    DWORD size, ofs;
-    ULONG rva;
-
-    rva = assembly->corhdr->MetaData.VirtualAddress;
-    ptr = ImageRvaToVa(assembly->nthdr, assembly->data, rva, NULL);
-    if (!ptr)
-        return E_FAIL;
-
-    metadatahdr = (METADATAHDR *)ptr;
-
-    if (!(assembly->metadatahdr = malloc(sizeof(*assembly->metadatahdr)))) return E_OUTOFMEMORY;
-
-    size = FIELD_OFFSET(METADATAHDR, Version);
-    memcpy(assembly->metadatahdr, metadatahdr, size);
-
-    assembly->metadatahdr->Version = (LPSTR)&metadatahdr->Version;
-
-    ofs = FIELD_OFFSET(METADATAHDR, Flags);
-    ptr += FIELD_OFFSET(METADATAHDR, Version) + metadatahdr->VersionLength + 1;
-    dest = (BYTE *)assembly->metadatahdr + ofs;
-    memcpy(dest, ptr, sizeof(METADATAHDR) - ofs);
-
-    *hdrsz = sizeof(METADATAHDR) - sizeof(LPSTR) + metadatahdr->VersionLength + 1;
 
     return S_OK;
 }
 
 static HRESULT parse_clr_metadata(ASSEMBLY *assembly)
 {
-    METADATASTREAMHDR *streamhdr;
-    ULONG rva, i, ofs;
-    LPSTR stream;
-    HRESULT hr;
-    DWORD hdrsz;
-    BYTE *ptr;
+    DWORD offset, length, cursor, version_length, i;
+    BYTE *base;
+    BOOL tables = FALSE;
 
-    hr = parse_metadata_header(assembly, &hdrsz);
-    if (FAILED(hr))
-        return hr;
-
-    rva = assembly->corhdr->MetaData.VirtualAddress;
-    ptr = ImageRvaToVa(assembly->nthdr, assembly->data, rva + hdrsz, NULL);
-    if (!ptr)
+    length = assembly->corhdr->MetaData.Size;
+    if (!rva_to_offset(assembly, assembly->corhdr->MetaData.VirtualAddress, length, &offset) ||
+        length < 20)
         return E_FAIL;
+    base = assembly->data + offset;
+    if (memcmp(base, "BSJB", 4)) return E_FAIL;
+    memcpy(&version_length, base + 12, sizeof(version_length));
+    if (!version_length || !fusion_range(length, 16, version_length) ||
+        !memchr(base + 16, 0, version_length))
+        return E_FAIL;
+    cursor = 16 + version_length;
+    if (cursor > MAXDWORD - 3) return E_FAIL;
+    cursor = (cursor + 3) & ~3u;
+    if (!fusion_range(length, cursor, 4)) return E_FAIL;
 
-    for (i = 0; i < assembly->metadatahdr->Streams; i++)
+    assembly->metadatahdr = calloc(1, sizeof(*assembly->metadatahdr));
+    if (!assembly->metadatahdr) return E_OUTOFMEMORY;
+    memcpy(assembly->metadatahdr, base, 16);
+    assembly->metadatahdr->Version = (LPSTR)(base + 16);
+    assembly->metadatahdr->Flags = base[cursor];
+    memcpy(&assembly->metadatahdr->Streams, base + cursor + 2, sizeof(WORD));
+    cursor += 4;
+
+    for (i = 0; i < assembly->metadatahdr->Streams; ++i)
     {
-        streamhdr = (METADATASTREAMHDR *)ptr;
-        ofs = rva_to_offset(assembly->nthdr, rva + streamhdr->Offset);
+        METADATASTREAMHDR stream;
+        const char *name, *end;
+        DWORD name_length;
+        HRESULT hr;
 
-        ptr += sizeof(METADATASTREAMHDR);
-        stream = (LPSTR)ptr;
+        if (!fusion_range(length, cursor, sizeof(stream))) return E_FAIL;
+        memcpy(&stream, base + cursor, sizeof(stream));
+        cursor += sizeof(stream);
+        name = (const char *)base + cursor;
+        end = memchr(name, 0, length - cursor);
+        if (!end || end - name >= 32 || !fusion_range(length, stream.Offset, stream.Size))
+            return E_FAIL;
+        name_length = ((DWORD)(end - name) + 4) & ~3u;
+        if (!fusion_range(length, cursor, name_length)) return E_FAIL;
+        cursor += name_length;
 
-        if (!lstrcmpA(stream, "#~"))
+        if (!strcmp(name, "#~") || !strcmp(name, "#-"))
         {
-            hr = parse_clr_tables(assembly, ofs);
-            if (FAILED(hr))
-                return hr;
+            if (tables) return E_FAIL;
+            hr = parse_clr_tables(assembly, offset + stream.Offset, stream.Size);
+            if (FAILED(hr)) return hr;
+            tables = TRUE;
         }
-        else if (!lstrcmpA(stream, "#Strings") || !lstrcmpA(stream, "Strings"))
-            assembly->strings = assembly_data_offset(assembly, ofs);
-        else if (!lstrcmpA(stream, "#Blob") || !lstrcmpA(stream, "Blob"))
-            assembly->blobs = assembly_data_offset(assembly, ofs);
-
-        ptr += ((lstrlenA(stream) + 1) + 3) & ~3; /* align on DWORD boundary */
+        else if (!strcmp(name, "#Strings") || !strcmp(name, "Strings"))
+        {
+            if (assembly->strings) return E_FAIL;
+            assembly->strings = base + stream.Offset;
+            assembly->strings_size = stream.Size;
+        }
+        else if (!strcmp(name, "#Blob") || !strcmp(name, "Blob"))
+        {
+            if (assembly->blobs) return E_FAIL;
+            assembly->blobs = base + stream.Offset;
+            assembly->blobs_size = stream.Size;
+        }
     }
-
-    return S_OK;
+    return tables && assembly->strings && assembly->blobs ? S_OK : E_FAIL;
 }
 
 static HRESULT parse_pe_header(ASSEMBLY *assembly)
 {
-    IMAGE_DATA_DIRECTORY *datadirs;
+    DWORD pe, optional, sections, directory_offset, directory_count, offset;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_DATA_DIRECTORY directory;
+    IMAGE_FILE_HEADER *file;
+    WORD magic;
 
-    assembly->nthdr = ImageNtHeader(assembly->data);
-    if (!assembly->nthdr)
-        return E_FAIL;
-
-    if (assembly->nthdr->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    if (assembly->file_size < sizeof(*dos)) return E_FAIL;
+    dos = (IMAGE_DOS_HEADER *)assembly->data;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return E_FAIL;
+    pe = dos->e_lfanew;
+    if (!fusion_range(assembly->file_size, pe, sizeof(DWORD) + sizeof(*file)) ||
+        memcmp(assembly->data + pe, "PE\0\0", 4)) return E_FAIL;
+    assembly->nthdr = (IMAGE_NT_HEADERS *)(assembly->data + pe);
+    file = &assembly->nthdr->FileHeader;
+    optional = pe + sizeof(DWORD) + sizeof(*file);
+    if (!fusion_range(assembly->file_size, optional, file->SizeOfOptionalHeader) ||
+        file->SizeOfOptionalHeader < sizeof(magic)) return E_FAIL;
+    memcpy(&magic, assembly->data + optional, sizeof(magic));
+    if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
     {
-        IMAGE_OPTIONAL_HEADER64 *opthdr =
-                (IMAGE_OPTIONAL_HEADER64 *)&assembly->nthdr->OptionalHeader;
-        datadirs = opthdr->DataDirectory;
+        directory_offset = FIELD_OFFSET(IMAGE_OPTIONAL_HEADER64, DataDirectory);
+        directory_count = FIELD_OFFSET(IMAGE_OPTIONAL_HEADER64, NumberOfRvaAndSizes);
     }
-    else
+    else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
     {
-        IMAGE_OPTIONAL_HEADER32 *opthdr =
-                (IMAGE_OPTIONAL_HEADER32 *)&assembly->nthdr->OptionalHeader;
-        datadirs = opthdr->DataDirectory;
+        directory_offset = FIELD_OFFSET(IMAGE_OPTIONAL_HEADER32, DataDirectory);
+        directory_count = FIELD_OFFSET(IMAGE_OPTIONAL_HEADER32, NumberOfRvaAndSizes);
     }
-
-    if (!datadirs)
+    else return E_FAIL;
+    if (!fusion_range(file->SizeOfOptionalHeader, directory_offset,
+                      (IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR + 1) * sizeof(directory)))
         return E_FAIL;
-
-    if (!datadirs[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress ||
-        !datadirs[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].Size)
-    {
+    memcpy(&offset, assembly->data + optional + directory_count, sizeof(offset));
+    if (offset <= IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR) return E_FAIL;
+    memcpy(&directory, assembly->data + optional + directory_offset +
+           IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR * sizeof(directory), sizeof(directory));
+    sections = optional + file->SizeOfOptionalHeader;
+    if (!fusion_range(assembly->file_size, sections, file->NumberOfSections * sizeof(IMAGE_SECTION_HEADER)) ||
+        directory.Size < sizeof(IMAGE_COR20_HEADER) ||
+        !rva_to_offset(assembly, directory.VirtualAddress, sizeof(IMAGE_COR20_HEADER), &offset))
         return E_FAIL;
-    }
-
-    assembly->corhdr = ImageRvaToVa(assembly->nthdr, assembly->data,
-        datadirs[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress, NULL);
-    if (!assembly->corhdr)
-        return E_FAIL;
-
+    assembly->corhdr = (IMAGE_COR20_HEADER *)(assembly->data + offset);
     return S_OK;
 }
 
@@ -642,7 +692,9 @@ HRESULT assembly_create(ASSEMBLY **out, LPCWSTR file)
 {
     ASSEMBLY *assembly;
     HRESULT hr;
+    LARGE_INTEGER file_size;
 
+    if (!out || !file) return E_INVALIDARG;
     *out = NULL;
 
     if (!(assembly = calloc(1, sizeof(*assembly)))) return E_OUTOFMEMORY;
@@ -661,6 +713,14 @@ HRESULT assembly_create(ASSEMBLY **out, LPCWSTR file)
         hr = HRESULT_FROM_WIN32(GetLastError());
         goto failed;
     }
+
+    if (!GetFileSizeEx(assembly->hfile, &file_size) || file_size.QuadPart <= 0 ||
+        file_size.QuadPart > MAXLONG)
+    {
+        hr = E_FAIL;
+        goto failed;
+    }
+    assembly->file_size = (DWORD)file_size.QuadPart;
 
     assembly->hmap = CreateFileMappingW(assembly->hfile, NULL, PAGE_READONLY,
                                         0, 0, NULL);
@@ -698,9 +758,9 @@ HRESULT assembly_release(ASSEMBLY *assembly)
 
     free(assembly->metadatahdr);
     free(assembly->path);
-    UnmapViewOfFile(assembly->data);
-    CloseHandle(assembly->hmap);
-    CloseHandle(assembly->hfile);
+    if (assembly->data) UnmapViewOfFile(assembly->data);
+    if (assembly->hmap) CloseHandle(assembly->hmap);
+    if (assembly->hfile && assembly->hfile != INVALID_HANDLE_VALUE) CloseHandle(assembly->hfile);
     free(assembly);
 
     return S_OK;
@@ -710,12 +770,17 @@ static LPWSTR assembly_dup_str(const ASSEMBLY *assembly, DWORD index)
 {
     int len;
     LPWSTR cpy;
-    LPCSTR str = (LPCSTR)&assembly->strings[index];
+    LPCSTR str;
 
-    len = MultiByteToWideChar(CP_ACP, 0, str, -1, NULL, 0);
+    if (index >= assembly->strings_size) return NULL;
+    str = (LPCSTR)assembly->strings + index;
+    if (!memchr(str, 0, assembly->strings_size - index)) return NULL;
 
-    if ((cpy = malloc(len * sizeof(WCHAR))))
-        MultiByteToWideChar(CP_ACP, 0, str, -1, cpy, len);
+    len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str, -1, NULL, 0);
+
+    if (len <= 0) return NULL;
+    if ((cpy = malloc((SIZE_T)len * sizeof(WCHAR))))
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str, -1, cpy, len);
 
     return cpy;
 }
@@ -735,15 +800,19 @@ HRESULT assembly_get_name(ASSEMBLY *assembly, LPWSTR *name)
         return E_FAIL;
 
     ptr += FIELD_OFFSET(ASSEMBLYTABLE, PublicKey) + assembly->blobsz;
-    if (assembly->stringsz == sizeof(DWORD))
-        stridx = *(DWORD *)ptr;
-    else
-        stridx = *(WORD *)ptr;
+    stridx = 0;
+    memcpy(&stridx, ptr, assembly->stringsz);
 
     *name = assembly_dup_str(assembly, stridx);
     if (!*name)
         return E_OUTOFMEMORY;
-
+    if (!**name || wcschr(*name, '/') || wcschr(*name, '\\') || wcschr(*name, ':') ||
+        !wcscmp(*name, L".") || !wcscmp(*name, L".."))
+    {
+        free(*name);
+        *name = NULL;
+        return E_FAIL;
+    }
     return S_OK;
 }
 
@@ -801,7 +870,9 @@ PEKIND assembly_get_architecture(ASSEMBLY *assembly)
 
 static BYTE *assembly_get_blob(ASSEMBLY *assembly, DWORD index, ULONG *size)
 {
-    return GetData(&assembly->blobs[index], size);
+    *size = 0;
+    if (index >= assembly->blobs_size) return NULL;
+    return GetData(assembly->blobs + index, assembly->blobs_size - index, size);
 }
 
 HRESULT assembly_get_pubkey_token(ASSEMBLY *assembly, LPWSTR *token)
@@ -824,12 +895,11 @@ HRESULT assembly_get_pubkey_token(ASSEMBLY *assembly, LPWSTR *token)
         return E_FAIL;
 
     ptr += FIELD_OFFSET(ASSEMBLYTABLE, PublicKey);
-    if (assembly->blobsz == sizeof(DWORD))
-        idx = *(DWORD *)ptr;
-    else
-        idx = *(WORD *)ptr;
+    idx = 0;
+    memcpy(&idx, ptr, assembly->blobsz);
 
     pubkey = assembly_get_blob(assembly, idx, &size);
+    if (!pubkey) return E_FAIL;
 
     if (BCryptHash(BCRYPT_SHA1_ALG_HANDLE, NULL, 0, pubkey, size, hashdata, sizeof(hashdata)) != STATUS_SUCCESS)
         return E_FAIL;
@@ -862,6 +932,7 @@ HRESULT assembly_get_external_files(ASSEMBLY *assembly, LPWSTR **files, DWORD *c
     DWORD idx;
 
     *count = 0;
+    *files = NULL;
 
     offset = assembly->tables[TableFromToken(mdtFile)].offset;
     if (offset == -1)
@@ -875,22 +946,23 @@ HRESULT assembly_get_external_files(ASSEMBLY *assembly, LPWSTR **files, DWORD *c
     if (num_rows <= 0)
         return S_OK;
 
-    if (!(ret = malloc(num_rows * sizeof(WCHAR *)))) return E_OUTOFMEMORY;
+    if ((ULONG)num_rows > MAXLONG / sizeof(WCHAR *)) return E_OUTOFMEMORY;
+    if (!(ret = malloc((SIZE_T)num_rows * sizeof(WCHAR *)))) return E_OUTOFMEMORY;
 
     for (i = 0; i < num_rows; i++)
     {
         ptr += sizeof(DWORD); /* skip Flags field */
-        if (assembly->stringsz == sizeof(DWORD))
-            idx = *(DWORD *)ptr;
-        else
-            idx = *(WORD *)ptr;
+        idx = 0;
+        memcpy(&idx, ptr, assembly->stringsz);
 
         ret[i] = assembly_dup_str(assembly, idx);
-        if (!ret[i])
+        if (!ret[i] || !*ret[i] || wcschr(ret[i], '/') || wcschr(ret[i], '\\') ||
+            wcschr(ret[i], ':') || !wcscmp(ret[i], L".") || !wcscmp(ret[i], L".."))
         {
+            HRESULT hr = ret[i] ? E_FAIL : E_OUTOFMEMORY;
             for (; i >= 0; i--) free(ret[i]);
             free(ret);
-            return E_OUTOFMEMORY;
+            return hr;
         }
         ptr += assembly->stringsz; /* skip Name field */
         ptr += assembly->blobsz; /* skip Hash field */

@@ -1938,7 +1938,7 @@ RegGetValueW(HKEY hKey,
              PVOID pvData,
              LPDWORD pcbData)
 {
-    DWORD dwType, cbData = pcbData ? *pcbData : 0;
+    DWORD dwType = REG_NONE, cbData = pcbData ? *pcbData : 0;
     PVOID pvBuf = NULL;
     LONG ret;
 
@@ -1970,7 +1970,13 @@ RegGetValueW(HKEY hKey,
         {
             HeapFree(GetProcessHeap(), 0, pvBuf);
 
-            pvBuf = HeapAlloc(GetProcessHeap(), 0, cbData);
+            if (cbData > MAXDWORD - sizeof(WCHAR))
+            {
+                pvBuf = NULL;
+                ret = ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
+            pvBuf = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cbData + sizeof(WCHAR));
             if (!pvBuf)
             {
                 ret = ERROR_NOT_ENOUGH_MEMORY;
@@ -1999,14 +2005,28 @@ RegGetValueW(HKEY hKey,
             /* Recheck dwType in case it changed since the first call */
             if (dwType == REG_EXPAND_SZ)
             {
-                cbData = ExpandEnvironmentStringsW(pvBuf, pvData,
-                                                   pcbData ? *pcbData : 0) * sizeof(WCHAR);
-                dwType = REG_SZ;
-                if (pvData && pcbData && cbData > *pcbData)
-                    ret = ERROR_MORE_DATA;
+                DWORD chars;
+                if (cbData % sizeof(WCHAR))
+                    ret = ERROR_INVALID_DATA;
+                else
+                {
+                    chars = ExpandEnvironmentStringsW(pvBuf, pvData,
+                              pvData ? *pcbData / sizeof(WCHAR) : 0);
+                    if (!chars) ret = GetLastError();
+                    else if (chars > MAXDWORD / sizeof(WCHAR)) ret = ERROR_MORE_DATA;
+                    else
+                    {
+                        cbData = chars * sizeof(WCHAR);
+                        dwType = REG_SZ;
+                        if (pvData && cbData > *pcbData) ret = ERROR_MORE_DATA;
+                    }
+                }
             }
             else if (pvData)
-                CopyMemory(pvData, pvBuf, *pcbData);
+            {
+                if (cbData > *pcbData) ret = ERROR_MORE_DATA;
+                else CopyMemory(pvData, pvBuf, cbData);
+            }
         }
 
         HeapFree(GetProcessHeap(), 0, pvBuf);
@@ -2044,7 +2064,7 @@ RegGetValueA(HKEY hKey,
              PVOID pvData,
              LPDWORD pcbData)
 {
-    DWORD dwType, cbData = pcbData ? *pcbData : 0;
+    DWORD dwType = REG_NONE, cbData = pcbData ? *pcbData : 0;
     PVOID pvBuf = NULL;
     LONG ret;
 
@@ -2075,7 +2095,13 @@ RegGetValueA(HKEY hKey,
         do {
             HeapFree(GetProcessHeap(), 0, pvBuf);
 
-            pvBuf = HeapAlloc(GetProcessHeap(), 0, cbData);
+            if (cbData > MAXDWORD - sizeof(CHAR))
+            {
+                pvBuf = NULL;
+                ret = ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
+            pvBuf = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cbData + sizeof(CHAR));
             if (!pvBuf)
             {
                 ret = ERROR_NOT_ENOUGH_MEMORY;
@@ -2104,13 +2130,19 @@ RegGetValueA(HKEY hKey,
             if (dwType == REG_EXPAND_SZ)
             {
                 cbData = ExpandEnvironmentStringsA(pvBuf, pvData,
-                                                   pcbData ? *pcbData : 0);
-                dwType = REG_SZ;
-                if(pvData && pcbData && cbData > *pcbData)
-                    ret = ERROR_MORE_DATA;
+                                                   pvData ? *pcbData : 0);
+                if (!cbData) ret = GetLastError();
+                else
+                {
+                    dwType = REG_SZ;
+                    if (pvData && cbData > *pcbData) ret = ERROR_MORE_DATA;
+                }
             }
             else if (pvData)
-                CopyMemory(pvData, pvBuf, *pcbData);
+            {
+                if (cbData > *pcbData) ret = ERROR_MORE_DATA;
+                else CopyMemory(pvData, pvBuf, cbData);
+            }
         }
 
         HeapFree(GetProcessHeap(), 0, pvBuf);
@@ -4140,7 +4172,7 @@ RegQueryValueExW(
     RtlInitUnicodeString( &name_str, name );
 
     if (data)
-        total_size = min( sizeof(buffer), *count + info_size );
+        total_size = info_size + min( sizeof(buffer) - info_size, *count );
     else
         total_size = info_size;
 
@@ -4186,10 +4218,13 @@ RegQueryValueExW(
             memcpy( data, buf_ptr + info_size, total_size - info_size );
             /* if the type is REG_SZ and data is not 0-terminated
              * and there is enough space in the buffer NT appends a \0 */
-            if (is_string(info->Type) && total_size - info_size <= *count-sizeof(WCHAR))
+            if (is_string(info->Type) && total_size - info_size >= sizeof(WCHAR) &&
+                (total_size - info_size) % sizeof(WCHAR) == 0 &&
+                *count - (total_size - info_size) >= sizeof(WCHAR))
             {
-                WCHAR *ptr = (WCHAR *)(data + total_size - info_size);
-                if (ptr > (WCHAR *)data && ptr[-1]) *ptr = 0;
+                WCHAR last, zero = 0;
+                memcpy(&last, data + total_size - info_size - sizeof(WCHAR), sizeof(last));
+                if (last) memcpy(data + total_size - info_size, &zero, sizeof(zero));
             }
         }
         else if (status != STATUS_BUFFER_OVERFLOW) goto done;

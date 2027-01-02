@@ -158,7 +158,6 @@ Rc95LdrWinloadRequestValid(const RC95LDR_WINLOAD_PLATFORM *Platform,
          (Request->OsFamily != Rc95LdrOsRc95 ||
           Platform->StructureSize < offsetof(RC95LDR_WINLOAD_PLATFORM, HiberFileExists) +
                                     sizeof(Platform->HiberFileExists) ||
-          !Platform->HiberFileExists ||
           !Platform->ValidateResumeRange ||
           !Platform->MapPhysicalRange ||
           !Platform->UnmapPhysicalRange ||
@@ -1031,6 +1030,7 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
     RC95LDR_STATUS Status;
     const RC95LDR_TEXTUI *TextUi;
     const uint16_t *HiberFilePath = NULL;
+    int HiberImageComplete = 0;
     RC95LDR_PE_INFO KernelPeInfo;
     RC95LDR_BGFX_FRAMEBUFFER InitialFramebuffer;
     int KernelImportsDeferred=0;
@@ -1178,8 +1178,14 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
        takes the native resume path, while an absent image follows cold boot.
        The probe never searches for or executes winresume.exe/winresume.efi. */
     if (Request->OsFamily == Rc95LdrOsRc95 &&
-        Request->ResumePolicy == Rc95LdrResumeInsideWinload &&
-        Platform->HiberFileExists(Platform->Context, HiberFilePath))
+        (Request->ResumePolicy == Rc95LdrResumeInsideWinload ||
+         Request->ResumePolicy == Rc95LdrResumeInspectOnly))
+    {
+        Status=Rc95LdrProbeHibernationImage(Platform,HiberFilePath,&HiberImageComplete);
+        if(Status!=Rc95LdrSuccess)
+            return Rc95LdrFail(BootContext,Status,0x48494250u);
+    }
+    if (HiberImageComplete)
     {
         size_t ResumeAction=RC95LDR_HIBER_ACTION_RESUME;
         const RC95LDR_TEXTUI_EXT *UiExtension=NULL;
@@ -1231,6 +1237,15 @@ Rc95LdrLoadAndBootWindows(RC95LDR_BOOT_CONTEXT *BootContext,
             }
             /* Continue below through the normal kernel-load transaction. */
         } else {
+            if(Request->ResumePolicy==Rc95LdrResumeInspectOnly) {
+                Status=Rc95LdrFail(BootContext,Rc95LdrUnsupported,0x52534D50u);
+                WinloadShowError(Platform,Request,TextUi,
+                    "Hibernation restore is unavailable",
+                    "A committed RC95-OS hibernation image exists. This firmware adapter has no safe physical restore window.",
+                    Status,BootContext->LastError.Detail,
+                    "Choose normal boot and discard the image, if supported by the selected volume.");
+                return Status;
+            }
             Status=Rc95LdrResumeFromHibernation(Platform,Request);
             (void)Rc95LdrFail(BootContext,Status,0x52534D45u);
             WinloadShowError(Platform,Request,TextUi,

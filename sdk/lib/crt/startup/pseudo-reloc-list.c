@@ -4,5 +4,6 @@
  * No warranty is given; refer to the file DISCLAIMER.PD within this package.
  */
 
-char __RUNTIME_PSEUDO_RELOC_LIST_END__ = 0;
-char __RUNTIME_PSEUDO_RELOC_LIST__ = 0;
+/* Fallback markers for images with no linker-generated relocation table. */
+const unsigned char __RUNTIME_PSEUDO_RELOC_LIST_END__[1] = {0};
+const unsigned char __RUNTIME_PSEUDO_RELOC_LIST__[1] = {0};

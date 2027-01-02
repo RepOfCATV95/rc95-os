@@ -10,7 +10,8 @@
  *        "hidden sectors" field, as every FAT formatter writes it.
  *   Out: /RC95LDR.SYS (8.3 entry "RC95LDR SYS" in the root directory) is
  *        loaded flat at physical 0x8000 and entered at 0000:8000 with
- *        DL = boot drive, DS = ES = 0. Maximum size ends at 0x9E000.
+ *        DL = boot drive, DS = ES = 0. Exact file length bounds the sector
+ *        count (maximum size ends at 0x9E000). A premature EOC fails.
  *
  * Scope: FAT32 only, 512- or 4096-byte logical sectors, INT 13h EDD (no CHS fallback).
  * Build: link at 0x7C00, flat binary, 512 bytes. Bytes 0x03..0x59 (OEM + BPB +
@@ -40,10 +41,10 @@
 .set V_FATSTART,  VARS + 4
 .set V_DATASTART, VARS + 8
 .set V_CURRENT,   VARS + 12
+.set V_LEFT,      VARS + 16
 .set SCRATCH,     0x5000
 .set LOAD_ADDR,   0x8000
 .set LOAD_SEG,    0x0800
-.set SEG_LIMIT,   0x9e00
 
 .global Rc95LdrFatMbr
 Rc95LdrFatMbr:
@@ -56,6 +57,7 @@ Start:
     mov es, ax
     mov ss, ax                      /* MOV SS holds off interrupts for SP */
     mov sp, 0x7000
+    sti
     cld
     mov BYTE PTR [V_DRIVE], dl
 
@@ -63,20 +65,17 @@ Start:
     cmp ax, 512
     je 1f
     cmp ax, 4096
-    jne Fail
+    jne .EarlyFail
 1:
     mov ax, WORD PTR [BPB_ROOTENT]
     or ax, WORD PTR [BPB_FATSZ16]   /* both are zero on FAT32 */
-    jnz Fail
-    mov ah, 0x41
-    mov bx, 0x55aa
-    int 0x13
-    jc Fail
-    cmp bx, 0xaa55
-    jne Fail
-    test cl, 1
-    jz Fail
-
+    jnz .EarlyFail
+    /* AH=42 reads fail closed if EDD is unavailable. */
+    cmp BYTE PTR [BPB_SPC], 0
+    jne .Geometry
+.EarlyFail:
+    jmp Fail
+.Geometry:
     movzx eax, WORD PTR [BPB_RSVD]
     add eax, DWORD PTR [BPB_HIDDEN]
     mov DWORD PTR [V_FATSTART], eax
@@ -87,6 +86,8 @@ Start:
 
     mov eax, DWORD PTR [BPB_ROOTCLU]
 .Ldir:
+    cmp eax, 2
+    jb .LdirFail
     mov DWORD PTR [V_CURRENT], eax
     call ClusterToLba
     movzx cx, BYTE PTR [BPB_SPC]
@@ -100,7 +101,7 @@ Start:
     shr cx, 5
 .Lentry:
     cmp BYTE PTR [si], 0            /* end of directory */
-    je .Lnotfound
+    je .LdirFail
     cmp BYTE PTR [si], 0xe5         /* deleted */
     je .Lnext
     test BYTE PTR [si + 11], 0x18   /* volume label, directory, and LFN */
@@ -122,20 +123,30 @@ Start:
     loop .Ldirsec
     mov eax, DWORD PTR [V_CURRENT]
     call NextCluster
-    jc .Lnotfound
-    cmp eax, 2
-    jb .Lbad
+    jc .LdirFail
     jmp .Ldir
+.LdirFail:
+    jmp Fail
 
 .Lfound:
+    /* File size, not an untrusted chain terminator, bounds the load. */
+    mov eax, DWORD PTR [si + 28]
+    dec eax
+    cmp eax, 0x95fff
+    ja .LdirFail
+    movzx ecx, WORD PTR [BPB_BPS]
+    xor edx, edx
+    div ecx
+    inc ax
+    mov WORD PTR [V_LEFT], ax
     mov ax, WORD PTR [si + 0x14]    /* first cluster high */
     shl eax, 16
     mov ax, WORD PTR [si + 0x1a]    /* first cluster low */
-    cmp eax, 2
-    jb .Lbad
     mov dx, LOAD_SEG
     mov es, dx
 .Lfile:
+    cmp eax, 2
+    jb .LdirFail
     mov DWORD PTR [V_CURRENT], eax
     call ClusterToLba
     movzx cx, BYTE PTR [BPB_SPC]
@@ -149,17 +160,15 @@ Start:
     shr dx, 4
     add ax, dx
     mov es, ax
-    cmp ax, SEG_LIMIT
-    jae .Lbad
     pop eax
     pop cx
+    dec WORD PTR [V_LEFT]
+    jz .Ldone
     inc eax
     loop .Lfilesec
     mov eax, DWORD PTR [V_CURRENT]
     call NextCluster
-    jc .Ldone
-    cmp eax, 2
-    jb .Lbad
+    jc .Lbad
     jmp .Lfile
 
 .Ldone:
@@ -212,8 +221,8 @@ ReadSector:
     mov dl, BYTE PTR [V_DRIVE]
     mov ah, 0x42
     int 0x13
-    lea sp, [si + 16]
     jc Fail
+    add sp, 16
     ret
 
 .Lnotfound:

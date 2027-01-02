@@ -105,6 +105,7 @@ Rc95LdrBiosStartWindowsFromNtfs(
     DiscoveryOps.TextUi = TextUi;
     if(Config->MenuStartup){
         DiscoveryOps.SelectionContext=Config;
+        DiscoveryOps.DebugMode=&Config->MenuStartup->BootDebugMode;
         DiscoveryOps.SelectBootCandidate=BiosNtfsSelectCandidate;
     }
 

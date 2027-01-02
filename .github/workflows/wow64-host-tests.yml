@@ -31,4 +31,28 @@ jobs:
           "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -I sdk/include dll/ntdll/wow64/tests/fls.c -o build/wow64/fls
           build/wow64/fls
           cmake -P sdk/cmake/tests/wow64-toolchain.cmake
+          python3 dll/ntdll/wow64/tests/alpc_exports.py
           python3 sdk/cmake/tests/wow64-image.py
+
+  wow64-msvc-layout:
+    name: WOW64/ALPC wire ABI (MSVC ${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, amd64_x86]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+          toolset: '14.44'
+      - name: Compile and run native wire-layout regression
+        shell: cmd
+        run: |
+          mkdir build\wow64
+          cl /nologo /std:c11 /W3 /O2 /I sdk\include dll\ntdll\wow64\tests\layout.c /Fe:build\wow64\layout.exe
+          if errorlevel 1 exit /b 1
+          build\wow64\layout.exe
+          if errorlevel 1 exit /b 1
+          python dll\ntdll\wow64\tests\alpc_exports.py

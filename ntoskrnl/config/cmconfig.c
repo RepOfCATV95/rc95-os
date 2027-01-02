@@ -34,8 +34,24 @@ CmpInitializeRegistryNode(IN PCONFIGURATION_COMPONENT_DATA CurrentEntry,
     PCONFIGURATION_COMPONENT Component;
     ULONG Disposition, Length = 0;
 
+    if (!CurrentEntry || !NewHandle)
+        return STATUS_INVALID_PARAMETER;
+    *NewHandle = NULL;
+
     /* Get the component */
     Component = &CurrentEntry->ComponentEntry;
+    if (Component->Class != SystemClass &&
+        (ULONG)Component->Type >= MaximumType)
+        return STATUS_INVALID_PARAMETER;
+    if (Component->IdentifierLength &&
+        (!Component->Identifier || Component->IdentifierLength > MAXUSHORT))
+        return STATUS_INVALID_PARAMETER;
+    if (Component->ConfigurationDataLength &&
+        (!CurrentEntry->ConfigurationData ||
+         CmpConfigurationAreaSize < FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR, PartialResourceList) ||
+         Component->ConfigurationDataLength >
+             CmpConfigurationAreaSize - FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR, PartialResourceList)))
+        return STATUS_INVALID_PARAMETER;
 
     /*
      * Normalize the system class component to ARC system type.
@@ -124,7 +140,10 @@ CmpInitializeRegistryNode(IN PCONFIGURATION_COMPONENT_DATA CurrentEntry,
     {
         /* Build the string and convert it to Unicode */
         RtlInitUnicodeString(&ValueName, L"Identifier");
-        RtlInitAnsiString(&TempString, Component->Identifier);
+        TempString.Buffer = Component->Identifier;
+        TempString.Length = TempString.MaximumLength = (USHORT)Component->IdentifierLength;
+        if (TempString.Buffer[TempString.Length - 1] == '\0')
+            --TempString.Length;
         Status = RtlAnsiStringToUnicodeString(&ValueData,
                                               &TempString,
                                               TRUE);
@@ -153,22 +172,14 @@ CmpInitializeRegistryNode(IN PCONFIGURATION_COMPONENT_DATA CurrentEntry,
     RtlInitUnicodeString(&ValueName, L"Configuration Data");
 
     /* Check if we got configuration data */
-    if (CurrentEntry->ConfigurationData)
+    if (CurrentEntry->ConfigurationData && Component->ConfigurationDataLength)
     {
-        /* Calculate the total length and check if it fits into our buffer */
+        /* The extent was validated before creating the registry node. */
         Length = Component->ConfigurationDataLength +
                  FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR, PartialResourceList);
-        if (Length > CmpConfigurationAreaSize)
-        {
-            ASSERTMSG("Component too large -- need reallocation!\n", FALSE);
-        }
-        else
-        {
-            /* Copy the data */
-            RtlCopyMemory(&CmpConfigurationData->PartialResourceList.Version,
-                          CurrentEntry->ConfigurationData,
-                          Component->ConfigurationDataLength);
-        }
+        RtlCopyMemory(&CmpConfigurationData->PartialResourceList.Version,
+                      CurrentEntry->ConfigurationData,
+                      Component->ConfigurationDataLength);
     }
     else
     {

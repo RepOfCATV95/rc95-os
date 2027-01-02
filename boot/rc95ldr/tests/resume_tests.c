@@ -278,7 +278,7 @@ static int RunTest(int corrupt,int mode)
     } else BuildImage(mode,corrupt==-1);
     h=(TEST_HIBER_HEADER *)Image;
     ch=(TEST_HIBER_CHUNK *)(Image+sizeof(*h));
-    if(corrupt>0 && corrupt<100) {
+    if(corrupt>0 && corrupt<100 && corrupt<=8) {
         if(corrupt == 1) {
             ch->CheckSum^=1u;
         } else if(corrupt==2) {
@@ -299,18 +299,29 @@ static int RunTest(int corrupt,int mode)
         } else if(corrupt==6) {
             uint32_t invalidPlain=TEST_HIBER_PAGE+1u;
             memcpy(ch+1,&invalidPlain,sizeof(invalidPlain));
-        } else {
-            /* These are structurally checksummed images. Test the CPU
-               contract rather than accidentally testing checksum rejection. */
-            if(corrupt==7) h->ProcessorCount=0;
-            if(corrupt==8) h->ProcessorCount=2;
-            if(corrupt==9) h->Flags&=~TEST_HIBER_UP;
-            if(corrupt==10) { h->ProcessorCount=2; h->Flags&=~TEST_HIBER_UP; }
-            if(corrupt==11) h->Flags|=0x40u;
-            if(corrupt==12) h->Reserved=1;
-            if(corrupt==13) h->ProcessorCount=UINT32_MAX;
-            h->CheckSum=0; h->CheckSum=XorWords(h,sizeof(*h));
+        } else if(corrupt==7) {
+            h->Flags|=0x80000000u;
+            h->CheckSum=0;h->CheckSum=XorWords(h,sizeof(*h));
+        } else if(corrupt==8) {
+            h->PageCountLow--;
+            h->CheckSum=0;h->CheckSum=XorWords(h,sizeof(*h));
         }
+    } else {
+        /* These are structurally checksummed images. Test the CPU
+           contract rather than accidentally testing checksum rejection. */
+        if(corrupt==14) h->ProcessorCount=0;
+        if(corrupt==15) h->ProcessorCount=2;
+        if(corrupt==9) h->Flags&=~TEST_HIBER_UP;
+        if(corrupt==10) { h->ProcessorCount=2; h->Flags&=~TEST_HIBER_UP; }
+        if(corrupt==11) h->Flags|=0x40u;
+        if(corrupt==12) h->Reserved=1;
+        if(corrupt==13) h->ProcessorCount=UINT32_MAX;
+        h->CheckSum=0; h->CheckSum=XorWords(h,sizeof(*h));
+    }
+    if(corrupt==-3) {
+        /* Kernel preallocates a larger file; bytes beyond PayloadSize are stale. */
+        memset(Image+ImageSize,0xA5,256);
+        ImageSize+=256;
     }
     p.StructureSize=sizeof(p);p.Version=RC95LDR_WINLOAD_ABI_VERSION;
     p.OpenFile=OpenFile;p.ReadFileAt=ReadFile;p.CloseFile=CloseFile;
@@ -326,6 +337,16 @@ static int RunTest(int corrupt,int mode)
       if(h->MachineType==RC95LDR_HIBER_MACHINE_AMD64)memcpy(&cr4,h->CpuState+0x18,8);
       else {uint32_t v;memcpy(&v,h->CpuState+0x2d8,4);cr4=v;}
       Rc95LdrTestResumeRegisters(~0u,~0u,~0u,2048,cr4,0);
+    }
+    if(corrupt==-4) {
+        int complete=0;
+        if(Rc95LdrProbeHibernationImage(&p,HiberPath,&complete)!=Rc95LdrSuccess || !complete)
+            return 0;
+        h->Flags&=~TEST_HIBER_COMPLETE;
+        h->CheckSum=0;h->CheckSum=XorWords(h,sizeof(*h));
+        if(Rc95LdrProbeHibernationImage(&p,HiberPath,&complete)!=Rc95LdrSuccess || complete)
+            return 0;
+        return CloseCalls==2 && MapCalls==0;
     }
     s=Rc95LdrResumeFromHibernation(&p,&q);
     FailMapAt=0;
@@ -689,13 +710,17 @@ int main(void)
     if(!RunTest(4,0)){puts("hibernation header checksum rejection test failed");return 1;}
     if(!RunTest(5,0)){puts("truncated LZ stream rejection test failed");return 1;}
     if(!RunTest(6,0)){puts("invalid decoded chunk length rejection test failed");return 1;}
-    if(!RunTest(7,0)){puts("zero-processor image rejection failed");return 1;}
-    if(!RunTest(8,0)){puts("inconsistent UP processor count rejection failed");return 1;}
+    if(!RunTest(7,0)){puts("unknown hibernation flags rejection failed");return 1;}
+    if(!RunTest(8,0)){puts("incorrect page count rejection failed");return 1;}
     if(!RunTest(9,0)){puts("missing UP contract flag rejection failed");return 1;}
     if(!RunTest(10,0)){puts("unsupported SMP image rejection failed");return 1;}
     if(!RunTest(11,0)){puts("unknown processor flags rejection failed");return 1;}
     if(!RunTest(12,0)){puts("reserved CPU contract field rejection failed");return 1;}
     if(!RunTest(13,0)){puts("oversized processor count rejection failed");return 1;}
+    if(!RunTest(14,0)){puts("zero-processor image rejection failed");return 1;}
+    if(!RunTest(15,0)){puts("inconsistent UP processor count rejection failed");return 1;}
+    if(!RunTest(-3,0)){puts("preallocated hibernation file restore failed");return 1;}
+    if(!RunTest(-4,0)){puts("committed image detection failed");return 1;}
     if(!RunTest(-1,0)){puts("uncompressed hibernation restore test failed");return 1;}
     if(!RunTest(-2,0)){puts("physical mapping failure propagation test failed");return 1;}
     if(!RunTest(0,1)){puts("alternate paging mode restore failed");return 1;}

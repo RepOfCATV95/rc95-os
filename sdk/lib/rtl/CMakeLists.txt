@@ -27,7 +27,13 @@ list(APPEND RTL_WINE_SOURCE_VISTA
     wine/threadpool.c
     wine/locale.c
 )
-set_source_files_properties(wine/threadpool.c PROPERTIES COMPILE_DEFINITIONS __WINESRC__)
+# The Wine-specific definition and rtl_vista.h differ from the generic RTL
+# PCH. Compile this source independently in both RTL libraries; GCC treats
+# the macro mismatch as an invalid-PCH error, and Clang/MSVC need the same
+# source-local header environment.
+set_source_files_properties(wine/threadpool.c PROPERTIES
+    COMPILE_DEFINITIONS __WINESRC__
+    SKIP_PRECOMPILE_HEADERS ON)
 
 if(MSVC)
     # Silence warning C4267: 'initializing': conversion from 'size_t' to 'const int', possible loss of data

@@ -39,7 +39,8 @@ DBG_DEFAULT_CHANNEL(REGISTRY);
 #define CM_BOOT_DEBUG   0x20
 
 #define IS_NULL_TERMINATED(Buffer, Size) \
-    (((Size) >= sizeof(WCHAR)) && ((Buffer)[(Size) / sizeof(WCHAR) - 1] == UNICODE_NULL))
+    (((Size) >= sizeof(WCHAR)) && ((Size) % sizeof(WCHAR) == 0) && \
+     ((Buffer)[(Size) / sizeof(WCHAR) - 1] == UNICODE_NULL))
 
 
 /* FUNCTIONS ******************************************************************/
@@ -121,14 +122,15 @@ CmpFindControlSet(
         /* Read the value */
         Value = (PCM_KEY_VALUE)HvGetCell(SystemHive, AutoSelectCell);
         if (!Value) return HCELL_NIL;
-        // if (Value->Type != REG_DWORD) return HCELL_NIL;
-
-        /* Convert it to a boolean */
+        /* Accept DWORD and legacy one-byte binary Boolean values. */
         CurrentData = (PULONG)CmpValueToData(SystemHive, Value, &Length);
         if (!CurrentData) return HCELL_NIL;
-        // if (Length < sizeof(ULONG)) return HCELL_NIL;
-
-        *AutoSelect = *(PBOOLEAN)CurrentData;
+        if (Value->Type == REG_DWORD && Length == sizeof(ULONG))
+            *AutoSelect = (*CurrentData != 0);
+        else if (Value->Type == REG_BINARY && Length == sizeof(BOOLEAN))
+            *AutoSelect = (*(PBOOLEAN)CurrentData != 0);
+        else
+            return HCELL_NIL;
     }
 
     /* Now find the control set being looked up */
@@ -143,7 +145,9 @@ CmpFindControlSet(
     if (Value->Type != REG_DWORD) return HCELL_NIL;
     ControlSetId = (PULONG)CmpValueToData(SystemHive, Value, &Length);
     if (!ControlSetId) return HCELL_NIL;
-    if (Length < sizeof(ULONG)) return HCELL_NIL;
+    if (Length != sizeof(ULONG) ||
+        *ControlSetId == 0 || *ControlSetId > 999)
+        return HCELL_NIL;
 
     /* Now build the CCS's Name */
     Status = RtlStringCbPrintfW(Buffer, sizeof(Buffer),
@@ -175,7 +179,7 @@ CmpFindControlSet(
             /* Get the data and update it */
             CurrentData = (PULONG)CmpValueToData(SystemHive, Value, &Length);
             if (!CurrentData) return HCELL_NIL;
-            if (Length < sizeof(ULONG)) return HCELL_NIL;
+            if (Length != sizeof(ULONG)) return HCELL_NIL;
 
             *CurrentData = *ControlSetId;
         }
@@ -251,6 +255,14 @@ CmpFindTagIndex(
                          &OrderCell)
         || !TagOrder)
     {
+        return -2;
+    }
+
+    /* The first DWORD is the count of the following DWORDs. */
+    if (Length < sizeof(ULONG) || Length % sizeof(ULONG) != 0 ||
+        TagOrder[0] > Length / sizeof(ULONG) - 1)
+    {
+        if (BufferAllocated) Hive->Free(TagOrder, Length);
         return -2;
     }
 
@@ -827,23 +839,30 @@ CmpDoSort(
     _Inout_ PLIST_ENTRY DriverListHead,
     _In_ PCUNICODE_STRING OrderList)
 {
-    PWCHAR Current, End = NULL;
+    PWCHAR Current, End;
     UNICODE_STRING GroupName;
     PLIST_ENTRY NextEntry;
     PBOOT_DRIVER_NODE CurrentNode;
 
-    /* We're going from end to start, so get to the last group and keep going */
-    Current = &OrderList->Buffer[OrderList->Length / sizeof(WCHAR)];
+    /* Work backwards through the counted multi-string. Never probe the
+     * character before the buffer or the character at its exclusive end. */
+    if (OrderList->Length % sizeof(WCHAR) != 0 ||
+        (OrderList->Length && !OrderList->Buffer))
+        return FALSE;
+    if (!OrderList->Length)
+        return TRUE;
+
+    Current = OrderList->Buffer + OrderList->Length / sizeof(WCHAR);
     while (Current > OrderList->Buffer)
     {
-        /* Scan the current string */
-        do
-        {
-            if (*Current == UNICODE_NULL) End = Current;
-        } while ((*(--Current - 1) != UNICODE_NULL) && (Current != OrderList->Buffer));
+        while (Current > OrderList->Buffer && Current[-1] == UNICODE_NULL)
+            --Current;
+        End = Current;
+        while (Current > OrderList->Buffer && Current[-1] != UNICODE_NULL)
+            --Current;
+        if (Current == End)
+            break;
 
-        /* This is our cleaned up string for this specific group */
-        ASSERT(End != NULL);
         GroupName.Length = (USHORT)(End - Current) * sizeof(WCHAR);
         GroupName.MaximumLength = GroupName.Length;
         GroupName.Buffer = Current;
@@ -870,8 +889,7 @@ CmpDoSort(
             }
         }
 
-        /* Move on */
-        --Current;
+        /* The next iteration skips the separator, if present. */
     }
 
     /* All done */
@@ -940,8 +958,10 @@ CmpSortDriverList(
     /* Copy it into a buffer */
     OrderList.Buffer = (PWCHAR)CmpValueToData(Hive, ListValue, &Length);
     if (!OrderList.Buffer) return FALSE;
-    if (!IS_NULL_TERMINATED(OrderList.Buffer, Length)) return FALSE;
-    OrderList.Length = (USHORT)Length - sizeof(UNICODE_NULL);
+    if (Length > MAXUSHORT ||
+        !IS_NULL_TERMINATED(OrderList.Buffer, Length))
+        return FALSE;
+    OrderList.Length = (USHORT)(Length - sizeof(UNICODE_NULL));
     OrderList.MaximumLength = OrderList.Length;
 
     /* And start the sort algorithm */

@@ -2305,6 +2305,52 @@ static __inline BOOLEAN Ext2IsNullUuid (__u8 * uuid)
 
 #define is_power_of_2(x)        ((x) != 0 && (((x) & ((x) - 1)) == 0))
 
+/* Validate untrusted superblock geometry before any shift, division or
+ * lookaside allocation. The group count is computed in 64-bit arithmetic. */
+static BOOLEAN
+Ext2ValidateSuperGeometry(PEXT2_SUPER_BLOCK sb, ULONG *BlockSize,
+                          ULONG *InodeSize, ULONG *GroupCount)
+{
+    ULONGLONG blocks, groups, dataBlocks;
+    ULONG block, inode;
+
+    if (sb->s_magic != EXT2_SUPER_MAGIC || sb->s_log_block_size > 6 ||
+        (!sb->s_blocks_per_group) || (!sb->s_inodes_per_group)) {
+        return FALSE;
+    }
+    block = EXT2_MIN_BLOCK_SIZE << sb->s_log_block_size;
+    inode = sb->s_rev_level == EXT3_GOOD_OLD_REV ?
+            EXT2_GOOD_OLD_INODE_SIZE : sb->s_inode_size;
+    if (block > EXT2_MAX_USER_BLKSIZE ||
+        sb->s_first_data_block != (block == EXT2_MIN_BLOCK_SIZE ? 1u : 0u) ||
+        inode < EXT2_GOOD_OLD_INODE_SIZE || inode > block ||
+        !is_power_of_2(inode) ||
+        sb->s_blocks_per_group > block * 8u ||
+        sb->s_inodes_per_group > block * 8u ||
+        sb->s_inodes_per_group % (block / inode) != 0 ||
+        !sb->s_inodes_count) {
+        return FALSE;
+    }
+
+    blocks = ext3_blocks_count(sb);
+    if (blocks <= sb->s_first_data_block ||
+        blocks > (ULONGLONG)MAXLONGLONG / block) {
+        return FALSE;
+    }
+    dataBlocks = blocks - sb->s_first_data_block;
+    groups = dataBlocks / sb->s_blocks_per_group +
+             (dataBlocks % sb->s_blocks_per_group != 0);
+    if (groups > MAXULONG ||
+        sb->s_inodes_count > groups * sb->s_inodes_per_group) {
+        return FALSE;
+    }
+
+    *BlockSize = block;
+    *InodeSize = inode;
+    *GroupCount = (ULONG)groups;
+    return TRUE;
+}
+
 NTSTATUS
 Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                    IN PEXT2_VCB         Vcb,
@@ -2315,8 +2361,8 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
 {
     NTSTATUS                    Status = STATUS_UNRECOGNIZED_VOLUME;
     ULONG                       IoctlSize;
-    LONGLONG                    DiskSize;
     LONGLONG                    PartSize;
+    GET_LENGTH_INFORMATION      LengthInfo;
     UNICODE_STRING              RootNode;
     USHORT                      Buffer[2];
     ULONG                       ChangeCount = 0, features;
@@ -2352,11 +2398,10 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
             Vcb->IsExt3fs = TRUE;
         }
 
-        /* check block size */
-        Vcb->BlockSize  = (EXT2_MIN_BLOCK_SIZE << sb->s_log_block_size);
-        /* we cannot handle volume with block size bigger than 64k */
-        if (Vcb->BlockSize > EXT2_MAX_USER_BLKSIZE) {
-            Status = STATUS_UNRECOGNIZED_VOLUME;
+        if (!Ext2ValidateSuperGeometry(sb, &Vcb->BlockSize, &Vcb->InodeSize,
+                                       &Vcb->sbi.s_groups_count) ||
+            Vcb->BlockSize < Vcb->DiskGeometry.BytesPerSector) {
+            Status = STATUS_DISK_CORRUPT_ERROR;
             _SEH2_LEAVE;
         }
 
@@ -2411,12 +2456,6 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         Vcb->RealDevice = Vpb->RealDevice;
         Vpb->DeviceObject = VolumeDevice;
 
-        /* set inode size */
-        Vcb->InodeSize = (ULONG)sb->s_inode_size;
-        if (Vcb->InodeSize == 0) {
-            Vcb->InodeSize = EXT2_GOOD_OLD_INODE_SIZE;
-        }
-
         /* initialize inode lookaside list */
         ExInitializeNPagedLookasideList(&(Vcb->InodeLookasideList),
                                         NULL, NULL, 0, Vcb->InodeSize,
@@ -2462,11 +2501,6 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                             ((ULONG*)sb->s_uuid)[3];
 
         /* query partition size and disk geometry parameters */
-        DiskSize =  Vcb->DiskGeometry.Cylinders.QuadPart *
-                    Vcb->DiskGeometry.TracksPerCylinder *
-                    Vcb->DiskGeometry.SectorsPerTrack *
-                    Vcb->DiskGeometry.BytesPerSector;
-
         IoctlSize = sizeof(PARTITION_INFORMATION);
         Status = Ext2DiskIoControl(
                      TargetDevice,
@@ -2475,13 +2509,27 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                      0,
                      &Vcb->PartitionInformation,
                      &IoctlSize );
-        if (NT_SUCCESS(Status)) {
+        if (NT_SUCCESS(Status) && IoctlSize >= sizeof(PARTITION_INFORMATION)) {
             PartSize = Vcb->PartitionInformation.PartitionLength.QuadPart;
         } else {
             Vcb->PartitionInformation.StartingOffset.QuadPart = 0;
-            Vcb->PartitionInformation.PartitionLength.QuadPart = DiskSize;
-            PartSize = DiskSize;
-            Status = STATUS_SUCCESS;
+            IoctlSize = sizeof(LengthInfo);
+            Status = Ext2DiskIoControl(TargetDevice, IOCTL_DISK_GET_LENGTH_INFO,
+                                       NULL, 0, &LengthInfo, &IoctlSize);
+            if (!NT_SUCCESS(Status)) {
+                _SEH2_LEAVE;
+            }
+            if (IoctlSize < sizeof(LengthInfo)) {
+                Status = STATUS_DEVICE_DATA_ERROR;
+                _SEH2_LEAVE;
+            }
+            PartSize = LengthInfo.Length.QuadPart;
+            Vcb->PartitionInformation.PartitionLength.QuadPart = PartSize;
+        }
+        if (PartSize <= 0 ||
+            ext3_blocks_count(sb) > (ULONGLONG)PartSize / Vcb->BlockSize) {
+            Status = STATUS_DISK_CORRUPT_ERROR;
+            _SEH2_LEAVE;
         }
         Vcb->Header.AllocationSize.QuadPart =
             Vcb->Header.FileSize.QuadPart = PartSize;
@@ -2661,9 +2709,6 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
 
             ASSERT(BLOCK_BITS == Ext2Log2(BLOCK_SIZE));
 
-            Vcb->sbi.s_groups_count = (ULONG)(ext3_blocks_count(sb) - sb->s_first_data_block +
-                                              sb->s_blocks_per_group - 1) / sb->s_blocks_per_group;
-
             Vcb->max_data_blocks = 0;
             for (i = 0; i < EXT2_BLOCK_TYPES; i++) {
                 if (BLOCK_BITS >= 12 && i == (EXT2_BLOCK_TYPES - 1)) {
@@ -2676,8 +2721,12 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
             }
         }
 
-        Vcb->sbi.s_gdb_count = (Vcb->sbi.s_groups_count + Vcb->sbi.s_desc_per_block - 1) /
-                               Vcb->sbi.s_desc_per_block;
+        Vcb->sbi.s_gdb_count = Vcb->sbi.s_groups_count / Vcb->sbi.s_desc_per_block +
+                              (Vcb->sbi.s_groups_count % Vcb->sbi.s_desc_per_block != 0);
+        if (Vcb->sbi.s_gdb_count > MAXULONG / sizeof(struct ext3_gd)) {
+            Status = STATUS_DISK_CORRUPT_ERROR;
+            _SEH2_LEAVE;
+        }
         /* load all gorup desc */
         if (!Ext2LoadGroup(Vcb)) {
             Status = STATUS_UNSUCCESSFUL;

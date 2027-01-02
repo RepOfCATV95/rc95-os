@@ -28,6 +28,9 @@ static EFI_BLOCK_IO_PROTOCOL FakeBlockIo;
 static EFI_DEVICE_PATH_PROTOCOL FakeDevicePath;
 static EFI_HANDLE FakeBlockHandle = (EFI_HANDLE)(UINTN)0x77;
 static int ReturnFakeBlockHandle;
+static UINT8 BouncePool[128u * 1024u];
+static int BounceInUse;
+static unsigned BounceAllocations;
 static int ReturnNullBlockHandleBuffer;
 static UINT64 FilePosition;
 static int ForceShortRead;
@@ -167,7 +170,8 @@ static EFI_STATUS EFIAPI TestBlockRead(
     UINT64 Offset = (UINT64)Lba * 512u;
     (void)This;
     if (MediaId != FakeMedia.MediaId || !Buffer ||
-        Offset > sizeof(FakeDisk) || BufferSize > sizeof(FakeDisk) - Offset)
+        Offset > sizeof(FakeDisk) || BufferSize > sizeof(FakeDisk) - Offset ||
+        (FakeMedia.IoAlign > 1 && ((uintptr_t)Buffer & (FakeMedia.IoAlign - 1u))))
         return EFI_INVALID_PARAMETER;
     memcpy(Buffer, FakeDisk + (size_t)Offset, BufferSize);
     return EFI_SUCCESS;
@@ -185,9 +189,23 @@ static EFI_STATUS EFIAPI TestHandleProtocol(
         return EFI_NOT_FOUND;
     return EFI_SUCCESS;
 }
+static EFI_STATUS EFIAPI TestAllocatePool(EFI_MEMORY_TYPE Type, UINTN Size, VOID **Buffer)
+{
+    (void)Type;
+    if (!Buffer || BounceInUse || Size > sizeof(BouncePool))
+        return EFI_OUT_OF_RESOURCES;
+    BounceInUse = 1;
+    ++BounceAllocations;
+    *Buffer = BouncePool;
+    return EFI_SUCCESS;
+}
 static EFI_STATUS EFIAPI TestFreePool(VOID *Buffer)
 {
-    (void)Buffer;
+    if (Buffer == BouncePool)
+    {
+        assert(BounceInUse);
+        BounceInUse = 0;
+    }
     return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI TestFreePages(EFI_PHYSICAL_ADDRESS Memory, UINTN Pages)
@@ -388,6 +406,7 @@ int main(int argc, char **argv)
     Bs.CloseProtocol = TestCloseProtocol;
     Bs.LocateHandleBuffer = TestLocateHandleBuffer;
     Bs.FreePool = TestFreePool;
+    Bs.AllocatePool = TestAllocatePool;
     Bs.HandleProtocol = TestHandleProtocol;
     Bs.AllocatePages = TestAllocatePages;
     Bs.FreePages = TestFreePages;
@@ -476,7 +495,7 @@ int main(int argc, char **argv)
     FakeMedia.MediaId = 7;
     FakeMedia.MediaPresent = TRUE;
     FakeMedia.BlockSize = 512;
-    FakeMedia.IoAlign = 1;
+    FakeMedia.IoAlign = 4096;
     FakeMedia.LastBlock = 31;
     FakeBlockIo.Media = &FakeMedia;
     FakeBlockIo.ReadBlocks = TestBlockRead;
@@ -501,6 +520,16 @@ int main(int argc, char **argv)
     assert(V2Services.ReadBlocks(V2Services.V1.Context, 0, 0, 1,
         BlockReadBuffer, sizeof(BlockReadBuffer)) == Rc95LdrSuccess);
     assert(BlockReadBuffer[510] == 0x55 && BlockReadBuffer[511] == 0xaa);
+    {
+        UINT8 Unaligned[513];
+        UINT8 *Buffer = Unaligned;
+        unsigned Before = BounceAllocations;
+        if (!((uintptr_t)Buffer & 4095u)) ++Buffer;
+        assert(V2Services.ReadBlocks(V2Services.V1.Context, 0, 0, 1,
+            Buffer, 512) == Rc95LdrSuccess);
+        assert(Buffer[510] == 0x55 && Buffer[511] == 0xaa);
+        assert(BounceAllocations == Before + 1 && !BounceInUse);
+    }
     /* Firmware block adapter rejects reads that would cross the media end,
        including multi-block requests starting at the final valid LBA. */
     assert(V2Services.ReadBlocks(V2Services.V1.Context, 0, 31, 1,

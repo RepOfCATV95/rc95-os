@@ -145,6 +145,26 @@ KdpTrap(IN PKTRAP_FRAME TrapFrame,
     NTSTATUS ReturnStatus;
     USHORT ReturnLength;
 
+    extern BOOLEAN KdScreenOnly;
+    if (KdScreenOnly &&
+        (ExceptionRecord->ExceptionCode != STATUS_BREAKPOINT ||
+         !ExceptionRecord->NumberParameters ||
+         ExceptionRecord->ExceptionInformation[0] != BREAKPOINT_PRINT))
+    {
+        if (ExceptionRecord->ExceptionCode == STATUS_BREAKPOINT &&
+            ExceptionRecord->NumberParameters &&
+            (ExceptionRecord->ExceptionInformation[0] == BREAKPOINT_LOAD_SYMBOLS ||
+             ExceptionRecord->ExceptionInformation[0] == BREAKPOINT_UNLOAD_SYMBOLS ||
+             ExceptionRecord->ExceptionInformation[0] == BREAKPOINT_COMMAND_STRING ||
+             ExceptionRecord->ExceptionInformation[0] == BREAKPOINT_PROMPT))
+        {
+            KeSetContextPc(ContextRecord, KeGetContextPc(ContextRecord)+KD_BREAKPOINT_SIZE);
+            KeSetContextReturnRegister(ContextRecord, STATUS_NOT_SUPPORTED);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
     /*
      * Check if we got a STATUS_BREAKPOINT with a SubID for Print, Prompt or
      * Load/Unload symbols. Make sure it isn't a software breakpoint as those

@@ -190,6 +190,7 @@ typedef struct _RC95LDR_BIOS_DISCOVERY_OPS {
        another installation if that explicit choice fails. */
     void *SelectionContext;
     RC95LDR_BIOS_SELECT_BOOT_CANDIDATE SelectBootCandidate;
+    const uint32_t *DebugMode;
 } RC95LDR_BIOS_DISCOVERY_OPS;
 
 /* For Installation->HasWimSource, no physical OS volume is mounted. For

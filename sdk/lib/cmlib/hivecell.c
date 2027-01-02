@@ -53,24 +53,41 @@ BOOLEAN CMAPI
 HvIsCellAllocated(IN PHHIVE RegistryHive,
                   IN HCELL_INDEX CellIndex)
 {
-    ULONG Type, Block;
+    ULONG Type, Block, Offset, Available;
+    PHBIN Bin;
+    LONG Size;
 
-    /* If it's a flat hive, the cell is always allocated */
-    if (RegistryHive->Flat)
-        return TRUE;
-
-    /* Otherwise, get the type and make sure it's valid */
-    Type = HvGetCellType(CellIndex);
-    Block = HvGetCellBlock(CellIndex);
-    if (Block >= RegistryHive->Storage[Type].Length)
+    if (!RegistryHive || CellIndex == HCELL_NIL || (CellIndex & 7))
         return FALSE;
-
-    /* Try to get the cell block */
-    if (RegistryHive->Storage[Type].BlockList[Block].BlockAddress)
-        return TRUE;
-
-    /* No valid block, fail */
-    return FALSE;
+    Type = HvGetCellType(CellIndex);
+    if (RegistryHive->Flat)
+    {
+        if (Type != Stable || !RegistryHive->BaseBlock ||
+            CellIndex >= RegistryHive->BaseBlock->Length)
+            return FALSE;
+        Available = RegistryHive->BaseBlock->Length - CellIndex;
+    }
+    else
+    {
+        Block = HvGetCellBlock(CellIndex);
+        if (Block >= RegistryHive->Storage[Type].Length ||
+            !RegistryHive->Storage[Type].BlockList ||
+            !RegistryHive->Storage[Type].BlockList[Block].BlockAddress)
+            return FALSE;
+        Bin = (PHBIN)RegistryHive->Storage[Type].BlockList[Block].BinAddress;
+        Offset = CellIndex & ~HCELL_TYPE_MASK;
+        if (!Bin || Offset < Bin->FileOffset ||
+            Offset - Bin->FileOffset < sizeof(HBIN) ||
+            Offset - Bin->FileOffset >= Bin->Size)
+            return FALSE;
+        Available = Bin->Size - (Offset - Bin->FileOffset);
+    }
+    if (Available < sizeof(HCELL)) return FALSE;
+    Size = HvpGetCellHeader(RegistryHive, CellIndex)->Size;
+    if (Size >= 0 || Size == (-2147483647L - 1))
+        return FALSE;
+    return (ULONG)-Size >= sizeof(HCELL) && !((ULONG)-Size & 7) &&
+           (ULONG)-Size <= Available;
 }
 
 PCELL_DATA CMAPI
@@ -100,9 +117,10 @@ HvGetCellSize(IN PHHIVE Hive,
     UNREFERENCED_PARAMETER(Hive);
 
     CellHeader = (PHCELL)Address - 1;
-    Size = CellHeader->Size * -1;
-    Size -= sizeof(HCELL);
-    return Size;
+    Size = CellHeader->Size;
+    if (Size >= 0 || Size == (-2147483647L - 1) || (ULONG)-Size < sizeof(HCELL))
+        return -1;
+    return -Size - (LONG)sizeof(HCELL);
 }
 
 BOOLEAN CMAPI

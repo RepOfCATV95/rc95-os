@@ -19,6 +19,7 @@
 
 /* Note: Bias[minutes] = UTC - local time */
 RTL_TIME_ZONE_INFORMATION ExpTimeZoneInfo;
+RTL_DYNAMIC_TIME_ZONE_INFORMATION ExpDynamicTimeZoneInfo;
 ULONG ExpLastTimeZoneBias = -1;
 LARGE_INTEGER ExpTimeZoneBias;
 ULONG ExpAltTimeZoneBias;
@@ -30,98 +31,206 @@ ULONG ExpTimerResolutionCount = 0;
 
 /* FUNCTIONS ****************************************************************/
 
-/*++
- * If successful, this function sets the following global variable:
- * ExpTimeZoneInfo
- *--*/
-static
-BOOLEAN
-ExpGetTimeZoneId(
-    _In_ PLARGE_INTEGER TimeNow,
-    _Out_ PULONG TimeZoneId,
-    _Out_ PLARGE_INTEGER NewTimeZoneBias)
+/* Internal RTL helper resolves the registry database rule for a year. */
+NTSTATUS NTAPI
+RtlpQueryDynamicTimeZoneYear(PRTL_DYNAMIC_TIME_ZONE_INFORMATION Info, ULONG Year,
+                            PRTL_TIME_ZONE_INFORMATION Rule);
+
+static BOOLEAN
+ExpValidZoneDate(PTIME_FIELDS Date)
 {
-    LARGE_INTEGER StandardTime;
-    LARGE_INTEGER DaylightTime;
-    LARGE_INTEGER LocalTimeNow = *TimeNow;
+    LARGE_INTEGER Time;
+    if (!Date->Month) return TRUE;
+    if (Date->Month < 1 || Date->Month > 12 || Date->Hour < 0 || Date->Hour > 23 ||
+        Date->Minute < 0 || Date->Minute > 59 || Date->Second < 0 || Date->Second > 59 ||
+        Date->Milliseconds < 0 || Date->Milliseconds > 999)
+        return FALSE;
+    if (Date->Year) return RtlTimeFieldsToTime(Date, &Time);
+    return Date->Day >= 1 && Date->Day <= 5 && Date->Weekday >= 0 && Date->Weekday <= 6;
+}
+
+static BOOLEAN
+ExpValidZoneBias(LONG Bias, LONG Adjustment)
+{
+    LONGLONG Total = (LONGLONG)Bias + Adjustment;
+    return Total >= -1440 && Total <= 1440;
+}
+
+static NTSTATUS
+ExpResolveTimeZone(PRTL_DYNAMIC_TIME_ZONE_INFORMATION Dynamic,
+                   PLARGE_INTEGER Now, BOOLEAN Utc,
+                   PRTL_TIME_ZONE_INFORMATION Rule, PULONG Id, PLARGE_INTEGER Bias)
+{
+    TIME_FIELDS Year;
+    LARGE_INTEGER Local = *Now, Standard, Daylight;
+    LONGLONG StandardBias, DaylightBias;
     NTSTATUS Status;
 
-    DPRINT("ExpGetTimeZoneId\n");
+    if (!ExpValidZoneBias(Dynamic->Bias, Dynamic->StandardBias))
+        return STATUS_INVALID_PARAMETER;
+    if (Utc)
+        Local.QuadPart -= ((LONGLONG)Dynamic->Bias + Dynamic->StandardBias) * TICKSPERMINUTE;
+    if (Local.QuadPart < 0) Local.QuadPart = 0;
+    RtlTimeToTimeFields(&Local, &Year);
+    Status = RtlpQueryDynamicTimeZoneYear(Dynamic, Year.Year, Rule);
+    if (!NT_SUCCESS(Status)) return Status;
 
-    /* Read time zone information from the registry */
-    Status = RtlQueryTimeZoneInformation(&ExpTimeZoneInfo);
-    if (!NT_SUCCESS(Status))
+    if (!ExpValidZoneBias(Rule->Bias, Rule->StandardBias) ||
+        !ExpValidZoneBias(Rule->Bias, Rule->DaylightBias)) return STATUS_INVALID_PARAMETER;
+    StandardBias = ((LONGLONG)Rule->Bias + Rule->StandardBias) * TICKSPERMINUTE;
+    DaylightBias = ((LONGLONG)Rule->Bias + Rule->DaylightBias) * TICKSPERMINUTE;
+    if (Utc)
     {
-        DPRINT1("RtlQueryTimeZoneInformation failed (Status 0x%08lx)\n", Status);
-        return FALSE;
+        TIME_FIELDS EffectiveYear;
+        Local.QuadPart = Now->QuadPart - StandardBias;
+        if (Local.QuadPart < 0) Local.QuadPart = 0;
+        RtlTimeToTimeFields(&Local, &EffectiveYear);
+        if (EffectiveYear.Year != Year.Year)
+        {
+            Status = RtlpQueryDynamicTimeZoneYear(Dynamic, EffectiveYear.Year, Rule);
+            if (!NT_SUCCESS(Status)) return Status;
+            if (!ExpValidZoneBias(Rule->Bias, Rule->StandardBias) ||
+                !ExpValidZoneBias(Rule->Bias, Rule->DaylightBias)) return STATUS_INVALID_PARAMETER;
+            StandardBias = ((LONGLONG)Rule->Bias + Rule->StandardBias) * TICKSPERMINUTE;
+            DaylightBias = ((LONGLONG)Rule->Bias + Rule->DaylightBias) * TICKSPERMINUTE;
+            Local.QuadPart = Now->QuadPart - StandardBias;
+        }
     }
 
-    /* Get the default bias */
-    NewTimeZoneBias->QuadPart = (LONGLONG)ExpTimeZoneInfo.Bias * TICKSPERMINUTE;
-
-    if (ExpTimeZoneInfo.StandardDate.Month != 0 &&
-        ExpTimeZoneInfo.DaylightDate.Month != 0)
+    if (!Rule->StandardDate.Month && !Rule->DaylightDate.Month)
     {
-        /* Get this year's standard start time */
-        if (!RtlCutoverTimeToSystemTime(&ExpTimeZoneInfo.StandardDate,
-                                        &StandardTime,
-                                        &LocalTimeNow,
-                                        TRUE))
-        {
-            DPRINT1("RtlCutoverTimeToSystemTime for StandardDate failed\n");
-            return FALSE;
-        }
+        *Id = TIME_ZONE_ID_UNKNOWN;
+        Bias->QuadPart = (LONGLONG)Rule->Bias * TICKSPERMINUTE;
+        return STATUS_SUCCESS;
+    }
+    if (!Rule->StandardDate.Month || !Rule->DaylightDate.Month ||
+        !ExpValidZoneDate(&Rule->StandardDate) || !ExpValidZoneDate(&Rule->DaylightDate) ||
+        !(Rule->StandardDate.Year ? RtlTimeFieldsToTime(&Rule->StandardDate, &Standard) :
+          RtlCutoverTimeToSystemTime(&Rule->StandardDate, &Standard, &Local, TRUE)) ||
+        !(Rule->DaylightDate.Year ? RtlTimeFieldsToTime(&Rule->DaylightDate, &Daylight) :
+          RtlCutoverTimeToSystemTime(&Rule->DaylightDate, &Daylight, &Local, TRUE)))
+        return STATUS_INVALID_PARAMETER;
 
-        /* Get this year's daylight start time */
-        if (!RtlCutoverTimeToSystemTime(&ExpTimeZoneInfo.DaylightDate,
-                                        &DaylightTime,
-                                        &LocalTimeNow,
-                                        TRUE))
-        {
-            DPRINT1("RtlCutoverTimeToSystemTime for DaylightDate failed\n");
-            return FALSE;
-        }
-
-        /* Determine the time zone id and update the time zone bias */
-        if (DaylightTime.QuadPart < StandardTime.QuadPart)
-        {
-            if ((LocalTimeNow.QuadPart >= DaylightTime.QuadPart) &&
-                (LocalTimeNow.QuadPart < StandardTime.QuadPart))
-            {
-                DPRINT("Daylight time\n");
-                *TimeZoneId = TIME_ZONE_ID_DAYLIGHT;
-                NewTimeZoneBias->QuadPart += (LONGLONG)ExpTimeZoneInfo.DaylightBias * TICKSPERMINUTE;
-            }
-            else
-            {
-                DPRINT("Standard time\n");
-                *TimeZoneId = TIME_ZONE_ID_STANDARD;
-                NewTimeZoneBias->QuadPart += (LONGLONG)ExpTimeZoneInfo.StandardBias * TICKSPERMINUTE;
-            }
-        }
-        else
-        {
-            if ((LocalTimeNow.QuadPart >= StandardTime.QuadPart) &&
-                (LocalTimeNow.QuadPart < DaylightTime.QuadPart))
-            {
-                DPRINT("Standard time\n");
-                *TimeZoneId = TIME_ZONE_ID_STANDARD;
-                NewTimeZoneBias->QuadPart += (LONGLONG)ExpTimeZoneInfo.StandardBias * TICKSPERMINUTE;
-            }
-            else
-            {
-                DPRINT("Daylight time\n");
-                *TimeZoneId = TIME_ZONE_ID_DAYLIGHT;
-                NewTimeZoneBias->QuadPart += (LONGLONG)ExpTimeZoneInfo.DaylightBias * TICKSPERMINUTE;
-            }
-        }
+    /* The start of daylight time is expressed in standard local time;
+     * the end is expressed in daylight local time. Compare in UTC. */
+    if (Utc)
+    {
+        Daylight.QuadPart += StandardBias;
+        Standard.QuadPart += DaylightBias;
+    }
+    if (Daylight.QuadPart < Standard.QuadPart ?
+        (Now->QuadPart >= Daylight.QuadPart && Now->QuadPart < Standard.QuadPart) :
+        (Now->QuadPart >= Daylight.QuadPart || Now->QuadPart < Standard.QuadPart))
+    {
+        *Id = TIME_ZONE_ID_DAYLIGHT;
+        Bias->QuadPart = DaylightBias;
     }
     else
     {
-        *TimeZoneId = TIME_ZONE_ID_UNKNOWN;
+        *Id = TIME_ZONE_ID_STANDARD;
+        Bias->QuadPart = StandardBias;
     }
+    return STATUS_SUCCESS;
+}
 
-    return TRUE;
+static VOID
+ExpPublishTimeZone(PRTL_DYNAMIC_TIME_ZONE_INFORMATION Dynamic,
+                   PRTL_TIME_ZONE_INFORMATION Rule, ULONG Id, LARGE_INTEGER Bias)
+{
+    ULONG PreviousBias = ExpLastTimeZoneBias;
+    ExpTimeZoneInfo = *Rule;
+    ExpDynamicTimeZoneInfo = *Dynamic;
+    RtlCopyMemory(&ExpDynamicTimeZoneInfo, Rule, sizeof(*Rule));
+    ExpTimeZoneId = Id;
+    ExpTimeZoneBias = Bias;
+    ExpLastTimeZoneBias = (ULONG)(LONG)(Bias.QuadPart / TICKSPERMINUTE);
+    KiWriteSystemTime(&SharedUserData->TimeZoneBias, Bias);
+    SharedUserData->TimeZoneId = Id;
+    if (PreviousBias != ExpLastTimeZoneBias)
+    {
+        NTSTATUS Status = RtlWriteRegistryValue(RTL_REGISTRY_CONTROL,
+                                               L"TimeZoneInformation",
+                                               L"ActiveTimeBias", REG_DWORD,
+                                               &ExpLastTimeZoneBias,
+                                               sizeof(ExpLastTimeZoneBias));
+        if (!NT_SUCCESS(Status))
+            DPRINT("Unable to save active time zone bias: %lx\n", Status);
+    }
+}
+
+static NTSTATUS
+ExpRefreshTimeZoneAtUtc(PLARGE_INTEGER Now, PBOOLEAN Changed)
+{
+    RTL_DYNAMIC_TIME_ZONE_INFORMATION Dynamic;
+    RTL_TIME_ZONE_INFORMATION Rule;
+    LARGE_INTEGER Bias;
+    ULONG Id;
+    NTSTATUS Status;
+
+    *Changed = FALSE;
+    Status = RtlQueryDynamicTimeZoneInformation(&Dynamic);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = ExpResolveTimeZone(&Dynamic, Now, TRUE, &Rule, &Id, &Bias);
+    if (!NT_SUCCESS(Status)) return Status;
+    *Changed = Id != ExpTimeZoneId || Bias.QuadPart != ExpTimeZoneBias.QuadPart;
+    ExpPublishTimeZone(&Dynamic, &Rule, Id, Bias);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+ExpWriteTimeZoneRtc(PLARGE_INTEGER Now)
+{
+    LARGE_INTEGER Local = *Now;
+    TIME_FIELDS Fields;
+    if (!ExpRealTimeIsUniversal)
+        Local.QuadPart -= ExpTimeZoneBias.QuadPart;
+    RtlTimeToTimeFields(&Local, &Fields);
+    HalSetRealTimeClock(&Fields);
+}
+
+/* Periodic passive-level refresh, one work item in flight. This handles
+ * year rollover and DST changes without resetting the running UTC clock. */
+static KTIMER ExpZoneTimer;
+static KDPC ExpZoneDpc;
+static WORK_QUEUE_ITEM ExpZoneWork;
+
+static VOID
+NTAPI
+ExpZoneRefreshWorker(PVOID Context)
+{
+    LARGE_INTEGER Now, Due;
+    BOOLEAN Changed;
+    UNREFERENCED_PARAMETER(Context);
+    ExAcquireTimeRefreshLock(TRUE);
+    KeQuerySystemTime(&Now);
+    if (NT_SUCCESS(ExpRefreshTimeZoneAtUtc(&Now, &Changed)) && Changed)
+        ExpWriteTimeZoneRtc(&Now);
+    ExReleaseTimeRefreshLock();
+    if (Changed) PoNotifySystemTimeSet();
+    Due.QuadPart = -TICKSPERMINUTE;
+    KeSetTimer(&ExpZoneTimer, Due, &ExpZoneDpc);
+}
+
+static VOID
+NTAPI
+ExpZoneRefreshDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    ExQueueWorkItem(&ExpZoneWork, DelayedWorkQueue);
+}
+
+static VOID
+ExpStartTimeZoneRefresh(VOID)
+{
+    LARGE_INTEGER Due;
+    KeInitializeTimer(&ExpZoneTimer);
+    KeInitializeDpc(&ExpZoneDpc, ExpZoneRefreshDpc, NULL);
+    ExInitializeWorkItem(&ExpZoneWork, ExpZoneRefreshWorker, NULL);
+    Due.QuadPart = -TICKSPERMINUTE;
+    KeSetTimer(&ExpZoneTimer, Due, &ExpZoneDpc);
 }
 
 /*++
@@ -281,147 +390,65 @@ BOOLEAN
 NTAPI
 ExRefreshTimeZoneInformation(IN PLARGE_INTEGER CurrentBootTime)
 {
-    LARGE_INTEGER CurrentTime, NewTimeZoneBias;
-    BOOLEAN Success;
+    RTL_DYNAMIC_TIME_ZONE_INFORMATION Dynamic;
+    RTL_TIME_ZONE_INFORMATION Rule;
+    LARGE_INTEGER CurrentTime, Bias, OldBias = ExpTimeZoneBias;
+    ULONG Id;
+    NTSTATUS Status;
 
-    DPRINT("ExRefreshTimeZoneInformation\n");
-
-    /* Set the global data for ExpTimeZoneBias and the Time Zone ID */
-    Success = ExpGetTimeZoneId(CurrentBootTime, &ExpTimeZoneId, &NewTimeZoneBias);
-    if (!Success)
+    Status = RtlQueryDynamicTimeZoneInformation(&Dynamic);
+    if (NT_SUCCESS(Status))
+        Status = ExpResolveTimeZone(&Dynamic, CurrentBootTime, ExpRealTimeIsUniversal,
+                                    &Rule, &Id, &Bias);
+    if (!NT_SUCCESS(Status))
     {
-        DPRINT1("ExpGetTimeZoneId failed\n");
+        ExpStartTimeZoneRefresh();
         return FALSE;
     }
-    DPRINT("ExpTimeZoneId is %lu\n", ExpTimeZoneId);
 
-    ExpTimeZoneBias = NewTimeZoneBias;
-
-    /* Change SharedUserData->TimeZoneBias for user-mode applications */
-    KiWriteSystemTime(&SharedUserData->TimeZoneBias, ExpTimeZoneBias);
-    SharedUserData->TimeZoneId = ExpTimeZoneId;
-
-    /* Convert boot time from local time to UTC */
-    KeBootTime.QuadPart += ExpTimeZoneBias.QuadPart;
-
-    /* Convert system time from local time to UTC */
-    KeQuerySystemTime(&CurrentTime);;
-
-    /* Change it for user-mode applications */
-    CurrentTime.QuadPart += ExpTimeZoneBias.QuadPart;
-    KiWriteSystemTime(&SharedUserData->SystemTime, CurrentTime);
-
-    /* Return success */
+    ExpPublishTimeZone(&Dynamic, &Rule, Id, Bias);
+    if (!ExpRealTimeIsUniversal)
+    {
+        KeBootTime.QuadPart += Bias.QuadPart - OldBias.QuadPart;
+        KeQuerySystemTime(&CurrentTime);
+        CurrentTime.QuadPart += Bias.QuadPart - OldBias.QuadPart;
+        KiWriteSystemTime(&SharedUserData->SystemTime, CurrentTime);
+    }
+    ExpStartTimeZoneRefresh();
     return TRUE;
+}
+
+NTSTATUS
+ExpSetDynamicTimeZoneInformation(PRTL_DYNAMIC_TIME_ZONE_INFORMATION Dynamic)
+{
+    RTL_TIME_ZONE_INFORMATION Rule;
+    LARGE_INTEGER Now, Bias;
+    ULONG Id;
+    NTSTATUS Status;
+
+    ExAcquireTimeRefreshLock(TRUE);
+    KeQuerySystemTime(&Now);
+    Status = ExpResolveTimeZone(Dynamic, &Now, TRUE, &Rule, &Id, &Bias);
+    if (NT_SUCCESS(Status))
+        Status = RtlSetDynamicTimeZoneInformation(Dynamic);
+    if (NT_SUCCESS(Status))
+    {
+        ExpPublishTimeZone(Dynamic, &Rule, Id, Bias);
+        ExpWriteTimeZoneRtc(&Now);
+    }
+    ExReleaseTimeRefreshLock();
+    if (NT_SUCCESS(Status)) PoNotifySystemTimeSet();
+    return Status;
 }
 
 NTSTATUS
 ExpSetTimeZoneInformation(PRTL_TIME_ZONE_INFORMATION TimeZoneInformation)
 {
-    LARGE_INTEGER LocalTime, SystemTime, OldTime, NewTimeZoneBias;
-    TIME_FIELDS TimeFields;
-    BOOLEAN Success;
-#ifdef _M_IX86
-    BOOLEAN PreserveSystemTime = FALSE;
-#endif
-    NTSTATUS Status;
-    LARGE_INTEGER LocalTimeNow;
-
-    DPRINT("ExpSetTimeZoneInformation called\n");
-
-    /* Read time zone information from the registry */
-    Status = RtlQueryTimeZoneInformation(&ExpTimeZoneInfo);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("RtlQueryTimeZoneInformation failed (Status 0x%08lx)\n", Status);
-        return FALSE;
-    }
-
-    /* Get the default bias */
-    NewTimeZoneBias.QuadPart = (LONGLONG)ExpTimeZoneInfo.Bias * TICKSPERMINUTE;
-
-    /* Get the Shared User Data System Time into the local SystemTime */
-    KeQuerySystemTime(&SystemTime);
-
-    LocalTimeNow = SystemTime;
-
-    /* Adjust LocalTimeNow for Time Zone Bias to use UTC for comparisons */
-    LocalTimeNow.QuadPart -= NewTimeZoneBias.QuadPart;
-
-    /* Set the Global Data for ExpTimeZoneBias and ExpTimeZoneId */
-    Success = ExpGetTimeZoneId(&LocalTimeNow, &ExpTimeZoneId, &NewTimeZoneBias);
-    if (!Success)
-    {
-        DPRINT1("ExpGetTimeZoneId failed\n");
-        return STATUS_UNSUCCESSFUL;
-    }
-    DPRINT("ExpTimeZoneId is %lu\n", ExpTimeZoneId);
-
-    ExpTimeZoneBias = NewTimeZoneBias;
-
-    DPRINT("Old time zone bias: %d minutes\n", ExpTimeZoneInfo.Bias);
-    DPRINT("Old time zone standard bias: %d minutes\n",
-            ExpTimeZoneInfo.StandardBias);
-    DPRINT("New time zone bias: %d minutes\n", TimeZoneInformation->Bias);
-    DPRINT("New time zone standard bias: %d minutes\n",
-            TimeZoneInformation->StandardBias);
-
-    /* Get the local time. A native EFI RTC may legitimately be unavailable. */
-#ifdef _M_IX86
-    if (KiRc95IsNativeUefiBoot())
-    {
-        if (ExpRealTimeIsUniversal ||
-            !HalQueryRealTimeClock(&TimeFields) ||
-            !RtlTimeFieldsToTime(&TimeFields, &LocalTime))
-        {
-            /* Preserve the current software clock if the RTC is UTC or
-             * unavailable, rather than shifting it on a time-zone change. */
-            PreserveSystemTime = TRUE;
-            LocalTime.QuadPart = SystemTime.QuadPart;
-        }
-    }
-    else
-#endif
-    {
-        HalQueryRealTimeClock(&TimeFields);
-        RtlTimeFieldsToTime(&TimeFields, &LocalTime);
-    }
-
-    /* Calculate the bias */
-    ExpTimeZoneBias.QuadPart = ((LONGLONG)(TimeZoneInformation->Bias +
-                                           TimeZoneInformation->StandardBias)) *
-                                           TICKSPERMINUTE;
-
-    /* If Daylight Savings Time then add the DayLightBias to the Time Zone Bias */
-    if (ExpTimeZoneId == TIME_ZONE_ID_DAYLIGHT)
-        ExpTimeZoneBias.QuadPart += (LONGLONG)ExpTimeZoneInfo.DaylightBias * TICKSPERMINUTE;
-
-    /* Copy the timezone information */
-    RtlCopyMemory(&ExpTimeZoneInfo,
-                  TimeZoneInformation,
-                  sizeof(RTL_TIME_ZONE_INFORMATION));
-
-    /* Set the new time zone information */
-    KiWriteSystemTime(&SharedUserData->TimeZoneBias, ExpTimeZoneBias);
-    SharedUserData->TimeZoneId = ExpTimeZoneId;
-
-    DPRINT("New time zone bias: %I64d minutes\n",
-            ExpTimeZoneBias.QuadPart / TICKSPERMINUTE);
-
-    /* Calculate the new system time. If the native EFI clock is UTC or
-     * unavailable, keep the running clock (do not reset it to an old sample). */
-#ifdef _M_IX86
-    if (!PreserveSystemTime)
-#endif
-    {
-        ExLocalTimeToSystemTime(&LocalTime, &SystemTime);
-        KeSetSystemTime(&SystemTime, &OldTime, FALSE, NULL);
-    }
-    PoNotifySystemTimeSet();
-
-    /* Return success */
-    DPRINT("ExpSetTimeZoneInformation done\n");
-    return STATUS_SUCCESS;
+    RTL_DYNAMIC_TIME_ZONE_INFORMATION Dynamic;
+    RtlZeroMemory(&Dynamic, sizeof(Dynamic));
+    RtlCopyMemory(&Dynamic, TimeZoneInformation, sizeof(*TimeZoneInformation));
+    Dynamic.DynamicDaylightTimeDisabled = TRUE;
+    return ExpSetDynamicTimeZoneInformation(&Dynamic);
 }
 
 /*
@@ -440,21 +467,24 @@ NtSetSystemTime(IN PLARGE_INTEGER SystemTime,
 {
     LARGE_INTEGER OldSystemTime;
     LARGE_INTEGER NewSystemTime;
-    LARGE_INTEGER LocalTime;
-    TIME_FIELDS TimeFields;
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
     NTSTATUS Status = STATUS_SUCCESS;
-    RTL_TIME_ZONE_INFORMATION TimeZoneInformation = { 0 };
-    ULONG TimeZoneIdSave;
+    BOOLEAN Changed;
 
     PAGED_CODE();
 
-    // TODO: Handle the case when SystemTime == NULL, which means:
-    // "update system time using the current time-zone information".
+    /* Refresh the active zone without stepping the UTC clock. */
     if (!SystemTime)
     {
-        UNIMPLEMENTED;
-        return STATUS_NOT_IMPLEMENTED;
+        if (!SeSinglePrivilegeCheck(SeSystemtimePrivilege, PreviousMode))
+            return STATUS_PRIVILEGE_NOT_HELD;
+        ExAcquireTimeRefreshLock(TRUE);
+        KeQuerySystemTime(&NewSystemTime);
+        Status = ExpRefreshTimeZoneAtUtc(&NewSystemTime, &Changed);
+        if (NT_SUCCESS(Status) && Changed) ExpWriteTimeZoneRtc(&NewSystemTime);
+        ExReleaseTimeRefreshLock();
+        if (NT_SUCCESS(Status) && Changed) PoNotifySystemTimeSet();
+        return Status;
     }
 
     /* Check if we were called from user-mode */
@@ -487,25 +517,14 @@ NtSetSystemTime(IN PLARGE_INTEGER SystemTime,
         return STATUS_PRIVILEGE_NOT_HELD;
     }
 
-    /* Convert the time and set it in HAL */
-#ifdef _M_IX86
-    if (KiRc95IsNativeUefiBoot() && ExpRealTimeIsUniversal)
-        LocalTime = NewSystemTime;
-    else
-#endif
-        ExSystemTimeToLocalTime(&NewSystemTime, &LocalTime);
-    RtlTimeToTimeFields(&LocalTime, &TimeFields);
-    if (!HalSetRealTimeClock(&TimeFields))
-    {
-        /* The software clock can still be changed without persistent RTC. */
-#ifdef _M_IX86
-        if (KiRc95IsNativeUefiBoot())
-            DPRINT1("EFI: unable to persist the system time in firmware\n");
-#endif
-    }
+    if (NewSystemTime.HighPart & 0xF0000000)
+        return STATUS_INVALID_PARAMETER;
 
-    /* Now set the system time and notify the system */
+    ExAcquireTimeRefreshLock(TRUE);
     KeSetSystemTime(&NewSystemTime, &OldSystemTime, FALSE, NULL);
+    ExpRefreshTimeZoneAtUtc(&NewSystemTime, &Changed);
+    ExpWriteTimeZoneRtc(&NewSystemTime);
+    ExReleaseTimeRefreshLock();
     PoNotifySystemTimeSet();
 
     /* Check if caller wanted previous time */
@@ -523,27 +542,6 @@ NtSetSystemTime(IN PLARGE_INTEGER SystemTime,
             Status = _SEH2_GetExceptionCode();
         }
         _SEH2_END;
-    }
-
-    /* Read time zone information from the registry and set the clock */
-    Status = RtlQueryTimeZoneInformation(&TimeZoneInformation);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("RtlQueryTimeZoneInformation failed (Status 0x%08lx)\n", Status);
-    }
-
-    /* Test if we went from Daylight to Standard Time or vice versa */
-    TimeZoneIdSave = ExpTimeZoneId;
-    ExpSetTimeZoneInformation(&TimeZoneInformation);
-
-    if (ExpTimeZoneId != TimeZoneIdSave)
-    {
-        /* Going from DT to ST or vice versa we need to repeat this */
-        DPRINT("Daylight Time and Standard Time are switching\n");
-
-        /* Set the system time and notify the system */
-        KeSetSystemTime(&NewSystemTime, &OldSystemTime, FALSE, NULL);
-        PoNotifySystemTimeSet();
     }
 
     /* Return status */

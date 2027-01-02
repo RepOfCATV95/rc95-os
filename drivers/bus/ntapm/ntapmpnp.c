@@ -209,6 +209,14 @@ ApmPdoPnp(
         {
             PNTAPM_INTERFACE Interface;
 
+            if (Irp->RequestorMode != KernelMode ||
+                !Stack->Parameters.QueryInterface.InterfaceType ||
+                !Stack->Parameters.QueryInterface.Interface)
+            {
+                Status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+
             if (!RtlEqualMemory(Stack->Parameters.QueryInterface.InterfaceType,
                                 &GUID_NTAPM_INTERFACE, sizeof(GUID)))
                 break;
@@ -294,11 +302,14 @@ ApmDeleteChild(
     Pdo = DeviceObject->DeviceExtension;
     KeWaitForSingleObject(&Pdo->CallbackMutex, Executive, KernelMode, FALSE, NULL);
     Pdo->Removed = TRUE;
-    Pdo->Callback = NULL;
-    Pdo->CallbackContext = NULL;
     KeAcquireSpinLock(&Pdo->StatusLock, &Irql);
     Pdo->Status.Valid = FALSE;
     KeReleaseSpinLock(&Pdo->StatusLock, Irql);
+    /* A referenced interface can outlive the PDO's enumeration lifetime. */
+    if (Pdo->Callback)
+        Pdo->Callback(Pdo->CallbackContext);
+    Pdo->Callback = NULL;
+    Pdo->CallbackContext = NULL;
     KeReleaseMutex(&Pdo->CallbackMutex, FALSE);
 
     IoDeleteDevice(DeviceObject);
@@ -659,6 +670,7 @@ NtApmAddDevice(
     KeInitializeSpinLock(&Fdo->PlatformLock);
     Fdo->PlatformStatus.Size = sizeof(NTAPM_PLATFORM_STATUS);
     Fdo->PlatformStatus.Version = NTAPM_STATUS_VERSION;
+    Fdo->WakeStopping = TRUE;
     KeInitializeEvent(&Fdo->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Fdo->StartedEvent, NotificationEvent, FALSE);
 

@@ -142,7 +142,7 @@ XhciCommonBuffer::CreateEnabler()
     WDF_WORKITEM_CONFIG ItemConfig;
     WDF_DMA_PROFILE Profile;
     WDFDMAENABLER Enabler;
-    size_t Fragment;
+    size_t Fragment, WriteFragment;
     NTSTATUS Status;
 
     if (m_Controller->m_Registers.Addressing64())
@@ -171,9 +171,18 @@ XhciCommonBuffer::CreateEnabler()
     }
 
     Fragment = WdfDmaEnablerGetFragmentLength(Enabler, WdfDmaDirectionReadFromDevice);
+    WriteFragment = WdfDmaEnablerGetFragmentLength(Enabler, WdfDmaDirectionWriteToDevice);
+    Fragment = min(Fragment, WriteFragment);
     m_MaxDmaSize = (ULONG)min(Fragment, (size_t)XHCI_POOL_DMA_LIMIT);
     m_MapRegisters = BYTES_TO_PAGES(m_MaxDmaSize) + 1;
     m_Adapter = WdfDmaEnablerWdmGetDmaAdapter(Enabler, WdfDmaDirectionReadFromDevice);
+
+    if (!m_Adapter || !m_MaxDmaSize)
+    {
+        m_Adapter = NULL;
+        WdfObjectDelete(Enabler);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     /* Both work items exist before any page so a failure only has the enabler to undo */
     WDF_WORKITEM_CONFIG_INIT(&ItemConfig, XhciPoolReclaimWorkItem);

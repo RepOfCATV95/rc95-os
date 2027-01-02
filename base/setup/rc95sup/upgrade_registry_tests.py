@@ -39,15 +39,32 @@ for key, value in entries:
     ]
 checks.append('assert(!IsUpgradeCredentialProviderValue(L"SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Winlogon", L"GinaDLL"));')
 
+# Only the media's exact key-only WOW64 entries may migrate; never values.
+wow_inf = inf.with_name("hivewow64.inf")
+wow_entries = [next(csv.reader([line])) for line in wow_inf.read_text().splitlines()
+               if line.startswith("HKLM,")]
+assert len(wow_entries) == 5
+for root_name, key, value, flags in wow_entries:
+    assert root_name == "HKLM" and not value and int(flags, 16) == 0x10
+    checks += [
+        f"assert(IsUpgradeWow64Key({wide(key)}, L\"\", 0x10));",
+        f"assert(IsUpgradeWow64Key({wide(key.lower())}, L\"\", 0x10));",
+        f"assert(!IsUpgradeWow64Key({wide(key + 'Extra')}, L\"\", 0x10));",
+        f"assert(!IsUpgradeWow64Key({wide(key)}, L\"UnexpectedValue\", 0x10));",
+        f"assert(!IsUpgradeWow64Key({wide(key)}, L\"\", 0));",
+        f"assert(!IsUpgradeWow64Key({wide(key)}, L\"\", 0x14));",
+    ]
+
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / "test.c"
     out = Path(tmp) / "test"
     src.write_text(
         "#include <assert.h>\n#include <wchar.h>\n#include <stdio.h>\n"
-        "typedef int BOOLEAN; typedef wchar_t WCHAR; typedef const WCHAR *PCWSTR;\n"
+        "typedef int BOOLEAN; typedef wchar_t WCHAR; typedef const WCHAR *PCWSTR; typedef unsigned long ULONG;\n"
+        "#define FALSE 0\n#define FLG_ADDREG_KEYONLY 0x10\n"
         "#define _wcsicmp wcscasecmp\n" + policy +
         "int main(void) {\n" + "\n".join(checks) +
-        '\nputs("Upgrade registry policy: six built-in entries, case-insensitive exact matching, unrelated keys and values rejected.");\nreturn 0;\n}\n'
+        '\nputs("Upgrade registry policy: built-in provider values and five WOW64 key-only entries; unrelated keys and values rejected.");\nreturn 0;\n}\n'
     )
     subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     str(src), "-o", str(out)], check=True)
@@ -161,3 +178,25 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     str(src), "-o", str(out)], check=True)
     subprocess.run([str(out)], check=True)
+
+# Compile the real selector declarations with the SDK's array-size macros.
+# GNU ARRAYSIZE is deliberately not an integer constant expression.
+headers = (here.parents[2] / "sdk/include/xdk/ntbasedef.h").read_text()
+array_macros = headers[headers.index("#define RTL_NUMBER_OF_V1("):
+                       headers.index("#define RTL_NUMBER_OF_FIELD(")]
+decls = source[source.index("    static const PCWSTR SelectValues[]"):
+               source.index("    WCHAR Path[MAX_PATH];",
+                            source.index("    static const PCWSTR SelectValues[]"))]
+with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp) / "selectors.c"
+    out = Path(tmp) / "selectors"
+    src.write_text("#include <assert.h>\n#include <wchar.h>\n"
+                   "typedef const wchar_t *PCWSTR; typedef unsigned long ULONG;\n" +
+                   array_macros + "\nint main(void) {\n" + decls +
+                   "assert(ARRAYSIZE(ControlSets) == ARRAYSIZE(SelectValues));\n"
+                   "for (unsigned i = 0; i < ARRAYSIZE(ControlSets); ++i) assert(ControlSets[i] == 0);\n"
+                   "return 0; }\n")
+    subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra",
+                    "-Werror", str(src), "-o", str(out)], check=True)
+    subprocess.run([str(out)], check=True)
+print("Setup selector array: constant extent and zero initialization passed.")

@@ -147,9 +147,8 @@ ImageBuildRequest(void *FlowContext, RC95LDR_WINLOAD_REQUEST *Request)
     Request->OsFamily = Rc95LdrOsRc95;
     Request->Firmware = Rc95LdrFirmwareBios;
     Request->BootEntryKind = Rc95LdrEntryRc95Winload;
-    /* Common WINLOAD entry selects read-only inspection for the bound
-       native provider; no destructive resume before the safe handoff exists. */
-    Request->ResumePolicy = Rc95LdrResumeDisabled;
+    /* Detect a committed image even without safe physical restore callbacks. */
+    Request->ResumePolicy = Rc95LdrResumeInspectOnly;
     Request->SystemRoot = I->SystemRootUtf16;
     Request->KernelPath = S->KernelPath;
     Request->HalPath = S->HalPath;

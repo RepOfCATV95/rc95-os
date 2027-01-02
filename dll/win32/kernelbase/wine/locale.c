@@ -167,16 +167,6 @@ static void DynamicTimeZoneInfoToRtlDynamicTimeZoneInfo(
     TimeZoneInformation->DaylightDate = SystemTimeToTimeFields(&Info->DaylightDate);
 }
 
-static void RtlTimeZoneInfoToTimeZoneInfo(
-    const RTL_TIME_ZONE_INFORMATION *TimeZoneInformation,
-    PTIME_ZONE_INFORMATION Info)
-{
-    memcpy(Info, TimeZoneInformation, sizeof(*Info));
-
-    Info->StandardDate = TimeFieldsToSystemTime(&TimeZoneInformation->StandardDate);
-    Info->DaylightDate = TimeFieldsToSystemTime(&TimeZoneInformation->DaylightDate);
-}
-
 static void RtlDynamicTimeZoneInfoToDynamicTimeZoneInfo(
     const RTL_DYNAMIC_TIME_ZONE_INFORMATION *TimeZoneInformation,
     PDYNAMIC_TIME_ZONE_INFORMATION Info)
@@ -2174,7 +2164,6 @@ void init_locale( HMODULE module )
     USHORT *ansi_ptr, *oem_ptr;
     WCHAR bufferW[LOCALE_NAME_MAX_LENGTH];
     UNICODE_STRING strW;
-    DYNAMIC_TIME_ZONE_INFORMATION timezone;
     const WCHAR *user_locale_name;
     DWORD count;
     SIZE_T size;
@@ -2218,23 +2207,12 @@ void init_locale( HMODULE module )
 
     RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\Nls",
                      0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &nls_key, NULL );
-    RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
-                     0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &tz_key, NULL );
+    RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
+                   0, KEY_READ, &tz_key );
     RegCreateKeyExW( HKEY_CURRENT_USER, L"Control Panel\\International",
                      0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &intl_key, NULL );
 
     current_locale_sort = get_language_sort( LOCALE_NAME_USER_DEFAULT );
-
-    if (GetDynamicTimeZoneInformation( &timezone ) != TIME_ZONE_ID_INVALID &&
-        !RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\TimeZoneInformation",
-                          0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &hkey, NULL ))
-    {
-        RegSetValueExW( hkey, L"StandardName", 0, REG_SZ, (BYTE *)timezone.StandardName,
-                        (lstrlenW(timezone.StandardName) + 1) * sizeof(WCHAR) );
-        RegSetValueExW( hkey, L"TimeZoneKeyName", 0, REG_SZ, (BYTE *)timezone.TimeZoneKeyName,
-                        (lstrlenW(timezone.TimeZoneKeyName) + 1) * sizeof(WCHAR) );
-        RegCloseKey( hkey );
-    }
 
     /* Update registry contents if the user locale has changed.
      * This simulates the action of the Windows control panel. */
@@ -5254,7 +5232,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH EnumDateFormatsExEx( DATEFMT_ENUMPROCEXEX proc, co
 DWORD WINAPI DECLSPEC_HOTPATCH EnumDynamicTimeZoneInformation( DWORD index,
                                                                DYNAMIC_TIME_ZONE_INFORMATION *info )
 {
-    DYNAMIC_TIME_ZONE_INFORMATION tz;
+    DYNAMIC_TIME_ZONE_INFORMATION tz = {0};
     LSTATUS ret;
     DWORD size;
 
@@ -5264,7 +5242,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH EnumDynamicTimeZoneInformation( DWORD index,
     ret = RegEnumKeyExW( tz_key, index, tz.TimeZoneKeyName, &size, NULL, NULL, NULL, NULL );
     if (ret) return ret;
 
-    tz.DynamicDaylightTimeDisabled = TRUE;
+    tz.DynamicDaylightTimeDisabled = FALSE;
     if (!GetTimeZoneInformationForYear( 0, &tz, (TIME_ZONE_INFORMATION *)info )) return GetLastError();
 
     lstrcpyW( info->TimeZoneKeyName, tz.TimeZoneKeyName );
@@ -5891,97 +5869,87 @@ INT WINAPI DECLSPEC_HOTPATCH GetCalendarInfoEx( const WCHAR *name, CALID calenda
 }
 
 
-static CRITICAL_SECTION tzname_section;
-static CRITICAL_SECTION_DEBUG tzname_section_debug =
-{
-    0, 0, &tzname_section,
-    { &tzname_section_debug.ProcessLocksList, &tzname_section_debug.ProcessLocksList },
-      0, 0, { (DWORD_PTR)(__FILE__ ": tzname_section") }
-};
-static CRITICAL_SECTION tzname_section = { &tzname_section_debug, -1, 0, 0, 0, 0 };
-
-static struct {
-    LCID lcid;
-    WCHAR key_name[128];
-    WCHAR standard_name[32];
-    WCHAR daylight_name[32];
-} cached_tzname;
-
-/***********************************************************************
- *	GetDynamicTimeZoneInformation   (kernelbase.@)
- */
+/* Time zone queries must work for standard users and custom zones. */
 DWORD WINAPI DECLSPEC_HOTPATCH GetDynamicTimeZoneInformation( DYNAMIC_TIME_ZONE_INFORMATION *info )
 {
     HKEY key;
     LARGE_INTEGER now;
-
+    NTSTATUS status;
+    if (!info) { SetLastError(ERROR_INVALID_PARAMETER); return TIME_ZONE_ID_INVALID; }
 #ifdef __REACTOS__
-    RTL_DYNAMIC_TIME_ZONE_INFORMATION TimeZoneInfo = {0};
-    if (!set_ntstatus( RtlQueryDynamicTimeZoneInformation(&TimeZoneInfo)))
-        return TIME_ZONE_ID_INVALID;
-    RtlDynamicTimeZoneInfoToDynamicTimeZoneInfo(&TimeZoneInfo, info);
+    {
+        RTL_DYNAMIC_TIME_ZONE_INFORMATION native = {0};
+        status = NtQuerySystemInformation(SystemDynamicTimeZoneInformation, &native, sizeof(native), NULL);
+        if (status < 0)
+            status = RtlQueryDynamicTimeZoneInformation(&native);
+        if (!set_ntstatus(status)) return TIME_ZONE_ID_INVALID;
+        RtlDynamicTimeZoneInfoToDynamicTimeZoneInfo(&native, info);
+    }
 #else
-    if (!set_ntstatus( RtlQueryDynamicTimeZoneInformation( (RTL_DYNAMIC_TIME_ZONE_INFORMATION *)info )))
-        return TIME_ZONE_ID_INVALID;
+    status = RtlQueryDynamicTimeZoneInformation((RTL_DYNAMIC_TIME_ZONE_INFORMATION *)info);
+    if (!set_ntstatus(status)) return TIME_ZONE_ID_INVALID;
 #endif
-
-    RtlEnterCriticalSection( &tzname_section );
-    if (cached_tzname.lcid == GetThreadLocale() &&
-        !wcscmp( info->TimeZoneKeyName, cached_tzname.key_name ))
+    if (info->TimeZoneKeyName[0] &&
+        !RegOpenKeyExW(tz_key, info->TimeZoneKeyName, 0, KEY_QUERY_VALUE, &key))
     {
-        wcscpy( info->StandardName, cached_tzname.standard_name );
-        wcscpy( info->DaylightName, cached_tzname.daylight_name );
-        RtlLeaveCriticalSection( &tzname_section );
+        WCHAR localized[32] = {0};
+        if (!RegLoadMUIStringW(key, L"MUI_Std", localized, sizeof(localized), NULL, 0, system_dir))
+            memcpy(info->StandardName, localized, sizeof(localized));
+        if (!RegLoadMUIStringW(key, L"MUI_Dlt", localized, sizeof(localized), NULL, 0, system_dir))
+            memcpy(info->DaylightName, localized, sizeof(localized));
+        RegCloseKey(key);
     }
-    else
-    {
-        RtlLeaveCriticalSection( &tzname_section );
-        if (!RegOpenKeyExW( tz_key, info->TimeZoneKeyName, 0, KEY_ALL_ACCESS, &key ))
-        {
-            RegLoadMUIStringW( key, L"MUI_Std", info->StandardName,
-                               sizeof(info->StandardName), NULL, 0, system_dir );
-            RegLoadMUIStringW( key, L"MUI_Dlt", info->DaylightName,
-                               sizeof(info->DaylightName), NULL, 0, system_dir );
-            RegCloseKey( key );
-        }
-        else return TIME_ZONE_ID_INVALID;
-
-        RtlEnterCriticalSection( &tzname_section );
-        cached_tzname.lcid = GetThreadLocale();
-        wcscpy( cached_tzname.key_name, info->TimeZoneKeyName );
-        wcscpy( cached_tzname.standard_name, info->StandardName );
-        wcscpy( cached_tzname.daylight_name, info->DaylightName );
-        RtlLeaveCriticalSection( &tzname_section );
-    }
-
-    NtQuerySystemTime( &now );
-    return get_timezone_id( (TIME_ZONE_INFORMATION *)info, now, FALSE );
+    info->StandardName[31] = info->DaylightName[31] = 0;
+    NtQuerySystemTime(&now);
+    return get_timezone_id((TIME_ZONE_INFORMATION *)info, now, FALSE);
 }
 
+static BOOL rc95_valid_zone_key(const WCHAR *name)
+{
+    unsigned i;
+    for (i = 0; i < 128; ++i)
+    {
+        if (!name[i]) return i != 0;
+        if (name[i] == L'\\' || name[i] == L'/') return FALSE;
+    }
+    return FALSE;
+}
+
+static DWORD rc95_zone_year_range(HKEY key, DWORD *first, DWORD *last)
+{
+    DWORD f, l, type, size = sizeof(f);
+    LONG ret = RegQueryValueExW(key, L"FirstEntry", NULL, &type, (BYTE *)&f, &size);
+    if (ret) return ret;
+    if (type != REG_DWORD || size != sizeof(f)) return ERROR_INVALID_DATA;
+    size = sizeof(l);
+    ret = RegQueryValueExW(key, L"LastEntry", NULL, &type, (BYTE *)&l, &size);
+    if (ret) return ret;
+    if (type != REG_DWORD || size != sizeof(l) || !f || f > l || l > 65535)
+        return ERROR_INVALID_DATA;
+    *first = f;
+    *last = l;
+    return ERROR_SUCCESS;
+}
 
 /******************************************************************************
  *	GetDynamicTimeZoneInformationEffectiveYears   (kernelbase.@)
  */
-DWORD WINAPI DECLSPEC_HOTPATCH GetDynamicTimeZoneInformationEffectiveYears( const DYNAMIC_TIME_ZONE_INFORMATION *info,
-                                                                            DWORD *first, DWORD *last )
+DWORD WINAPI DECLSPEC_HOTPATCH GetDynamicTimeZoneInformationEffectiveYears(
+    const DYNAMIC_TIME_ZONE_INFORMATION *info, DWORD *first, DWORD *last)
 {
-    HKEY key, dst_key = 0;
-    DWORD type, count, ret = ERROR_FILE_NOT_FOUND;
-
-    if (RegOpenKeyExW( tz_key, info->TimeZoneKeyName, 0, KEY_ALL_ACCESS, &key )) return ret;
-
-    if (RegOpenKeyExW( key, L"Dynamic DST", 0, KEY_ALL_ACCESS, &dst_key )) goto done;
-    count = sizeof(DWORD);
-    if (RegQueryValueExW( dst_key, L"FirstEntry", NULL, &type, (BYTE *)first, &count )) goto done;
-    if (type != REG_DWORD) goto done;
-    count = sizeof(DWORD);
-    if (RegQueryValueExW( dst_key, L"LastEntry", NULL, &type, (BYTE *)last, &count )) goto done;
-    if (type != REG_DWORD) goto done;
-    ret = 0;
-
-done:
-    RegCloseKey( dst_key );
-    RegCloseKey( key );
+    HKEY key, dst_key;
+    DWORD ret;
+    if (!info || !first || !last || !rc95_valid_zone_key(info->TimeZoneKeyName))
+        return ERROR_INVALID_PARAMETER;
+    ret = RegOpenKeyExW(tz_key, info->TimeZoneKeyName, 0, KEY_READ, &key);
+    if (ret) return ret;
+    ret = RegOpenKeyExW(key, L"Dynamic DST", 0, KEY_QUERY_VALUE, &dst_key);
+    if (!ret)
+    {
+        ret = rc95_zone_year_range(dst_key, first, last);
+        RegCloseKey(dst_key);
+    }
+    RegCloseKey(key);
     return ret;
 }
 
@@ -6603,76 +6571,102 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetTimeZoneInformation( TIME_ZONE_INFORMATION *in
 /***********************************************************************
  *	GetTimeZoneInformationForYear   (kernelbase.@)
  */
-BOOL WINAPI DECLSPEC_HOTPATCH GetTimeZoneInformationForYear( USHORT year,
-                                                             DYNAMIC_TIME_ZONE_INFORMATION *dynamic,
-                                                             TIME_ZONE_INFORMATION *info )
+BOOL WINAPI DECLSPEC_HOTPATCH GetTimeZoneInformationForYear(USHORT year,
+    DYNAMIC_TIME_ZONE_INFORMATION *dynamic, TIME_ZONE_INFORMATION *info)
 {
-    DYNAMIC_TIME_ZONE_INFORMATION local_info;
-    HKEY key = 0, dst_key;
-    DWORD count;
-    LRESULT ret;
-    struct
-    {
-        LONG bias;
-        LONG std_bias;
-        LONG dlt_bias;
-        SYSTEMTIME std_date;
-        SYSTEMTIME dlt_date;
-    } data;
+    DYNAMIC_TIME_ZONE_INFORMATION local;
+    TIME_ZONE_INFORMATION result;
+    HKEY key, dst_key;
+    DWORD count, type, first, last, ret;
+    struct { LONG bias, std_bias, dlt_bias; SYSTEMTIME std_date, dlt_date; } data;
+    WCHAR yearW[16];
 
-    TRACE( "(%u,%p)\n", year, info );
-
+    if (!info) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!dynamic)
     {
-        if (GetDynamicTimeZoneInformation( &local_info ) == TIME_ZONE_ID_INVALID) return FALSE;
-        dynamic = &local_info;
+        if (GetDynamicTimeZoneInformation(&local) == TIME_ZONE_ID_INVALID) return FALSE;
+        dynamic = &local;
     }
-
-    if ((ret = RegOpenKeyExW( tz_key, dynamic->TimeZoneKeyName, 0, KEY_ALL_ACCESS, &key ))) goto done;
-    if (RegLoadMUIStringW( key, L"MUI_Std", info->StandardName,
-                           sizeof(info->StandardName), NULL, 0, system_dir ))
+    memcpy(&result, dynamic, sizeof(result));
+    result.StandardName[31] = result.DaylightName[31] = 0;
+    if (!dynamic->TimeZoneKeyName[0])
     {
-        count = sizeof(info->StandardName);
-        if ((ret = RegQueryValueExW( key, L"Std", NULL, NULL, (BYTE *)info->StandardName, &count )))
-            goto done;
+        *info = result;
+        return TRUE;
     }
-    if (RegLoadMUIStringW( key, L"MUI_Dlt", info->DaylightName,
-                           sizeof(info->DaylightName), NULL, 0, system_dir ))
+    if (!rc95_valid_zone_key(dynamic->TimeZoneKeyName))
     {
-        count = sizeof(info->DaylightName);
-        if ((ret = RegQueryValueExW( key, L"Dlt", NULL, NULL, (BYTE *)info->DaylightName, &count )))
-            goto done;
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
+    if (!year)
+    {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        year = now.wYear;
+    }
+    ret = RegOpenKeyExW(tz_key, dynamic->TimeZoneKeyName, 0, KEY_READ, &key);
+    if (ret) goto failure;
+    if (RegLoadMUIStringW(key, L"MUI_Std", result.StandardName, sizeof(result.StandardName), NULL, 0, system_dir))
+    {
+        count = sizeof(result.StandardName);
+        if (RegQueryValueExW(key, L"Std", NULL, &type, (BYTE *)result.StandardName, &count) ||
+            type != REG_SZ || count % sizeof(WCHAR) || count > sizeof(result.StandardName))
+            result.StandardName[0] = 0;
+    }
+    if (RegLoadMUIStringW(key, L"MUI_Dlt", result.DaylightName, sizeof(result.DaylightName), NULL, 0, system_dir))
+    {
+        count = sizeof(result.DaylightName);
+        if (RegQueryValueExW(key, L"Dlt", NULL, &type, (BYTE *)result.DaylightName, &count) ||
+            type != REG_SZ || count % sizeof(WCHAR) || count > sizeof(result.DaylightName))
+            result.DaylightName[0] = 0;
+    }
+    result.StandardName[31] = result.DaylightName[31] = 0;
 
     ret = ERROR_FILE_NOT_FOUND;
-    if (!dynamic->DynamicDaylightTimeDisabled &&
-        !RegOpenKeyExW( key, L"Dynamic DST", 0, KEY_ALL_ACCESS, &dst_key ))
+    if (!RegOpenKeyExW(key, L"Dynamic DST", 0, KEY_QUERY_VALUE, &dst_key))
     {
-        WCHAR yearW[16];
-        swprintf( yearW, ARRAY_SIZE(yearW), L"%u", year );
-        count = sizeof(data);
-        ret = RegQueryValueExW( dst_key, yearW, NULL, NULL, (BYTE *)&data, &count );
-        RegCloseKey( dst_key );
+        if (!rc95_zone_year_range(dst_key, &first, &last))
+        {
+            DWORD selected = min(max((DWORD)year, first), last);
+            swprintf(yearW, ARRAY_SIZE(yearW), L"%u", (unsigned)selected);
+            count = sizeof(data);
+            ret = RegQueryValueExW(dst_key, yearW, NULL, &type, (BYTE *)&data, &count);
+            if (!ret && (type != REG_BINARY || count != sizeof(data))) ret = ERROR_INVALID_DATA;
+        }
+        RegCloseKey(dst_key);
     }
     if (ret)
     {
         count = sizeof(data);
-        ret = RegQueryValueExW( key, L"TZI", NULL, NULL, (BYTE *)&data, &count );
+        ret = RegQueryValueExW(key, L"TZI", NULL, &type, (BYTE *)&data, &count);
+        if (!ret && (type != REG_BINARY || count != sizeof(data))) ret = ERROR_INVALID_DATA;
     }
-
-    if (!ret)
+    RegCloseKey(key);
+    if (ret) goto failure;
+    result.Bias = data.bias;
+    result.StandardBias = data.std_bias;
+    result.DaylightBias = data.dlt_bias;
+    result.StandardDate = data.std_date;
+    result.DaylightDate = data.dlt_date;
+    if (dynamic->DynamicDaylightTimeDisabled)
     {
-        info->Bias = data.bias;
-        info->StandardBias = data.std_bias;
-        info->DaylightBias = data.dlt_bias;
-        info->StandardDate = data.std_date;
-        info->DaylightDate = data.dlt_date;
+        LONGLONG bias = (LONGLONG)result.Bias + result.StandardBias;
+        if (bias < -(LONGLONG)MAXLONG - 1 || bias > MAXLONG)
+        {
+            ret = ERROR_INVALID_DATA;
+            goto failure;
+        }
+        result.Bias = (LONG)bias;
+        result.StandardBias = result.DaylightBias = 0;
+        memset(&result.StandardDate, 0, sizeof(result.StandardDate));
+        memset(&result.DaylightDate, 0, sizeof(result.DaylightDate));
     }
-
-done:
-    RegCloseKey( key );
-    if (ret) SetLastError( ret );
-    return !ret;
+    *info = result;
+    return TRUE;
+failure:
+    SetLastError(ret);
+    return FALSE;
 }
 
 
@@ -7540,14 +7534,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetTimeZoneInformation( const TIME_ZONE_INFORMATIO
     RTL_TIME_ZONE_INFORMATION TimeZoneInformation;
     NTSTATUS Status;
 
+    if (!info) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     TimeZoneInfoToRtlTimeZoneInfo(info, &TimeZoneInformation);
-    Status = RtlSetTimeZoneInformation(&TimeZoneInformation);
-    if (Status)
-    {
-        ERR("RtlSetTimeZoneInformation() failed (Status %lx)\n", Status);
-        return set_ntstatus(Status);
-    }
-
     Status = NtSetSystemInformation(SystemCurrentTimeZoneInformation,
                                     (PVOID)&TimeZoneInformation,
                                     sizeof(RTL_TIME_ZONE_INFORMATION));
@@ -7572,14 +7560,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetDynamicTimeZoneInformation( const DYNAMIC_TIME_
     RTL_DYNAMIC_TIME_ZONE_INFORMATION TimeZoneInformation;
     NTSTATUS Status;
 
+    if (!info) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     DynamicTimeZoneInfoToRtlDynamicTimeZoneInfo(info, &TimeZoneInformation);
-    Status = RtlSetDynamicTimeZoneInformation(&TimeZoneInformation);
-    if (Status)
-    {
-        ERR("RtlSetTimeZoneInformation() failed (Status %lx)\n", Status);
-        return set_ntstatus(Status);
-    }
-
     Status = NtSetSystemInformation(SystemDynamicTimeZoneInformation,
                                     (PVOID)&TimeZoneInformation,
                                     sizeof(RTL_DYNAMIC_TIME_ZONE_INFORMATION));
@@ -7633,15 +7615,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH SystemTimeToTzSpecificLocalTime( const TIME_ZONE_I
     TIME_ZONE_INFORMATION tzinfo;
     LARGE_INTEGER ft;
 
+    if (!system || !local) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!info)
     {
-#ifdef __REACTOS__
-        RTL_TIME_ZONE_INFORMATION TimeZone = {0};
-        RtlQueryTimeZoneInformation(&TimeZone);
-        RtlTimeZoneInfoToTimeZoneInfo(&TimeZone, &tzinfo);
-#else
-        RtlQueryTimeZoneInformation( (RTL_TIME_ZONE_INFORMATION *)&tzinfo );
-#endif
+        if (!GetTimeZoneInformationForYear(system->wYear, NULL, &tzinfo)) return FALSE;
         info = &tzinfo;
     }
 
@@ -7652,10 +7629,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH SystemTimeToTzSpecificLocalTime( const TIME_ZONE_I
         ft.QuadPart -= info->Bias * (LONGLONG)600000000;
         break;
     case TIME_ZONE_ID_STANDARD:
-        ft.QuadPart -= (info->Bias + info->StandardBias) * (LONGLONG)600000000;
+        ft.QuadPart -= ((LONGLONG)info->Bias + info->StandardBias) * 600000000;
         break;
     case TIME_ZONE_ID_DAYLIGHT:
-        ft.QuadPart -= (info->Bias + info->DaylightBias) * (LONGLONG)600000000;
+        ft.QuadPart -= ((LONGLONG)info->Bias + info->DaylightBias) * 600000000;
         break;
     default:
         return FALSE;
@@ -7674,15 +7651,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH TzSpecificLocalTimeToSystemTime( const TIME_ZONE_I
     TIME_ZONE_INFORMATION tzinfo;
     LARGE_INTEGER ft;
 
+    if (!system || !local) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!info)
     {
-#ifdef __REACTOS__
-        RTL_TIME_ZONE_INFORMATION TimeZone = {0};
-        RtlQueryTimeZoneInformation(&TimeZone);
-        RtlTimeZoneInfoToTimeZoneInfo(&TimeZone, &tzinfo);
-#else
-        RtlQueryTimeZoneInformation( (RTL_TIME_ZONE_INFORMATION *)&tzinfo );
-#endif
+        if (!GetTimeZoneInformationForYear(local->wYear, NULL, &tzinfo)) return FALSE;
         info = &tzinfo;
     }
 
@@ -7693,10 +7665,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH TzSpecificLocalTimeToSystemTime( const TIME_ZONE_I
         ft.QuadPart += info->Bias * (LONGLONG)600000000;
         break;
     case TIME_ZONE_ID_STANDARD:
-        ft.QuadPart += (info->Bias + info->StandardBias) * (LONGLONG)600000000;
+        ft.QuadPart += ((LONGLONG)info->Bias + info->StandardBias) * 600000000;
         break;
     case TIME_ZONE_ID_DAYLIGHT:
-        ft.QuadPart += (info->Bias + info->DaylightBias) * (LONGLONG)600000000;
+        ft.QuadPart += ((LONGLONG)info->Bias + info->DaylightBias) * 600000000;
         break;
     default:
         return FALSE;

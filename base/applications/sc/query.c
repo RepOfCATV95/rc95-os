@@ -15,9 +15,7 @@ QueryService(LPCTSTR ServiceName)
     SC_HANDLE hSCManager = NULL;
     LPSERVICE_STATUS_PROCESS pServiceInfo = NULL;
     SC_HANDLE hSc = NULL;
-    DWORD BufSiz = 0;
     DWORD BytesNeeded = 0;
-    DWORD Ret;
 
     hSCManager = OpenSCManager(NULL,
                                NULL,
@@ -34,24 +32,17 @@ QueryService(LPCTSTR ServiceName)
     if (hSc == NULL)
         goto fail;
 
-    Ret = QueryServiceStatusEx(hSc,
-                               SC_STATUS_PROCESS_INFO,
-                               NULL,
-                               BufSiz,
-                               &BytesNeeded);
-    if ((Ret != 0) || (GetLastError() != ERROR_INSUFFICIENT_BUFFER))
+    pServiceInfo = HeapAlloc(GetProcessHeap(), 0, sizeof(*pServiceInfo));
+    if (!pServiceInfo)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         goto fail;
-
-    pServiceInfo = (LPSERVICE_STATUS_PROCESS)HeapAlloc(GetProcessHeap(),
-                                                       0,
-                                                       BytesNeeded);
-    if (pServiceInfo == NULL)
-        goto fail;
+    }
 
     if (!QueryServiceStatusEx(hSc,
                               SC_STATUS_PROCESS_INFO,
                               (LPBYTE)pServiceInfo,
-                              BytesNeeded,
+                              sizeof(*pServiceInfo),
                               &BytesNeeded))
     {
         goto fail;
@@ -71,31 +62,45 @@ fail:
 
 
 static
-DWORD
+BOOL
 EnumServices(ENUM_SERVICE_STATUS_PROCESS **pServiceStatus,
              DWORD dwServiceType,
              DWORD dwServiceState,
              DWORD dwBufferSize,
              DWORD dwResumeIndex,
-             LPCTSTR pszGroupName)
+             LPCTSTR pszGroupName,
+             PDWORD ServiceCount)
 {
     SC_HANDLE hSCManager;
-    DWORD BytesNeeded = 0;
-    DWORD ResumeHandle = dwResumeIndex;
-    DWORD NumServices = 0;
-    BOOL Ret;
+    DWORD BytesNeeded, ResumeHandle, NumServices, Error;
+    DWORD Attempt;
+    BOOL Ret, AutomaticSize = (dwBufferSize == 0);
 
-    hSCManager = OpenSCManager(NULL,
-                               NULL,
-                               SC_MANAGER_ENUMERATE_SERVICE);
-    if (hSCManager == NULL)
+    *pServiceStatus = NULL;
+    *ServiceCount = 0;
+    hSCManager = OpenSCManager(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!hSCManager)
     {
         ReportLastError();
-        return 0;
+        return FALSE;
     }
 
-    if (dwBufferSize == 0)
+    /* A sizing probe can change the resume handle. Each retry must begin
+     * at the caller's original index; never return freed partial results. */
+    for (Attempt = 0; Attempt < 4; ++Attempt)
     {
+        ResumeHandle = dwResumeIndex;
+        BytesNeeded = NumServices = 0;
+        if (dwBufferSize)
+        {
+            *pServiceStatus = HeapAlloc(GetProcessHeap(), 0, dwBufferSize);
+            if (!*pServiceStatus)
+            {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                break;
+            }
+        }
+
         Ret = EnumServicesStatusEx(hSCManager,
                                    SC_ENUM_PROCESS_INFO,
                                    dwServiceType,
@@ -106,44 +111,45 @@ EnumServices(ENUM_SERVICE_STATUS_PROCESS **pServiceStatus,
                                    &NumServices,
                                    &ResumeHandle,
                                    pszGroupName);
-        if ((Ret == 0) && (GetLastError() != ERROR_MORE_DATA))
-        {
-            ReportLastError();
-            return 0;
-        }
+        Error = Ret ? ERROR_SUCCESS : GetLastError();
 
-        dwBufferSize = BytesNeeded;
-    }
-
-    *pServiceStatus = (ENUM_SERVICE_STATUS_PROCESS *)
-                      HeapAlloc(GetProcessHeap(),
-                                0,
-                                dwBufferSize);
-    if (*pServiceStatus != NULL)
-    {
-        if (EnumServicesStatusEx(hSCManager,
-                                 SC_ENUM_PROCESS_INFO,
-                                 dwServiceType,
-                                 dwServiceState,
-                                 (LPBYTE)*pServiceStatus,
-                                 dwBufferSize,
-                                 &BytesNeeded,
-                                 &NumServices,
-                                 &ResumeHandle,
-                                 pszGroupName))
+        if ((Ret || (Error == ERROR_MORE_DATA && !AutomaticSize && NumServices)) &&
+            NumServices <= dwBufferSize / sizeof(**pServiceStatus))
         {
+            *ServiceCount = NumServices;
+            if (!Ret)
+                _tprintf(_T("[SC] More data available; resume index %lu, bytes needed %lu.\n"),
+                         ResumeHandle, BytesNeeded);
             CloseServiceHandle(hSCManager);
-            return NumServices;
+            return TRUE;
         }
+
+        if (*pServiceStatus)
+        {
+            HeapFree(GetProcessHeap(), 0, *pServiceStatus);
+            *pServiceStatus = NULL;
+        }
+
+        if (Ret)
+        {
+            SetLastError(ERROR_INVALID_DATA);
+            break;
+        }
+        if (Error != ERROR_MORE_DATA || !AutomaticSize ||
+            BytesNeeded > MAXDWORD - dwBufferSize || !BytesNeeded)
+        {
+            SetLastError(Error);
+            break;
+        }
+        /* BytesNeeded describes remaining entries; retain capacity for
+         * already returned records when the automatic buffer was too small. */
+        dwBufferSize += BytesNeeded;
+        SetLastError(Error);
     }
 
     ReportLastError();
-    if (*pServiceStatus)
-        HeapFree(GetProcessHeap(), 0, *pServiceStatus);
-
     CloseServiceHandle(hSCManager);
-
-    return NumServices;
+    return FALSE;
 }
 
 
@@ -353,18 +359,20 @@ Query(LPCTSTR *ServiceArgs,
 
             HeapFree(GetProcessHeap(), 0, pStatus);
         }
+        else
+            return FALSE;
     }
     else
     {
         /* Print all matching services */
 
-        NumServices = EnumServices(&pServiceStatus,
-                                   dwServiceType,
-                                   dwServiceState,
-                                   dwBufferSize,
-                                   dwResumeIndex,
-                                   pszGroupName);
-        if (NumServices == 0)
+        if (!EnumServices(&pServiceStatus,
+                          dwServiceType,
+                          dwServiceState,
+                          dwBufferSize,
+                          dwResumeIndex,
+                          pszGroupName,
+                          &NumServices))
             return FALSE;
 
         for (i = 0; i < NumServices; i++)

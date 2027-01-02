@@ -1,4 +1,5 @@
 #include "vgamp.h"
+#include <dderror.h>
 
 #include "vgavideo.h"
 
@@ -117,4 +118,6 @@ VOID
 VGAResetDevice(OUT PSTATUS_BLOCK StatusBlock)
 {
    vgaSetRegisters(&TextModeRegs);
+   StatusBlock->Status = NO_ERROR;
+   StatusBlock->Information = 0;
 }

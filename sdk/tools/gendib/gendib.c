@@ -366,7 +366,8 @@ CreateGetSource(FILE *Out, unsigned Bpp, PROPINFO RopInfo, int Flags,
 {
     const char *AssignOp;
     const char *Before;
-    char After[8];
+    /* Shift is unsigned: allow its full decimal representation. */
+    char After[32];
 
     MARK(Out);
     if (0 == Shift)

@@ -54,6 +54,8 @@ typedef struct _POP_LEGACY_SLEEP_REQUEST
 {
     WORK_QUEUE_ITEM WorkItem;
     SYSTEM_POWER_STATE SystemState;
+    ULONG Generation;
+    ULONG RequiredCapability;
 } POP_LEGACY_SLEEP_REQUEST, *PPOP_LEGACY_SLEEP_REQUEST;
 
 typedef struct _POP_LEGACY_TIME_REQUEST
@@ -477,17 +479,23 @@ PopLegacySleepWorker(
 {
     PPOP_LEGACY_SLEEP_REQUEST Request = Parameter;
     KIRQL Irql;
-    BOOLEAN Present;
+    BOOLEAN Present, Supported;
     NTSTATUS Status = STATUS_DEVICE_NOT_CONNECTED;
 
     KeAcquireSpinLock(&PopLegacyRequestLock, &Irql);
-    Present = (PopLegacyRequestProvider != NULL);
+    Present = PopLegacyRequestProvider &&
+              Request->Generation == PopLegacyProviderGeneration;
+    Supported = (PopLegacySleepCapabilities & Request->RequiredCapability) ==
+                Request->RequiredCapability;
     KeReleaseSpinLock(&PopLegacyRequestLock, Irql);
 
-    if (Present && PopIsLegacyApmAllowed() &&
-        !KeReadStateEvent(&PopShutdownEvent))
+    if (Present)
     {
-        Status = PopPerformLegacySleepRequest(Request->SystemState);
+        if (Supported && PopIsLegacyApmAllowed() &&
+            !KeReadStateEvent(&PopShutdownEvent))
+            Status = PopPerformLegacySleepRequest(Request->SystemState);
+        else
+            Status = STATUS_NOT_SUPPORTED;
     }
 
     /* The policy action is synchronous; never publish its pending sentinel. */
@@ -550,6 +558,8 @@ PoQueueLegacySleep(
         PopLegacyRequestActive = TRUE;
         PopLegacyRequestComplete = FALSE;
         PopLegacyRequestStatus = STATUS_PENDING;
+        Request->Generation = PopLegacyProviderGeneration;
+        Request->RequiredCapability = Required;
         Status = STATUS_SUCCESS;
     }
     KeReleaseSpinLock(&PopLegacyRequestLock, Irql);

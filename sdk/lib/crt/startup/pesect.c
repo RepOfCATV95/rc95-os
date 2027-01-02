@@ -18,7 +18,8 @@
 #define __ImageBase __MINGW_LSYMBOL(_image_base__)
 #endif
 /* This symbol is defined by the linker.  */
-extern IMAGE_DOS_HEADER __ImageBase;
+/* Linker symbol denotes the complete mapped image, not just its DOS header. */
+extern unsigned char __ImageBase[];
 #endif
 
 WINBOOL _ValidateImageBase (PBYTE);
@@ -78,7 +79,7 @@ _FindPESectionByName (const char *pName)
   if (strlen (pName) > IMAGE_SIZEOF_SHORT_NAME)
     return NULL;
 
-  pImageBase = (PBYTE) &__ImageBase;
+  pImageBase = (PBYTE) __ImageBase;
   if (! _ValidateImageBase (pImageBase))
     return NULL;
 
@@ -103,7 +104,7 @@ __mingw_GetSectionForAddress (LPVOID p)
   PBYTE pImageBase;
   DWORD_PTR rva;
 
-  pImageBase = (PBYTE) &__ImageBase;
+  pImageBase = (PBYTE) __ImageBase;
   if (! _ValidateImageBase (pImageBase))
     return NULL;
 
@@ -117,7 +118,7 @@ __mingw_GetSectionCount (void)
   PBYTE pImageBase;
   PIMAGE_NT_HEADERS pNTHeader;
 
-  pImageBase = (PBYTE) &__ImageBase;
+  pImageBase = (PBYTE) __ImageBase;
   if (! _ValidateImageBase (pImageBase))
     return 0;
 
@@ -137,7 +138,7 @@ _FindPESectionExec (size_t eNo)
   PIMAGE_SECTION_HEADER pSection;
   unsigned int iSection;
 
-  pImageBase = (PBYTE) &__ImageBase;
+  pImageBase = (PBYTE) __ImageBase;
   if (! _ValidateImageBase (pImageBase))
     return NULL;
 
@@ -163,7 +164,7 @@ PBYTE
 _GetPEImageBase (void)
 {
   PBYTE pImageBase;
-  pImageBase = (PBYTE) &__ImageBase;
+  pImageBase = (PBYTE) __ImageBase;
   if (! _ValidateImageBase (pImageBase))
     return NULL;
   return pImageBase;
@@ -178,7 +179,7 @@ _IsNonwritableInCurrentImage (PBYTE pTarget)
   DWORD_PTR rvaTarget;
   PIMAGE_SECTION_HEADER pSection;
 
-  pImageBase = (PBYTE) &__ImageBase;
+  pImageBase = (PBYTE) __ImageBase;
   if (! _ValidateImageBase (pImageBase))
     return FALSE;
   rvaTarget = pTarget - pImageBase;
@@ -200,7 +201,7 @@ __mingw_enum_import_library_names (int i)
   PIMAGE_SECTION_HEADER pSection;
   DWORD importsStartRVA;
 
-  pImageBase = (PBYTE) &__ImageBase;
+  pImageBase = (PBYTE) __ImageBase;
   if (! _ValidateImageBase (pImageBase))
     return NULL;
 

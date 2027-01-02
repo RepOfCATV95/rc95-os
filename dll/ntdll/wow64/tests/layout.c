@@ -19,12 +19,51 @@ _Static_assert(sizeof(RC95_WOW64_ATTRIBUTES32) == 28, "attributes");
 _Static_assert(sizeof(RC95_WOW64_OBJECT32) == 24, "object");
 _Static_assert(sizeof(RC95_WOW64_PORT32) == 44, "port");
 
+/* Test every ALPC service, including the new ABI-16 extensions, against
+ * the same ordinal table used to assemble native and guest NTDLL stubs. */
+static void TestAlpcServiceRoutes(void)
+{
+    static const struct {
+        const char *Name;
+        unsigned Ordinal, ArgumentCount;
+    } Services[] = {
+#define SVC_(name, arguments) {"Nt" #name, WowX86Nt##name, arguments},
+#include "../../../../ntoskrnl/include/sysfuncs.h"
+#undef SVC_
+    };
+    unsigned count = 0;
+    size_t i, j;
+    for (i = 0; i < sizeof(Services) / sizeof(Services[0]); ++i)
+    {
+        unsigned operation, matches = 0;
+        const char *name = Services[i].Name;
+        if (strncmp(name, "NtAlpc", 6) && strncmp(name, "NtRc95Alpc", 10))
+            continue;
+        operation = WowX86Service(Services[i].Ordinal);
+        assert(operation && Rc95Wow64ArgumentCount(operation) == Services[i].ArgumentCount);
+        for (j = 0; j < WOW_IMPORT_COUNT; ++j)
+        {
+            if (!strcmp(WowImports[j].Module, "ntdll.dll") &&
+                !strcmp(WowImports[j].Name, name))
+            {
+                assert(WowImports[j].Operation == operation);
+                ++matches;
+            }
+        }
+        assert(matches == 1);
+        ++count;
+    }
+    assert(count >= 40);
+}
+
 int main(void)
 {
     RC95_WOW64_MESSAGE32 Guest = {0}, Roundtrip;
     RC95_WOW64_MESSAGE64 Native;
     uint32_t Required;
     unsigned Data, Padding;
+
+    TestAlpcServiceRoutes();
 
     {
         RC95_ALPC_QUEUE_INFORMATION q = {0, 0, RC95_ALPC_QUEUE_MESSAGES, RC95_ALPC_QUEUE_BYTES};

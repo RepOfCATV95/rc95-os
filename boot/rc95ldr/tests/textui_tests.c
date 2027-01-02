@@ -175,6 +175,29 @@ int main(void)
     if(Rc95LdrTextUiUpdateProgress(&Ui,
        "0123456789012345678901234567890123456789012345678901234567890123456789",99u)!=Rc95LdrSuccess ||
        !CheckProgress(C.Buffer,"0123456789012345678901234567890123456789012345678901234...","99%",49u))return 14;
+    {
+        uint32_t Mode=99;
+        size_t Selected=99, I;
+        Ext.DebugModeOutput=&Mode;
+        memset(&C,0,sizeof(C));
+        C.Keys[0]=RC95LDR_TEXTUI_KEY_F8;
+        for(I=1;I<=4;++I)C.Keys[I]=RC95LDR_TEXTUI_KEY_DOWN;
+        C.Keys[5]=RC95LDR_TEXTUI_KEY_ENTER;
+        C.KeyCount=6;
+        if(Rc95LdrTextUiRunBootMenu(&Ui,&Ext,"Select",Items,2,1,&Selected)!=Rc95LdrSuccess ||
+           Selected!=1 || Mode!=RC95LDR_DEBUG_MODE_SERIAL)return 15;
+        memset(&C,0,sizeof(C));
+        C.Keys[0]=RC95LDR_TEXTUI_KEY_F8;
+        C.Keys[1]=C.Keys[2]=C.Keys[3]=RC95LDR_TEXTUI_KEY_UP;
+        C.Keys[4]=RC95LDR_TEXTUI_KEY_ENTER;
+        C.KeyCount=5;
+        if(Rc95LdrTextUiRunBootMenu(&Ui,&Ext,"Select",Items,2,0,&Selected)!=Rc95LdrSuccess ||
+           Selected!=0 || Mode!=RC95LDR_DEBUG_MODE_SCREEN)return 16;
+        memset(&C,0,sizeof(C));
+        C.Keys[0]=RC95LDR_TEXTUI_KEY_ENTER;C.KeyCount=1;
+        if(Rc95LdrTextUiRunBootMenu(&Ui,&Ext,"Select",Items,2,0,&Selected)!=Rc95LdrSuccess ||
+           Mode!=RC95LDR_DEBUG_MODE_DEFAULT)return 17;
+    }
     puts("RC95LDR text UI tests passed");
     return 0;
 }

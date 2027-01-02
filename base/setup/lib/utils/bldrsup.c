@@ -101,6 +101,7 @@ typedef struct _BOOT_STORE_BCDREG_CONTEXT
     PUCHAR VerifyBuffer;
     SIZE_T ImageSize;
     SIZE_T BufferCapacity;
+    SIZE_T ScratchCapacity;
     RC95BCD_HIVE Hive;
     RC95LDR_FILESYSTEM FileSystem;
     RC95LDR_VOLUME Volume;
@@ -1131,84 +1132,20 @@ BcdFsRenameReplace(_In_ PVOID Context, _In_ const char* Source,
     return BcdStatusFromNtStatus(Status);
 }
 
-/* Construct a minimal REGF/HBIN seed, then use the common hive editor
- * to build the Boot Manager object. No external template is required. */
+/* Use the same detached-store and object creation contracts as BCDEDIT. */
 static NTSTATUS
 BcdInitializeNewHive(PBOOT_STORE_BCDREG_CONTEXT Store)
 {
-    PUCHAR H = Store->Image, Bin = H + 4096, Key = Bin + 36;
-    ULONG Checksum = 0, Index, Type = 0x10100002;
-    uint32_t Objects, Manager, Description, Elements, Value, Data;
+    static const WCHAR Description[] = L"RC95-OS Boot Manager";
+    uint32_t Manager;
     RC95LDR_STATUS Result;
-    *(PULONG)(H + 0) = 0x66676572;
-    *(PULONG)(H + 4) = *(PULONG)(H + 8) = 1;
-    *(PULONG)(H + 0x14) = 1;
-    *(PULONG)(H + 0x18) = 5;
-    *(PULONG)(H + 0x20) = 1;
-    *(PULONG)(H + 0x24) = 32;
-    *(PULONG)(H + 0x28) = 4096;
-    *(PULONG)(H + 0x2c) = 1;
-    *(PULONG)Bin = 0x6e696268;
-    *(PULONG)(Bin + 8) = 4096;
-    *(PLONG)(Bin + 32) = -88;
-    *(PUSHORT)Key = 0x6b6e;
-    *(PUSHORT)(Key + 2) = 0x2c;
-    *(PULONG)(Key + 16) = MAXULONG;
-    *(PULONG)(Key + 28) = *(PULONG)(Key + 32) = MAXULONG;
-    *(PULONG)(Key + 40) = *(PULONG)(Key + 44) = *(PULONG)(Key + 48) = MAXULONG;
-    *(PUSHORT)(Key + 72) = 4;
-    RtlCopyMemory(Key + 76, "ROOT", 4);
-    /* Shared SK cell: SYSTEM owner/group, protected DACL granting
-       KEY_ALL_ACCESS to SYSTEM and built-in Administrators. */
-    {
-        PUCHAR Sk = Bin + 124, Sd = Sk + 20, Acl = Sd + 44;
-        static const UCHAR SystemSid[12] = {1,1,0,0,0,0,0,5,18,0,0,0};
-        static const UCHAR AdminSid[16] = {1,2,0,0,0,0,0,5,32,0,0,0,32,2,0,0};
-        *(PLONG)(Bin + 120) = -120;
-        *(PUSHORT)Sk = 0x6b73;
-        *(PULONG)(Sk + 4) = *(PULONG)(Sk + 8) = 120;
-        *(PULONG)(Sk + 12) = 1;
-        *(PULONG)(Sk + 16) = 96;
-        Sd[0] = 1;
-        *(PUSHORT)(Sd + 2) = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED;
-        *(PULONG)(Sd + 4) = 20;
-        *(PULONG)(Sd + 8) = 32;
-        *(PULONG)(Sd + 16) = 44;
-        RtlCopyMemory(Sd + 20, SystemSid, sizeof(SystemSid));
-        RtlCopyMemory(Sd + 32, SystemSid, sizeof(SystemSid));
-        Acl[0] = ACL_REVISION;
-        *(PUSHORT)(Acl + 2) = 52;
-        *(PUSHORT)(Acl + 4) = 2;
-        Acl[9] = CONTAINER_INHERIT_ACE;
-        *(PUSHORT)(Acl + 10) = 20;
-        *(PULONG)(Acl + 12) = KEY_ALL_ACCESS;
-        RtlCopyMemory(Acl + 16, SystemSid, sizeof(SystemSid));
-        Acl[29] = CONTAINER_INHERIT_ACE;
-        *(PUSHORT)(Acl + 30) = 24;
-        *(PULONG)(Acl + 32) = KEY_ALL_ACCESS;
-        RtlCopyMemory(Acl + 36, AdminSid, sizeof(AdminSid));
-        *(PULONG)(Key + 44) = 120;
-        /* 4-byte cell header + 20-byte SK + 96-byte SD = 120. */
-        *(PULONG)(Bin + 240) = 4096 - 240;
-    }
-    for (Index = 0; Index < 0x1fc; Index += 4) Checksum ^= *(PULONG)(H + Index);
-    *(PULONG)(H + 0x1fc) = Checksum == MAXULONG ? MAXULONG - 1 : (Checksum ? Checksum : 1);
-    Result = Rc95BcdCreateKeyCell(H, Store->ImageSize, Store->Scratch, Store->BufferCapacity,
-                                 32, "Objects", &Objects);
+    Result = Rc95BcdInitializeStore(Store->Image, Store->ImageSize,
+                                     Store->Scratch, Store->ScratchCapacity);
     if (Result == Rc95LdrSuccess)
-        Result = Rc95BcdCreateKeyCell(H, Store->ImageSize, Store->Scratch, Store->BufferCapacity,
-                                     Objects, "{9dea862c-5cdd-4e70-acc1-f32b344d4795}", &Manager);
-    if (Result == Rc95LdrSuccess)
-        Result = Rc95BcdCreateKeyCell(H, Store->ImageSize, Store->Scratch, Store->BufferCapacity,
-                                     Manager, "Description", &Description);
-    if (Result == Rc95LdrSuccess)
-        Result = Rc95BcdCreateValueCell(H, Store->ImageSize, Store->Scratch, Store->BufferCapacity,
-                                       Description, "Type", 4, &Type, sizeof(Type), &Value, &Data);
-    if (Result == Rc95LdrSuccess)
-        Result = Rc95BcdCreateKeyCell(H, Store->ImageSize, Store->Scratch, Store->BufferCapacity,
-                                     Manager, "Elements", &Elements);
-    if (Result == Rc95LdrSuccess)
-        Result = Rc95BcdValidateHiveBins(H, Store->ImageSize);
+        Result = Rc95BcdCreateObject(Store->Image, Store->ImageSize,
+            Store->Scratch, Store->ScratchCapacity,
+            "{9dea862c-5cdd-4e70-acc1-f32b344d4795}",
+            RC95BCD_OBJECT_BOOT_MANAGER, Description, sizeof(Description), &Manager);
     return BcdNtStatusFromRc95(Result);
 }
 
@@ -1291,7 +1228,7 @@ OpenBcdBootLoaderStore(
             goto Failure;
         }
         Store->NewStore = TRUE;
-        FileSize = 8192;
+        FileSize = RC95BCD_EMPTY_STORE_SIZE;
         RtlStringCchCopyA(Store->StorePath, RTL_NUMBER_OF(Store->StorePath), Paths[Efi ? 1 : 0]);
         {
             UNICODE_STRING Name;
@@ -1331,10 +1268,11 @@ OpenBcdBootLoaderStore(
     }
     Store->ImageSize = (SIZE_T)FileSize;
     Store->BufferCapacity = Store->ImageSize + 0x100000u;
+    Store->ScratchCapacity = 2u * Store->BufferCapacity;
     Store->Image = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY,
                                    Store->BufferCapacity);
     Store->Scratch = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY,
-                                     Store->BufferCapacity);
+                                     Store->ScratchCapacity);
     Store->VerifyBuffer = RtlAllocateHeap(ProcessHeap, HEAP_ZERO_MEMORY,
                                           Store->BufferCapacity);
     if (!Store->Image || !Store->Scratch || !Store->VerifyBuffer)
@@ -1490,10 +1428,9 @@ BcdEnumerateOneEntry(
     PCWSTR FriendlyName, ApplicationPath, SystemRoot, LoadOptions;
     WCHAR FriendlyBuffer[MAX_PATH], ApplicationBuffer[MAX_PATH], RootBuffer[MAX_PATH];
     WCHAR OptionsBuffer[2048];
-    RC95BCD_VALUE TypeValue, ApplicationDevice, OsDevice;
+    RC95BCD_VALUE ApplicationDevice, OsDevice;
     RC95BCD_ELEMENT_VIEW DeviceElement;
-    uint32_t ObjectCell, DescriptionCell;
-    ULONG TypeCode;
+    uint32_t ObjectCell, TypeCode;
     NTSTATUS Status;
     RC95LDR_STATUS BcdStatus;
 
@@ -1503,16 +1440,10 @@ BcdEnumerateOneEntry(
     BcdStatus = Rc95BcdFindObject(&BootStore->Hive, GuidText, &ObjectCell);
     if (BcdStatus != Rc95LdrSuccess)
         return STATUS_REGISTRY_CORRUPT;
-    BcdStatus = Rc95BcdFindSubKey(&BootStore->Hive, ObjectCell,
-                                  "Description", &DescriptionCell);
-    if (BcdStatus == Rc95LdrSuccess)
-        BcdStatus = Rc95BcdFindValue(&BootStore->Hive, DescriptionCell,
-                                     "Type", &TypeValue);
-    if (BcdStatus != Rc95LdrSuccess || TypeValue.Type != 4u ||
-        TypeValue.Length != sizeof(ULONG))
+    BcdStatus = Rc95BcdGetObjectType(&BootStore->Hive, ObjectCell, &TypeCode);
+    if (BcdStatus != Rc95LdrSuccess)
         return STATUS_REGISTRY_CORRUPT;
-    TypeCode = Rc95LdrReadU32(TypeValue.Data);
-    if (TypeCode != 0x10200003u)
+    if (TypeCode != RC95BCD_OBJECT_OS_LOADER)
         return STATUS_SUCCESS; /* Other BCD application types are not OS entries. */
 
     BcdStatus = Rc95BcdFindElement(&BootStore->Hive, ObjectCell,
@@ -1612,7 +1543,8 @@ BcdEnumerateBootEntries(
         BcdStatus = Rc95BcdDecodeElement(0x24000001u, &OrderValue,
                                          &OrderElement);
         if (BcdStatus != Rc95LdrSuccess ||
-            OrderElement.Kind != Rc95BcdElementObjectList)
+            OrderElement.Kind != Rc95BcdElementObjectList ||
+            OrderElement.ItemCount > RC95BCD_MAX_DISPLAY_ORDER)
             return STATUS_REGISTRY_CORRUPT;
         for (Index = 0; Index < OrderElement.ItemCount; ++Index)
         {
@@ -2187,7 +2119,7 @@ BcdAddBootStoreEntry(
        keys and values. Every subsequent mutation still uses its own
        transactional scratch copy. */
     BcdStatus = Rc95BcdGrowHiveBins(Store->Image, Store->BufferCapacity,
-        Store->Scratch, Store->BufferCapacity, 0x10000u, &NewSize);
+        Store->Scratch, Store->ScratchCapacity, 0x10000u, &NewSize);
     if (BcdStatus != Rc95LdrSuccess)
     {
         Status = BcdNtStatusFromRc95(BcdStatus);
@@ -2223,7 +2155,7 @@ BcdAddBootStoreEntry(
         }
         BcdStatus = Rc95BcdCreateWindowsLoaderObject(
             Store->Image, Store->ImageSize, Store->Scratch,
-            Store->BufferCapacity, ObjectsCell, Options->ObjectGuid,
+            Store->ScratchCapacity, ObjectsCell, Options->ObjectGuid,
             Options->ApplicationDevice, Options->ApplicationDeviceLength,
             Options->OsDevice, Options->OsDeviceLength,
             Options->ApplicationPath, (ULONG)ApplicationPathLength,
@@ -2263,23 +2195,23 @@ BcdAddBootStoreEntry(
         }
 
         BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
-            Store->Scratch, Store->BufferCapacity, ObjectCell, 0x11000001u,
+            Store->Scratch, Store->ScratchCapacity, ObjectCell, 0x11000001u,
             Options->ApplicationDevice, Options->ApplicationDeviceLength);
         if (BcdStatus == Rc95LdrSuccess)
             BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
-                Store->Scratch, Store->BufferCapacity, ObjectCell, 0x21000001u,
+                Store->Scratch, Store->ScratchCapacity, ObjectCell, 0x21000001u,
                 Options->OsDevice, Options->OsDeviceLength);
         if (BcdStatus == Rc95LdrSuccess)
             BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
-                Store->Scratch, Store->BufferCapacity, ObjectCell, 0x12000002u,
+                Store->Scratch, Store->ScratchCapacity, ObjectCell, 0x12000002u,
                 Options->ApplicationPath, (ULONG)ApplicationPathLength);
         if (BcdStatus == Rc95LdrSuccess)
             BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
-                Store->Scratch, Store->BufferCapacity, ObjectCell, 0x22000002u,
+                Store->Scratch, Store->ScratchCapacity, ObjectCell, 0x22000002u,
                 Options->SystemRoot, (ULONG)SystemRootLength);
         if (BcdStatus == Rc95LdrSuccess && !Options->PreserveExistingSettings)
             BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
-                Store->Scratch, Store->BufferCapacity, ObjectCell, 0x12000030u,
+                Store->Scratch, Store->ScratchCapacity, ObjectCell, 0x12000030u,
                 EffectiveLoadOptions, (ULONG)LoadOptionsLength);
         if (BcdStatus != Rc95LdrSuccess)
         {
@@ -2299,7 +2231,7 @@ BcdAddBootStoreEntry(
     {
         const ULONG WinPe = 0;
         BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
-            Store->Scratch, Store->BufferCapacity, ObjectCell, 0x26000022u,
+            Store->Scratch, Store->ScratchCapacity, ObjectCell, 0x26000022u,
             &WinPe, sizeof(WinPe));
         if (BcdStatus != Rc95LdrSuccess)
         {
@@ -2310,7 +2242,7 @@ BcdAddBootStoreEntry(
 
     if (!ExistingObject || !Options->PreserveExistingSettings)
         BcdStatus = Rc95BcdUpsertElement(Store->Image, Store->ImageSize,
-        Store->Scratch, Store->BufferCapacity, ObjectCell, 0x12000004u,
+        Store->Scratch, Store->ScratchCapacity, ObjectCell, 0x12000004u,
         BootEntry->FriendlyName, (ULONG)FriendlyNameLength);
     if (BcdStatus != Rc95LdrSuccess)
     {
@@ -2323,7 +2255,7 @@ BcdAddBootStoreEntry(
         BcdStatus = Rc95BcdFindObject(&Hive, BootManagerGuid, &BootManagerCell);
     if (BcdStatus == Rc95LdrSuccess && (!Options->PreserveExistingSettings || Store->NewStore))
         BcdStatus = Rc95BcdSetBootManagerSelection(Store->Image,
-            Store->ImageSize, Store->Scratch, Store->BufferCapacity,
+            Store->ImageSize, Store->Scratch, Store->ScratchCapacity,
             BootManagerCell, ObjectGuidBytes);
     if (BcdStatus == Rc95LdrSuccess)
         BcdStatus = Rc95BcdValidateHiveBins(Store->Image, Store->ImageSize);
@@ -2643,10 +2575,14 @@ SetBootStoreOptions(
         RC95BCD_HIVE Hive;
         RC95LDR_STATUS BcdStatus;
         NTSTATUS Status = STATUS_SUCCESS;
-        uint64_t TimeoutValue = BootOptions->Timeout;
+        uint64_t TimeoutValue = 0;
 
+        if (!FieldsToChange)
+            return STATUS_SUCCESS;
         if (BcdStore->Header.ReadOnly)
             return STATUS_ACCESS_DENIED;
+        if (FieldsToChange & BOOT_OPTIONS_TIMEOUT)
+            TimeoutValue = BootOptions->Timeout;
         if ((FieldsToChange & BOOT_OPTIONS_NEXT_BOOTENTRY_KEY) != 0)
         {
             GuidWide = (PCWSTR)BootOptions->NextBootEntryKey;
@@ -2675,7 +2611,7 @@ SetBootStoreOptions(
         {
             BcdStatus = Rc95BcdGrowHiveBins(BcdStore->Image,
                 BcdStore->BufferCapacity, BcdStore->Scratch,
-                BcdStore->BufferCapacity, 0x10000u, &NewSize);
+                BcdStore->ScratchCapacity, 0x10000u, &NewSize);
             if (BcdStatus == Rc95LdrSuccess)
                 BcdStore->ImageSize = NewSize;
             else
@@ -2693,7 +2629,7 @@ SetBootStoreOptions(
             if (BcdStatus == Rc95LdrSuccess)
                 BcdStatus = Rc95BcdUpsertElement(BcdStore->Image,
                     BcdStore->ImageSize, BcdStore->Scratch,
-                    BcdStore->BufferCapacity, BootManagerCell, 0x25000004u,
+                    BcdStore->ScratchCapacity, BootManagerCell, 0x25000004u,
                     TimeoutBytes, sizeof(TimeoutBytes));
             if (BcdStatus != Rc95LdrSuccess)
                 Status = BcdNtStatusFromRc95(BcdStatus);
@@ -2722,7 +2658,7 @@ SetBootStoreOptions(
             if (BcdStatus == Rc95LdrSuccess)
                 BcdStatus = Rc95BcdSetBootManagerSelection(
                     BcdStore->Image, BcdStore->ImageSize,
-                    BcdStore->Scratch, BcdStore->BufferCapacity,
+                    BcdStore->Scratch, BcdStore->ScratchCapacity,
                     BootManagerCell, GuidBytes);
             if (BcdStatus != Rc95LdrSuccess)
                 Status = BcdNtStatusFromRc95(BcdStatus);

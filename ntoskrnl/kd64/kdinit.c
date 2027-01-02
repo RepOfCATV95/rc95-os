@@ -23,6 +23,25 @@
 #define DbgPrint(fmt, ...) (KdpDprintf(fmt, ##__VA_ARGS__), 0)
 #define DbgPrintEx(cmpid, lvl, fmt, ...) (KdpDprintf(fmt, ##__VA_ARGS__), 0)
 
+BOOLEAN KdScreenOnly;
+
+static PCHAR
+KdpFindLoadOption(PCHAR Options, PCSTR Key)
+{
+    SIZE_T Length = strlen(Key);
+    PCHAR Token = Options;
+    while (Token && *Token)
+    {
+        while (*Token == ' ' || *Token == '\t' || *Token == '/' || *Token == '-') ++Token;
+        if (!strncmp(Token, Key, Length) &&
+            (!Token[Length] || Token[Length] == ' ' || Token[Length] == '\t' ||
+             Token[Length] == '='))
+            return Token;
+        while (*Token && *Token != ' ' && *Token != '\t') ++Token;
+    }
+    return NULL;
+}
+
 /* UTILITY FUNCTIONS *********************************************************/
 
 #include <mm/ARM3/miarm.h> // For MiIsMemoryTypeInvisible()
@@ -243,21 +262,28 @@ KdInitSystem(
             /* Upcase it */
             _strupr(CommandLine);
 
+#ifdef _WINKD_
+            {
+                PCHAR Port = KdpFindLoadOption(CommandLine, "DEBUGPORT");
+                KdScreenOnly = Port && !strncmp(Port, "DEBUGPORT=SCREEN", 16) &&
+                    (!Port[16] || Port[16] == ' ' || Port[16] == '\t');
+            }
+#endif
             /* Assume we'll disable KD */
             EnableKd = FALSE;
 
             /* Check for CRASHDEBUG, NODEBUG and just DEBUG */
-            if (strstr(CommandLine, "CRASHDEBUG"))
+            if (KdpFindLoadOption(CommandLine, "CRASHDEBUG"))
             {
                 /* Don't enable KD now, but allow it to be enabled later */
                 KdPitchDebugger = FALSE;
             }
-            else if (strstr(CommandLine, "NODEBUG"))
+            else if (KdpFindLoadOption(CommandLine, "NODEBUG"))
             {
                 /* Don't enable KD and don't let it be enabled later */
                 KdPitchDebugger = TRUE;
             }
-            else if ((DebugLine = strstr(CommandLine, "DEBUG")))
+            else if ((DebugLine = KdpFindLoadOption(CommandLine, "DEBUG")))
             {
                 /* Enable KD */
                 EnableKd = TRUE;
@@ -364,7 +390,7 @@ KdInitSystem(
     KdDebuggerDataBlock.KernBase = (ULONG_PTR)KdVersionBlock.KernBase;
 
     /* Initialize the debugger if requested */
-    if (EnableKd && (NT_SUCCESS(KdDebuggerInitialize0(LoaderBlock))))
+    if (EnableKd && (KdScreenOnly || NT_SUCCESS(KdDebuggerInitialize0(LoaderBlock))))
     {
         /* Now set our real KD routine */
         KiDebugRoutine = KdpTrap;
@@ -399,6 +425,7 @@ KdInitSystem(
         /* Officially enable KD */
         KdPitchDebugger = FALSE;
         KdDebuggerEnabled = TRUE;
+        if (KdScreenOnly) KdDebuggerNotPresent = TRUE;
 
         /* Let user-mode know that it's enabled as well */
         SharedUserData->KdDebuggerEnabled = TRUE;

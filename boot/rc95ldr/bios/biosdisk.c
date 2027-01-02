@@ -9,6 +9,7 @@
 #include "rc95ldr_ntfs_geometry.h"
 #include "../veneer/include/veneer.h"
 #include <string.h>
+#include "rc95ldrkernelswitches.h"
 
 #define GPT_SIGNATURE 0x5452415020494645ULL
 #define GPT_MAX_ENTRIES 128u
@@ -555,6 +556,8 @@ Rc95LdrDiscoverBiosWindows(
 
                     Status=Rc95LdrResolveBcdBootTarget(&Hive,
                         Partitions,PartitionCount,&Candidates[Best],&Trial);
+                    if(Status==Rc95LdrSuccess && MenuSelection && Ops->DebugMode)
+                        Status=Rc95LdrApplyDebugMode(&Trial,*Ops->DebugMode);
                     if(Status!=Rc95LdrSuccess)
                     {
                         if(Status==Rc95LdrInvalidImage||Status==Rc95LdrCorruptData)

@@ -183,6 +183,17 @@ static BOOL ReadAdditionalClock(UINT Slot, WORD Year, TRAY_ADDITIONAL_CLOCK *Clo
     Clock->Zone.DaylightBias = Rule.DaylightBias;
     Clock->Zone.StandardDate = Rule.StandardDate;
     Clock->Zone.DaylightDate = Rule.DaylightDate;
+    typedef BOOL (WINAPI *GET_ZONE_YEAR)(USHORT, PDYNAMIC_TIME_ZONE_INFORMATION, LPTIME_ZONE_INFORMATION);
+    GET_ZONE_YEAR getYear = reinterpret_cast<GET_ZONE_YEAR>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetTimeZoneInformationForYear"));
+    if (getYear)
+    {
+        DYNAMIC_TIME_ZONE_INFORMATION dynamic = {};
+        TIME_ZONE_INFORMATION annual;
+        StringCchCopyW(dynamic.TimeZoneKeyName, _countof(dynamic.TimeZoneKeyName), KeyName);
+        if (getYear(Year, &dynamic, &annual))
+            Clock->Zone = annual;
+    }
     return TRUE;
 }
 

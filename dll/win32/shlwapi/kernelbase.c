@@ -90,13 +90,21 @@ HRESULT WINAPI GetAcceptLanguagesW( LPWSTR langbuf, LPDWORD buflen)
 	return E_FAIL;
 
     mystrlen = (*buflen > 20) ? *buflen : 20 ;
+    if (mystrlen > MAXDWORD / sizeof(WCHAR) - 1)
+        return E_INVALIDARG;
     len = mystrlen * sizeof(WCHAR);
-    mystr = HeapAlloc(GetProcessHeap(), 0, len);
-    mystr[0] = 0;
-    RegOpenKeyW(HKEY_CURRENT_USER, szkeyW, &mykey);
-    lres = RegQueryValueExW(mykey, valueW, 0, &mytype, (PBYTE)mystr, &len);
-    RegCloseKey(mykey);
-    len = lstrlenW(mystr);
+    mystr = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len + sizeof(WCHAR));
+    if (!mystr) return E_OUTOFMEMORY;
+    lres = RegOpenKeyW(HKEY_CURRENT_USER, szkeyW, &mykey);
+    if (!lres)
+    {
+        lres = RegQueryValueExW(mykey, valueW, 0, &mytype, (PBYTE)mystr, &len);
+        RegCloseKey(mykey);
+        if (!lres && (mytype != REG_SZ || len % sizeof(WCHAR) ||
+                      len > mystrlen * sizeof(WCHAR)))
+            lres = ERROR_INVALID_DATA;
+    }
+    len = lres ? 0 : lstrlenW(mystr);
 
     if (!lres && (*buflen > len)) {
         lstrcpyW(langbuf, mystr);

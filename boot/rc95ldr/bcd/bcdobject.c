@@ -297,6 +297,50 @@ Rc95BcdValidateElementPayload(uint32_t ElementId,
     return Rc95BcdDecodeElement(ElementId, &Value, &View);
 }
 
+/* The caller owns a disposable candidate image. */
+static RC95LDR_STATUS
+Rc95BcdCreateTypedObjectInternal(void *Image, size_t ImageSize,
+    void *Scratch, size_t ScratchSize, uint32_t ObjectsCell,
+    const char *ObjectGuid, uint32_t ObjectType, uint32_t *ObjectCell)
+{
+    RC95BCD_HIVE Hive;
+    RC95LDR_STATUS Status;
+    uint32_t DescriptionCell, ElementsCell, ExistingCell, ValueCell, DataCell;
+    uint8_t Type[4], Guid[16];
+
+    if (Rc95BcdParseObjectGuid(ObjectGuid, Guid) != Rc95LdrSuccess || !ObjectType)
+        return Rc95LdrInvalidParameter;
+    Type[0] = (uint8_t)ObjectType;
+    Type[1] = (uint8_t)(ObjectType >> 8);
+    Type[2] = (uint8_t)(ObjectType >> 16);
+    Type[3] = (uint8_t)(ObjectType >> 24);
+    Status = Rc95BcdOpenHive(Image, ImageSize, &Hive);
+    if (Status != Rc95LdrSuccess) return Status;
+    Status = Rc95BcdFindSubKey(&Hive, ObjectsCell, ObjectGuid, &ExistingCell);
+    if (Status == Rc95LdrSuccess) return Rc95LdrAlreadyExists;
+    if (Status != Rc95LdrNotFound) return Status;
+
+    /* Mutate only a caller-owned candidate hive. On any failure the caller
+       must discard that candidate and retain the original store. */
+    Status = Rc95BcdCreateKeyCell(Image, ImageSize, Scratch, ScratchSize,
+                                  ObjectsCell, ObjectGuid, ObjectCell);
+    if (Status != Rc95LdrSuccess) return Status;
+    Status = Rc95BcdCreateKeyCell(Image, ImageSize, Scratch, ScratchSize,
+                                  *ObjectCell, "Description", &DescriptionCell);
+    if (Status != Rc95LdrSuccess) return Status;
+    Status = Rc95BcdCreateValueCell(Image, ImageSize, Scratch, ScratchSize,
+                                    DescriptionCell, "Type", 4u,
+                                    Type, sizeof(Type),
+                                    &ValueCell, &DataCell);
+    if (Status != Rc95LdrSuccess) return Status;
+    Status = Rc95BcdCreateKeyCell(Image, ImageSize, Scratch, ScratchSize,
+                                  *ObjectCell, "Elements", &ElementsCell);
+    if (Status != Rc95LdrSuccess) return Status;
+    (void)ElementsCell;
+
+    return Rc95LdrSuccess;
+}
+
 static RC95LDR_STATUS
 Rc95BcdCreateWindowsLoaderObjectInternal(void *Image, size_t ImageSize,
                                  void *Scratch, size_t ScratchSize,
@@ -314,11 +358,7 @@ Rc95BcdCreateWindowsLoaderObjectInternal(void *Image, size_t ImageSize,
                                  uint32_t LoadOptionsLength,
                                  uint32_t *ObjectCell)
 {
-    static const uint8_t LoaderType[4] = {0x03, 0x00, 0x20, 0x10};
-    RC95BCD_HIVE Hive;
     RC95LDR_STATUS Status;
-    uint32_t DescriptionCell, ElementsCell, ExistingCell;
-    uint32_t ValueCell, DataCell;
 
     if (Image == NULL || Scratch == NULL || ObjectCell == NULL ||
         ObjectsCell == 0xffffffffu || !Rc95BcdIsGuidKeyName(ObjectGuid) ||
@@ -347,29 +387,10 @@ Rc95BcdCreateWindowsLoaderObjectInternal(void *Image, size_t ImageSize,
         if (Status != Rc95LdrSuccess) return Status;
     }
 
-    Status = Rc95BcdOpenHive(Image, ImageSize, &Hive);
+    Status = Rc95BcdCreateTypedObjectInternal(Image, ImageSize,
+        Scratch, ScratchSize, ObjectsCell, ObjectGuid,
+        RC95BCD_OBJECT_OS_LOADER, ObjectCell);
     if (Status != Rc95LdrSuccess) return Status;
-    Status = Rc95BcdFindSubKey(&Hive, ObjectsCell, ObjectGuid, &ExistingCell);
-    if (Status == Rc95LdrSuccess) return Rc95LdrAlreadyExists;
-    if (Status != Rc95LdrNotFound) return Status;
-
-    /* Mutate only a caller-owned candidate hive. On any failure the caller
-       must discard that candidate and retain the original store. */
-    Status = Rc95BcdCreateKeyCell(Image, ImageSize, Scratch, ScratchSize,
-                                  ObjectsCell, ObjectGuid, ObjectCell);
-    if (Status != Rc95LdrSuccess) return Status;
-    Status = Rc95BcdCreateKeyCell(Image, ImageSize, Scratch, ScratchSize,
-                                  *ObjectCell, "Description", &DescriptionCell);
-    if (Status != Rc95LdrSuccess) return Status;
-    Status = Rc95BcdCreateValueCell(Image, ImageSize, Scratch, ScratchSize,
-                                    DescriptionCell, "Type", 4u,
-                                    LoaderType, sizeof(LoaderType),
-                                    &ValueCell, &DataCell);
-    if (Status != Rc95LdrSuccess) return Status;
-    Status = Rc95BcdCreateKeyCell(Image, ImageSize, Scratch, ScratchSize,
-                                  *ObjectCell, "Elements", &ElementsCell);
-    if (Status != Rc95LdrSuccess) return Status;
-    (void)ElementsCell;
 
     Status = Rc95BcdUpsertElementInternal(Image, ImageSize, Scratch, ScratchSize,
         *ObjectCell, 0x11000001u, ApplicationDevice, ApplicationDeviceLength);
@@ -504,4 +525,232 @@ Rc95BcdCreateWindowsLoaderObject(void *Image, size_t ImageSize,
     Status = Rc95BcdFinishCompound(Image, ImageSize, Scratch, Status);
     if (Status == Rc95LdrSuccess) *ObjectCell = Created;
     return Status;
+}
+
+
+RC95LDR_STATUS
+Rc95BcdCreateObject(void *Image, size_t ImageSize,
+    void *Scratch, size_t ScratchSize, const char *ObjectGuid,
+    uint32_t ObjectType, const void *Description, uint32_t DescriptionLength,
+    uint32_t *ObjectCell)
+{
+    RC95BCD_HIVE Hive;
+    RC95LDR_STATUS Status;
+    uint32_t Objects, Created = 0xffffffffu;
+    uint8_t Guid[16];
+
+    if (!ObjectCell || !ObjectGuid ||
+        Rc95BcdParseObjectGuid(ObjectGuid, Guid) != Rc95LdrSuccess ||
+        Rc95BcdInputOverlaps(ObjectCell, sizeof(*ObjectCell), Image, ImageSize) ||
+        Rc95BcdInputOverlaps(ObjectCell, sizeof(*ObjectCell), Scratch, ScratchSize) ||
+        Rc95BcdInputOverlaps(ObjectGuid, 39u, Scratch, ScratchSize) ||
+        Rc95BcdInputOverlaps(Description, DescriptionLength, Scratch, ScratchSize) ||
+        (DescriptionLength && !Description))
+        return Rc95LdrInvalidParameter;
+
+    /* Only object types with an established RC95 store contract can be
+     * authored. Enumeration still exposes unknown types in existing stores. */
+    if (ObjectType != RC95BCD_OBJECT_BOOT_MANAGER &&
+        ObjectType != RC95BCD_OBJECT_OS_LOADER &&
+        ObjectType != RC95BCD_OBJECT_DEVICE_OPTIONS)
+        return Rc95LdrUnsupported;
+    if (DescriptionLength)
+    {
+        Status = Rc95BcdValidateElementPayload(0x12000004u, RC95BCD_REG_BINARY,
+            Description, DescriptionLength);
+        if (Status != Rc95LdrSuccess) return Status;
+    }
+    Status = Rc95BcdBeginCompound(Image, ImageSize, Scratch, ScratchSize);
+    if (Status != Rc95LdrSuccess) return Status;
+    Status = Rc95BcdOpenHive(Scratch, ImageSize, &Hive);
+    if (Status == Rc95LdrSuccess)
+        Status = Rc95BcdFindSubKey(&Hive, Hive.RootCell, "Objects", &Objects);
+    if (Status == Rc95LdrSuccess)
+        Status = Rc95BcdCreateTypedObjectInternal(Scratch, ImageSize,
+            (uint8_t *)Scratch + ImageSize, ImageSize, Objects, ObjectGuid,
+            ObjectType, &Created);
+    if (Status == Rc95LdrSuccess && DescriptionLength)
+        Status = Rc95BcdUpsertElementInternal(Scratch, ImageSize,
+            (uint8_t *)Scratch + ImageSize, ImageSize, Created, 0x12000004u,
+            Description, DescriptionLength);
+    Status = Rc95BcdFinishCompound(Image, ImageSize, Scratch, Status);
+    if (Status == Rc95LdrSuccess) *ObjectCell = Created;
+    return Status;
+}
+
+RC95LDR_STATUS
+Rc95BcdGetObjectType(const RC95BCD_HIVE *Hive, uint32_t ObjectCell,
+                     uint32_t *ObjectType)
+{
+    uint32_t Description;
+    RC95BCD_VALUE Value;
+    RC95LDR_STATUS Status;
+    if (!Hive || !ObjectType)
+        return Rc95LdrInvalidParameter;
+    Status = Rc95BcdFindSubKey(Hive, ObjectCell, "Description", &Description);
+    if (Status == Rc95LdrSuccess)
+        Status = Rc95BcdFindValue(Hive, Description, "Type", &Value);
+    if (Status != Rc95LdrSuccess || Value.Type != 4u || Value.Length != 4u ||
+        Rc95LdrReadU32(Value.Data) == 0)
+        return Rc95LdrCorruptData;
+    *ObjectType = Rc95LdrReadU32(Value.Data);
+    return Rc95LdrSuccess;
+}
+
+typedef struct _RC95BCD_OBJECT_ENUM_CONTEXT
+{
+    const RC95BCD_HIVE *Hive;
+    uint32_t Mask, Type;
+    RC95BCD_OBJECT_ENUM_CALLBACK Callback;
+    void *Context;
+} RC95BCD_OBJECT_ENUM_CONTEXT;
+
+static RC95LDR_STATUS
+Rc95BcdVisitObjectKey(const RC95BCD_KEY_INFO *Key, void *Opaque)
+{
+    RC95BCD_OBJECT_ENUM_CONTEXT *State = (RC95BCD_OBJECT_ENUM_CONTEXT *)Opaque;
+    RC95BCD_OBJECT_INFO Info;
+    uint8_t Guid[16];
+    uint32_t Index, Width = (Key->Flags & 0x20u) ? 1u : 2u;
+    RC95LDR_STATUS Status;
+    if (Key->NameLength != 38u * Width)
+        return Rc95LdrCorruptData;
+    for (Index = 0; Index < 38u; ++Index)
+    {
+        uint16_t Ch = Width == 1u ? Key->Name[Index] :
+            Rc95LdrReadU16(Key->Name + Index * 2u);
+        if (Ch > 127u)
+            return Rc95LdrCorruptData;
+        Info.Guid[Index] = (char)Ch;
+    }
+    Info.Guid[38] = 0;
+    if (Rc95BcdParseObjectGuid(Info.Guid, Guid) != Rc95LdrSuccess)
+        return Rc95LdrCorruptData;
+    Info.Cell = Key->Cell;
+    Status = Rc95BcdGetObjectType(State->Hive, Info.Cell, &Info.Type);
+    if (Status != Rc95LdrSuccess)
+        return Status;
+    if (!State->Mask || (Info.Type & State->Mask) == State->Type)
+        return State->Callback(&Info, State->Context);
+    return Rc95LdrSuccess;
+}
+
+RC95LDR_STATUS
+Rc95BcdEnumerateObjects(const RC95BCD_HIVE *Hive, uint32_t Mask, uint32_t Type,
+                       RC95BCD_OBJECT_ENUM_CALLBACK Callback, void *Context)
+{
+    RC95BCD_OBJECT_ENUM_CONTEXT State;
+    uint32_t Objects;
+    RC95LDR_STATUS Status;
+    if (!Hive || !Callback || (Type & ~Mask))
+        return Rc95LdrInvalidParameter;
+    State.Hive = Hive;
+    State.Mask = Mask;
+    State.Type = Type;
+    State.Callback = Callback;
+    State.Context = Context;
+    Status = Rc95BcdFindSubKey(Hive, Hive->RootCell, "Objects", &Objects);
+    if (Status != Rc95LdrSuccess)
+        return Status;
+    return Rc95BcdEnumerateSubKeys(Hive, Objects, Rc95BcdVisitObjectKey, &State);
+}
+
+static void
+Rc95BcdFormatGuidBytes(const uint8_t *Guid, char Name[39])
+{
+    static const char Hex[] = "0123456789abcdef";
+    static const uint8_t Order[16] = {3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
+    uint32_t Index, Pos = 1;
+    Name[0] = '{';
+    for (Index = 0; Index < 16; ++Index)
+    {
+        uint8_t Byte = Guid[Order[Index]];
+        if (Index == 4 || Index == 6 || Index == 8 || Index == 10)
+            Name[Pos++] = '-';
+        Name[Pos++] = Hex[Byte >> 4];
+        Name[Pos++] = Hex[Byte & 15u];
+    }
+    Name[Pos++] = '}';
+    Name[Pos] = 0;
+}
+
+RC95LDR_STATUS
+Rc95BcdEnumerateActiveObjects(const RC95BCD_HIVE *Hive,
+    RC95BCD_OBJECT_ENUM_CALLBACK Callback, void *Context)
+{
+    static const char Manager[] = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+    RC95BCD_OBJECT_INFO Info;
+    RC95BCD_VALUE Value;
+    RC95BCD_ELEMENT_VIEW Order, Default;
+    RC95LDR_STATUS Status;
+    uint32_t Index, Prior;
+    int HasDefault = 0;
+    uint8_t ManagerGuid[16], Zero[16] = {0};
+
+    if (!Hive || !Callback)
+        return Rc95LdrInvalidParameter;
+    memcpy(Info.Guid, Manager, sizeof(Manager));
+    Status = Rc95BcdFindObject(Hive, Manager, &Info.Cell);
+    if (Status == Rc95LdrNotFound)
+        return Rc95LdrSuccess;
+    if (Status != Rc95LdrSuccess)
+        return Status;
+    Status = Rc95BcdGetObjectType(Hive, Info.Cell, &Info.Type);
+    if (Status != Rc95LdrSuccess || Info.Type != RC95BCD_OBJECT_BOOT_MANAGER)
+        return Rc95LdrCorruptData;
+
+    memset(&Order, 0, sizeof(Order));
+    Status = Rc95BcdFindElement(Hive, Info.Cell, 0x24000001u, &Value);
+    if (Status == Rc95LdrSuccess)
+    {
+        Status = Rc95BcdDecodeElement(0x24000001u, &Value, &Order);
+        if (Status != Rc95LdrSuccess || Order.ItemCount > RC95BCD_MAX_DISPLAY_ORDER)
+            return Rc95LdrCorruptData;
+    }
+    else if (Status != Rc95LdrNotFound)
+        return Status;
+    Status = Rc95BcdFindElement(Hive, Info.Cell, 0x23000003u, &Value);
+    if (Status == Rc95LdrSuccess)
+    {
+        Status = Rc95BcdDecodeElement(0x23000003u, &Value, &Default);
+        if (Status != Rc95LdrSuccess)
+            return Status;
+        HasDefault = 1;
+    }
+    else if (Status != Rc95LdrNotFound)
+        return Status;
+
+    Status = Rc95BcdParseObjectGuid(Manager, ManagerGuid);
+    if (Status != Rc95LdrSuccess)
+        return Status;
+    Status = Callback(&Info, Context);
+    if (Status != Rc95LdrSuccess)
+        return Status;
+    for (Index = 0; Index < Order.ItemCount + (uint32_t)HasDefault; ++Index)
+    {
+        const uint8_t *Guid = Index < Order.ItemCount ?
+            Order.Items + Index * 16u : Default.Data;
+        if (!memcmp(Guid, Zero, 16u) || !memcmp(Guid, ManagerGuid, 16u))
+            return Rc95LdrCorruptData;
+        for (Prior = 0; Prior < Index; ++Prior)
+            if (!memcmp(Guid, Order.Items + Prior * 16u, 16u))
+                break;
+        if (Prior < Index)
+        {
+            if (Index == Order.ItemCount)
+                break;
+            return Rc95LdrCorruptData;
+        }
+        Rc95BcdFormatGuidBytes(Guid, Info.Guid);
+        Status = Rc95BcdFindObject(Hive, Info.Guid, &Info.Cell);
+        if (Status != Rc95LdrSuccess)
+            return Status;
+        Status = Rc95BcdGetObjectType(Hive, Info.Cell, &Info.Type);
+        if (Status != Rc95LdrSuccess)
+            return Status;
+        Status = Callback(&Info, Context);
+        if (Status != Rc95LdrSuccess)
+            return Status;
+    }
+    return Rc95LdrSuccess;
 }

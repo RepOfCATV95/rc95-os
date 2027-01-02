@@ -729,3 +729,18 @@ bootstrap stack; both use the same 512 KiB budget. The El Torito status query
 uses the 19-byte Specification Packet: the boot image RBA is at offset 4;
 bytes 16–18 are geometry, not an image address. The BIOS call does not return
 the boot catalog LBA, so that field is zero (unknown).
+
+
+### Installable boot sectors on MSVC builds
+
+The x86 installable MBR, FAT16/FAT32, NTFS and Btrfs VBRs and the VNR1
+shim use the shared GNU real-mode sources in `bootsect/`. The OS payload
+can still be compiled using MSVC. On Windows, install MSYS2 UCRT64 GCC
+and binutils (the x86 MSVC CI jobs do this automatically), then pass
+the matching executables through the CMake cache entries
+`RC95LDR_MSVC_BOOTSECT_GCC`, `RC95LDR_MSVC_BOOTSECT_LD`, and
+`RC95LDR_MSVC_BOOTSECT_OBJCOPY` if they are not on PATH. Media configuration
+fails if the tools are missing instead of silently omitting these images.
+Setup prefers the deployed WIM `Boot/PCAT` assets, validates size and
+the BIOS signature, and still requires 512-byte logical sectors for
+raw BIOS installation with the current persistent recovery journal.

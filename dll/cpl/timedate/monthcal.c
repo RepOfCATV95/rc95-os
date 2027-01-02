@@ -2,7 +2,7 @@
  * PROJECT:    RC95-OS Time and Date Control Panel
  * LICENSE:    GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
  * PURPOSE:    Native month calendar and time edit dialog
- * COPYRIGHT:  Copyright 1997-2028 Republic of CATV 95 <catv95republic@proton.me>
+ * COPYRIGHT:  Copyright 1997-2029 Republic of CATV 95 <catv95republic@proton.me>
  */
 #include "timedate.h"
 
@@ -21,6 +21,24 @@ static INT_PTR CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         DateTime_SetSystemtime(GetDlgItem(hwnd, IDC_TIME_PICKER), GDT_VALID, value);
         return TRUE;
+    }
+    if (msg == WM_DRAWITEM && wp == IDC_CLOCK)
+    {
+        DRAWITEMSTRUCT *draw = (DRAWITEMSTRUCT *)lp;
+        SYSTEMTIME time;
+        /* The clock previews the picker, including changes not yet accepted. */
+        if (DateTime_GetSystemtime(GetDlgItem(hwnd, IDC_TIME_PICKER), &time) == GDT_VALID)
+            TdDrawClock(draw->hDC, &draw->rcItem, &time);
+        return TRUE;
+    }
+    if (msg == WM_NOTIFY)
+    {
+        const NMHDR *header = (const NMHDR *)lp;
+        if (header->idFrom == IDC_TIME_PICKER && header->code == DTN_DATETIMECHANGE)
+        {
+            InvalidateRect(GetDlgItem(hwnd, IDC_CLOCK), NULL, FALSE);
+            return TRUE;
+        }
     }
     if (msg == WM_COMMAND)
     {

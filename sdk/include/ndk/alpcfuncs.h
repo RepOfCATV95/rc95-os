@@ -225,6 +225,13 @@ NTSYSAPI NTSTATUS NTAPI
 ZwAlpcDeletePortSection(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE SectionHandle);
 
 NTSYSAPI NTSTATUS NTAPI
+ZwAlpcCreateResourceReserve(HANDLE PortHandle, ULONG Flags, SIZE_T MessageSize,
+                            PALPC_HANDLE ResourceId);
+
+NTSYSAPI NTSTATUS NTAPI
+ZwAlpcDeleteResourceReserve(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE ResourceId);
+
+NTSYSAPI NTSTATUS NTAPI
 ZwAlpcOpenSenderProcess(PHANDLE ProcessHandle, HANDLE PortHandle,
                          PPORT_MESSAGE PortMessage, ULONG Flags,
                          ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes);

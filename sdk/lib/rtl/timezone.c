@@ -9,149 +9,242 @@
 /* INCLUDES *****************************************************************/
 
 #include <rtl.h>
+#include <ndk/cmfuncs.h>
 
 #define NDEBUG
 #include <debug.h>
 
 /* FUNCTIONS ***************************************************************/
 
-/*
- * @implemented
- */
-NTSTATUS
-NTAPI
-RtlQueryTimeZoneInformation(PRTL_TIME_ZONE_INFORMATION TimeZoneInformation)
+/* Fixed-size queries must not use RTL_QUERY_REGISTRY_DIRECT with an
+ * untrusted registry type or length. Native TIME_FIELDS are used in the
+ * active control set; the zone database TZI uses SYSTEMTIME. */
+static NTSTATUS
+RtlpReadZoneValue(HANDLE Key, PCWSTR Name, ULONG Type, PVOID Value,
+                  ULONG Capacity, BOOLEAN String)
 {
-    RTL_QUERY_REGISTRY_TABLE QueryTable[8];
-    UNICODE_STRING StandardName;
-    UNICODE_STRING DaylightName;
+    union
+    {
+        KEY_VALUE_PARTIAL_INFORMATION Info;
+        UCHAR Bytes[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 256];
+    } Buffer;
+    UNICODE_STRING ValueName;
+    ULONG Length;
     NTSTATUS Status;
 
-    DPRINT("RtlQueryTimeZoneInformation()\n");
+    RtlInitUnicodeString(&ValueName, Name);
+    Status = ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation,
+                             &Buffer, sizeof(Buffer), &Length);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Length > sizeof(Buffer) || Length < FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) ||
+        Buffer.Info.Type != Type ||
+        Buffer.Info.DataLength > Capacity ||
+        Buffer.Info.DataLength > Length - FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data))
+        return STATUS_DATA_ERROR;
 
-    RtlZeroMemory(QueryTable,
-                  sizeof(QueryTable));
+    if (String)
+    {
+        ULONG Bytes = Buffer.Info.DataLength;
+        WCHAR Last = 0;
+        if (Bytes % sizeof(WCHAR))
+            return STATUS_DATA_ERROR;
+        if (Bytes)
+            RtlCopyMemory(&Last, Buffer.Info.Data + Bytes - sizeof(WCHAR), sizeof(Last));
+        if (Bytes == Capacity && Last)
+            return STATUS_DATA_ERROR;
+        RtlZeroMemory(Value, Capacity);
+        RtlCopyMemory(Value, Buffer.Info.Data, Bytes);
+    }
+    else
+    {
+        if (Buffer.Info.DataLength != Capacity)
+            return STATUS_DATA_ERROR;
+        RtlCopyMemory(Value, Buffer.Info.Data, Capacity);
+    }
+    return STATUS_SUCCESS;
+}
 
-    StandardName.Length = 0;
-    StandardName.MaximumLength = 32 * sizeof(WCHAR);
-    StandardName.Buffer = TimeZoneInformation->StandardName;
+static NTSTATUS
+RtlpOpenZoneKey(PCWSTR Path, HANDLE Root, PHANDLE Key)
+{
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               Root, NULL);
+    return ZwOpenKey(Key, KEY_QUERY_VALUE, &Attributes);
+}
 
-    DaylightName.Length = 0;
-    DaylightName.MaximumLength = 32 * sizeof(WCHAR);
-    DaylightName.Buffer = TimeZoneInformation->DaylightName;
+NTSTATUS
+NTAPI
+RtlQueryDynamicTimeZoneInformation(PRTL_DYNAMIC_TIME_ZONE_INFORMATION Info)
+{
+    RTL_DYNAMIC_TIME_ZONE_INFORMATION Local;
+    HANDLE Key;
+    ULONG Disabled = 0;
+    NTSTATUS Status;
 
-    QueryTable[0].Name = L"Bias";
-    QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[0].EntryContext = &TimeZoneInformation->Bias;
+    if (!Info)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&Local, sizeof(Local));
+    Status = RtlpOpenZoneKey(L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\TimeZoneInformation",
+                             NULL, &Key);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    QueryTable[1].Name = L"StandardName";
-    QueryTable[1].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[1].EntryContext = &StandardName;
+#define READ_ZONE(Name, Type, Member, String) \
+    do { Status = RtlpReadZoneValue(Key, L##Name, Type, &Local.Member, \
+                                  sizeof(Local.Member), String); \
+         if (!NT_SUCCESS(Status)) goto Done; } while (0)
+    READ_ZONE("Bias", REG_DWORD, Bias, FALSE);
+    READ_ZONE("StandardName", REG_SZ, StandardName, TRUE);
+    READ_ZONE("StandardBias", REG_DWORD, StandardBias, FALSE);
+    READ_ZONE("StandardStart", REG_BINARY, StandardDate, FALSE);
+    READ_ZONE("DaylightName", REG_SZ, DaylightName, TRUE);
+    READ_ZONE("DaylightBias", REG_DWORD, DaylightBias, FALSE);
+    READ_ZONE("DaylightStart", REG_BINARY, DaylightDate, FALSE);
+#undef READ_ZONE
 
-    QueryTable[2].Name = L"StandardBias";
-    QueryTable[2].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[2].EntryContext = &TimeZoneInformation->StandardBias;
-
-    QueryTable[3].Name = L"StandardStart";
-    QueryTable[3].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[3].EntryContext = &TimeZoneInformation->StandardDate;
-
-    QueryTable[4].Name = L"DaylightName";
-    QueryTable[4].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[4].EntryContext = &DaylightName;
-
-    QueryTable[5].Name = L"DaylightBias";
-    QueryTable[5].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[5].EntryContext = &TimeZoneInformation->DaylightBias;
-
-    QueryTable[6].Name = L"DaylightStart";
-    QueryTable[6].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[6].EntryContext = &TimeZoneInformation->DaylightDate;
-
-    Status = RtlQueryRegistryValues(RTL_REGISTRY_CONTROL,
-                                    L"TimeZoneInformation",
-                                    QueryTable,
-                                    NULL,
-                                    NULL);
-
+    Status = RtlpReadZoneValue(Key, L"TimeZoneKeyName", REG_SZ,
+                               Local.TimeZoneKeyName, sizeof(Local.TimeZoneKeyName), TRUE);
+    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND)
+        goto Done;
+    Status = RtlpReadZoneValue(Key, L"DynamicDaylightTimeDisabled", REG_DWORD,
+                               &Disabled, sizeof(Disabled), FALSE);
+    if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND)
+        goto Done;
+    Local.DynamicDaylightTimeDisabled = Disabled != 0;
+    *Info = Local;
+    Status = STATUS_SUCCESS;
+Done:
+    ZwClose(Key);
     return Status;
 }
 
-/*
- * @implemented
- */
 NTSTATUS
 NTAPI
-RtlQueryDynamicTimeZoneInformation(PRTL_DYNAMIC_TIME_ZONE_INFORMATION TimeZoneInformation)
+RtlQueryTimeZoneInformation(PRTL_TIME_ZONE_INFORMATION Info)
 {
-    RTL_QUERY_REGISTRY_TABLE QueryTable[10];
-    UNICODE_STRING StandardName;
-    UNICODE_STRING DaylightName;
-    UNICODE_STRING TimeZoneKeyName;
+    RTL_DYNAMIC_TIME_ZONE_INFORMATION Dynamic;
     NTSTATUS Status;
 
-    DPRINT("RtlQueryDynamicTimeZoneInformation()\n");
-
-    RtlZeroMemory(QueryTable,
-                  sizeof(QueryTable));
-
-    StandardName.Length = 0;
-    StandardName.MaximumLength = 32 * sizeof(WCHAR);
-    StandardName.Buffer = TimeZoneInformation->StandardName;
-
-    DaylightName.Length = 0;
-    DaylightName.MaximumLength = 32 * sizeof(WCHAR);
-    DaylightName.Buffer = TimeZoneInformation->DaylightName;
-
-    TimeZoneKeyName.Length = 0;
-    TimeZoneKeyName.MaximumLength = 128 * sizeof(WCHAR);
-    TimeZoneKeyName.Buffer = TimeZoneInformation->TimeZoneKeyName;
-
-    QueryTable[0].Name = L"Bias";
-    QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[0].EntryContext = &TimeZoneInformation->Bias;
-
-    QueryTable[1].Name = L"StandardName";
-    QueryTable[1].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[1].EntryContext = &StandardName;
-
-    QueryTable[2].Name = L"StandardBias";
-    QueryTable[2].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[2].EntryContext = &TimeZoneInformation->StandardBias;
-
-    QueryTable[3].Name = L"StandardStart";
-    QueryTable[3].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[3].EntryContext = &TimeZoneInformation->StandardDate;
-
-    QueryTable[4].Name = L"DaylightName";
-    QueryTable[4].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[4].EntryContext = &DaylightName;
-
-    QueryTable[5].Name = L"DaylightBias";
-    QueryTable[5].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[5].EntryContext = &TimeZoneInformation->DaylightBias;
-
-    QueryTable[6].Name = L"DaylightStart";
-    QueryTable[6].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[6].EntryContext = &TimeZoneInformation->DaylightDate;
-
-    QueryTable[7].Name = L"TimeZoneKeyName";
-    QueryTable[7].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[7].EntryContext = &TimeZoneKeyName;
-    
-    LONG DynamicDaylightTimeDisabled = 0;
-    QueryTable[8].Name = L"DynamicDaylightTimeDisabled";
-    QueryTable[8].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    QueryTable[8].EntryContext = &DynamicDaylightTimeDisabled;
-
-    Status = RtlQueryRegistryValues(RTL_REGISTRY_CONTROL,
-                                    L"TimeZoneInformation",
-                                    QueryTable,
-                                    NULL,
-                                    NULL);
-    TimeZoneInformation->DynamicDaylightTimeDisabled = DynamicDaylightTimeDisabled ? 1 : 0;
-
+    if (!Info)
+        return STATUS_INVALID_PARAMETER;
+    Status = RtlQueryDynamicTimeZoneInformation(&Dynamic);
+    if (NT_SUCCESS(Status))
+        RtlCopyMemory(Info, &Dynamic, sizeof(*Info));
     return Status;
+}
+
+/* Registry TZI records use Win32 SYSTEMTIME order, not TIME_FIELDS. */
+typedef struct _RTL_ZONE_RULE
+{
+    LONG Bias, StandardBias, DaylightBias;
+    SYSTEMTIME StandardDate, DaylightDate;
+} RTL_ZONE_RULE;
+
+static TIME_FIELDS
+RtlpZoneDateToFields(const SYSTEMTIME *Date)
+{
+    TIME_FIELDS Fields;
+    Fields.Year = Date->wYear;
+    Fields.Month = Date->wMonth;
+    Fields.Day = Date->wDay;
+    Fields.Hour = Date->wHour;
+    Fields.Minute = Date->wMinute;
+    Fields.Second = Date->wSecond;
+    Fields.Milliseconds = Date->wMilliseconds;
+    Fields.Weekday = Date->wDayOfWeek;
+    return Fields;
+}
+
+/* Internal helper shared with the executive: resolve a database rule for
+ * the requested year, clamping outside the published range. Missing
+ * dynamic data falls back to the zone's static TZI or supplied rule. */
+NTSTATUS
+NTAPI
+RtlpQueryDynamicTimeZoneYear(PRTL_DYNAMIC_TIME_ZONE_INFORMATION Info, ULONG Year,
+                             PRTL_TIME_ZONE_INFORMATION Rule)
+{
+    HANDLE Root, Key, Dynamic;
+    RTL_ZONE_RULE Data;
+    ULONG First, Last, Index;
+    WCHAR NameBuffer[16];
+    UNICODE_STRING Name;
+    NTSTATUS Status;
+
+    RtlCopyMemory(Rule, Info, sizeof(*Rule));
+    if (!Info->TimeZoneKeyName[0])
+        return STATUS_SUCCESS;
+    for (Index = 0; Index < RTL_NUMBER_OF(Info->TimeZoneKeyName); ++Index)
+    {
+        WCHAR Ch = Info->TimeZoneKeyName[Index];
+        if (!Ch) break;
+        if (Ch == L'\\' || Ch == L'/') return STATUS_INVALID_PARAMETER;
+    }
+    if (Index == RTL_NUMBER_OF(Info->TimeZoneKeyName))
+        return STATUS_INVALID_PARAMETER;
+    Status = RtlpOpenZoneKey(L"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
+                             NULL, &Root);
+    if (!NT_SUCCESS(Status)) goto Disable;
+    Status = RtlpOpenZoneKey(Info->TimeZoneKeyName, Root, &Key);
+    ZwClose(Root);
+    if (!NT_SUCCESS(Status)) goto Disable;
+
+    Status = RtlpOpenZoneKey(L"Dynamic DST", Key, &Dynamic);
+    if (NT_SUCCESS(Status))
+    {
+        Status = RtlpReadZoneValue(Dynamic, L"FirstEntry", REG_DWORD, &First, sizeof(First), FALSE);
+        if (NT_SUCCESS(Status))
+            Status = RtlpReadZoneValue(Dynamic, L"LastEntry", REG_DWORD, &Last, sizeof(Last), FALSE);
+        if (NT_SUCCESS(Status) && First && First <= Last && Last <= MAXUSHORT)
+        {
+            Year = min(max(Year, First), Last);
+            Name.Buffer = NameBuffer;
+            Name.Length = 0;
+            Name.MaximumLength = sizeof(NameBuffer);
+            Status = RtlIntegerToUnicodeString(Year, 10, &Name);
+            if (NT_SUCCESS(Status))
+            {
+                NameBuffer[Name.Length / sizeof(WCHAR)] = 0;
+                Status = RtlpReadZoneValue(Dynamic, NameBuffer, REG_BINARY, &Data, sizeof(Data), FALSE);
+            }
+        }
+        else Status = STATUS_DATA_ERROR;
+        ZwClose(Dynamic);
+    }
+    if (!NT_SUCCESS(Status))
+        Status = RtlpReadZoneValue(Key, L"TZI", REG_BINARY, &Data, sizeof(Data), FALSE);
+    ZwClose(Key);
+    if (NT_SUCCESS(Status))
+    {
+        Rule->Bias = Data.Bias;
+        Rule->StandardBias = Data.StandardBias;
+        Rule->DaylightBias = Data.DaylightBias;
+        Rule->StandardDate = RtlpZoneDateToFields(&Data.StandardDate);
+        Rule->DaylightDate = RtlpZoneDateToFields(&Data.DaylightDate);
+    }
+Disable:
+    if (Info->DynamicDaylightTimeDisabled)
+    {
+        LONGLONG Bias = (LONGLONG)Rule->Bias + Rule->StandardBias;
+        if (Bias < -(LONGLONG)MAXLONG - 1 || Bias > MAXLONG) return STATUS_INVALID_PARAMETER;
+        Rule->Bias = (LONG)Bias;
+        Rule->StandardBias = Rule->DaylightBias = 0;
+        RtlZeroMemory(&Rule->StandardDate, sizeof(Rule->StandardDate));
+        RtlZeroMemory(&Rule->DaylightDate, sizeof(Rule->DaylightDate));
+    }
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN
+RtlpZoneNameTerminated(const WCHAR *Name, ULONG Count)
+{
+    ULONG Index;
+    for (Index = 0; Index < Count; ++Index)
+        if (!Name[Index]) return TRUE;
+    return FALSE;
 }
 
 /*
@@ -163,6 +256,11 @@ RtlSetTimeZoneInformation(PRTL_TIME_ZONE_INFORMATION TimeZoneInformation)
 {
     SIZE_T Length;
     NTSTATUS Status;
+
+    if (!TimeZoneInformation ||
+        !RtlpZoneNameTerminated(TimeZoneInformation->StandardName, RTL_NUMBER_OF(TimeZoneInformation->StandardName)) ||
+        !RtlpZoneNameTerminated(TimeZoneInformation->DaylightName, RTL_NUMBER_OF(TimeZoneInformation->DaylightName)))
+        return STATUS_INVALID_PARAMETER;
 
     DPRINT("RtlSetTimeZoneInformation()\n");
 
@@ -241,6 +339,9 @@ RtlSetTimeZoneInformation(PRTL_TIME_ZONE_INFORMATION TimeZoneInformation)
                                    &TimeZoneInformation->DaylightDate,
                                    sizeof(SYSTEMTIME));
 
+    if (!NT_SUCCESS(Status))
+        return Status;
+
     /* SetTimeZoneInformation does not support dynamic daylight time */
     WCHAR EmptyString[] = L"";
     Status = RtlWriteRegistryValue(RTL_REGISTRY_CONTROL,
@@ -274,7 +375,14 @@ NTAPI
 RtlSetDynamicTimeZoneInformation(PRTL_DYNAMIC_TIME_ZONE_INFORMATION TimeZoneInformation)
 {
     SIZE_T Length;
+    LONG DynamicDisabled;
     NTSTATUS Status;
+
+    if (!TimeZoneInformation ||
+        !RtlpZoneNameTerminated(TimeZoneInformation->StandardName, RTL_NUMBER_OF(TimeZoneInformation->StandardName)) ||
+        !RtlpZoneNameTerminated(TimeZoneInformation->DaylightName, RTL_NUMBER_OF(TimeZoneInformation->DaylightName)) ||
+        !RtlpZoneNameTerminated(TimeZoneInformation->TimeZoneKeyName, RTL_NUMBER_OF(TimeZoneInformation->TimeZoneKeyName)))
+        return STATUS_INVALID_PARAMETER;
 
     DPRINT("RtlSetTimeZoneInformation()\n");
 
@@ -364,14 +472,14 @@ RtlSetDynamicTimeZoneInformation(PRTL_DYNAMIC_TIME_ZONE_INFORMATION TimeZoneInfo
                                    L"TimeZoneKeyName",
                                    REG_SZ,
                                    &TimeZoneInformation->TimeZoneKeyName,
-                                   Length);
+                                   (ULONG)Length);
 
     if (!NT_SUCCESS(Status))
     {
         return Status;
     }
 
-    LONG DynamicDisabled = TimeZoneInformation->DynamicDaylightTimeDisabled == TRUE ? 1 : 0;
+    DynamicDisabled = TimeZoneInformation->DynamicDaylightTimeDisabled != FALSE ? 1 : 0;
 
     Status = RtlWriteRegistryValue(RTL_REGISTRY_CONTROL,
                                    L"TimeZoneInformation",

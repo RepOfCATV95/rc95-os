@@ -26,6 +26,8 @@
 typedef struct _RC95LDR_UEFI_BLOCK_DEVICE_SLOT {
     EFI_HANDLE Handle;
     EFI_BLOCK_IO_PROTOCOL *Protocol;
+    EFI_BOOT_SERVICES *BootServices;
+    const UINT32 *Shutdown;
     const UINT8 *DevicePath;
     UINTN DevicePathBytes;
     UINT32 InUse;

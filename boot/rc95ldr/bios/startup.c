@@ -22,13 +22,16 @@
 #include <string.h>
 #include <stddef.h>
 
+#if defined(RC95LDR_BIOS_NATIVE_I386) || defined(RC95LDR_BIOS_NATIVE_AMD64)
+extern uint32_t Rc95LdrBiosReadClockTick(void);
+
 /* BIOS data-area timer, approximately 18.2065 Hz; unwrap midnight. */
 static RC95LDR_STATUS BiosQueryMonotonicMilliseconds(void *Context,uint64_t *Ms)
 {
     RC95LDR_BIOS_STARTUP *S=(RC95LDR_BIOS_STARTUP *)Context;
     uint32_t Tick,Delta;
     if(!S||!Ms)return Rc95LdrInvalidParameter;
-    Tick=*(volatile const uint32_t *)(uintptr_t)0x46cu;
+    Tick=Rc95LdrBiosReadClockTick();
     if(Tick>=0x1800b0u)return Rc95LdrUnsupported;
     if(!S->ClockInitialized){S->ClockInitialized=1;S->ClockLastTick=Tick;S->ClockElapsedTicks=0;}
     Delta=Tick>=S->ClockLastTick?Tick-S->ClockLastTick:0x1800b0u-S->ClockLastTick+Tick;
@@ -38,7 +41,33 @@ static RC95LDR_STATUS BiosQueryMonotonicMilliseconds(void *Context,uint64_t *Ms)
         (S->ClockElapsedTicks%1193182u)*65536000u/1193182u;
     return Rc95LdrSuccess;
 }
+#endif
 
+
+static int
+BiosThermalProbe(void *Context)
+{
+    (void)Context;
+#if defined(RC95LDR_BIOS_HOST_TEST)
+    return 0; /* Host fixtures must never execute privileged thermal MSRs. */
+#else
+    return Rc95LdrNativeCpuThermalCritical();
+#endif
+}
+
+static RC95LDR_STATUS
+BiosThermalDelay(void *Context)
+{
+    RC95LDR_BIOS_TEXT *Text=Context;
+    RC95LDR_BIOS_REGISTERS R;
+    RC95LDR_STATUS Status;
+    memset(&R,0,sizeof(R));
+    R.Eax=0x8600u;
+    R.Ecx=1u;
+    R.Edx=0x86a0u; /* 100,000 microseconds */
+    Status=Text->Services->InvokeInterrupt(Text->Services->Context,0x15,&R);
+    return Status==Rc95LdrSuccess && (R.Eflags&1u)?Rc95LdrIoError:Status;
+}
 
 static RC95LDR_STATUS
 Rc95LdrBiosRestartSystem(void *Context)
@@ -84,7 +113,7 @@ BiosMenuSelectAdvancedOption(void *Context,size_t OptionIndex)
     RC95LDR_BIOS_STARTUP *Startup;
     if(!Text || !Text->Startup)return Rc95LdrInvalidParameter;
     Startup=Text->Startup;
-    if(OptionIndex==5u){Startup->LaunchBtrfsUtility=1u;return Rc95LdrSuccess;}
+    if(OptionIndex==RC95LDR_ADVANCED_BTRFS){Startup->LaunchBtrfsUtility=1u;return Rc95LdrSuccess;}
     if(OptionIndex<5u && Startup->FirmwareMenuAdvancedOption)
         return Startup->FirmwareMenuAdvancedOption(
             Startup->FirmwareMenuAdvancedOptionContext,OptionIndex);
@@ -141,6 +170,8 @@ Rc95LdrBiosWimBuildRequest(void *Opaque, RC95LDR_WINLOAD_REQUEST *Request)
         return Rc95LdrInvalidImage;
     if (!Flow->WimBytes || !Flow->WimSize || !Flow->WimIndex)
         return Rc95LdrInvalidImage;
+    /* A WIM setup image is not an installed OS resume volume. */
+    Request->ResumePolicy = Rc95LdrResumeDisabled;
     Request->RamdiskSdiImage = Flow->WimBytes;
     Request->RamdiskSdiImageSize = Flow->WimSize;
     Request->RamdiskSdiDiskOffset = 0;
@@ -649,6 +680,7 @@ Rc95LdrBiosBindFirmwareMenuOps(RC95LDR_BIOS_STARTUP *Startup,
     Startup->TextContext.Startup=Startup;
     Startup->TextUiExtension.Context=&Startup->TextContext;
     Startup->TextUiExtension.SelectAdvancedOption=BiosMenuSelectAdvancedOption;
+    Startup->TextUiExtension.DebugModeOutput=&Startup->BootDebugMode;
     MenuOps->GraphicsModeDisabledOutput = &Startup->GraphicsModeDisabled;
     return Rc95LdrSuccess;
 }
@@ -875,6 +907,34 @@ Rc95LdrPrepareNativePlatform(RC95LDR_BIOS_STARTUP *Startup,
 #endif
 
     Rc95LdrSetStage(&Startup->BootContext, Rc95LdrStagePlatform);
+    (void)Rc95LdrBiosInitializeKeyboard(Startup->BiosServices);
+    if (BiosThermalProbe(NULL)) {
+        RC95LDR_BIOS_REGISTERS Registers;
+        if(Rc95LdrBiosInitializeTextUi(Startup->BiosServices,&Startup->TextContext,
+                                     &Startup->TextUi,&Startup->TextUiExtension)==Rc95LdrSuccess){
+            (void)Rc95LdrBiosSetTextMode(&Startup->TextContext,80u,50u);
+            (void)Rc95LdrBiosShowErrorScreen(&Startup->TextContext,&Startup->TextUi,
+                "THERMAL SHUTDOWN","Critical processor temperature detected.",
+                Rc95LdrThermalShutdown,0,
+                "Press any key to continue if the critical temperature has cleared.");
+            if (Startup->TextUiExtension.ReadKey &&
+                Rc95LdrWaitThermalContinue(&Startup->TextContext,BiosThermalProbe,
+                                           Rc95LdrBiosPollKey,BiosThermalDelay)) {
+                (void)Rc95LdrBiosClearText(&Startup->TextContext);
+                goto ThermalCleared;
+            }
+        }
+        Rc95LdrFail(&Startup->BootContext,Rc95LdrThermalShutdown,0);
+        /* APM real-mode connection and system power-off for active/unacknowledged trips. */
+        memset(&Registers,0,sizeof(Registers)); Registers.Eax=0x5301u;
+        (void)Startup->BiosServices->InvokeInterrupt(Startup->BiosServices->Context,0x15,&Registers);
+        memset(&Registers,0,sizeof(Registers)); Registers.Eax=0x5307u;
+        Registers.Ebx=1u; Registers.Ecx=3u;
+        (void)Startup->BiosServices->InvokeInterrupt(Startup->BiosServices->Context,0x15,&Registers);
+        Rc95LdrHaltThermalShutdown();
+        return Rc95LdrThermalShutdown;
+    }
+ThermalCleared:
     Status = Rc95LdrBiosCollectMemoryMap(
         Startup->BiosServices, Startup->FirmwareMemoryRanges,
         Startup->FirmwareMemoryCapacity, &Startup->FirmwareMemoryCount);

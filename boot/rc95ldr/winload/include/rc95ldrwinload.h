@@ -45,7 +45,7 @@ typedef enum _RC95LDR_RESUME_POLICY {
     Rc95LdrResumeDisabled=0,
     Rc95LdrResumeViaWinresume=1, /* Windows-owned resume application, never RC95-OS */
     Rc95LdrResumeInsideWinload=2, /* RC95-OS only */
-    Rc95LdrResumeInspectOnly=3 /* Native preflight; never restore RAM */
+    Rc95LdrResumeInspectOnly=3 /* Inspect safely; never restore RAM or cold boot a committed image */
 } RC95LDR_RESUME_POLICY;
 struct _RC95LDR_WINLOAD_PLATFORM;
 typedef struct _RC95LDR_WINLOAD_FILE { void *FileContext; uint64_t FileSize; } RC95LDR_WINLOAD_FILE;
@@ -96,8 +96,8 @@ typedef struct _RC95LDR_WINLOAD_PLATFORM {
     RC95LDR_STATUS (*ValidateResumeProcessorState)(void *, uint32_t,
         const void *, uint32_t, uint32_t, uint32_t, uint32_t);
     void *ReservedLegacyRestoreResumeProcessorState;
-    /* Optional probe used by RC95-OS to choose resume versus cold boot.
-       Returns nonzero only when the configured hiberfile is present. */
+    /* Legacy ABI slot. WINLOAD probes the actual header through its
+       scoped file provider; file existence alone does not imply resume. */
     int (*HiberFileExists)(void *, const uint16_t *);
     /* Cold-boot transaction adapter. BuildNativePreparation supplies the
        mapped HAL/base modules, resident SYSTEM hive, metadata, final memory
@@ -313,6 +313,8 @@ RC95LDR_STATUS Rc95LdrPrepareNativeHiberEnvironment(
     struct _RC95LDR_HIBER_STAGE *, uint64_t *, uint64_t *);
 RC95LDR_STATUS Rc95LdrInspectHibernation(
     const RC95LDR_WINLOAD_PLATFORM *, const RC95LDR_WINLOAD_REQUEST *);
+RC95LDR_STATUS Rc95LdrProbeHibernationImage(
+    const RC95LDR_WINLOAD_PLATFORM *, const uint16_t *, int *);
 RC95LDR_STATUS Rc95LdrResumeFromHibernation(
     const RC95LDR_WINLOAD_PLATFORM *Platform,
     const RC95LDR_WINLOAD_REQUEST *Request);

@@ -217,8 +217,11 @@ CreateBrushInternal(
     if (pbr == NULL)
     {
         ERR("Failed to allocate a brush\n");
-        GreSetBitmapOwner(hbmPattern, BASEOBJECT::OWNER::POWNED);
-        GreDeleteObject(hbmPattern);
+        if (hbmPattern)
+        {
+            GreSetBitmapOwner(hbmPattern, BASEOBJECT::OWNER::POWNED);
+            GreDeleteObject(hbmPattern);
+        }
         return NULL;
     }
 

@@ -107,6 +107,7 @@ typedef struct _POP_HIBER_CONTEXT
 #if defined(CONFIG_SMP) && (defined(_M_IX86) || defined(_M_AMD64))
     struct _POP_HIBER_SMP_CONTEXT *SmpRendezvous;
 #endif
+    ULONGLONG FatFileLimit; /* zero for non-FAT filesystems; otherwise allocated EOF */
 } POP_HIBER_CONTEXT, *PPOP_HIBER_CONTEXT;
 
 //

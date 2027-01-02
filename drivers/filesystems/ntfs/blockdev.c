@@ -1168,7 +1168,7 @@ NtfsFlushDevice(IN PDEVICE_OBJECT DeviceObject)
 
 NTSTATUS
 NtfsReadSectors(IN PDEVICE_OBJECT DeviceObject,
-                IN ULONG DiskSector,
+                IN ULONGLONG DiskSector,
                 IN ULONG SectorCount,
                 IN ULONG SectorSize,
                 IN OUT PUCHAR Buffer,
@@ -1177,8 +1177,18 @@ NtfsReadSectors(IN PDEVICE_OBJECT DeviceObject,
     LONGLONG Offset;
     ULONG BlockSize;
 
-    Offset = (LONGLONG)DiskSector * (LONGLONG)SectorSize;
+    if (!SectorSize || SectorCount > MAXULONG / SectorSize ||
+        DiskSector > (ULONGLONG)MAXLONGLONG / SectorSize)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Offset = (LONGLONG)(DiskSector * SectorSize);
     BlockSize = SectorCount * SectorSize;
+    if (Offset > MAXLONGLONG - BlockSize)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     return NtfsReadDisk(DeviceObject, Offset, BlockSize, SectorSize, Buffer, Override);
 }

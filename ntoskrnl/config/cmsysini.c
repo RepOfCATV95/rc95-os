@@ -312,7 +312,7 @@ CmpInitHiveFromFile(IN PCUNICODE_STRING HiveName,
                               &LogDisposition,
                               *New,
                               FALSE,
-                              TRUE,
+                              FALSE, /* Log offsets are 512-byte based, even on 4Kn. */
                               NULL);
     if (!NT_SUCCESS(Status)) return Status;
 

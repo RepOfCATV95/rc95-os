@@ -284,6 +284,8 @@ static void push_ready_state_task(DocHost *This, READYSTATE ready_state)
 {
     ready_state_task_t *task = malloc(sizeof(ready_state_task_t));
 
+    if(!task) return;
+    if(!This->document) { free(task); return; }
     IUnknown_AddRef(This->document);
     task->doc = This->document;
     task->ready_state = ready_state;
@@ -332,7 +334,7 @@ HRESULT dochost_object_available(DocHost *This, IUnknown *doc)
     /* FIXME: Call SetAdvise */
 
     task = malloc(sizeof(*task));
-    push_dochost_task(This, task, object_available_proc, object_available_task_destr, FALSE);
+    if(task) push_dochost_task(This, task, object_available_proc, object_available_task_destr, FALSE);
 
     hres = get_doc_ready_state(This, &ready_state);
     if(SUCCEEDED(hres)) {
@@ -395,9 +397,10 @@ static void free_travellog_entry(travellog_entry_t *entry)
 static IStream *get_travellog_stream(DocHost *This)
 {
     IPersistHistory *persist_history;
-    IStream *stream;
+    IStream *stream = NULL;
     HRESULT hres;
 
+    if(!This->document) return NULL;
     hres = IUnknown_QueryInterface(This->document, &IID_IPersistHistory, (void**)&persist_history);
     if(FAILED(hres))
         return NULL;
@@ -407,7 +410,7 @@ static IStream *get_travellog_stream(DocHost *This)
         hres = IPersistHistory_SaveHistory(persist_history, stream);
     IPersistHistory_Release(persist_history);
     if(FAILED(hres)) {
-        IStream_Release(stream);
+        if(stream) IStream_Release(stream);
         return NULL;
     }
 
@@ -427,10 +430,12 @@ static void dump_travellog(DocHost *This)
 static void update_travellog(DocHost *This)
 {
     travellog_entry_t *new_entry;
+    WCHAR *url;
 
     static const WCHAR about_schemeW[] = {'a','b','o','u','t',':'};
 
-    if(This->url && !wcsnicmp(This->url, about_schemeW, ARRAY_SIZE(about_schemeW))) {
+    if(!This->url) return;
+    if(!wcsnicmp(This->url, about_schemeW, ARRAY_SIZE(about_schemeW))) {
         TRACE("Skipping about URL\n");
         return;
     }
@@ -441,16 +446,20 @@ static void update_travellog(DocHost *This)
             return;
 
         This->travellog.size = 4;
-    }else if(This->travellog.size < This->travellog.position+1) {
+    }else if(This->travellog.position >= This->travellog.size - 1) {
         travellog_entry_t *new_travellog;
 
-        new_travellog = realloc(This->travellog.log, This->travellog.size * 2 * sizeof(*This->travellog.log));
+        if(This->travellog.size > MAXDWORD / 2 / sizeof(*new_travellog)) return;
+        new_travellog = realloc(This->travellog.log, (SIZE_T)This->travellog.size * 2 * sizeof(*new_travellog));
         if(!new_travellog)
             return;
 
         This->travellog.log = new_travellog;
         This->travellog.size *= 2;
     }
+
+    url = wcsdup(This->url);
+    if(!url) return;
 
     if(This->travellog.loading_pos == -1) {
         /* Clear forward history. */
@@ -460,10 +469,9 @@ static void update_travellog(DocHost *This)
 
     new_entry = This->travellog.log + This->travellog.position;
 
-    new_entry->url = wcsdup(This->url);
+    if(This->travellog.position < This->travellog.length) free_travellog_entry(new_entry);
+    new_entry->url = url;
     TRACE("Adding %s at %d\n", debugstr_w(This->url), This->travellog.position);
-    if(!new_entry->url)
-        return;
 
     new_entry->stream = get_travellog_stream(This);
 
